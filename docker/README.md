@@ -9,6 +9,9 @@
 | `run.sh` | 标准版/ultra 统一启动，不停止或删除现有容器 |
 | `Dockerfile` | 固定官方底座的标准版完整构建 |
 | `Dockerfile.fast` | 开发基座，复用 `helpers/` 安装器；不替代完整发布验收 |
+| `Dockerfile.flashstates-sm75` | 独立的 vLLM 0.33.0 + FlashStates + SM75 构建配方（不改动生产 `Dockerfile`） |
+| `run-flashstates.sh` | vLLM 0.33.0 + FlashStates + SM75 启动脚本（内置 4x T10 262K + MTP-5 + GDS 前缀缓存参数） |
+| `flashstates-sm75/` | FlashStates vLLM 0.33.0 Python overlay 与 SM75 v0.33.0 适配层源码 |
 | `helpers/` | 唯一安装器、校验器、内部启动及 fast 编译实现 |
 | `speculative/` | SM75 投机 overlay 源码 |
 | `BUILD.md` | 当前构建、运行和回退说明 |
