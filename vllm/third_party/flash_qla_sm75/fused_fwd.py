@@ -284,6 +284,9 @@ def chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
     validate_cu_seqlens: bool = True,
     gate_is_exp: bool = False,
     output: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_rows: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run SM70/SM75 forward with vLLM-only state layout [N, Hv, V, K].
 
@@ -319,6 +322,9 @@ def chunk_gated_delta_rule_fwd_sm70_vlk_varlen(
         validate_cu_seqlens,
         gate_is_exp,
         output,
+        checkpoint_offsets,
+        checkpoint_rows,
+        checkpoint_state,
     )
     if not output_final_state:
         final_state = None

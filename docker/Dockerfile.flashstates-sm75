@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1.7
+
+# vLLM 0.33.0 + FlashStates + SM75 image (verified on 4x Tesla T10 16GB, 262K context).
+# Kept isolated from production docker/Dockerfile (vLLM 0.30.0 / CUDA 12.9).
+ARG BASE=vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+
+FROM ${BASE} AS flashqla-builder
+USER root
+ENV TORCH_CUDA_ARCH_LIST=7.5
+ARG MAX_JOBS=1
+ENV MAX_JOBS=${MAX_JOBS}
+WORKDIR /opt/flashqla-build
+COPY vllm/third_party/flash_qla_sm75 /opt/flashqla-build/source
+RUN python3 /opt/flashqla-build/source/build_extension.py \
+        --build-directory /opt/flashqla-build/work \
+        --output /opt/flashqla-build/flash_qla_sm75_gdn.so \
+        --verbose \
+    && cuobjdump --list-elf /opt/flashqla-build/flash_qla_sm75_gdn.so \
+        > /opt/flashqla-build/cuobjdump.txt \
+    && test "$(grep -Eo 'sm_[0-9]+' /opt/flashqla-build/cuobjdump.txt | sort -u)" = "sm_75"
+
+FROM ${BASE}
+USER root
+ENV NCCL_P2P_LEVEL=SYS
+ARG RELEASE=v0.33.0-flashstates-sm75
+
+LABEL org.opencontainers.image.title="VLLM-SM75 FlashStates experimental" \
+      org.opencontainers.image.version="${RELEASE}" \
+      ai.vllm.upstream.version="0.33.0" \
+      ai.vllm.flashstates.version="3cfd432" \
+      ai.vllm.sm75.experimental="true"
+
+# FlashStates' Python-only vLLM changes, based on official v0.33.0.
+COPY docker/flashstates-sm75/flashstate-vllm /tmp/flashstate-vllm
+COPY docker/flashstates-sm75/vllm_overlay.txt /tmp/flashstate-vllm-overlay.txt
+COPY docker/helpers/install_flashstates_overlay.py /tmp/install_flashstates_overlay.py
+RUN python3 /tmp/install_flashstates_overlay.py \
+        /tmp/flashstate-vllm /tmp/flashstate-vllm-overlay.txt \
+    && rm -rf /tmp/flashstate-vllm /tmp/flashstate-vllm-overlay.txt \
+        /tmp/install_flashstates_overlay.py
+
+# SM75 overlay rebased onto the v0.33.0 APIs. It is applied after FlashStates
+# because GDN and the communicator are shared integration points.
+COPY docker/flashstates-sm75/sm75-overlay /tmp/sm75-overlay
+COPY vllm/third_party/flash_qla_sm75 /tmp/sm75-overlay/third_party/flash_qla_sm75
+COPY docker/helpers/install_sm75_v033_overlay.py /tmp/install_sm75_v033_overlay.py
+RUN python3 /tmp/install_sm75_v033_overlay.py /tmp/sm75-overlay \
+    && rm -rf /tmp/sm75-overlay /tmp/install_sm75_v033_overlay.py
+
+RUN mkdir -p /opt/vllm-sm75/extensions /opt/vllm-sm75/evidence
+COPY --from=flashqla-builder /opt/flashqla-build/flash_qla_sm75_gdn.so \
+    /opt/vllm-sm75/extensions/flash_qla_sm75_gdn.so
+COPY --from=flashqla-builder /opt/flashqla-build/cuobjdump.txt \
+    /opt/vllm-sm75/evidence/flashqla_cuobjdump.txt
+COPY tests/model_executor/test_sm75_gdn_selection.py /opt/vllm-sm75/tests/test_sm75_gdn_selection.py
+COPY docker/helpers/verify_v033_flashstates_sm75.py /tmp/verify_v033_flashstates_sm75.py
+
+ENV FLASH_QLA_SM75_PREBUILT_EXTENSION_PATH=/opt/vllm-sm75/extensions/flash_qla_sm75_gdn.so \
+    FLASH_QLA_SM75_ALLOW_JIT=0 \
+    SM75_FA2_SMALLQ_GRAPH=1 \
+    SM75_GDN_B1_METADATA=1 \
+    VLLM_FIREFLY=auto
+
+RUN python3 /tmp/verify_v033_flashstates_sm75.py \
+    && rm -f /tmp/verify_v033_flashstates_sm75.py
+
+ENTRYPOINT ["vllm", "serve"]

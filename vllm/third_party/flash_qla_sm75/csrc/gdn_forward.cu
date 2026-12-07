@@ -248,8 +248,11 @@ __global__ void gdn_forward_vlk_varlen_kernel(
     const beta_t* __restrict__ beta,
     const state_t* __restrict__ initial_state,
     const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ checkpoint_offsets,
+    const int32_t* __restrict__ checkpoint_rows,
     scalar_t* __restrict__ output,
     float* __restrict__ final_state,
+    float* __restrict__ checkpoint_state,
     int q_heads,
     int v_heads,
     float scale,
@@ -268,6 +271,9 @@ __global__ void gdn_forward_vlk_varlen_kernel(
   const int hq = hv / (v_heads / q_heads);
   const int seq_start = cu_seqlens[n];
   const int seq_end = cu_seqlens[n + 1];
+  const int checkpoint_offset =
+      checkpoint_offsets == nullptr ? 0 : checkpoint_offsets[n];
+  const int checkpoint_row = checkpoint_rows == nullptr ? n : checkpoint_rows[n];
 
   float state_shard[COLS][rows_per_lane];
 
@@ -367,6 +373,24 @@ __global__ void gdn_forward_vlk_varlen_kernel(
         const int col = col_base + c;
         if (col < V) {
           store_from_float(output, out_base + col, attn_partial[c] * scale);
+        }
+      }
+    }
+
+    if (checkpoint_state != nullptr && checkpoint_offset > 0 &&
+        checkpoint_row >= 0 && t - seq_start + 1 == checkpoint_offset) {
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        const int col = col_base + c;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+          const int row = r * WIDTH + lane;
+          if (col < V) {
+            const int64_t state_index =
+                (((static_cast<int64_t>(checkpoint_row) * v_heads + hv) * V +
+                  col) * K) + row;
+            checkpoint_state[state_index] = state_shard[c][r];
+          }
         }
       }
     }
@@ -898,8 +922,11 @@ void launch_gdn_forward_vlk_varlen_typed(const scalar_t* q,
                                          const beta_t* beta,
                                          const state_t* initial_state,
                                          const int32_t* cu_seqlens,
+                                         const int32_t* checkpoint_offsets,
+                                         const int32_t* checkpoint_rows,
                                          scalar_t* output,
                                          float* final_state,
+                                         float* checkpoint_state,
                                          int num_sequences,
                                          int tokens,
                                          int q_heads,
@@ -926,8 +953,11 @@ void launch_gdn_forward_vlk_varlen_typed(const scalar_t* q,
                                      beta,
                                      initial_state,
                                      cu_seqlens,
+                                     checkpoint_offsets,
+                                     checkpoint_rows,
                                      output,
                                      final_state,
+                                     checkpoint_state,
                                      q_heads,
                                      v_heads,
                                      scale,
@@ -942,8 +972,11 @@ void launch_gdn_forward_vlk_varlen_typed(const scalar_t* q,
                                      beta,
                                      initial_state,
                                      cu_seqlens,
+                                     checkpoint_offsets,
+                                     checkpoint_rows,
                                      output,
                                      final_state,
+                                     checkpoint_state,
                                      q_heads,
                                      v_heads,
                                      scale,
@@ -959,8 +992,11 @@ void launch_gdn_forward_vlk_varlen_kv(const scalar_t* q,
                                       const beta_t* beta,
                                       const state_t* initial_state,
                                       const int32_t* cu_seqlens,
+                                      const int32_t* checkpoint_offsets,
+                                      const int32_t* checkpoint_rows,
                                       scalar_t* output,
                                       float* final_state,
+                                      float* checkpoint_state,
                                       int num_sequences,
                                       int tokens,
                                       int q_heads,
@@ -974,7 +1010,8 @@ void launch_gdn_forward_vlk_varlen_kv(const scalar_t* q,
   TORCH_CHECK(k_dim == 128 && v_dim == 128,
               "SM75 FlashQLA backend currently supports K=V=128");
   launch_gdn_forward_vlk_varlen_typed<scalar_t, gate_t, beta_t, state_t, 128, 128>(
-      q, k, v, gate, beta, initial_state, cu_seqlens, output, final_state,
+      q, k, v, gate, beta, initial_state, cu_seqlens, checkpoint_offsets,
+      checkpoint_rows, output, final_state, checkpoint_state,
       num_sequences, tokens, q_heads, v_heads, scale, gate_is_exp,
       column_groups_per_block, stream);
 }
@@ -1416,7 +1453,10 @@ std::vector<torch::Tensor> gdn_forward_vlk_varlen(
     bool output_final_state,
     bool validate_cu_seqlens,
     bool gate_is_exp,
-    c10::optional<torch::Tensor> output_arg) {
+    c10::optional<torch::Tensor> output_arg,
+    c10::optional<torch::Tensor> checkpoint_offsets_arg,
+    c10::optional<torch::Tensor> checkpoint_rows_arg,
+    c10::optional<torch::Tensor> checkpoint_state_arg) {
   validate_tensor(q, "q", 4);
   validate_tensor(k, "k", 4);
   validate_tensor(v, "v", 4);
@@ -1504,6 +1544,44 @@ std::vector<torch::Tensor> gdn_forward_vlk_varlen(
                          : torch::Tensor();
   float* final_state_ptr =
       output_final_state ? final_state.data_ptr<float>() : nullptr;
+  const torch::Tensor* checkpoint_offsets_ptr =
+      checkpoint_offsets_arg.has_value() ? &checkpoint_offsets_arg.value() : nullptr;
+  const torch::Tensor* checkpoint_rows_ptr =
+      checkpoint_rows_arg.has_value() ? &checkpoint_rows_arg.value() : nullptr;
+  torch::Tensor checkpoint_state;
+  if (checkpoint_state_arg.has_value() && checkpoint_state_arg.value().defined()) {
+    checkpoint_state = checkpoint_state_arg.value();
+    validate_tensor(checkpoint_state, "checkpoint_state", 4);
+    validate_same_device(checkpoint_state, q, "checkpoint_state");
+    TORCH_CHECK(checkpoint_state.scalar_type() == torch::kFloat32,
+                "checkpoint_state must be float32");
+  }
+  TORCH_CHECK((checkpoint_offsets_ptr == nullptr) == (checkpoint_rows_ptr == nullptr),
+              "checkpoint_offsets and checkpoint_rows must be provided together");
+  TORCH_CHECK((checkpoint_offsets_ptr == nullptr) == !checkpoint_state.defined(),
+              "checkpoint offsets/rows and checkpoint_state must be provided together");
+  if (checkpoint_offsets_ptr != nullptr) {
+    validate_tensor(*checkpoint_offsets_ptr, "checkpoint_offsets", 1);
+    validate_tensor(*checkpoint_rows_ptr, "checkpoint_rows", 1);
+    validate_same_device(*checkpoint_offsets_ptr, q, "checkpoint_offsets");
+    validate_same_device(*checkpoint_rows_ptr, q, "checkpoint_rows");
+    TORCH_CHECK(checkpoint_offsets_ptr->scalar_type() == torch::kInt32 &&
+                    checkpoint_rows_ptr->scalar_type() == torch::kInt32,
+                "checkpoint offsets and rows must be int32");
+    TORCH_CHECK(checkpoint_offsets_ptr->numel() == num_sequences &&
+                    checkpoint_rows_ptr->numel() == num_sequences,
+                "checkpoint offsets and rows must have one entry per sequence");
+    TORCH_CHECK(checkpoint_state.size(1) == v_heads &&
+                    checkpoint_state.size(2) == v_dim &&
+                    checkpoint_state.size(3) == k_dim,
+                "checkpoint_state must have shape [R, Hv, V, K]");
+  }
+  const int32_t* checkpoint_offsets = checkpoint_offsets_ptr == nullptr
+      ? nullptr : checkpoint_offsets_ptr->data_ptr<int32_t>();
+  const int32_t* checkpoint_rows = checkpoint_rows_ptr == nullptr
+      ? nullptr : checkpoint_rows_ptr->data_ptr<int32_t>();
+  float* checkpoint_state_ptr = checkpoint_state.defined()
+      ? checkpoint_state.data_ptr<float>() : nullptr;
   const int column_groups_per_block =
       get_column_groups_per_block(tokens, q_heads, v_heads);
   const auto stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
@@ -1517,7 +1595,8 @@ std::vector<torch::Tensor> gdn_forward_vlk_varlen(
       launch_gdn_forward_vlk_varlen_kv<scalar_t, gate_t, beta_t, float>(
           q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr,
           reinterpret_cast<const float*>(initial_ptr),
-          cu_seqlens.data_ptr<int32_t>(), out_ptr, final_state_ptr,
+          cu_seqlens.data_ptr<int32_t>(), checkpoint_offsets, checkpoint_rows,
+          out_ptr, final_state_ptr, checkpoint_state_ptr,
           num_sequences, tokens, q_heads, v_heads, k_dim, v_dim,
           static_cast<float>(scale), gate_is_exp, column_groups_per_block,
           stream);
@@ -1525,7 +1604,8 @@ std::vector<torch::Tensor> gdn_forward_vlk_varlen(
       launch_gdn_forward_vlk_varlen_kv<scalar_t, gate_t, beta_t, at::Half>(
           q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr,
           reinterpret_cast<const at::Half*>(initial_ptr),
-          cu_seqlens.data_ptr<int32_t>(), out_ptr, final_state_ptr,
+          cu_seqlens.data_ptr<int32_t>(), checkpoint_offsets, checkpoint_rows,
+          out_ptr, final_state_ptr, checkpoint_state_ptr,
           num_sequences, tokens, q_heads, v_heads, k_dim, v_dim,
           static_cast<float>(scale), gate_is_exp, column_groups_per_block,
           stream);
@@ -1533,7 +1613,8 @@ std::vector<torch::Tensor> gdn_forward_vlk_varlen(
       launch_gdn_forward_vlk_varlen_kv<scalar_t, gate_t, beta_t, at::BFloat16>(
           q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr,
           reinterpret_cast<const at::BFloat16*>(initial_ptr),
-          cu_seqlens.data_ptr<int32_t>(), out_ptr, final_state_ptr,
+          cu_seqlens.data_ptr<int32_t>(), checkpoint_offsets, checkpoint_rows,
+          out_ptr, final_state_ptr, checkpoint_state_ptr,
           num_sequences, tokens, q_heads, v_heads, k_dim, v_dim,
           static_cast<float>(scale), gate_is_exp, column_groups_per_block,
           stream);
