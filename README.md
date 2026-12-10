@@ -1,111 +1,104 @@
-# vLLM-SM75 v0.1.6
+# vLLM-SM75 · Qwen4-35B-A3B 1M 单并发版（qwen4-v039）
 
-[English](README.en.md) · [发布说明](docs/releases/v0.1.6.md) · [参数模板](docs/configuration-v0.1.6.md) · [完整构建](docker/BUILD.md)
+[参数与实测详情](docs/qwen4-v039-1m.md) · [构建与启动文件](qwen4-sm75/) · [v0.1.6 说明（旧版）](docs/releases/v0.1.6-readme.zh-CN.md) · [English README (v0.1.6)](README.en.md)
 
-## 1. 简要说明
+## 1. 简介
 
-面向 NVIDIA Turing / SM75（Tesla T4、T10 等）的 vLLM 0.30.0 适配，保留 GDN、FP8/AWQ、FP8 KV、MTP/DFlash2、Firefly、CPU KV、自动休眠和监控等功能。标准版提供推理 API；Ultra 在相同推理核心上提供 Web 管理、快速会话和工作台。
+本版面向 NVIDIA Turing / SM75（本仓库实测为 4x Tesla T10 16GB），在 vLLM 0.35 nightly 上运行 `darrellbest/Qwen4-35B-A3B-Heretic-FP8`（附官方 2026-12-07 MTP 权重），目标是 **1,048,576 token 单并发**下的最高 Prefill 速度。
+
+主要做法是用手写的 SM75 CUDA 内核替换几个在 Turing 上效率很低的 Triton 内核。原内核虽然让 `nvidia-smi` 显示 GPU 利用率 97-100%，但 Tensor Core 几乎空转，功耗只有 85-99W。
 
 QQ 交流群：**878924874**
 
-## 2. 更新说明
+## 2. 本版更新
 
-本版主要更新如下；推理及缓存相关功能由标准版和 Ultra 共用。
+- **QSA Prefill 注意力内核** `qsa_prefill_union4_fp8`：把 4 个相邻 query 行与 4 个 GQA head 合成 16 行，直接使用 Turing 的 `mma.sync.m16n8k8` Tensor Core 指令，并改用 128-bit 合并访存。79 寄存器，无寄存器溢出。单算子 **14.96x**。
+- **QSA Decode 注意力内核** `qsa_decode_splitk_fp8`：Split-K 合并访存，兼容 CUDA Graph。单算子 **4.22x-6.99x**。
+- **QSA Indexer 四卡分片**：原实现在 4 张卡上重复计算同一份数据。改为按 query 行切分到 4 卡，用 cuBLAS FP16 Tensor Core 计算后 `all_gather`。64K 时每层 **95.6x**。
+- **HiSparse 紧凑暂存** `qsa_compact_stage_hisparse`：长上下文 Prefill 时只从主机内存拉取被选中的 4-token 块，并按物理地址顺序读取；所有临时缓冲从一块预分配的显存（`ARENA_MB`）切出。消除了 v038 在 512K 时的 3,326 次显存分配 OOM 重试。
+- **启动参数调整**：FlashQLA 单序列网格从 32 CTA 扩到 64 CTA（`FLASH_QLA_SM75_COLUMN_GROUPS_PER_BLOCK=2`）；修复 PLE 预热脚本误驱逐 `model-00011`（其中有 1.19 GiB PLE 词表）；`KV_CACHE_BYTES` 调到 1.30 GiB，1M 容量不变。
 
-- **引擎适配**：适配 vLLM 0.30.0，保留 SM75、GDN、FP8 KV、Firefly、自动休眠和监控等原有功能。
-- **DFlash2 修复**：修复量化 context KV、草稿权重映射和 CUTLASS 能力判断；SM75 避开 Humming 提前溢出的路径，回退到 Marlin。
-- **编译缓存隔离**：更新内部编译标识，避免复用不匹配的内核和权重布局缓存。
-- **长上下文配置**：新增 YaRN 1M、每卡 GPU KV 和整组 CPU KV 的独立设置，保留模型原生位置编码字段。
-- **LMCache 分层缓存**：可选 CPU L1、磁盘 L2 与重启复用，默认不安装本项目固定扩展、不启用。
-- **Ultra 工作台**：升级到 Harness 0.1.7-alpha.2，固定 Node 22.23.2 和 pnpm 11.7.0。
-- **Ultra 面板**：新增上下文与缓存配置区，支持选择默认 CPU KV 或 LMCache。
+## 3. 实测对比
 
-## 3. 标准版与 Ultra 功能对比
+测试环境：4x Tesla T10 16GB（PCIe 3.0，两两挂在同一 PCIe 交换芯片下）、Xeon E5-2680 v4、31 GiB 内存、TP4、FP8 KV、MTP k=2、`max_num_seqs=1`。Prefill 吞吐 = prompt token 数 / 首 token 时间（含分词与 HTTP 开销）。原始数据与测试方法见 [参数与实测详情](docs/qwen4-v039-1m.md#4-原始实测数据)。
 
-| 功能 | 标准版 | Ultra |
-| --- | --- | --- |
-| OpenAI 兼容 API、SM75 推理核心 | 有 | 相同核心 |
-| 普通推理 / MTP / DFlash2 | 启动参数 | 面板配置及启动参数 |
-| 引擎监控、投机开关 | `:8000/monitor`，需按引擎鉴权 | 工作台集成，确认实际生效状态 |
-| P-State 常驻省电 / 自动休眠 | 环境变量 | 每个运行配置的电源设置 |
-| 模型、启动参数、编译缓存管理 | 命令行 | Web 管理、模板、导入导出 |
-| YaRN、GPU KV、CPU KV | 显式参数 | 可视化配置并校验 |
-| LMCache CPU＋磁盘 | 可选扩展层；同容器管理缓存服务 | 可选安装；面板管理进程与缓存目录 |
-| 对话、图片附件、工具工作区 | 使用外部客户端 | 快速对话＋Harness 工作台 |
-| 管理员登录、网段策略、历史用量 | 由外部管理系统提供 | 内置 |
-| 默认端口 | 推理 8000 | 管理 1615；推理 8000 |
+![Prefill 吞吐对比](docs/assets/qwen4-v039-prefill.svg)
 
-选标准版适合已有前端和运维流程；Ultra 适合在一个容器中管理模型与工作台。相同参数下不应把面板本身描述为推理加速。两版不要同时争用同一组 GPU。
-
-## 4. 性能参考
-
-本轮完整镜像实测：4×T10 16 GiB、PCIe 3.0 ×8、TP4、同一 FP8 目标和 DFlash2 draft7、CPU KV 8 GiB、每卡 GPU KV 约 3.06 GiB。固定输入、三位置检索＋长篇续写、输出 512 token，各项预热后三次中位数。全部 27 个性能样本完成检索和输出，零缓存命中、零抢占。
-
-| 输入 Token | v0.1.5 Ultra Prefill / Decode（tok/s） | v0.1.6 标准版 Prefill / Decode（tok/s） | v0.1.6 Ultra Prefill / Decode（tok/s） |
+| 场景 | v037（原 Triton 内核） | v038（SM75 内核初版） | v039（当前版本） |
 | --- | ---: | ---: | ---: |
-| 8192 | 1271.71 / 62.74 | 1282.27 / 65.78 | 1281.34 / 60.49 |
-| 32768 | 1203.77 / 58.84 | 1209.02 / 64.46 | 1207.62 / 63.47 |
-| 131072 | 976.08 / 59.85 | 977.80 / 53.01 | 978.08 / 58.73 |
+| 4K Prefill（热态） | 1,803 tok/s | 3,404 tok/s | **3,822 tok/s** |
+| 16K Prefill | 1,496 tok/s | 3,997 tok/s | **3,953 tok/s** |
+| 64K Prefill | 1,267 tok/s（42K） | 3,861 tok/s | **3,872 tok/s** |
+| 204K Prefill | 156K 时超过 180 秒无输出 | 3,687 tok/s | **3,671 tok/s** |
+| 512K 冷启动 Prefill | 不支持（4x262K 配置） | 2,858 tok/s，TTFT 178.46 s | **3,230 tok/s**，TTFT 157.90 s |
+| 1.02M（1,019,761 token）冷启动 Prefill | 不支持 | 未测 | **2,879 tok/s**，TTFT 354.25 s |
+| 1.02M 前缀缓存命中 | 不支持 | 未测 | **TTFT 0.54 s** |
+| 单流 Decode（512 token，短上下文） | 111.2 tok/s | 115.3 tok/s | 113.7 tok/s |
+| 512K / 1.02M 上下文下 Decode | - | - | 74.8 / 53.5 tok/s |
+| 512K 显存分配 OOM 重试 | - | 3,326 次 | **0 次** |
+| 峰值显存（每卡，共 16,384 MiB） | - | 15,936 MiB | **15,296-15,422 MiB** |
+| 大海捞针（64K / 512K / 1.02M） | - | 64K 通过 | **全部通过** |
+| 视觉、`qwen4` 工具调用 | 正常 | 正常 | 正常 |
 
-## 5. 快速构建与启动
+说明：v039 的 4K-512K 在 `ARENA_MB=360` 下测得；1.02M 在当前默认值 `ARENA_MB=520` 下测得（`ARENA_MB=360` 时 1.02M 只有 2,274 tok/s，原因是 731K 之后暂存缓冲不够需要分段）。
 
-### 依赖与构建流程
+![512K 对比](docs/assets/qwen4-v039-512k.svg)
 
-- Linux x86_64、Bash、Git、Docker / BuildKit；构建机需访问 Docker Hub、PyPI、PyTorch wheel 索引、FlashInfer 和 npm。宿主不需要安装 PyTorch/CUDA 编译工具；隔离流程的源码打包另需 Python 3（仅标准库）。
-- 运行机需兼容 Turing 的 NVIDIA 驱动与 NVIDIA Container Toolkit，先确认容器能访问 GPU。本轮宿主驱动为 610.43.02，这不是最低版本声明。
-- 镜像内部固定 vLLM 0.30.0、Torch 2.13.0、CUDA 12.9、Transformers 5.15.1、FlashInfer 0.6.18；移除不适用于 SM75 的 FlashInfer JIT cache。完整清单见 [版本清单](docs/releases/v0.1.6-release-manifest.json)。
-- 标准版：官方固定摘要基座 → 编译 SM75 FlashQLA → 安装适配 → 构建检查。Ultra：相同标准版 → 锁定 Harness/Node 依赖 → 控制台与插件。
-- 全量构建需要保存数十 GiB 的基础层、缓存和产物，建议预留 **200 GiB** 空间；本轮隔离 worker 使用 **8 GiB RAM、2 CPU、MAX_JOBS=1**。这不是模型推理的内存预算。
+![功耗](docs/assets/qwen4-v039-power.svg)
 
-本地正式 Ultra 镜像标签为 `vllm-sm75:v0.1.6-ultra`。以下是从发布源码完整构建的流程；在独立 Linux 构建机确认版本号后执行：
+![内核加速比](docs/assets/qwen4-v039-kernels.svg)
+
+## 4. 精度
+
+- 内核交叉校验：在完整 1,048,576 token 上下文下，与原版全量暂存路径逐元素对比，`cos_sim = 0.9999998808`，`max_abs_err = 3.05e-5`，`mean_abs_err = 3.3e-7`。差异在 FP16 舍入级别，来自并行归并的累加顺序，**不是逐比特一致**。累加器保持 FP32，没有引入额外量化。
+- 端到端：64K、512K、1.02M 大海捞针在冷启动和前缀缓存命中两种情况下都原样召回了目标字符串。
+
+## 5. 构建与启动
+
+需要 Linux x86_64、Docker 与 NVIDIA Container Toolkit。构建链为 `v035 -> v036 -> v037 -> v039`，底座为 `vllm/vllm-openai:nightly-x86_64`（vLLM 0.35 nightly，含 `qwen4_exp` 模型支持）。
 
 ```bash
-git clone https://github.com/fishensw/VLLM-SM75.git
+git clone https://github.com/ks-lm-kf/VLLM-SM75.git
 cd VLLM-SM75
-# 使用本次发布源码或已核对的提交；确认 docker/VERSION 为 0.1.6。
-cat docker/VERSION
-MAX_JOBS=1 bash docker/build.sh
-EDITION=ultra bash docker/build.sh
-# 若需要 LMCache，第二步改用：
-# EDITION=ultra INSTALL_LMCACHE=1 bash docker/build.sh
+MAX_JOBS=4 bash qwen4-sm75/build.sh
 ```
 
-得到 `vllm-sm75:v0.1.6` 和 `vllm-sm75:v0.1.6-ultra`。构建不会自动启动模型。若复用本轮验收归档，标签为 `local/vllm-sm75:v0.1.6-rc1` / `local/vllm-sm75:v0.1.6-ultra-rc1`，用 `IMAGE` 覆盖启动标签，见 [归档校验与导入](docs/validation/v0.1.6-full-images.md#构建与产物)。生产 Unraid 的未隔离完整导出入口仍被拦截；使用 [隔离构建流程](docker/BUILD.md#隔离完整构建) 保留宿主资源保护。
-
-### 标准版：先验证基本推理
-
-先将完整目标模型和匹配草稿下载到宿主模型目录；下列路径均需替换。启动脚本的默认模板按 **4 卡 T10、TP4** 编写。
+启动前把模型放到宿主 `/opt/models/Qwen4-35B-A3B-Heretic-FP8`，并按需修改脚本中的挂载路径（本机把 12-31 号权重分片软链到了 `/mnt/usb/models`，见 [模型文件布局](docs/qwen4-v039-1m.md#6-内存与模型文件布局)）：
 
 ```bash
-export MODEL_ROOT=/srv/models
-export MODEL=/models/Qwen3.8-27B-FP8
-export VLLM_SM75_CACHE_ROOT=/srv/vllm-sm75/cache
-export VLLM_SM75_MODEL_CACHE_ROOT=/srv/vllm-sm75/downloads
-export VLLM_API_KEY='replace-with-your-api-key'
-export PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1  # 换成实际驱动库路径
-VARIANT=base POWER_MODE=pstate MAX_MODEL_LEN=32768 CPU_KV_GIB=2 bash docker/run.sh
-curl --fail http://localhost:8000/health
-curl --fail http://localhost:8000/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
+sudo cp qwen4-sm75/scripts/start-qwen4-v039-1m.sh qwen4-sm75/scripts/prewarm_ple_cache.py /opt/models/
+sudo API_KEY='replace-with-your-api-key' /opt/models/start-qwen4-v039-1m.sh restart
+/opt/models/start-qwen4-v039-1m.sh status     # 首次启动约 5-6 分钟，Health HTTP: 200 即就绪
 ```
 
-首次启动会加载权重、编译和捕获 CUDA Graph；以 `/health` 和实际生成成功判断就绪。接入 DFlash2、256K、YaRN、CPU KV、LMCache 的可复制参数与效果见 [配置推荐模板](docs/configuration-v0.1.6.md)。
+另附 4 并发 x 262K 配置：[start-qwen4-v037-4x262k.sh](qwen4-sm75/scripts/start-qwen4-v037-4x262k.sh)（使用 `vllm-sm75:qwen4-v037` 镜像）。
 
-### Ultra：面板与首次登录
+## 6. 主要参数
 
-```bash
-ULTRA_DATA_ROOT=/srv/vllm-sm75/ultra MODEL_ROOT=/srv/models \
-  PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1 \
-  EDITION=ultra bash docker/run.sh
-# 在宿主终端读取首次自动生成的 Web 登录 token：
-docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
-```
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `MAX_MODEL_LEN` | `1048576` | 单请求最大上下文 |
+| `MAX_NUM_SEQS` | `1` | 单并发 |
+| `MAX_BATCHED_TOKENS` | `8704` | 每步 Prefill 分块大小，取 HiSparse 块 1088 的整数倍；16384 会在 16K 时爆显存 |
+| `KV_CACHE_BYTES` | `1395864371` | 每卡 GPU KV 预算（1.30 GiB），GPU+主机合计 1,057,277 token |
+| `HOST_POOL_GIB` | `11.1` | HiSparse 主机 KV 池，GQA 两卡共享一份 |
+| `ARENA_MB` | `520` | 紧凑暂存与 Indexer 共用的预分配显存，520 可让 1M 内全程不分段 |
+| `DEV_BUF_SIZE` | `6528` | HiSparse 热缓存行数 |
+| `MTP_K` | `2` | MTP 投机 token 数 |
+| `HUMMING_MOE_TYPE` | `indexed` | Humming FP8 MoE GEMM 类型 |
+| `REASONING_PARSER` | `qwen4` | 设为空可让思考内容直接进入 `content` 字段 |
 
-打开 `http://<局域网IP>:1615` 登录，在面板登记 `/models` 下模型，创建运行配置，再启动推理。Web token 位于 `<ULTRA_DATA_ROOT>/console/key`，与模型 API key 分开。默认只启动管理服务。
+全部参数、环境变量与内存预算见 [参数与实测详情](docs/qwen4-v039-1m.md#2-启动参数)。
 
-**P-State 必备：** 匹配宿主驱动的 NVAPI `libnvidia-api.so.1`，以及由 NVIDIA Toolkit `utility` 提供的 NVML。标准启动脚本默认空闲 1800 秒、确认 60 秒、低态 8、高态 **16（恢复驱动自动控制，不是硬件 P16）**。Ultra 未设置电源项时的默认空闲为 1 秒、确认 60 秒；每份配置独立保存；当前“导入配置”不会带入电源字段，会回到上述默认值，保存前请在电源区重新填写。保留原数据目录升级的既有配置不受此导入行为影响。一个 GPU 只使用一个 P-State 控制器；不要设为 0/0。完整参数和单位见 [电源模板](docs/configuration-v0.1.6.md#电源模式与单位)。
+## 7. 已知限制
 
-升级 Ultra 保留原 `/data`、`/data/cache`、`/dsh/home`、`/dsh/workspace`；先用独立目录验收，再按 [升级与回退](ultra/README.md#首次使用与升级) 切换。首次安装命令不能用来覆盖现有数据。
+- **底座会变**：`nightly` 标签持续更新，补丁脚本要求目标代码完全匹配，底座变化后可能需要调整补丁。
+- **功耗**：持续平均功耗为 102-119W。超过 150W 的数值是 `nvidia-smi` 单次采样的瞬时尖峰，并非持续满载在 150W。
+- **1M 吞吐低于短上下文**：1.02M 平均 2,879 tok/s，低于 16K-204K 的约 3,700-3,950 tok/s；该数值包含约百万 token 的分词时间。
+- **重启后首个请求偏慢**：例如 `ARENA_MB=520` 重启后第一个 16K 请求为 2,701 tok/s。
+- **硬件相关**：参数按 4x T10 16GB、31 GiB 内存调过；内存不足时 PLE 词表会更多走磁盘读取，内存小于 24 GiB 时无法容纳 11.1 GiB 主机 KV 池。
+- **外部客户端测试连接**：部分客户端用 `max_tokens=1` 测试并只检查 `content`，开启 `qwen4` 推理解析时首 token 落在 `reasoning` 字段，会被判为无响应。用 `REASONING_PARSER=""` 启动即可。
 
 ---
 
-[历史发布](docs/releases/v0.1.5-ultra.zh-CN.md) · [休眠与缓存](docs/sleep-and-cache.md) · [LMCache 详细说明](docs/lmcache.md) · [LICENSE](LICENSE)
+[参数与实测详情](docs/qwen4-v039-1m.md) · [v0.1.6 说明](docs/releases/v0.1.6-readme.zh-CN.md) · [休眠与缓存](docs/sleep-and-cache.md) · [LICENSE](LICENSE)

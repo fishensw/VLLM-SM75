@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1.7
+ARG BASE=vllm/vllm-openai:nightly-x86_64
+
+FROM ${BASE} AS flashqla-builder
+USER root
+ENV TORCH_CUDA_ARCH_LIST=7.5
+ARG MAX_JOBS=4
+ENV MAX_JOBS=${MAX_JOBS}
+WORKDIR /opt/flashqla-build
+COPY flash_qla_sm75 /opt/flashqla-build/source
+RUN python3 /opt/flashqla-build/source/build_extension.py \
+        --build-directory /opt/flashqla-build/work \
+        --output /opt/flashqla-build/flash_qla_sm75_gdn.so \
+        --verbose \
+    && cuobjdump --list-elf /opt/flashqla-build/flash_qla_sm75_gdn.so \
+        > /opt/flashqla-build/cuobjdump.txt \
+    && test "$(grep -Eo 'sm_[0-9]+' /opt/flashqla-build/cuobjdump.txt | sort -u)" = "sm_75"
+
+FROM ${BASE}
+USER root
+COPY flash_qla_sm75 /tmp/sm75-qwen4-src/flash_qla_sm75
+COPY firefly_allreduce.py /tmp/sm75-qwen4-src/firefly_allreduce.py
+COPY firefly_allreduce.cu /tmp/sm75-qwen4-src/firefly_allreduce.cu
+COPY envs_sm75.py /tmp/sm75-qwen4-src/envs_sm75.py
+COPY install_sm75_qwen4_v035.py /tmp/install_sm75_qwen4_v035.py
+
+RUN python3 /tmp/install_sm75_qwen4_v035.py \
+    && rm -rf /tmp/sm75-qwen4-src /tmp/install_sm75_qwen4_v035.py
+
+RUN mkdir -p /opt/vllm-sm75/extensions /opt/vllm-sm75/evidence
+COPY --from=flashqla-builder /opt/flashqla-build/flash_qla_sm75_gdn.so \
+    /opt/vllm-sm75/extensions/flash_qla_sm75_gdn.so
+COPY --from=flashqla-builder /opt/flashqla-build/cuobjdump.txt \
+    /opt/vllm-sm75/evidence/flashqla_cuobjdump.txt
+
+ENV FLASH_QLA_SM75_PREBUILT_EXTENSION_PATH=/opt/vllm-sm75/extensions/flash_qla_sm75_gdn.so \
+    FLASH_QLA_SM75_ALLOW_JIT=0 \
+    NCCL_P2P_LEVEL=SYS \
+    VLLM_FIREFLY=1 \
+    VLLM_FIREFLY_AR=auto \
+    VLLM_FIREFLY_AR_BACKEND=auto \
+    VLLM_USE_RUST_FRONTEND=1 \
+    VLLM_USE_FLASHINFER_SAMPLER=0 \
+    VLLM_MARLIN_USE_ATOMIC_ADD=0 \
+    SM75_GDN_B1_METADATA=1
+
+RUN python3 -c "import vllm, torch, lmcache; from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration; print('BUILD VERIFIED:', vllm.__version__, torch.__version__, 'lmcache', lmcache.__version__)"

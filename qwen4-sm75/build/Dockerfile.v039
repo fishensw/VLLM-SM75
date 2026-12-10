@@ -1,0 +1,9 @@
+FROM vllm-sm75:qwen4-v037
+WORKDIR /tmp/qsa_sm75_build
+COPY qsa_sm75_kernels.cu setup_qsa_sm75.py /tmp/qsa_sm75_build/
+RUN TORCH_CUDA_ARCH_LIST="7.5" python3 setup_qsa_sm75.py install && \
+    python3 -c "import torch, qsa_sm75_ext; print('AOT qsa_sm75_ext OK:', [x for x in dir(qsa_sm75_ext) if not x.startswith('_')])" && \
+    rm -rf /tmp/qsa_sm75_build
+COPY install_sm75_qwen4_v039.py /tmp/install_sm75_qwen4_v039.py
+RUN python3 /tmp/install_sm75_qwen4_v039.py && rm -f /tmp/install_sm75_qwen4_v039.py
+WORKDIR /vllm-workspace

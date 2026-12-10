@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Helvetica, Arial, sans-serif">
+<rect width="900" height="300" fill="#ffffff"/>
+<text x="450.0" y="30" text-anchor="middle" font-size="18" font-weight="bold" fill="#202124">SM75 自定义内核单算子加速比（相对原 Triton 内核，对数坐标）</text>
+<line x1="330.0" y1="60" x2="330.0" y2="280" stroke="#e8eaed"/>
+<text x="330.0" y="294" text-anchor="middle" font-size="11" fill="#5f6368">1x</text>
+<line x1="525.6" y1="60" x2="525.6" y2="280" stroke="#e8eaed"/>
+<text x="525.6" y="294" text-anchor="middle" font-size="11" fill="#5f6368">10x</text>
+<line x1="721.1" y1="60" x2="721.1" y2="280" stroke="#e8eaed"/>
+<text x="721.1" y="294" text-anchor="middle" font-size="11" fill="#5f6368">100x</text>
+<text x="320" y="87" text-anchor="end" font-size="13" fill="#202124">QSA Prefill 注意力（11 层，M=16384）</text>
+<text x="320" y="104" text-anchor="end" font-size="11" fill="#5f6368">7005.7 ms -> 468.2 ms</text>
+<rect x="330" y="70" width="229.8" height="40" fill="#2e9d5b"/>
+<text x="567.8" y="95" font-size="13" font-weight="bold" fill="#202124">14.96x</text>
+<text x="320" y="157" text-anchor="end" font-size="13" fill="#202124">QSA Indexer（64K 上下文，每层）</text>
+<text x="320" y="174" text-anchor="end" font-size="11" fill="#5f6368">164.4 ms -> 1.72 ms</text>
+<rect x="330" y="140" width="387.3" height="40" fill="#2e9d5b"/>
+<text x="725.3" y="165" font-size="13" font-weight="bold" fill="#202124">95.6x</text>
+<text x="320" y="227" text-anchor="end" font-size="13" fill="#202124">QSA Decode 注意力（11 层）</text>
+<text x="320" y="244" text-anchor="end" font-size="11" fill="#5f6368">2.45 ms -> 0.35-0.51 ms</text>
+<rect x="330" y="210" width="165.1" height="40" fill="#2e9d5b"/>
+<text x="503.1" y="235" font-size="13" font-weight="bold" fill="#202124">4.22x-6.99x</text>
+</svg>

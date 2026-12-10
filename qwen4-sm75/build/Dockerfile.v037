@@ -1,0 +1,9 @@
+FROM vllm-sm75:qwen4-v036
+WORKDIR /tmp/hisparse_sm75_build
+COPY hisparse_resolve_sm75.cu setup_hisparse_sm75.py /tmp/hisparse_sm75_build/
+RUN TORCH_CUDA_ARCH_LIST="7.5" python3 setup_hisparse_sm75.py install && \
+    python3 -c "import torch, hisparse_resolve_sm75; print('AOT hisparse_resolve_sm75 OK:', dir(hisparse_resolve_sm75))" && \
+    rm -rf /tmp/hisparse_sm75_build
+COPY install_sm75_qwen4_v037.py /tmp/install_sm75_qwen4_v037.py
+RUN python3 /tmp/install_sm75_qwen4_v037.py && rm -f /tmp/install_sm75_qwen4_v037.py
+WORKDIR /vllm-workspace
