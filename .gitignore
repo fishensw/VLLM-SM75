@@ -28,3 +28,9 @@ node_modules/
 /docker/vllm-main-sm75/prebuilt-sm75/
 /docker/vllm-main-sm75/node24/
 /docker/vllm-main-sm75/harness-022-rc5/node_modules/
+!/docker/v0.1.7/metrics/
+/docker/v0.1.7/metrics/*
+!/docker/v0.1.7/metrics/*.js
+!/docker/v0.1.7/metrics/*.mjs
+!/docker/v0.1.7/metrics/*.css
+!/docker/v0.1.7/metrics/*.py

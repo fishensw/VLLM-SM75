@@ -33,6 +33,10 @@ def stage(folder, edition):
         add(KV / 'cards/patch_sidebar.py', 'patch_sidebar.py')
         for n in ['release.py', 'engine.sha256']:
             add(HERE / n, n)
+        for n in ['client.js','engine.js','install_metrics.py','test-metrics.mjs','toolbar.css']:
+            add(HERE / 'metrics' / n, 'metrics/' + n)
+        for n in ['card-rules.mjs','card-ui.js','test-rules.mjs','test_ui.mjs']:
+            add(KV / 'cards' / n, 'cards/' + n)
     else:
         recipe = (MAIN / 'Dockerfile').read_text(encoding='utf8') + '\n' + recipe
         for n in ['flashqla-sm75/gdn_forward.cu', 'flashqla-sm75/sm_legacy.py', 'apply_main_sm75.py',

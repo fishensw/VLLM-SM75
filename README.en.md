@@ -18,10 +18,10 @@
 <a id="changes"></a>
 ## Changes in v0.1.7
 
-- **Long context** — Qwen4 supports NVFP4 main KV. At the same four-client budget, capacity rose from 230,400 tokens per request with FP8 KV to 418,560 with NVFP4 KV, up 81.7%.
+- **Long context** — Qwen4 NVFP4 KV fits the window to available GPU memory and concurrency, up to 1,048,576 tokens for one client. At the same four-client streaming budget, capacity rose from 230,400 tokens per request with FP8 KV to 418,560 with NVFP4 KV, up 81.7%.
 - **Concurrency and prefix reuse** — Prefill processes each request in windows. Four-GPU PCIe collectives warm up at startup. FlashQLA exports shared-prefix checkpoints, with GDS eviction and Leaf-Last support.
 - **Model compatibility** — Fixed Qwen4 tool messages and reasoning parsing, plus the asynchronous copy in DSpark multi-token decode. Both editions use vLLM 0.35.0 and FlashInfer 0.7.6.post1.
-- **Ultra workbench** — Four cards replace 14 separate profiles while keeping old IDs and personal templates. Fixed the sidebar loading indefinitely after login and added a real-browser regression test.
+- **Ultra workbench** — Four cards replace 14 separate profiles while keeping old IDs and personal templates. Fixed sidebar loading, missing P/D rates and overlapping conversation tabs. Quick chat shows reused tokens and total input tokens.
 
 <a id="start"></a>
 ## Quick start
@@ -83,7 +83,7 @@ Only main KV changed. Both runs used NVFP4 weights, TP4, DCP2 and a 5376-token b
 | FP8 | 230,400 | 2,937.74 tok/s | 99.95 s | 182.27 tok/s |
 | NVFP4 | 418,560 | 2,911.85 tok/s | 100.37 s | 188.31 tok/s |
 
-Cold wall times differed by 0.42 seconds. A 4096-token budget and a 1920-token long-prefill threshold raised the NVFP4 KV limit to **436,480 tokens per request**. Each case ran once. The largest input tested was 64K per client. Full-window stress testing remains outside this data set.
+Cold wall times differed by 0.42 seconds. New four-client NVFP4 KV selections in Ultra prioritize capacity. The 4096-token budget and 1920-token threshold yielded **436,480 tokens per request**. Each case ran once. The largest input tested was 64K per client. Full-window stress testing remains outside this data set.
 
 <a id="docs"></a>
 ## Documentation

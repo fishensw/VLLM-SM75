@@ -66,14 +66,15 @@ export function recommend(cardId, selection = {}) {
   const nvWeight = q4 && weight === "nvfp4";
   const nvPreferred = nvWeight && method === "dflash";
   const resolvedKV = kv === "auto" ? (nvPreferred ? "nvfp4" : "fp8") : kv;
-  const fit = nvPreferred && (resolvedKV === "nvfp4" || seqs === 4);
-  const context = fit ? -1 : (q4 && !nvWeight && c.scene === "long") ? 131072
-    : (!q4 && weight === "fp8" && method === "dspark") ? 196608 : 262144;
+  // -1 asks the engine to fit the actual block pool up to the model's limit.
+  // Explicit lengths imported via legacy IDs still override this recommendation.
+  const fit = q4 && (c.scene === "long" || resolvedKV === "nvfp4" ||
+                       (nvPreferred && seqs === 4));
+  const context = fit ? -1 : (!q4 && weight === "fp8" && method === "dspark") ? 196608 : 262144;
   const four = q4 && seqs === 4 && method === "dflash";
-  const throughput = four && resolvedKV === "nvfp4";
   const draftTokens = method === "none" ? 0 : method === "mtp" ? (q4 ? 4 : 3) : 7;
   return {weight, method, kv, seqs, resolvedKV, context, draftTokens,
-    batch: throughput ? 5376 : 4096, threshold: four ? (throughput ? 1280 : 1920) : 0,
+    batch: 4096, threshold: four ? 1920 : 0,
     cache: "native", cpuGiB: 16};
 }
 

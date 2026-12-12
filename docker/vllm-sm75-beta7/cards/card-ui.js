@@ -95,7 +95,13 @@ function baseline(templates, id, choice, backend) {
 }
 
 export function makeDraft(templates, card, p) {
-  if(p.cardEditor?.version===1 && p.cardEditor?.id===card.id) return copy(p.cardEditor);
+  if(p.cardEditor?.version===1 && p.cardEditor?.id===card.id) {
+    const draft=copy(p.cardEditor), stored=selectionOf(p);
+    // Keep the prior streaming budget when editing a saved four-lane card.
+    if(stored.kv==='nvfp4' && stored.seqs===4 && stored.batch===5376 && stored.threshold===1280 &&
+       draft.manual.batch==null && draft.manual.threshold==null) draft.streaming=true;
+    return draft;
+  }
   const now=fieldValues(p);
   const choice=baseChoice(card,p);
   const manual={},branches={},branch={};
@@ -145,6 +151,7 @@ export function materialize(templates,card,saved,state) {
   if(reason) throw Error(String(reason));
   const next=resolveCard(templates,card.id,{...c,
     cache:cache==='native'?'native':'none',
+    ...(state.streaming && c.seqs===4 && recommend(card.id,c).resolvedKV==='nvfp4' ? {batch:5376,threshold:1280} : {}),
     ...Object.fromEntries(['context','batch','threshold','cpuGiB'].filter(key=>Object.hasOwn(params,key)).map(key=>[key,number(params[key],key)]))});
   const out={...copy(saved),...copy(next),id:card.id,name:card.name,
     binds:copy(saved.binds||[]),power:copy(saved.power||next.power),cacheRoot:saved.cacheRoot||next.cacheRoot};
@@ -202,6 +209,8 @@ export function materialize(templates,card,saved,state) {
 export function choose(state,key,value) {
   const s=copy(state);
   const c=s.choice;
+  const contextKey=()=>[c.weight,c.method,c.kv,c.seqs].join('/');
+  const original=contextKey();
   if(primary.includes(key)) {
     c[key]=key==='seqs'?Number(value):value;
     if(key==='seqs') s.explicitSeq=true;
@@ -219,33 +228,52 @@ export function choose(state,key,value) {
     if(value===undefined) delete target[key];
     else target[key]=value;
   }
+  // A manual cap belongs to its own combination. In particular, never carry
+  // the shared FP8 card's 256K limit into independent NVFP4 KV planning.
+  if(contextKey()!==original) {
+    if(Object.hasOwn(s.manual,'context')) (s.lengths??={})[original]=s.manual.context;
+    else if(s.lengths) delete s.lengths[original];
+    delete s.manual.context;
+    if(Object.hasOwn(s.lengths||{},contextKey())) s.manual.context=s.lengths[contextKey()];
+  }
   return s;
 }
 
-function referenceWindow(profile,templates) {
-  if(profile?.id!=='qwen4-35b-a3b-multi'||profile.format!=='nvfp4')return '';
-  const s=selectionOf(profile);
-  if(s.seqs!==4||s.context!==-1||s.method!=='dflash')return '';
-  const tested={4096:{fp8:240640,nvfp4:436480},5376:{fp8:230400,nvfp4:418560}};
-  const tokens=tested[s.batch]?.[s.kv];
-  if(!tokens || s.threshold!==(s.batch===4096?1920:1280))return '';
-  const reference=resolveCard(templates,profile.id,{weight:s.weight,kv:s.kv,method:s.method,seqs:4,batch:s.batch,threshold:s.threshold});
-  if(!eq(profile.args,reference.args)||profile.lmcache?.enabled||
-     !eq(Object.entries(profile.env).sort(),Object.entries(reference.env).sort()))return '';
-  return '<span class="rc-muted">同配置实测参考　每路 '+fmt(tokens)+' tokens · 2026-12-13</span>';
+export function nativeLimit(profile,models=[]) {
+  const dir=profile?.args?.[0];
+  const reported=models.find(m=>m.path===dir)?.context?.maxModelLen;
+  if(Number.isSafeInteger(reported)&&reported>0)return reported;
+  return /(?:^|\/)Qwen4-35B-A3B-(?:NVFP4|FP8)\/?$/i.test(dir) ? 1048576 : null;
 }
-function facts(profile, runtime=null) {
+export function referenceWindow(profile,templates,models=[]) {
+  if(!profile || profile.format!=='nvfp4' || !profile.id.startsWith('qwen4-'))return '';
+  const s=selectionOf(profile);
+  if(s.context!==-1||s.method!=='dflash'||nativeLimit(profile,models)!==1048576)return '';
+  const tested={1:{4096:{nvfp4:1048576}},2:{4096:{nvfp4:942080}},
+    4:{4096:{fp8:240640,nvfp4:436480},5376:{fp8:230400,nvfp4:418560}}};
+  const tokens=tested[s.seqs]?.[s.batch]?.[s.kv];
+  if(!tokens || s.threshold!==(s.seqs===4?(s.batch===4096?1920:1280):0))return '';
+  const reference=resolveCard(templates,profile.id,{weight:s.weight,kv:s.kv,method:s.method,seqs:s.seqs,batch:s.batch,threshold:s.threshold});
+  const normalized=p=>groups(p.args).filter(g=>!['--served-model-name','--auto-sleep-idle-timeout','--host','--port'].includes(groupKey(g)));
+  if(profile.args[0]!==reference.args[0]||!eq(normalized(profile),normalized(reference))||profile.lmcache?.enabled||
+     !eq(Object.entries(profile.env).sort(),Object.entries(reference.env).sort()))return '';
+  return '<span class="rc-muted">4 × T10 历史参考　'+(s.seqs===1?'单路 ':'每路 ')+fmt(tokens)+' tokens</span>';
+}
+function facts(profile, runtime=null, models=[]) {
   if(!profile) return '<span class="rc-muted">引擎未运行</span>';
   let s;
   try { s=fieldValues(profile); } catch {return esc(profile.name||profile.id);}
   const independent = s.seqs>1 && s.context===-1 &&
     (s.kv==='nvfp4' || profile.env?.SM75_FIT_FP8_PER_SEQ==='1');
   const limit = runtime ? runtime.maxModelLen : s.context;
+  const native=nativeLimit(profile,models);
   return '<b>'+esc(s.weight.toUpperCase())+' 权重 · '+esc(s.kv.toUpperCase())+' KV</b>'+
     '<span>'+esc(methods[s.method]||s.method)+(s.draftTokens?' · '+s.draftTokens:'')+'　'+s.seqs+' 路</span>'+
-    '<span>'+(s.seqs===1?'单路独占':independent?'每路独立':'共享池 · 单请求上限')+'　'+fmt(limit)+'</span>'+
+    (native?'<span>模型原生上限　'+fmt(native)+' tokens</span>':'')+
+    '<span>'+(s.seqs===1?'单路独占':independent?'每路独立':'共享池 · 单请求上限')+'　'+
+      (limit>0?fmt(limit)+' tokens':runtime?'等待引擎就绪':'按可用显存自动取最大值')+'</span>'+
     '<span>TP '+s.tp+' / DCP '+s.dcp+'　批预算 '+s.batch+(s.threshold?' / '+s.threshold:'')+'</span>'+
-    (runtime?.kvPoolTokens?'<span>实际 KV 池　'+fmt(runtime.kvPoolTokens)+' tokens</span>':'');
+    (runtime?.kvPoolTokens?'<span>运行中 KV 总池　'+fmt(runtime.kvPoolTokens)+' tokens</span>':'');
 }
 function input(key,value,type='number') {
   return '<input type="'+type+'" '+(type==='number'?'step="'+(key==='util'?'0.01':'1')+'" min="0"':'')+
@@ -262,7 +290,7 @@ function viewDiff(saved,next) {
 
 export function mountCards(document,{api,reload,openPersonal,guard,notify,canRestart,share}) {
   const root=document.getElementById('scenarioCards');
-  let templates=[], personal=[], profiles=[], defaults={}, runtime={}, selected, state, saved, before;
+  let templates=[], personal=[], profiles=[], defaults={}, runtime={}, selected, state, saved, before, models=[];
   let busy=false, error='', advanced=false, dirty=false, preview=false;
   function reset(p) {
     selected=visibleCard(p);
@@ -285,8 +313,10 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     const node=root.querySelector('[data-live]');
     if(node){
       const p=runtime.runningProfile;
+      const same=p && p.id===selected?.id && !dirty && eq(fieldValues(p),fieldValues(saved)) && p.args[0]===saved.args[0];
       node.innerHTML='<strong>当前运行</strong><div class="rc-facts">'+
-        (p?'<span>'+esc(p.name||p.id)+' · '+(runtime.phase==='ready'?'就绪':'加载中')+'</span>'+facts(p,runtime):
+        (p?'<span>'+esc(p.name||p.id)+' · '+(runtime.phase==='ready'?'就绪':'加载中')+'</span>'+
+          (same?facts(p,runtime,models):'<span>'+esc(p.format?.toUpperCase())+' 权重 · '+esc(argValue(p.args,'--kv-cache-dtype','auto').toUpperCase())+' KV</span><span>所选参数尚未生效，应用后重新计算容量</span>'):
         runtime.profile?'<span>读取运行快照中…</span>':facts(null))+'</div>';
     }
     root.querySelectorAll('[data-card]').forEach(el=>{
@@ -303,10 +333,16 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     if(!selected){root.replaceChildren();return;}
     const c=state.choice, q4=selected.model==='qwen4', manual=current(state);
     const rec=recommend(selected.id,c);
+    const nvFour=rec.resolvedKV==='nvfp4' && c.seqs===4;
+    const budgets=nvFour && state.streaming?{batch:5376,threshold:1280}:{};
     const cache=manual.cache||'native';
     let next,reason='',ref;
-    try{ref=fieldValues(baseline(templates,selected.id,c,'native'));}catch{ref={...rec};}
-    try{next=snapshot();}catch(e){reason=e.message;}
+    try{ref=fieldValues(baseline(templates,selected.id,{...c,...budgets},'native'));}catch{ref={...rec};}
+    try{
+      next=snapshot();
+      const limit=nativeLimit(next,models);
+      if(limit && selectionOf(next).context>limit)throw Error('超出模型原生上限 '+fmt(limit));
+    }catch(e){next=null;reason=e.message;}
     const val=k=>manual[k]??ref[k]??'';
     const field=(k,control,override=Object.hasOwn(manual,k))=>
       '<div class="rc-field"><div class="rc-label">'+esc(captions[k])+
@@ -325,12 +361,14 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     }).join('')+'</div><div class="rc-panel"><div class="rc-title"><h3>'+esc(selected.name)+'</h3>'+
       '<span>'+ (dirty?'有未保存的修改':'已保存')+'</span>'+btn('reset','整卡恢复推荐')+'</div>';
     ui+='<div class="rc-compare"><div data-live></div><div><strong>下次启动'+(dirty?' · 草稿':'')+'</strong><div class="rc-facts">'+
-      (next?facts(next)+referenceWindow(next,templates):'<span class="rc-err">'+esc(reason)+'</span>')+'</div></div></div>';
+      (next?facts(next,null,models)+referenceWindow(next,templates,models):'<span class="rc-err">'+esc(reason)+'</span>')+'</div></div></div>';
     ui+='<div class="rc-fields">'+field('weight',list('weight',[['fp8','FP8'],['nvfp4','NVFP4']],c.weight))+
       field('method',list('method',Object.entries(methods).map(([id,v])=>[id,id==='dspark'&&q4?'DSpark · 暂无匹配草稿':v,(id==='dspark'&&q4)||(cache==='lmcache'&&id!=='none')]),c.method))+
       field('kv',list('kv',[['auto','自动 · '+rec.resolvedKV.toUpperCase()],['fp8','FP8'],['nvfp4',q4?'NVFP4':'NVFP4 · 待验证',!q4||cache==='lmcache']],c.kv),c.kv!=='auto')+
       (selected.scene==='multi'?field('seqs',list('seqs',[[2,'2 路'],[4,q4&&c.method==='dflash'?'4 路':'4 路 · 待验证',!q4||c.method!=='dflash']],c.seqs),state.explicitSeq):'')+
-      field('context',list('contextMode',[['auto','推荐 · '+fmt(rec.context)],['manual','手动输入 tokens']],manual.context!=null?'manual':'auto')+
+      field('context',list('contextMode',[['auto',nvFour?'自动最大 · 容量优先':rec.context===-1?'自动最大 · 按可用显存':'推荐 · '+fmt(rec.context)],
+        ...(nvFour?[['streaming','自动拟合 · 流式优先']]:[]),['manual','手动输入 tokens']],
+        manual.context!=null?'manual':nvFour&&state.streaming?'streaming':'auto')+
         (manual.context!=null?input('context',manual.context):''))+'</div>';
     ui+='<details class="rc-adv" '+(advanced?'open':'')+'><summary>高级设置 · '+Object.keys(manual).length+' 项手动值</summary>'+
       '<div class="rc-fields">'+['tp','pcp','dcp','util','batch','threshold'].map(num).join('')+
@@ -389,7 +427,13 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       if(!p||!confirm('将用旧档参数替换当前草稿，保存前可撤销。')){target.value='';return;}
       state=makeDraft(templates,selected,p);
     }else if(key==='contextMode'){
-      state=choose(state,'context',v==='manual'?Math.max(1,recommend(selected.id,state.choice).context>0?recommend(selected.id,state.choice).context:262144):undefined);
+      const preferred=recommend(selected.id,state.choice).context;
+      state=choose(state,'context',v==='manual'?(preferred>0?preferred:''):undefined);
+      if(v!=='manual' && preferred===-1 && state.choice.seqs===4 && recommend(selected.id,state.choice).resolvedKV==='nvfp4'){
+        state.streaming=v==='streaming';
+        delete state.manual.batch;
+        delete state.manual.threshold;
+      }
     }else{
       if(key==='cache'){
         const msg=v==='lmcache'?'启用 LMCache 将关闭推测解码、关闭原生 CPU KV，使用 FP8 主 KV，四路调整为双路。切回后可恢复上一组选择。':
@@ -486,7 +530,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
   return {
     discard,
     dirty:()=>dirty,
-    async sync(all,items,settings){
+    async sync(all,items,settings,catalog=[]){
+      models=catalog;
       templates=await api('/console-api/card-templates');
       profiles=all;personal=items||[];defaults=settings;
       const p=profiles.find(x=>visibleCard(x)&&x.id===selected?.id)||

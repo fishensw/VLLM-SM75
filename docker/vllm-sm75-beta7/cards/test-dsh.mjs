@@ -101,6 +101,10 @@ try {
   assert.equal(navigations,2);
   assert.deepEqual(errors,[]);
   console.log('PASS real sign-in, workspace sidebar, new session, input, four cards, return and refresh');
+  if(process.env.SM75_TEST_TOOLBAR==='1') {
+    const {checkToolbar}=await import('../../v0.1.7/metrics/test-workbench.mjs');
+    await checkToolbar({call,evaluate,delay,waitFor,click});
+  }
 }finally{
   if(ws?.readyState===1){ws.send(JSON.stringify({id:9999,method:'Browser.close'}));ws.close();}
   await delay(500);

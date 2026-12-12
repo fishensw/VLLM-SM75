@@ -25,7 +25,7 @@
     },
     "ultra": {
       "tag": "vllm-sm75:v0.1.7-ultra",
-      "local_image_id": "sha256:692e3a5ba669735515da14dbfa0e1ade6205b9dca5068d515e5a13d255eaded1",
+      "local_image_id": "sha256:156eca6136a1745c402aca7aeb7b25fa3c998eaf95031d5ebc626c9ec8c37d0f",
       "base": "vllm-sm75:v0.1.7-ultra-beta7",
       "base_image_id": "sha256:1011ed113f0e82db701ed6cab99d82a2c5a75207638b8f96bff32f65b5721f44",
       "entrypoint": [
@@ -34,14 +34,15 @@
       "command": [
         "/opt/vllm-sm75/runtime-entrypoint.py"
       ],
-      "context_hash": "34e53457954bf98b4bcdd72e54a07f264e6e5d5d6e627c96509027a6d2f985ba",
+      "context_hash": "ccfe83f5ac8095ef18c7e2e07099fce077c4886c2ea253e2e5fafe4534034a0e",
       "node": "24.24.0",
       "dsh": "0.2.2-rc.5",
       "workbench": "0.1.7",
       "cards": 4,
       "legacy_profiles": 14,
       "sidebar_sha256": "89db0e9e74c980a3f72dd95367fbb788a7866a0ac7d8c0a820f12c96e974261b",
-      "brand_sha256": "1dc5324daff67999a1d79ddd611764549c94fc2ed0909a2d959878b504d59e82"
+      "brand_sha256": "1dc5324daff67999a1d79ddd611764549c94fc2ed0909a2d959878b504d59e82",
+      "conversation_sha256": "5136fa3e5e06ad506c69258ef357341ecdda006cedde5f76e186bb0098fbfa08"
     }
   },
   "acceptance": {
@@ -61,7 +62,9 @@
       "18/18 CLI IDs",
       "profile migration and restart",
       "Chrome sign-in, workspace, session, cards and refresh",
-      "cold DSH startup without production data or hotfix mounts"
+      "cold DSH startup without production data or hotfix mounts",
+      "prefill and decode timing, streaming usage, input cache hits and missing counters",
+      "six tab layouts, navigation and context previews"
     ]
   },
   "benchmarks": {

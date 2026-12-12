@@ -2,9 +2,16 @@
 ARG BASE_IMAGE=vllm-sm75:v0.1.7-ultra-beta7
 FROM ${BASE_IMAGE}
 COPY patch_sidebar.py release.py engine.sha256 /opt/sm75-release/
+COPY metrics/ /opt/sm75-release/metrics/
+COPY cards/ /opt/sm75-release/cards/
 RUN set -eu; cd /opt/sm75-release; \
     python3 -B patch_sidebar.py; \
+    install -m 0644 cards/card-rules.mjs cards/card-ui.js /opt/sm75-workbench/console/public/; \
+    python3 -B metrics/install_metrics.py; \
     python3 -B release.py ultra; \
+    node metrics/test-metrics.mjs; \
+    node cards/test-rules.mjs /opt/vllm-sm75/legacy-profiles; \
+    node cards/test_ui.mjs /opt/sm75-workbench/console /opt/vllm-sm75/legacy-profiles; \
     cd /opt/sm75-workbench/console; \
     node --check server.mjs; node --check config.mjs; node --check public/app.js; \
     node verify-client-bundles.mjs
@@ -14,6 +21,7 @@ LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
       org.opencontainers.image.description="vLLM 0.35.0, SM75 inference, four workbench profiles and DSH 0.2.2-rc.5" \
       org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
       io.vllm-sm75.sidebar="rc5-scroll-handoff-v1" \
+      io.vllm-sm75.metrics="phase-usage-v1" \
       io.vllm-sm75.release="0.1.7"
 WORKDIR /opt/sm75-workbench
 ENTRYPOINT ["python3"]

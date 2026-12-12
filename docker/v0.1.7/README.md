@@ -35,6 +35,8 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7-ultra \
 
 [Ultra 配方](Dockerfile.ultra)直接在镜像层内更新 DSH 原生侧栏、已安装的 SM75 插件和插件源副本。工作台版本、镜像标签、BenchLocal 引擎标识和元数据一并更新。构建检查三个前端文件的摘要、90 个客户端包、两处各 4 张卡及 14 个旧入口。[浏览器验收](../vllm-sm75-beta7/cards/README.md)另用临时实例完成。
 
+[监控与布局安装器](metrics/install_metrics.py)安装顶栏统计、会话用量和标签适配。构建时运行[计数回归测试](metrics/test-metrics.mjs)。在隔离浏览器测试中设置 `SM75_TEST_TOOLBAR=1`，可额外检查六组窗口尺寸、两枚原生标签的点击、流式计数回放和单路至四路的容量预览。
+
 ## 复核与重建
 
 - [build.py](build.py) 中列出已验证父镜像的完整 ID。镜像只是本地改名时传入 `--base`。自行重建的基础镜像需独立核对后指定 `--base-id sha256:…`，后续核心源码和侧栏摘要校验仍生效。

@@ -57,12 +57,18 @@ const fp8Fit = build(multi, {weight:"nvfp4",seqs:4,kv:"fp8"});
 assert.deepEqual([four,two,shared,fp8Fit].map(p=>{
   const {seqs,kv,context,batch,threshold}=selectionOf(p);
   return [seqs,kv,context,batch,threshold,p.env.SM75_FIT_FP8_PER_SEQ];
-}), [[4,"nvfp4",-1,5376,1280,undefined],[2,"nvfp4",-1,4096,0,undefined],
+}), [[4,"nvfp4",-1,4096,1920,undefined],[2,"nvfp4",-1,4096,0,undefined],
      [2,"fp8",262144,4096,0,undefined],[4,"fp8",-1,4096,1920,"1"]]);
 assert.equal(spec(four).model,spec(fp8Fit).model);
 assert.equal(get(four,"--quantization"),null);
 assert.equal(get(prod,"--quantization"),"fp8");
-assert.equal(selectionOf(build(long,{weight:"fp8"})).context,131072);
+assert.equal(selectionOf(build(long,{weight:"fp8"})).context,-1);
+for (const seqs of [1, 2, 4]) {
+  const pick = build(seqs===1?long:multi,{weight:"nvfp4",kv:"nvfp4",seqs});
+  assert.equal(get(pick,"--max-model-len"),"-1");
+  assert.equal(get(pick,"--gpu-memory-utilization"),"0.91");
+  assert.equal(get(pick,"--max-num-seqs"),String(seqs));
+}
 assert.equal(get(build(long,{weight:"fp8"}),"--decode-context-parallel-size"),null);
 assert.equal(get(build(q38Long,{weight:"fp8",method:"dspark"}),"--max-model-len"),"196608");
 assert.deepEqual(spec(build(q38Multi,{method:"mtp"})),{method:"qwen3_5_mtp",num_speculative_tokens:3});

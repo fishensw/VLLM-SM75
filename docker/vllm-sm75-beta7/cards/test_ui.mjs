@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 const src=path.resolve(process.argv[2],'public');
-const {mountCards, choose, makeDraft, materialize}=await import(pathToFileURL(path.join(src,'card-ui.js')));
+const {mountCards, choose, makeDraft, materialize, referenceWindow, nativeLimit}=await import(pathToFileURL(path.join(src,'card-ui.js')));
 const {CARDS,resolveCard,identify,selectionOf}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
 const dir=process.argv[3] ?? fileURLToPath(new URL('../profiles/',import.meta.url));
 const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
@@ -20,11 +20,23 @@ for(const p of templates){
   assert.deepEqual(selectionOf(x),selectionOf(p), p.id);
 }
 const c=CARDS[1], f=base[1];
+for (const [count,ref] of [[1,'1,048,576'],[2,'942,080'],[4,'436,480']]) {
+  const data=resolveCard(templates,CARDS[count===1?0:1].id,{weight:'nvfp4',seqs:count});
+  assert.equal(nativeLimit(data),1048576);
+  assert(referenceWindow(data,templates).includes(ref));
+  assert.equal(referenceWindow(data,templates,[{path:data.args[0],context:{maxModelLen:65536}}]),'');
+  data.args[data.args.indexOf('--gpu-memory-utilization')+1]='0.80';
+  assert.equal(referenceWindow(data,templates),'');
+}
+const manual=choose(makeDraft(templates,c,f),'context','262144');
+const changed=choose(manual,'weight','nvfp4');
+assert.equal(selectionOf(materialize(templates,c,f,changed)).context,-1);
+assert.equal(choose(changed,'weight','fp8').manual.context,'262144');
 let state=makeDraft(templates,c,f);
 const build=()=>materialize(templates,c,f,state);
 const pick=(k,v)=>state=choose(state,k,v);
 pick('weight','nvfp4');
-assert.deepEqual([selectionOf(build()).batch,selectionOf(build()).threshold],[5376,1280]);
+assert.deepEqual([selectionOf(build()).batch,selectionOf(build()).threshold],[4096,1920]);
 pick('batch','4832');pick('seqs','2');pick('kv','fp8');
 assert.equal(selectionOf(build()).batch,4832);
 pick('method','mtp');
@@ -64,12 +76,18 @@ await ui.sync(base,[],settings);
 ui.runtime({profile:f.id,phase:'ready',runningProfile:f,maxModelLen:262144,kvPoolTokens:393000});
 assert.equal(root.innerHTML.match(/ data-card=/g).length,4);
 const old=live.innerHTML;
+assert(old.includes('393,000'));
 change('weight','nvfp4');
-assert.equal(live.innerHTML,old);
+assert(!live.innerHTML.includes('393,000'));
+assert(root.innerHTML.includes('436,480'));
+change('contextMode','streaming');
+assert(root.innerHTML.includes('418,560'));
 assert(root.innerHTML.includes('5376'));
 await action('save');
 assert.deepEqual(calls,['/console-api/profiles']);
-assert.equal(base[1].format,'nvfp4');assert.equal(live.innerHTML,old);
+assert.equal(base[1].format,'nvfp4');assert(!live.innerHTML.includes('393,000'));
+ui.runtime({profile:f.id,phase:'ready',runningProfile:base[1],maxModelLen:401920,kvPoolTokens:1609024});
+assert(live.innerHTML.includes('401,920') && live.innerHTML.includes('1,609,024'));
 await action('pin');assert(calls.at(-1).endsWith('/default'));
 await action('apply');assert(calls.at(-1).endsWith('/apply'));
 globalThis.confirm=()=>false;

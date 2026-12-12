@@ -22,3 +22,5 @@
 [共享规则](../docker/vllm-sm75-beta7/cards/card-rules.mjs)按模型与场景生成参数。[存储迁移](../docker/vllm-sm75-beta7/cards/card-store.mjs)保留旧 ID 映射、个人模板和开机选择。模型切换时重新读取每卡显存，数据不完整时有限重试。
 
 [侧栏补丁](../docker/vllm-sm75-beta7/cards/patch_sidebar.py)把 DSH 的原生滚动控制器传给工作区插槽，同时更新已安装插件及源副本。验收覆盖真实登录与创建会话，详见[验证记录](validation/v0.1.7.md)。
+
+[顶栏和监控页](../docker/v0.1.7/metrics/engine.js)共用请求阶段计数和采样增量。输入复用优先使用 `prompt_tokens_cached_total` 和 `prompt_tokens_total`，避免把设备和外部缓存的查询重复相加。[快速会话](../docker/v0.1.7/metrics/client.js)从流式 usage 合并 token 明细，当前请求和引擎窗口独立统计。

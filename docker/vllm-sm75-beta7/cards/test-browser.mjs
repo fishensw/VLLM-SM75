@@ -36,9 +36,12 @@ try{
   await reload();
   ui.runtime({profile:cards[1].id,runningProfile:cards[1],phase:'ready',kvPoolTokens:385902,maxModelLen:262144});
   check(document.querySelectorAll('[data-card]').length===4,'card count');
+  check($('[data-live]').innerText.includes('385,902'),'FP8 running pool');
   set('weight','nvfp4');check(!button('save').disabled,'weight');
+  check(!$('.rc-compare').innerText.includes('385,902'),'stale pool');
+  check($('.rc-compare').innerText.includes('436,480'),'capacity preview');
+  set('contextMode','streaming');
   check($('.rc-compare').innerText.includes('5376'),'batch preview');
-  check($('[data-live]').innerText.includes('385,902'),'running pool');
   button('save').click(); await tick();
   check(cards[1].format==='nvfp4','save');
   set('method','mtp');check($('.rc-compare').innerText.includes('MTP'),'mtp');

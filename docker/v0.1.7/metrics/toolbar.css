@@ -1,0 +1,33 @@
+/* SM75 toolbar: keep DSH's view tabs out of the title's flex allocation. */
+#appHeader #workspaceToolbar {min-width:0;flex:1 1 0;overflow:visible}
+#workspaceToolbar .sm75-conversation-header {min-width:0;gap:6px}
+#workspaceToolbar [data-slot="conversation.session.header"] > div:first-child {flex:1 1 0;min-width:0;gap:4px}
+#workspaceToolbar [data-slot="conversation.session.header"] > div:first-child > div:first-child {
+  margin:0;padding:0;min-width:0;gap:4px;overflow:hidden
+}
+#workspaceToolbar [data-slot="conversation.session.header"] > div:first-child > div:nth-child(2) {margin:0;flex:none}
+#workspaceToolbar nav {min-width:0;overflow:hidden;flex:1 1 auto}
+#workspaceToolbar [data-slot="conversation.session.header"] > div:has(> [data-conversation-tabs]) {
+  width:max-content;min-width:max-content;flex:none;display:flex;align-items:center;
+  flex-wrap:nowrap;gap:4px;padding:0;margin:0;border:0
+}
+#workspaceToolbar [data-conversation-tabs] {flex:none;flex-wrap:nowrap;gap:4px;min-width:max-content}
+#workspaceToolbar [data-conversation-tabs] > button[role="tab"] {
+  --dsh-tab-hit-inline:0px;box-sizing:border-box;flex:0 0 auto;width:auto;min-width:max-content;
+  margin:0;padding:4px 8px;line-height:1.5;min-height:32px;white-space:nowrap
+}
+#workspaceToolbar [data-conversation-tabs] > button[role="tab"]::after {left:8px;right:8px;bottom:0}
+#workspaceToolbar [data-conversation-tabs] + span > button {margin:0}
+#appHeader[data-stacked="true"]:not([hidden]) {
+  display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:42px 42px;
+  gap:0 4px;height:auto;max-height:none;min-height:86px;flex:0 0 auto;align-items:center
+}
+#appHeader[data-stacked="true"] :is(#workspaceToolbar,#title) {
+  grid-column:1;grid-row:1;min-width:0;overflow-x:auto;scrollbar-width:thin
+}
+#appHeader[data-stacked="true"] #workspaceToolbar .sm75-conversation-header {min-width:300px}
+#appHeader[data-stacked="true"] #liveSummary {
+  grid-row:2;grid-column:1/-1;min-width:0;width:100%;max-width:100%;overflow-x:auto;scrollbar-width:thin
+}
+#appHeader[data-stacked="true"] #sm75P8 {grid-row:1;grid-column:2}
+#appHeader[data-stacked="true"] #monitorLogs {grid-row:1;grid-column:3}
