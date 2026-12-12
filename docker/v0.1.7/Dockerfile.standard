@@ -1,0 +1,29 @@
+# build.py prepends the official-image and SM75 compilation steps.
+COPY overlay/ /opt/sm75-release/
+COPY serve_four.py /usr/local/bin/sm75-serve-four
+COPY profiles/ /opt/vllm-sm75/legacy-profiles/
+RUN set -eu; site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    cd "$site"; src=/opt/sm75-release; \
+    sha256sum -c "$src/baseline.sha256"; \
+    for file in 0007-nvfp4.patch 0008-prefill.patch; do \
+        patch -p1 --batch --forward --fuzz=0 < "$src/$file"; \
+    done; \
+    sha256sum -c "$src/prefill.sha256"; \
+    for file in 0009-fp8-concurrency.patch 0010-four-way.patch 0011-ipc-warmup.patch; do \
+        patch -p1 --batch --forward --fuzz=0 < "$src/$file"; \
+    done; \
+    install -m 0644 "$src/qsa_nvfp4_sm75.py" "$src/qsa_prefill_sm75.py" vllm/models/qwen4_exp/nvidia/ops/; \
+    install -m 0644 "$src/sm75_kv_report.py" vllm/v1/; \
+    python3 -B "$src/patch_flashinfer.py"; \
+    python3 -B -c 'import sys; sys.path.insert(0,"/opt/sm75-release"); from install import patch_planner; from pathlib import Path; patch_planner(Path("vllm/v1/core/kv_cache_planning.py"))'; \
+    python3 -B "$src/release.py" standard; \
+    chmod 0755 /usr/local/bin/sm75-serve-four; \
+    /usr/local/bin/sm75-serve-four --show >/dev/null
+ENV SM75_EDITION=standard SM75_VERSION=v0.1.7 VLLM_SM75_QSA_FLASHINFER_PREFILL=1
+LABEL org.opencontainers.image.title="VLLM-SM75 Standard" \
+      org.opencontainers.image.version="v0.1.7" \
+      org.opencontainers.image.description="vLLM 0.35.0 with SM75 kernels and Qwen4 NVFP4 KV" \
+      org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
+      io.vllm-sm75.release="0.1.7"
+ENTRYPOINT ["vllm","serve"]
+CMD []

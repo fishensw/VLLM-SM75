@@ -1,0 +1,36 @@
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+@@ -8,6 +8,7 @@
+ lives behind a separate wrapper and an opt-in environment variable.
+ """
+ 
++import os
+ from collections.abc import Sequence
+ from contextlib import contextmanager
+ from pathlib import Path
+@@ -143,7 +144,24 @@
+             dtype=dtype,
+             tune_group=self.tune_group,
+         )
+-        workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
++        # Short eager prefills can use a non-bucket shape, e.g. 21 tokens.
++        # FlashInfer's first resolution reads an agreement tensor on the CPU.
++        # Resolve the bounded set collectively at startup, after tune() clears
++        # the cache. Keep the tuned ladder and graph capture sizes unchanged.
++        prepare_batches: Sequence[int] = batches
++        if (
++            os.getenv("SM75_FOUR_WAY_PREFILL") == "1"
++            and self.world_size == 4
++            and batches[-1] <= 32
++        ):
++            prepare_batches = range(1, batches[-1] + 1)
++            logger.info_once(
++                "Preparing PCIe IPC eager shapes 1..%d before GPU sync checks",
++                batches[-1],
++            )
++        workspace.prepare(
++            [(batch, self.hidden_dim) for batch in prepare_batches], dtype=dtype
++        )
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
+         logger.info_once(

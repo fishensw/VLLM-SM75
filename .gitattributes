@@ -18,3 +18,12 @@ ultra/source/lmcache/patches/LICENSE text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
 .dockerignore text eol=lf
+
+docker/v0.1.7/* text eol=lf
+docker/vllm-main-sm75/patches/*.patch text eol=lf -whitespace
+docker/vllm-main-sm75/flashqla-sm75/*.cu text eol=lf
+docker/vllm-sm75-beta7/*.patch text eol=lf -whitespace
+docker/vllm-sm75-beta7/*.sha256 text eol=lf
+docker/vllm-sm75-beta7/cards/* text eol=lf
+docker/vllm-sm75-beta7/profiles/*.json text eol=lf
+docs/validation/v0.1.7/*.csv text eol=lf

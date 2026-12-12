@@ -1,99 +1,93 @@
-# vLLM-SM75 v0.1.6
+<h1 align="center">VLLM-SM75</h1>
+<p align="center">Run Qwen4 and Qwen3.8 on NVIDIA Turing GPUs with an OpenAI-compatible API and a local workbench.</p>
+<p align="center">
+  <a href="docs/releases/v0.1.7.en.md"><img alt="v0.1.7" src="https://img.shields.io/badge/version-v0.1.7-217346?style=flat-square"></a>
+  <img alt="vLLM 0.35.0" src="https://img.shields.io/badge/vLLM-0.35.0-0969da?style=flat-square">
+  <img alt="FlashInfer 0.7.6.post1" src="https://img.shields.io/badge/FlashInfer-0.7.6.post1-c26700?style=flat-square">
+  <img alt="SM75" src="https://img.shields.io/badge/NVIDIA-SM75-527812?style=flat-square">
+  <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555?style=flat-square"></a>
+</p>
+<p align="center"><a href="README.md">简体中文</a> · <a href="#changes">Changes</a> · <a href="#start">Quick start</a> · <a href="#profiles">Models</a> · <a href="#results">Benchmarks</a> · <a href="#docs">Docs</a></p>
 
-[中文 / full deployment guide](README.md) · [Release notes](docs/releases/v0.1.6.md) · [Configuration templates](docs/configuration-v0.1.6.md)
+| **418,560 tokens** | **2,912 tok/s** | **58.55 ms** | **188.31 tok/s** |
+| :---: | :---: | :---: | :---: |
+| Context per request at concurrency 4 | 4 × 64K cold prefill | Mean interval between cold stream events | Aggregate output with a reused prefix |
 
-## 1. Overview
+4 × Tesla T10 16 GiB, Qwen4-35B-A3B with NVFP4 weights and main KV, DFlash2-7, 5376-token batch budget. The KV pool and model API establish the context limit. The four-client benchmark generated 512 tokens per request. [Method and results](docs/validation/v0.1.7.md)
 
-A vLLM adaptation for NVIDIA Turing / SM75 GPUs, including Tesla T4 and T10. It focuses on Qwen hybrid GDN models, FP8/AWQ weights, FP8 KV, and DFlash2. GDN uses FlashQLA-SM75 prefill and Triton decode.
+<a id="changes"></a>
+## Changes in v0.1.7
 
-QQ community group: **878924874**
+- **Long context** — Qwen4 supports NVFP4 main KV. At the same four-client budget, capacity rose from 230,400 tokens per request with FP8 KV to 418,560 with NVFP4 KV, up 81.7%.
+- **Concurrency and prefix reuse** — Prefill processes each request in windows. Four-GPU PCIe collectives warm up at startup. FlashQLA exports shared-prefix checkpoints, with GDS eviction and Leaf-Last support.
+- **Model compatibility** — Fixed Qwen4 tool messages and reasoning parsing, plus the asynchronous copy in DSpark multi-token decode. Both editions use vLLM 0.35.0 and FlashInfer 0.7.6.post1.
+- **Ultra workbench** — Four cards replace 14 separate profiles while keeping old IDs and personal templates. Fixed the sidebar loading indefinitely after login and added a real-browser regression test.
 
-## 2. Updates
+<a id="start"></a>
+## Quick start
 
-- Adapt to vLLM 0.30.0 while retaining existing SM75, GDN, FP8 KV, Firefly, sleep and monitoring support.
-- Backport quantized DFlash context KV, draft packed-module mapping and CUTLASS capability fixes; avoid the observed SM75 FP16/tensor-channel FP8 Humming overflow path through Marlin fallback.
-- Add independent YaRN, per-GPU KV and total CPU KV settings, including a 1M configuration target.
-- Optional LMCache 0.5.5 cu129 with mandatory packed-page compatibility fixes: CPU L1 and filesystem L2. The project-pinned extension is not installed or enabled by default.
-- Ultra pins Harness 0.1.7-alpha.2, Node 22.23.2 and pnpm 11.7.0.
-- Ultra adds context and cache controls, with a choice of default CPU KV or LMCache.
+Use Linux x86_64, Docker BuildKit, NVIDIA Container Toolkit and a driver compatible with CUDA 13.2. Choose one edition for these four-GPU examples. The repository ships build recipes. Supply the models and base images separately.
 
-## 3. Standard vs Ultra
+| Edition | Local image | Use case | Build prerequisite |
+| --- | --- | --- | --- |
+| Standard | `vllm-sm75:v0.1.7` | Inference API | Official vLLM 0.35.0 image |
+| Ultra | `vllm-sm75:v0.1.7-ultra` | API, model management, DSH workbench, BenchLocal | Ultra base with the four-card update. See the [build guide](docker/v0.1.7/README.md) |
 
-| Feature | Standard | Ultra |
-| --- | --- | --- |
-| OpenAI-compatible API / SM75 inference | Included | Same engine |
-| Base, MTP, DFlash2 | CLI configuration | UI and CLI configuration |
-| Engine monitor and speculative toggle | Port 8000 `/monitor` | Integrated workbench |
-| P-State / sleep | Environment variables | Per-profile controls |
-| Model, cache, launch settings | CLI | Templates, editor, import/export |
-| YaRN and GPU/CPU KV | Explicit arguments | Separate validated settings |
-| LMCache | Optional image extension; same-container service | Optional installation and managed service |
-| Chat, images and tool workspace | External client | Quick chat and Harness |
-| Web accounts / usage history | External management | Built in |
-| Ports | API 8000 | Management 1615, API 8000 |
-
-The UI itself is not an inference optimization. Do not start both editions on the same GPUs at once.
-
-## 4. Performance reference
-
-Full-image measurements: 4×T10 16 GiB, PCIe 3.0 ×8, TP4, identical FP8 target and DFlash2 draft7, 8 GiB total CPU KV and about 3.06 GiB GPU KV per card. Fixed input, three-position retrieval plus sustained prose, 512 output tokens, three measured repetitions after warmup. All 27 performance samples completed retrieval and output with zero cache hits and zero preemptions.
-
-| Input | v0.1.5 Ultra Prefill / Decode | v0.1.6 standard Prefill / Decode | v0.1.6 Ultra Prefill / Decode |
-| --- | ---: | ---: | ---: |
-| 8192 | 1271.71 / 62.74 | 1282.27 / 65.78 | 1281.34 / 60.49 |
-| 32768 | 1203.77 / 58.84 | 1209.02 / 64.46 | 1207.62 / 63.47 |
-| 131072 | 976.08 / 59.85 | 977.80 / 53.01 | 978.08 / 58.73 |
-
-All rates are tok/s. Prefill is input/TTFT; decode excludes the first streamed token batch. See [conditions, acceptance rates and evidence](docs/validation/v0.1.6-full-images.md). Standard 128K decode is 11.43% below the old baseline; Ultra stays within the 5% throughput tolerance at every length. **Continuation token hashes differ across versions and between standard/Ultra: strict equivalence acceptance failed.** These results do not establish lossless replacement or isolate console overhead.
-
-Both standard and Ultra passed two 261632-input + 512-output boundary requests with no preemption; all four output token hashes match. Repeated prompts recomputed prefill without CPU KV readback. Historical [FP8](docs/validation/v0.1.4.md)/[AWQ](docs/validation/v0.1.4-awq.md) measurements use different workloads and timing; do not mix them with this table.
-
-Context means input plus output. YaRN changes position configuration; CPU KV and LMCache reuse prefixes. Neither adds GPU attention capacity for an active request. Only completed requests with correct content count as tested context lengths.
-
-## 5. Quick build
-
-Use Linux x86_64, Git, Bash and Docker/BuildKit, with access to Docker Hub, PyPI, the PyTorch wheel index, FlashInfer and npm. The host does not need a separate PyTorch or CUDA compiler installation. Serving requires an appropriate NVIDIA driver and NVIDIA Container Toolkit; NVAPI is additionally required for P-State control.
-
-The standard build starts from the fixed official vLLM 0.30.0 cu129 image, compiles SM75 FlashQLA, installs adaptations and runs checks. Ultra adds locked Node/Harness dependencies and the console. Allow roughly 200 GiB free build/artifact storage; the isolated validation worker uses 8 GiB RAM, 2 CPUs and MAX_JOBS=1. Serving has a separate memory budget.
-
-The local formal Ultra image is tagged `vllm-sm75:v0.1.6-ultra`. To rebuild from release source on an isolated Linux host, verify the version first.
+Run from the repository root and set your local model cache path. Existing deployments should follow [upgrade and rollback](docs/configuration-v0.1.7.md#upgrade).
 
 ```bash
-git clone https://github.com/fishensw/VLLM-SM75.git
-cd VLLM-SM75
-# Select the reviewed release source; docker/VERSION must read 0.1.6.
-cat docker/VERSION
-MAX_JOBS=1 bash docker/build.sh
-EDITION=ultra bash docker/build.sh
-# Optional instead of the last command:
-# EDITION=ultra INSTALL_LMCACHE=1 bash docker/build.sh
+export MODEL_CACHE=/srv/models/modelscope
+export VLLM_API_KEY="$(openssl rand -hex 32)"
 ```
 
-Outputs: `vllm-sm75:v0.1.6` and `vllm-sm75:v0.1.6-ultra`. The tested archives use `local/vllm-sm75:v0.1.6-rc1` / `local/vllm-sm75:v0.1.6-ultra-rc1`; set `IMAGE` when starting those artifacts. See [archive checks and import](docs/validation/v0.1.6-full-images.md#构建与产物). Full builds through the unisolated production Unraid path remain blocked; see [isolated build requirements](docker/BUILD.md#隔离完整构建).
+### Standard
 
-Standard, four-GPU startup after downloading the complete model:
+The starter uses `Qwen4-35B-A3B-NVFP4` and `Qwen4-35B-A3B-Dflash2` under `$MODEL_CACHE/hub/models/RadixArk/`. Wait for model loading and first-run compilation to finish before calling the API.
 
 ```bash
-export MODEL_ROOT=/srv/models
-export MODEL=/models/Qwen3.8-27B-FP8
-export VLLM_SM75_CACHE_ROOT=/srv/vllm-sm75/cache
-export VLLM_SM75_MODEL_CACHE_ROOT=/srv/vllm-sm75/downloads
-export VLLM_API_KEY='replace-with-your-api-key'
-export PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1  # Use the actual host path.
-VARIANT=base MAX_MODEL_LEN=32768 CPU_KV_GIB=2 POWER_MODE=pstate bash docker/run.sh
+docker pull vllm/vllm-openai:v0.35.0
+python3 docker/v0.1.7/build.py standard
+bash docker/v0.1.7/run.sh standard
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS -H "Authorization: Bearer $VLLM_API_KEY" http://127.0.0.1:8000/v1/models
 ```
 
-Ultra, using new persistent directories for a first installation:
+### Ultra
+
+Set the host NVIDIA power management library path. Open the [local workbench](http://127.0.0.1:1615/), sign in with the initial token printed by the last command, then select and start a model under Run Configuration.
 
 ```bash
-ULTRA_DATA_ROOT=/srv/vllm-sm75/ultra MODEL_ROOT=/srv/models \
-  PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1 \
-  EDITION=ultra bash docker/run.sh
+python3 docker/v0.1.7/build.py ultra
+export PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1
+bash docker/v0.1.7/run.sh ultra
 docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 ```
 
-Open `http://<LAN-host>:1615`, log in with the generated Web token, register a model under `/models`, configure a profile and start it. The Web token and model API key are separate. Model startup is not automatic. Preserve `/data`, `/data/cache`, `/dsh/home` and `/dsh/workspace` during an upgrade; see [Ultra guide](ultra/README.md).
+<a id="profiles"></a>
+## Models
 
-[Configuration templates](docs/configuration-v0.1.6.md) cover DFlash2, long context, YaRN, CPU/GPU KV, LMCache and the Ultra panel. P-State keeps weights/KV resident: low state 8, high value 16 restores driver control. CLI idle timeout is in seconds (default 1800); sleep timeout is in minutes (default 30). Ultra stores power settings per profile. P-State needs matching host NVAPI/NVML libraries and only one controller per GPU; it does not free VRAM.
+| Model | Long context | Concurrent requests | Speculative decoding | Main KV |
+| --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B | 1 | 2 or 4 | DFlash2-7, MTP4 | FP8, or NVFP4 with NVFP4 weights and DFlash2-7 |
+| Qwen3.8-27B | 1 | 2 | DFlash2-7, MTP3, DSpark-7 | FP8 |
 
-[License](LICENSE) · [Sleep/cache](docs/sleep-and-cache.md) · [LMCache](docs/lmcache.md)
+Four clients require Qwen4 DFlash2-7. Select weights and main KV independently. Advanced settings include DCP, GPU memory utilization, CPU KV and LMCache. [Configuration guide](docs/configuration-v0.1.7.md)
+
+<a id="results"></a>
+## Four-GPU benchmarks
+
+Only main KV changed. Both runs used NVFP4 weights, TP4, DCP2 and a 5376-token batch budget. Each client supplied 65,536 tokens. All four generated 2,048 tokens in total.
+
+| Main KV | Limit per request | Cold prefill | Cold wall time | Aggregate output with prefix reuse |
+| --- | ---: | ---: | ---: | ---: |
+| FP8 | 230,400 | 2,937.74 tok/s | 99.95 s | 182.27 tok/s |
+| NVFP4 | 418,560 | 2,911.85 tok/s | 100.37 s | 188.31 tok/s |
+
+Cold wall times differed by 0.42 seconds. A 4096-token budget and a 1920-token long-prefill threshold raised the NVFP4 KV limit to **436,480 tokens per request**. Each case ran once. The largest input tested was 64K per client. Full-window stress testing remains outside this data set.
+
+<a id="docs"></a>
+## Documentation
+
+[Release notes](docs/releases/v0.1.7.en.md) · [Build](docker/v0.1.7/README.md) · [Configuration and upgrades](docs/configuration-v0.1.7.md) · [Validation](docs/validation/v0.1.7.md) · [Kernels and cache](docs/architecture-v0.1.7.md) · [License](LICENSE)
+
+QQ group `878924874`

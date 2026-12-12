@@ -1,0 +1,83 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -453,6 +453,16 @@
+         # Scheduler iteration counter. Drives the PP+async decode-throttle
+         # cadence (`next_decode_eligible_step`).
+         self.current_step = 0
++        # Opt-in only for the 4-slot SM75 Qwen4 profile. No global policy change.
++        import os
++        self.sm75_four_way = (
++            os.getenv("SM75_FOUR_WAY_PREFILL") == "1"
++            and self.max_num_active_reqs == 4
++            and self.scheduler_config.max_num_batched_tokens == 4096
++            and self.scheduler_config.enable_chunked_prefill
++            and self.parallel_config.tensor_parallel_size == 4
++            and self.parallel_config.decode_context_parallel_size == 2
++        )
+         # DP prefill balancing: Flag to track whether the last cadence-aligned
+         # prefill batch fully drained the waiting queue. Prefill throttling
+         # is disabled in this case.
+@@ -838,6 +848,25 @@
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        # A 4096-token batch holds six 640-token hybrid pages plus draft slots.
++        # Share complete pages across concurrent prefills instead of starving
++        # the last two while the first pair repeatedly gets the whole batch.
++        # Keep admission, KV allocation, speculative rows and ordering upstream.
++        fair_caps = ()
++        fair_pos = 0
++        if (self.sm75_four_way and num_eligible_reqs >= 3
++                and self.cache_config.block_size == 640
++                and not defer_prefills and not self.num_waiting_for_streaming_input):
++            active_prefills = sum(r.is_prefill_chunk for r in self.running)
++            open_slots = max(0, self.max_num_active_reqs - len(self.running))
++            demand = active_prefills + min(num_waiting, open_slots)
++            if demand == 4:
++                # Keep an FCFS bias while giving every lane a full page.
++                fair_caps = ((640, 640, 1280, 1280) if self.current_step % 5 == 0
++                             else (1280, 1280, 640, 640))
++            elif demand == 3:
++                fair_caps = (1280, 1280, 1280)
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -877,6 +906,9 @@
+             )
+             if 0 < long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = long_prefill_token_threshold
++            if (fair_pos < len(fair_caps) and request.is_prefill_chunk
++                    and not request.has_encoder_inputs and num_new_tokens > 1280):
++                num_new_tokens = min(num_new_tokens, fair_caps[fair_pos])
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
+@@ -1045,6 +1077,8 @@
+             # Schedule the request.
+             scheduled_running_reqs.append(request)
+             prefill_scheduled |= request.is_prefill_chunk
++            if fair_caps and request.is_prefill_chunk:
++                fair_pos += 1
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
+@@ -1434,6 +1468,9 @@
+                     if 0 < long_prefill_token_threshold < num_new_tokens:
+                         num_new_tokens = long_prefill_token_threshold
+ 
++                    if (fair_pos < len(fair_caps) and not request.has_encoder_inputs
++                            and num_new_tokens > 1280):
++                        num_new_tokens = min(num_new_tokens, fair_caps[fair_pos])
+                     # chunked prefill has to be enabled explicitly to allow
+                     # pooling requests to be chunked
+                     if (
+@@ -1672,6 +1709,8 @@
+                 ):
+                     raise RuntimeError(f"Invalid request status: {request.status}")
+                 scheduled_new_reqs.append(request)
++                if fair_caps:
++                    fair_pos += 1
+ 
+                 if self.lora_config and request.lora_request:
+                     scheduled_loras.add(request.lora_request.lora_int_id)

@@ -1,0 +1,78 @@
+// Test the installed UI module, with its actual browser import graph.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {pathToFileURL, fileURLToPath} from 'node:url';
+const src=path.resolve(process.argv[2],'public');
+const {mountCards, choose, makeDraft, materialize}=await import(pathToFileURL(path.join(src,'card-ui.js')));
+const {CARDS,resolveCard,identify,selectionOf}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
+const dir=process.argv[3] ?? fileURLToPath(new URL('../profiles/',import.meta.url));
+const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
+  const p=JSON.parse(fs.readFileSync(path.join(dir,f)));
+  p.args=p.args.map(a=>a.replaceAll('${MODEL}',p.defaultModel).replaceAll('${DRAFT_MODEL}',p.defaultDraftModel||''));
+  return p;
+});
+const base=CARDS.map(c=>resolveCard(templates,c.id));
+assert.equal(templates.length,14);
+for(const p of templates){
+  const card=CARDS.find(c=>c.id===identify(p)),s=makeDraft(templates,card,p);
+  const x=materialize(templates,card,p,s);
+  assert.deepEqual(selectionOf(x),selectionOf(p), p.id);
+}
+const c=CARDS[1], f=base[1];
+let state=makeDraft(templates,c,f);
+const build=()=>materialize(templates,c,f,state);
+const pick=(k,v)=>state=choose(state,k,v);
+pick('weight','nvfp4');
+assert.deepEqual([selectionOf(build()).batch,selectionOf(build()).threshold],[5376,1280]);
+pick('batch','4832');pick('seqs','2');pick('kv','fp8');
+assert.equal(selectionOf(build()).batch,4832);
+pick('method','mtp');
+assert.equal(selectionOf(build()).draftModel,undefined);
+assert.equal(selectionOf(build()).draftTokens,4);
+pick('method','dflash');pick('draftTokens','6');pick('method','none');assert(!build().args.includes('--speculative-config'));
+pick('method','dflash');assert.equal(selectionOf(build()).draftTokens,6);
+pick('kv','nvfp4');assert.throws(build);pick('draftTokens',undefined);
+assert.equal(selectionOf(build()).draftTokens,7);
+pick('cache','lmcache');assert.equal(selectionOf(build()).cache,'lmcache');
+pick('cache','native');assert.equal(selectionOf(build()).kv,'nvfp4');
+pick('extra','["--seed","42"]');assert.equal(build().args.at(-1),'42');
+const again=makeDraft(templates,c,build());
+assert.deepEqual(JSON.parse(JSON.stringify(again)),JSON.parse(JSON.stringify(state)));
+assert.equal(selectionOf(materialize(templates,c,build(),again)).batch,4832);
+const h=CARDS[3],orig=base[3];
+let draft=makeDraft(templates,h,orig);
+const other=()=>selectionOf(materialize(templates,h,orig,draft));
+draft=choose(draft,'method','dspark');assert.equal(other().context,196608);assert.equal(other().draftTokens,7);
+draft=choose(draft,'method','mtp');assert.equal(other().draftTokens,3);
+assert.equal(JSON.parse(materialize(templates,h,orig,draft).args[materialize(templates,h,orig,draft).args.indexOf('--speculative-config')+1]).method,'qwen3_5_mtp');
+const handlers={}, live={}, calls=[];
+const root={addEventListener(event,handler){handlers[event]=handler;},querySelectorAll(){return [];},
+  querySelector(selector){return selector==='[data-live]'?live:{open:false};}};
+const api=async(url,data)=>{
+  if(!data)return templates;
+  calls.push(url);
+  if(url==='/console-api/profiles')base[1]=data;
+};
+const doc={getElementById(){return root;}};
+const settings={defaultProfile:f.id,autoStart:true};
+const ui=mountCards(doc,{api,notify(){},guard:async()=>true,canRestart:()=>true,reload:async()=>ui.sync(base,[],settings)});
+const action=async(doIt)=>handlers.click({target:{closest:()=>({dataset:{do:doIt}})}});
+const change=(field,value)=>handlers.change({target:{dataset:{field},value}});
+globalThis.confirm=()=>true;
+await ui.sync(base,[],settings);
+ui.runtime({profile:f.id,phase:'ready',runningProfile:f,maxModelLen:262144,kvPoolTokens:393000});
+assert.equal(root.innerHTML.match(/ data-card=/g).length,4);
+const old=live.innerHTML;
+change('weight','nvfp4');
+assert.equal(live.innerHTML,old);
+assert(root.innerHTML.includes('5376'));
+await action('save');
+assert.deepEqual(calls,['/console-api/profiles']);
+assert.equal(base[1].format,'nvfp4');assert.equal(live.innerHTML,old);
+await action('pin');assert(calls.at(-1).endsWith('/default'));
+await action('apply');assert(calls.at(-1).endsWith('/apply'));
+globalThis.confirm=()=>false;
+change('cache','lmcache');
+assert.equal(ui.dirty(),false);
+console.log('PASS 14 inputs, selection, conflict, LMCache restore, metadata, four cards, runtime isolation, save/default/apply');

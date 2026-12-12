@@ -1,0 +1,97 @@
+// Run against a staged console and its sibling legacy-profiles directory.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+const dir=path.resolve(process.argv[2]);
+const mod=name=>import(pathToFileURL(path.join(dir,name)).href);
+const {Store}=await mod('store.mjs');
+const {migrateCards,chooseDefault,getPin,canonical,bootEnv,readTemplates,cardId,getRuntime,editSettings}=await mod('card-store.mjs');
+const {resolveCard,validateCard}=await mod('public/card-rules.mjs');
+const {switchModel}=await mod('switch-model.mjs');
+const {persistProfiles}=await mod('profile-delete.mjs');
+const {validateProfile}=await mod('config.mjs');
+const {applyRuntimeEnvironment}=await mod('runtime-settings.mjs');
+const base=readTemplates();
+const chosen='qwen4-35b-a3b-fp8-tp4-dflash2-256k', id=cardId(chosen);
+const original=base.find(p=>p.id===chosen);
+const env={SM75_DEFAULT_PROFILE:chosen,MODEL:original.args[0],SERVED_MODEL_NAME:"Qwen4-35B-A3B-FP8"};
+const fixture=process.argv[3];
+const rows=fixture ? JSON.parse(fs.readFileSync(fixture)) : structuredClone(base);
+const working=fs.mkdtempSync(path.join(os.tmpdir(),'sm75-migrate-'));
+const file=path.join(working,'profiles.json');
+const store=new Store(working);
+const normalize=p=>({...p,cacheRoot:p.args[p.args.indexOf('--kv-cache-dtype')+1]==='nvfp4'
+  ?working+'/cache/beta7-nvfp4kv':working+'/cache'});
+const read=()=>JSON.parse(fs.readFileSync(file,'utf8'));
+const apply=()=>migrateCards({file,store,base,rows:read(),normalize,requested:chosen});
+try {
+  const initial={...store.settings(),defaultProfile:chosen,defaultChatProfile:chosen,autoStart:true};
+  store.put('settings','main',initial);
+  store.saveTemplate('独立',rows[0]);
+  persistProfiles(file,rows);
+  const t=apply();
+  assert.equal(t.profiles.length,4);
+  assert.equal(store.settings().defaultProfile,id);
+  assert.equal(store.settings().defaultChatProfile,id);
+  assert.equal(t.legacy.length,14);
+  for(const row of rows){
+    const old=t.alias(row.id);
+    assert.deepEqual(old,row);
+    validateProfile(normalize(canonical(old)));
+    assert.deepEqual(old.args,row.args);
+  }
+  const boot=canonical(t.alias(chosen));
+  const card=t.profiles.find(p=>p.id===id);
+  assert.deepEqual(normalize(boot),card);
+  const before=applyRuntimeEnvironment(rows.find(p=>p.id===chosen),env);
+  const after=applyRuntimeEnvironment(boot,bootEnv(t.base,boot,env));
+  for(const k of ['args','env','power','format','binds'])assert.deepEqual(after[k],before[k]);
+  const data=fs.readFileSync(file);
+  assert.deepEqual(apply().profiles,t.profiles);
+  assert.deepEqual(fs.readFileSync(file),data);
+  assert.equal(store.list('template').length,1);
+  const draft=resolveCard(base,id,{weight:'nvfp4',seqs:4,kv:'nvfp4'});
+  const profile=validateProfile(draft);
+  assert.equal(bootEnv(base,profile,env).MODEL,undefined);
+  chooseDefault(store,t.profiles,profile,env);
+  const pinned=getPin(store,t.profiles,env,t.alias);
+  assert.deepEqual(pinned,profile);
+  assert.equal(getPin(store,t.profiles,{...env,SM75_LAUNCH_PROFILE:'{}'},t.alias),null);
+  assert.equal(getPin(store,t.profiles,{...env,SM75_DEFAULT_PROFILE:'other'},t.alias),null);
+  assert.equal(editSettings(store,t.profiles,{defaultProfile:'qwen38-27b-multi',autoStart:false},env,x=>t.profiles.find(p=>p.id===x)).autoStart,false);
+  const left=t.profiles.filter(p=>p.id!==id);
+  store.put('profile-deletion',id,{id});
+  persistProfiles(file,left);
+  const deleted=apply();
+  assert(!deleted.alias(chosen) && !deleted.profiles.some(p=>p.id===id));
+  const custom=structuredClone(rows.find(p=>cardId(p.id)==='qwen38-27b-multi'));
+  custom.args.push('--custom-option','17','23');
+  const other={...structuredClone(custom),id:'personal-user1',name:'自定义'};
+  persistProfiles(file,[...left,custom,other]);
+  const modified=apply();
+  assert.deepEqual(modified.alias(custom.id),custom);
+  assert(modified.profiles.some(p=>p.id.startsWith('kept-')&&p.args.at(-1)==='23'));
+  assert.deepEqual(apply().profiles.find(p=>p.id===other.id),other);
+  const calls=[];
+  const current={id,profile:card};
+  const ops={current,stop:async()=>calls.push('stop'),start:async()=>calls.push('start'),
+    gpus:async()=>[{usedMiB:0}]};
+  await switchModel(profile,ops);assert.deepEqual(calls,[]);
+  await switchModel(profile,{...ops,force:true});assert.deepEqual(calls,['stop','start']);
+  const ok=Array.from({length:4},(_,index)=>({index,usedMiB:10}));
+  const samples=[[],ok.slice(1),[{index:0,usedMiB:null},...ok.slice(1)],ok];
+  const fresh={...ops,current:null,required:4,sleep:async()=>{},gpus:async()=>samples.shift()};
+  await switchModel(profile,fresh);
+  assert.equal(samples.length,0);
+  await assert.rejects(switchModel(profile,{...fresh,gpus:async()=>[]}),/无法读取完整/);
+  assert.deepEqual(calls,['stop','start','start']);
+  const runtime=getRuntime({...current,phase:'ready',launch:{capacity:'GPU KV cache size: 385,902 tokens',command:['vllm','serve',...card.args]}},()=>262144);
+  assert.equal(runtime.maxModelLen,262144);assert.equal(runtime.kvPoolTokens,385902);
+  assert.deepEqual(runtime.runningProfile.args,card.args);
+  console.log('14 aliases, 4 cards, 2 migrations, pinned defaults, custom fields, deletion, live snapshot and restart OK');
+} finally {
+  store.db.close();
+  fs.rmSync(working,{recursive:true,force:true});
+}

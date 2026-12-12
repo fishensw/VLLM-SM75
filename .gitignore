@@ -22,3 +22,9 @@ __pycache__/
 # Generated dependencies and local test caches
 node_modules/
 .pytest_cache/
+
+/output/
+/docker/vllm-main-sm75/qwen4-35b-a3b-fp8-tp4-dflash2-main.json
+/docker/vllm-main-sm75/prebuilt-sm75/
+/docker/vllm-main-sm75/node24/
+/docker/vllm-main-sm75/harness-022-rc5/node_modules/

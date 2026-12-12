@@ -1,0 +1,4 @@
+4c659297634ae6e0acf19aefe94d404c1317f281cb9a9f75497802d025480ea7  vllm/models/qwen4_exp/nvidia/qsa.py
+98c43d77c88960b90f767bc007a89e3c84111c5214efbbd425b66d7e5b2a5d87  vllm/models/qwen4_exp/nvidia/ops/qsa.py
+a09b0ca512edf6c8428a3d1b4128df5a2c0dbc0b49ebae0e233d1cc319641af1  vllm/v1/core/sched/scheduler.py
+8b67b0fc356a565095f56b475cc89c513e3a5eff051ab1c52e5beb0c1a79e9f2  vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py

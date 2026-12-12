@@ -1,0 +1,20 @@
+# Finalize the four-card Ultra base. No files are copied from a live container.
+ARG BASE_IMAGE=vllm-sm75:v0.1.7-ultra-beta7
+FROM ${BASE_IMAGE}
+COPY patch_sidebar.py release.py engine.sha256 /opt/sm75-release/
+RUN set -eu; cd /opt/sm75-release; \
+    python3 -B patch_sidebar.py; \
+    python3 -B release.py ultra; \
+    cd /opt/sm75-workbench/console; \
+    node --check server.mjs; node --check config.mjs; node --check public/app.js; \
+    node verify-client-bundles.mjs
+ENV SM75_EDITION=ultra SM75_VERSION=v0.1.7-ultra SM75_SINGLE_CONTAINER=1
+LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
+      org.opencontainers.image.version="v0.1.7-ultra" \
+      org.opencontainers.image.description="vLLM 0.35.0, SM75 inference, four workbench profiles and DSH 0.2.2-rc.5" \
+      org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
+      io.vllm-sm75.sidebar="rc5-scroll-handoff-v1" \
+      io.vllm-sm75.release="0.1.7"
+WORKDIR /opt/sm75-workbench
+ENTRYPOINT ["python3"]
+CMD ["/opt/vllm-sm75/runtime-entrypoint.py"]

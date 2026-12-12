@@ -1,0 +1,88 @@
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -300,8 +300,11 @@
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+         text_config = vllm_config.model_config.hf_text_config
+-        self.enable_nvfp4_windows = (
+-            kv_cache_spec.kv_quant_mode.is_nvfp4
++        self.enable_prefill_windows = (
++            (kv_cache_spec.kv_quant_mode.is_nvfp4
++             or (os.getenv("SM75_FP8_WINDOWS") == "1"
++                 and vllm_config.cache_config.cache_dtype in ("fp8", "fp8_e4m3")
++                 and current_platform.get_device_capability() == (7, 5)))
+             and vllm_config.parallel_config.decode_context_parallel_size == 2
+             and os.getenv("SM75_PREFILL_ROUTE", "auto") != "legacy"
+         )
+@@ -355,7 +358,7 @@
+         spans = ()
+         # The reordering threshold can classify a pair of 8-token verification
+         # runs as prefills. Preserve the original batched FULL decode graph.
+-        if (self.enable_nvfp4_windows and num_prefills and not fast_build
++        if (self.enable_prefill_windows and num_prefills and not fast_build
+                 and cm.max_query_len >= 128):
+             spans = _request_spans(cm, num_decodes, num_decode_tokens)
+         metadata = Qwen4ExpQSANvidiaMetadata(
+@@ -498,6 +501,11 @@
+                     "cp_kv_cache_interleave_size"
+                 )
+         self.nvfp4 = kv_cache_dtype == "nvfp4"
++        self.fp8_windows = (
++            os.getenv("SM75_FP8_WINDOWS") == "1" and kv_cache_dtype in ("fp8", "fp8_e4m3")
++            and self.dcp_world_size == 2 and index_group is None and head_size == 256
++            and num_kv_heads == 1 and current_platform.get_device_capability() == (7, 5)
++        )
+         self.storage_dim = nvfp4_kv_cache_full_dim(head_size) if self.nvfp4 else head_size
+         if self.nvfp4:
+             cfg = get_current_vllm_config()
+@@ -519,6 +527,10 @@
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires a BF16, FP16 or FP8-e4m3 main KV cache"
+             )
++        if self.fp8_windows:
++            from .ops.qsa_nvfp4_sm75 import workspace
++            device = torch.device("cuda", torch.cuda.current_device())
++            workspace(device, torch.cuda.current_stream(device).cuda_stream)
+         self.num_heads = num_heads
+         self.head_size = head_size
+         self.scale = float(scale)
+@@ -603,7 +615,7 @@
+             )
+             if num_decode_tokens == num_tokens:
+                 return output
+-            if self.nvfp4 and use_prefill_config and nvidia_metadata.prefill_spans:
++            if (self.nvfp4 or self.fp8_windows) and use_prefill_config and nvidia_metadata.prefill_spans:
+                 # Each call keeps the original block-table row and request IDs.
+                 # Both DCP ranks execute exactly one collective per span.
+                 lens = nvidia_metadata.live_seq_lens
+@@ -862,13 +874,14 @@
+         )
+         query_all_heads = group.all_gather(query.contiguous(), dim=1)
+         fi_res = None
+-        if self.nvfp4 and use_prefill_config and sm75_live_seq is not None:
++        if (self.nvfp4 or self.fp8_windows) and use_prefill_config and sm75_live_seq is not None:
+             from .ops.qsa_prefill_sm75 import prefill_dcp
+             fi_res = prefill_dcp(
+                 query_all_heads, key_cache, value_cache, local_indices, local_counts,
+                 block_table, sm75_prefill_req, sm75_prefill_seq,
+                 self.dcp_world_size, self.dcp_rank, self.cp_kv_cache_interleave_size,
+-                self.scale, live_seq=sm75_live_seq,
++                self.scale, live_seq=sm75_live_seq, fp8=self.fp8_windows,
++                k_scale=k_scale, v_scale=v_scale,
+             )
+         elif (
+             use_prefill_config
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -740,6 +740,11 @@
+             num_warps = 2
+             if is_fp8:
+                 BLOCK_N = 16
++    if is_fp8 and _is_sm75() and 24 < base_programs <= 32:
++        # A full four-request DFlash2 verification has 4 * (7 + 1) rows.
++        # Reuse the 4-warp shape of smaller graphs, not the 1-warp spill path.
++        num_warps = 4
++        target_splits = 64
+     if nvfp4 and 24 < base_programs <= 256:
+         # Avoid register spills and long ptxas runs with 1 warp on SM75.
+         # Short prompts reuse the graph's 64-split specialization (<=64 MiB).

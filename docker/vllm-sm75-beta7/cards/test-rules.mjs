@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import {fileURLToPath} from "node:url";
+import {CARDS, LEGACY_IDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict} from "./card-rules.mjs";
+
+const dir = process.argv[2] ?? fileURLToPath(new URL("../profiles/", import.meta.url));
+const raw = fs.readdirSync(dir).filter(n => n.endsWith(".json")).map(n =>
+  JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")));
+const expanded = raw.map(({defaultModel, defaultDraftModel, ...p}) => ({
+  ...p, args: p.args.map(v => v.replaceAll("${MODEL}", defaultModel).replaceAll("${DRAFT_MODEL}", defaultDraftModel ?? "")),
+}));
+const get = (p, flag) => p.args.includes(flag) ? p.args[p.args.indexOf(flag)+1] : null;
+const spec = p => JSON.parse(get(p, "--speculative-config"));
+const [long, multi, q38Long, q38Multi] = CARDS.map(c => c.id);
+const build = (id, changes) => resolveCard(expanded, id, changes);
+
+assert.deepEqual(CARDS.map(p => p.id), ["qwen4-35b-a3b-long","qwen4-35b-a3b-multi","qwen38-27b-long","qwen38-27b-multi"]);
+assert.equal(raw.length, 14);
+assert.deepEqual([...LEGACY_IDS].sort(), raw.map(p => p.id).sort());
+for (const p of expanded) {
+  const cardId = identify(p);
+  const c = CARDS.find(c => c.id === cardId);
+  assert.ok(c && identify(p.id) === cardId && identify(cardId) === cardId);
+  assert.equal(c.scene, get(p, "--max-num-seqs") === "1" ? "long" : "multi");
+  assert.strictEqual(validateCard(p), p);
+  const s = selectionOf(p);
+  for (const base of [raw, expanded]) {
+    const copy = resolveCard(base, cardId, s);
+    assert.deepEqual(copy.args, p.args, p.id);
+    assert.deepEqual(copy.env, p.env, p.id);
+    assert.deepEqual(copy.binds, p.binds);
+    assert.deepEqual(copy.power, p.power);
+    assert.deepEqual(selectionOf(copy), s);
+    assert.ok(!JSON.stringify(copy.args).includes("${"));
+  }
+}
+const user = {...expanded[0], id: "personal-qwen4-35b-a3b-multi"};
+assert.equal(identify(user), null);
+assert.equal(identify({...expanded[0], kind:"personal"}), null);
+assert.strictEqual(validateCard(user), user);
+assert.equal(identify("qwen4-35b-a3b-fp8-tp4-mtp4-512k"), null);
+for (const c of CARDS) {
+  const v=build(c.id);
+  assert.equal(v.format, c.defaults.weight);
+  assert.equal(selectionOf(v).seqs, c.defaults.seqs);
+  v.env.CUDA_VISIBLE_DEVICES="test";
+  assert.notEqual(build(c.id).env.CUDA_VISIBLE_DEVICES, "test");
+}
+const prod = build(multi);
+const legacy = expanded.find(x=>x.id==="qwen4-35b-a3b-fp8-tp4-dflash2-256k");
+assert.deepEqual({...prod,name:legacy.name,id:legacy.id}, legacy);
+const four = build(multi, {weight:"nvfp4",seqs:4});
+const two = build(multi, {weight:"nvfp4",seqs:2});
+const shared = build(multi, {weight:"nvfp4",seqs:2,kv:"fp8"});
+const fp8Fit = build(multi, {weight:"nvfp4",seqs:4,kv:"fp8"});
+assert.deepEqual([four,two,shared,fp8Fit].map(p=>{
+  const {seqs,kv,context,batch,threshold}=selectionOf(p);
+  return [seqs,kv,context,batch,threshold,p.env.SM75_FIT_FP8_PER_SEQ];
+}), [[4,"nvfp4",-1,5376,1280,undefined],[2,"nvfp4",-1,4096,0,undefined],
+     [2,"fp8",262144,4096,0,undefined],[4,"fp8",-1,4096,1920,"1"]]);
+assert.equal(spec(four).model,spec(fp8Fit).model);
+assert.equal(get(four,"--quantization"),null);
+assert.equal(get(prod,"--quantization"),"fp8");
+assert.equal(selectionOf(build(long,{weight:"fp8"})).context,131072);
+assert.equal(get(build(long,{weight:"fp8"}),"--decode-context-parallel-size"),null);
+assert.equal(get(build(q38Long,{weight:"fp8",method:"dspark"}),"--max-model-len"),"196608");
+assert.deepEqual(spec(build(q38Multi,{method:"mtp"})),{method:"qwen3_5_mtp",num_speculative_tokens:3});
+assert.deepEqual(spec(build(multi,{method:"mtp"})),{method:"mtp",num_speculative_tokens:4});
+assert.equal(spec(build(q38Long,{method:"dspark"})).draft_sample_method,"probabilistic");
+assert.equal(spec(build(q38Long,{method:"dflash"})).draft_sample_method,"greedy");
+assert.equal(recommend(multi,{weight:"nvfp4",method:"none"}).resolvedKV,"fp8");
+for (const c of CARDS) {
+  const off=build(c.id,{method:"none",cache:"none"});
+  assert.equal(get(off,"--speculative-config"),null);
+  assert.equal(get(off,"--kv-offloading-size"),null);
+  assert.equal(get(off,"--kv-offloading-backend"),null);
+  assert.equal(get(off,"--kv-cache-dtype"),"fp8");
+  assert.equal(off.defaultDraftModel,undefined);
+}
+for (const [id,sel] of [
+  [long,{seqs:2}],[q38Long,{kv:"nvfp4"}],[q38Multi,{seqs:4}],
+  [q38Multi,{weight:"fp8",method:"dspark",context:262144}],
+  [multi,{kv:"nvfp4",weight:"fp8"}],[multi,{weight:"nvfp4",kv:"nvfp4",method:"mtp"}],
+  [multi,{seqs:4,method:"none"}],[multi,{seqs:4,method:"mtp"}],[multi,{method:"dspark"}],
+  [long,{draftTokens:5}],[long,{cache:"lmcache"}],
+]) {
+  assert.ok(conflict(id,sel));
+  assert.throws(()=>build(id,sel));
+}
+for (const [key,val] of [["--tensor-parallel-size","2"],["--decode-context-parallel-size","1"],
+   ["--prefill-context-parallel-size","2"],["--max-num-seqs","3"],["--gpu-memory-utilization","1.3"],
+   ["--long-prefill-token-threshold","9999"],["--kv-offloading-size","0"]]) {
+  const p=structuredClone(four);
+  p.args[p.args.indexOf(key)+1]=val;
+  assert.throws(()=>validateCard(p));
+}
+for (const stale of ["--max-num-seqs=2","--kv_cache_dtype=fp8","-tp=4","--speculative-config={}"]) {
+  assert.throws(()=>validateCard({...four,args:[...four.args,stale]}), /重复/);
+}
+const custom = build(multi,{weight:"nvfp4",seqs:4,batch:4096,threshold:1920,context:131072,cpuGiB:12});
+assert.equal(selectionOf(custom).batch,4096);
+assert.equal(selectionOf(custom).cpuGiB,12);
+assert.equal(get(custom,"--max-model-len"),"131072");
+assert.throws(()=>validateCard({...four,lmcache:{enabled:true}}), /LMCache/);
+assert.throws(()=>validateCard({...four,args:[...four.args,"--kv-transfer-config","{}"]}), /不能同时使用/);
+const transfer=build(q38Long,{cache:"custom",transferConfig:{kv_connector:"CustomConnector"}});
+assert.equal(get(transfer,"--kv-offloading-backend"),null);
+assert.equal(selectionOf(transfer).cache,"custom");
+assert.throws(()=>validateCard({...four,args:[prod.args[0],...four.args.slice(1)]}), /模型路径/);
+assert.throws(()=>build(q38Long,{method:"dspark",draftModel:spec(build(q38Long)).model}), /草稿路径/);
+assert.throws(()=>validateCard({...four,args:[...four.args,"--attention-config.indexer_kv_dtype=fp8"]}), /Indexer/);
+assert.doesNotThrow(()=>validateCard({...four,args:[...four.args,"--attention-config",'{"indexer_kv_dtype":"auto"}']}));
+assert.doesNotThrow(()=>build(q38Long,{method:"dspark",draftModel:"/weights/custom-draft"}));
+console.log("PASS: 4 cards, 14 legacy argv/env round trips from raw and expanded templates, /4 automatic fit, method switches, validation and cache conflicts.");

@@ -1,0 +1,132 @@
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -4,6 +4,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, replace
+ from typing import ClassVar, cast
+@@ -253,6 +254,31 @@
+     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
+     num_prefills: int = 0
+     max_seq_len: int = 0
++    # CPU bounds steer dispatch. Device lengths guard all KV loads.
++    prefill_spans: tuple[tuple[int, int, int, int], ...] = ()
++    live_seq_lens: torch.Tensor | None = None
++
++
++def _request_spans(cm, num_decodes, num_decode_tokens):
++    """Only use CPU scheduling data, never copy query metadata off device."""
++    lens = cm.seq_lens_cpu_upper_bound
++    starts = cm.query_start_loc_cpu
++    if lens is None or starts is None:
++        return ()
++    end = cm.num_reqs
++    start = num_decode_tokens
++    spans = []
++    for req in range(num_decodes, end):
++        lo, hi = int(starts[req]), int(starts[req + 1])
++        if lo != start or hi < lo or hi > cm.num_actual_tokens:
++            return ()
++        start = hi
++        if hi > lo:
++            limit = int(lens[req])
++            if limit < hi - lo:
++                return ()
++            spans.append((req, lo, hi, limit))
++    return tuple(spans) if start == cm.num_actual_tokens else ()
+ 
+ 
+ class Qwen4ExpQSANvidiaMetadataBuilder(
+@@ -274,6 +300,11 @@
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+         text_config = vllm_config.model_config.hf_text_config
++        self.enable_nvfp4_windows = (
++            kv_cache_spec.kv_quant_mode.is_nvfp4
++            and vllm_config.parallel_config.decode_context_parallel_size == 2
++            and os.getenv("SM75_PREFILL_ROUTE", "auto") != "legacy"
++        )
+         self.block_size = text_config.indexer_compress_ratio
+         block_topk = text_config.indexer_budget // self.block_size
+         num_heads = vllm_config.model_config.get_num_attention_heads(
+@@ -321,7 +352,15 @@
+                 cm, decode_threshold=self.reorder_batch_threshold or 1
+             )
+         )
++        spans = ()
++        # The reordering threshold can classify a pair of 8-token verification
++        # runs as prefills. Preserve the original batched FULL decode graph.
++        if (self.enable_nvfp4_windows and num_prefills and not fast_build
++                and cm.max_query_len >= 128):
++            spans = _request_spans(cm, num_decodes, num_decode_tokens)
+         metadata = Qwen4ExpQSANvidiaMetadata(
++            prefill_spans=spans,
++            live_seq_lens=cm.seq_lens if spans else None,
+             num_actual_tokens=cm.num_actual_tokens,
+             max_query_len=cm.max_query_len,
+             block_table=cm.block_table_tensor,
+@@ -563,6 +602,20 @@
+                 output_gate[:num_decode_tokens],
+             )
+             if num_decode_tokens == num_tokens:
++                return output
++            if self.nvfp4 and use_prefill_config and nvidia_metadata.prefill_spans:
++                # Each call keeps the original block-table row and request IDs.
++                # Both DCP ranks execute exactly one collective per span.
++                lens = nvidia_metadata.live_seq_lens
++                assert lens is not None
++                for req, lo, hi, upper in nvidia_metadata.prefill_spans:
++                    self.attend(
++                        layer, query[lo:hi], kv_cache, selected[lo:hi],
++                        nvidia_metadata.block_table, token_to_req[lo:hi],
++                        True, out[lo:hi], output_gate[lo:hi],
++                        sm75_prefill_req=req, sm75_prefill_seq=upper,
++                        sm75_live_seq=lens[req],
++                    )
+                 return output
+             prefill_rows = slice(num_decode_tokens, num_tokens)
+             flashinfer_prefill = nvidia_metadata.flashinfer_prefill
+@@ -688,6 +741,7 @@
+         valid_counts: torch.Tensor | None = None,
+         sm75_prefill_req: int = -1,
+         sm75_prefill_seq: int = 0,
++        sm75_live_seq: torch.Tensor | None = None,
+     ) -> None:
+         if query.shape[0] == 0:
+             return
+@@ -731,6 +785,7 @@
+                 v_scale=v_scale,
+                 sm75_prefill_req=sm75_prefill_req,
+                 sm75_prefill_seq=sm75_prefill_seq,
++                sm75_live_seq=sm75_live_seq,
+             )
+             return
+ 
+@@ -792,6 +847,7 @@
+         v_scale: float | None,
+         sm75_prefill_req: int = -1,
+         sm75_prefill_seq: int = 0,
++        sm75_live_seq: torch.Tensor | None = None,
+     ) -> None:
+         from vllm.distributed.parallel_state import get_dcp_group
+         from .ops.qsa import qsa_sparse_paged_attention
+@@ -806,7 +862,15 @@
+         )
+         query_all_heads = group.all_gather(query.contiguous(), dim=1)
+         fi_res = None
+-        if (
++        if self.nvfp4 and use_prefill_config and sm75_live_seq is not None:
++            from .ops.qsa_prefill_sm75 import prefill_dcp
++            fi_res = prefill_dcp(
++                query_all_heads, key_cache, value_cache, local_indices, local_counts,
++                block_table, sm75_prefill_req, sm75_prefill_seq,
++                self.dcp_world_size, self.dcp_rank, self.cp_kv_cache_interleave_size,
++                self.scale, live_seq=sm75_live_seq,
++            )
++        elif (
+             use_prefill_config
+             and sm75_prefill_req >= 0
+             and current_platform.get_device_capability() == (7, 5)

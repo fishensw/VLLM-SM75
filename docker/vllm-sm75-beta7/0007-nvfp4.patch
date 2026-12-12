@@ -1,0 +1,482 @@
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -41,6 +41,7 @@
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+     kv_cache_dtype_str_to_dtype,
++    nvfp4_kv_cache_full_dim,
+ )
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -381,7 +382,15 @@
+         "float16",
+         "fp8",
+         "fp8_e4m3",
++        "nvfp4",
+     ]
++
++    @classmethod
++    def customize_spec(cls, spec):
++        if spec.kv_quant_mode.is_nvfp4:
++            from dataclasses import replace
++            return replace(spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size))
++        return spec
+ 
+     # The owner writes K/V before calling the sparse attention implementation.
+     forward_includes_kv_cache_update: bool = False
+@@ -449,7 +458,25 @@
+                     "Qwen4Exp QSA DCP requires block_size divisible by "
+                     "cp_kv_cache_interleave_size"
+                 )
+-        if kv_cache_dtype not in ("auto", "bfloat16", "float16", "fp8", "fp8_e4m3"):
++        self.nvfp4 = kv_cache_dtype == "nvfp4"
++        self.storage_dim = nvfp4_kv_cache_full_dim(head_size) if self.nvfp4 else head_size
++        if self.nvfp4:
++            cfg = get_current_vllm_config()
++            pc = cfg.parallel_config
++            sc = cfg.speculative_config
++            if (current_platform.get_device_capability() != (7, 5)
++                    or (pc.tensor_parallel_size, pc.prefill_context_parallel_size,
++                        pc.decode_context_parallel_size, pc.pipeline_parallel_size) != (4, 1, 2, 1)
++                    or self.dcp_world_size != 2 or index_group is not None
++                    or cfg.model_config.dtype != torch.float16
++                    or (num_heads, num_kv_heads, head_size) != (4, 1, 256)
++                    or sc is None or sc.method != "dflash" or sc.num_speculative_tokens != 7):
++                raise ValueError("SM75 NVFP4 QSA requires TP4/PCP1/DCP2, FP16 and DFlash2-7")
++            from .ops.qsa_nvfp4_sm75 import workspace, counters
++            device = torch.device("cuda", torch.cuda.current_device())
++            workspace(device, torch.cuda.current_stream(device).cuda_stream)
++            counters(device)
++        elif kv_cache_dtype not in ("auto", "bfloat16", "float16", "fp8", "fp8_e4m3"):
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires a BF16, FP16 or FP8-e4m3 main KV cache"
+             )
+@@ -462,7 +489,7 @@
+ 
+     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
+-        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
++        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.storage_dim)).transpose(
+             1, 2
+         )
+ 
+@@ -475,7 +502,12 @@
+         slot_mapping: torch.Tensor,
+     ) -> None:
+         """Scatter K/V using the same layout and scales as the fused writer."""
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.storage_dim, dim=-1)
++        if self.nvfp4:
++            from .ops.qsa_nvfp4_sm75 import store
++            store(key_cache, slot_mapping, key)
++            store(value_cache, slot_mapping, value)
++            return
+         ops.reshape_and_cache_flash(
+             key,
+             value,
+@@ -659,7 +691,7 @@
+     ) -> None:
+         if query.shape[0] == 0:
+             return
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.storage_dim, dim=-1)
+         k_scale = v_scale = None
+         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
+@@ -682,6 +714,8 @@
+                 "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+             )
+ 
++        if self.nvfp4 and (self.dcp_world_size != 2 or valid_counts is not None):
++            raise RuntimeError("NVFP4 QSA must use DCP-local indices")
+         if self.dcp_world_size > 1 and valid_counts is None:
+             self._attend_dcp(
+                 query,
+@@ -795,6 +829,7 @@
+                 self.scale,
+                 k_scale=k_scale,
+                 v_scale=v_scale,
++                nvfp4=self.nvfp4,
+             )
+         if fi_res is not None:
+             partial_out, partial_lse = fi_res
+@@ -813,6 +848,7 @@
+                 valid_counts=local_counts,
+                 local_logical_indices=True,
+                 return_lse=True,
++                nvfp4=self.nvfp4,
+             )
+         merged = cp_lse_ag_out_rs(
+             partial_out,
+@@ -857,9 +893,10 @@
+             "float16",
+             "fp8",
+             "fp8_e4m3",
++            "nvfp4",
+         ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
++                "Unsupported Qwen4 main KV cache format"
+             )
+         if getattr(quant_config, "kv_cache_scheme", None) is not None:
+             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
+@@ -954,7 +991,7 @@
+         # kernels assume e4m3.
+         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.float16, torch.uint8) or (
+             self.kv_cache_torch_dtype == torch.uint8
+-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
++            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+         ):
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires BF16 or FP8-e4m3 (uint8) cache storage"
+@@ -1001,11 +1038,12 @@
+         # An FP8 cache (uint8 storage) takes FP8 Q, with unit scale.
+         self.q_dtype = (
+             torch.float8_e4m3fn
+-            if self.kv_cache_torch_dtype == torch.uint8
++            if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+             else model_config.dtype
+         )
+         self.flashinfer_qsa_supported = (
+             index_group is None
++            and not self.impl.nvfp4
+             and is_flashinfer_qsa_supported(
+                 self.kv_cache_torch_dtype,
+                 self.indexer.compress_ratio,
+@@ -1079,6 +1117,7 @@
+             head_size_v=self.head_dim,
+             dtype=self.kv_cache_torch_dtype,
+             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
++            state_content_bytes=2 * self.impl.storage_dim if self.impl.nvfp4 else None,
+             cache_role=SparseCacheRole.SPARSE,
+             topk_buffer_width=self.indexer.output_width,
+             is_index_group_leader=True,
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_sm75_flashinfer_prefill.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_sm75_flashinfer_prefill.py
+@@ -175,6 +175,7 @@
+     scale: float,
+     k_scale: float | None = None,
+     v_scale: float | None = None,
++    nvfp4: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor] | None:
+     """Return (partial_out_fp32, partial_lse_log2_fp32) or None to fall back."""
+     if os.environ.get("VLLM_SM75_QSA_FLASHINFER_PREFILL", "1") != "1":
+@@ -185,7 +186,7 @@
+         or global_seq > 16384
+         or query_all_heads.shape[0] < 128
+         or query_all_heads.shape[2] != 256
+-        or key_cache.shape[2:] != (1, 256)
++        or key_cache.shape[2:] != (1, 144 if nvfp4 else 256)
+         or key_cache.dtype not in (torch.float16, torch.uint8)
+         or key_cache.dtype != value_cache.dtype
+         or torch.cuda.is_current_stream_capturing()
+@@ -219,9 +220,13 @@
+     if not q_fp16.is_contiguous():
+         q_fp16 = q_fp16.contiguous()
+ 
+-    kk, vv = _gather_contiguous_kv(
+-        key_cache, value_cache, block_table, req_idx, local_seq, k_scale, v_scale
+-    )
++    if nvfp4:
++        from .qsa_nvfp4_sm75 import gather
++        kk, vv = gather(key_cache, value_cache, block_table, req_idx, local_seq)
++    else:
++        kk, vv = _gather_contiguous_kv(
++            key_cache, value_cache, block_table, req_idx, local_seq, k_scale, v_scale
++        )
+     mask = pack_qsa_local_mask(local_indices, local_counts, local_seq)
+     attn, lse = single_prefill_with_kv_cache(
+         q_fp16,
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -12,6 +12,7 @@
+     TritonWarmupTensor,
+ )
+ from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8
++from .qsa_nvfp4_sm75 import counters, unpack
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+ 
+@@ -125,6 +126,8 @@
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
++    trace=None,
++    NVFP4: tl.constexpr = False,
+     LOCAL_LOGICAL_INDICES: tl.constexpr = False,
+     RETURN_LSE: tl.constexpr = False,
+     launch_pdl: tl.constexpr = False,
+@@ -194,34 +197,43 @@
+         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+         # physical_page * block stride can overflow int32 for large caches.
+         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+-        keys = tl.load(
+-            k_cache_ptr
+-            + safe_page[None, :] * stride_k_block
+-            + page_offset[None, :] * stride_k_token
+-            + kv_head * stride_k_head
+-            + dim_offsets[:, None],
+-            mask=valid[None, :],
+-            other=0.0,
+-        )
+-        # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
+-        # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
+-        # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
+-        # Below sm_89, dequant K to fp16 to match the upcast Q.
+-        if keys.dtype != query.dtype:
+-            keys = _maybe_dequant(keys)
+-        values = tl.load(
+-            v_cache_ptr
+-            + safe_page[:, None] * stride_v_block
+-            + page_offset[:, None] * stride_v_token
+-            + kv_head * stride_v_head
+-            + dim_offsets[None, :],
+-            mask=valid[:, None],
+-            other=0.0,
+-        )
+-        # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
+-        # softmax) so fp16 has the range, its wider mantissa is more
+-        # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
+-        values = _maybe_dequant(values)
++        if NVFP4:
++            valid &= columns < valid_count
++            kp = k_cache_ptr + safe_page * stride_k_block + page_offset * stride_k_token
++            vp = v_cache_ptr + safe_page * stride_v_block + page_offset * stride_v_token
++            keys = tl.trans(unpack(kp, valid, dim_offsets))
++            values = unpack(vp, valid, dim_offsets)
++            if trace is not None:
++                tl.atomic_add(trace + 1, tl.sum(valid.to(tl.int32), axis=0), sem="relaxed")
++        else:
++            keys = tl.load(
++                k_cache_ptr
++                + safe_page[None, :] * stride_k_block
++                + page_offset[None, :] * stride_k_token
++                + kv_head * stride_k_head
++                + dim_offsets[:, None],
++                mask=valid[None, :],
++                other=0.0,
++            )
++            # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
++            # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
++            # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
++            # Below sm_89, dequant K to fp16 to match the upcast Q.
++            if keys.dtype != query.dtype:
++                keys = _maybe_dequant(keys)
++            values = tl.load(
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0.0,
++            )
++            # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
++            # softmax) so fp16 has the range, its wider mantissa is more
++            # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
++            values = _maybe_dequant(values)
+         scores = tl.dot(query, keys)
+         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
+         # caches the K dequant scale is already folded into softmax_scale on the
+@@ -675,6 +687,7 @@
+     use_prefill_config: bool,
+     num_columns: int,
+     is_fp8: bool = False,
++    nvfp4: bool = False,
+ ) -> tuple[int, int, int, int]:
+     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
+ 
+@@ -727,6 +740,11 @@
+             num_warps = 2
+             if is_fp8:
+                 BLOCK_N = 16
++    if nvfp4 and 24 < base_programs <= 256:
++        # Avoid register spills and long ptxas runs with 1 warp on SM75.
++        # Short prompts reuse the graph's 64-split specialization (<=64 MiB).
++        num_warps = 4
++        target_splits = 64 if base_programs <= 128 else 4
+     num_tiles = triton.cdiv(num_columns, BLOCK_N)
+     # Never more splits than tiles, never empty.
+     num_splits = min(target_splits, num_tiles)
+@@ -748,6 +766,7 @@
+     output_gate: torch.Tensor | None = None,
+     valid_counts: torch.Tensor | None = None,
+     local_logical_indices: bool = False,
++    nvfp4: bool = False,
+     return_lse: bool = False,
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+@@ -783,12 +802,15 @@
+             )
+     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
+         raise ValueError("QSA valid counts must be one int32 count per query")
+-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
++    if nvfp4 and (not local_logical_indices or not return_lse or q.dtype != torch.float16
++                  or q.shape[2] != 256 or k_cache.dtype != torch.uint8 or k_cache.shape[2:] != (1, 144)):
++        raise ValueError("Invalid compressed DCP input")
++    if (144 if nvfp4 else q.shape[2]) != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+         raise ValueError("QSA sparse attention requires valid grouped-query heads")
+     head_dim = q.shape[2]
+     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
+     assert k_cache.dtype == v_cache.dtype
+-    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
++    is_fp8 = not nvfp4 and k_cache.dtype not in (torch.bfloat16, torch.float16)
+     if is_fp8:
+         assert k_scale is not None and v_scale is not None
+         # Host pre-multiply: fold the K dequant scale into the attention scale
+@@ -807,7 +829,7 @@
+             assert k_cache.dtype == torch.float8_e4m3fn
+             assert q.dtype == torch.float8_e4m3fn
+     else:
+-        assert q.dtype == k_cache.dtype
++        assert nvfp4 or q.dtype == k_cache.dtype
+         softmax_scale = head_dim**-0.5
+         output_scale = 1.0
+     assert indices.dtype == block_table.dtype == torch.int32
+@@ -868,6 +890,7 @@
+         output_scale,
+         valid_counts=valid_counts,
+         local_logical_indices=local_logical_indices,
++        nvfp4=nvfp4,
+         return_lse=return_lse,
+     )
+ 
+@@ -887,10 +910,11 @@
+     *,
+     valid_counts: torch.Tensor | None,
+     local_logical_indices: bool = False,
++    nvfp4: bool = False,
+     return_lse: bool = False,
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """The split-K kernel (and merge) at _select_config's config."""
+-    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
++    is_fp8 = not nvfp4 and k_cache.dtype not in (torch.bfloat16, torch.float16)
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
+     physical_indices = valid_counts is not None and not local_logical_indices
+@@ -900,7 +924,7 @@
+     else:
+         selection_width = indices.shape[1]
+     block_n, partial_warps, num_tiles, num_splits = _select_config(
+-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
++        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8, nvfp4
+     )
+ 
+     out_lse = (
+@@ -972,6 +996,8 @@
+         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
+         if physical_indices
+         else 0,
++        trace=counters(q.device) if nvfp4 else None,
++        NVFP4=nvfp4,
+         LOCAL_LOGICAL_INDICES=local_logical_indices,
+         RETURN_LSE=return_lse,
+         num_warps=partial_warps,
+@@ -1013,13 +1039,17 @@
+     physical_indices: bool = False,
+     query_dtype: torch.dtype = torch.bfloat16,
+     dcp_world_size: int = 1,
++    nvfp4: bool = False,
+ ) -> tuple[tuple[int | str, ...], ...]:
+     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
+     head_dim = kv_cache.shape[-1] // 2
+     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
+     # over: an e4m3 view on sm_89+, the raw bytes below.
+-    is_fp8 = kv_cache.dtype == torch.uint8
++    if nvfp4:
++        assert head_dim == 144 and query_dtype == torch.float16 and dcp_world_size == 2
++        head_dim = 256
++    is_fp8 = not nvfp4 and kv_cache.dtype == torch.uint8
+     fp8_dtype = (
+         torch.float8_e4m3fn
+         if current_platform.has_device_capability(89)
+@@ -1044,7 +1074,7 @@
+     # Every config the dispatch can pick for this group size.
+     profiles = {
+         _select_config(
+-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
++            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8, nvfp4
+         )
+         for num_rows in range(1, 8193)
+         for use_prefill_config in (False, True)
+@@ -1160,6 +1190,7 @@
+             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
+             if physical_indices
+             else 0,
++            NVFP4=nvfp4,
+             LOCAL_LOGICAL_INDICES=local_logical,
+             RETURN_LSE=return_lse,
+             num_warps=warps,
+--- a/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
++++ b/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+@@ -102,6 +102,7 @@
+         selection_width=indexer.output_width,
+         query_dtype=indexer.activation_dtype,
+         dcp_world_size=owner.impl.dcp_world_size,
++        nvfp4=owner.impl.nvfp4,
+     )
+     if owner.impl.dcp_world_size > 1:
+         from vllm.models.qwen4_exp.nvidia.ops.qsa_dcp import (
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -1419,9 +1419,14 @@
+         for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+     ]
+ 
++    from vllm.v1 import sm75_kv_report as sm75
++    native_limit = vllm_config.model_config.max_model_len
+     if vllm_config.model_config.original_max_model_len == -1:
++        count = vllm_config.scheduler_config.max_num_seqs if sm75.active(vllm_config) else 1
++        # check_memory already excludes the one shared null block.
+         _auto_fit_max_model_len(
+-            builder, vllm_config, projected_groups_per_worker, check_memory
++            builder, vllm_config, projected_groups_per_worker,
++            [avail // count for avail in check_memory]
+         )
+ 
+     # Check if the available memory is enough per worker.
+@@ -1478,6 +1483,8 @@
+     for cfg in kv_cache_configs:
+         cfg.needs_kv_cache_zeroing = needs_kv_cache_zeroing
+ 
++    if sm75.active(vllm_config) and sm75.REPORT and not sm75.PROBE:
++        sm75.pool_report(vllm_config, kv_cache_configs, available_memory, native_limit)
+     return kv_cache_configs
+ 
+ 
+--- a/vllm/v1/worker/gpu/attn_utils.py
++++ b/vllm/v1/worker/gpu/attn_utils.py
+@@ -447,6 +447,10 @@
+         attn_groups,
+     )
+     bind_kv_cache_to_layers(bindable_caches, forward_context)
++    if vllm_config.cache_config.cache_dtype == "nvfp4":
++        from vllm.v1 import sm75_kv_report as sm75
++        if sm75.active(vllm_config):
++            sm75.check_views(vllm_config, bindable_caches, kv_cache_config)
+     return kv_caches
+ 
+ 
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -18,6 +18,7 @@
+     is_breakable_cudagraph_enabled,
+ )
+ from vllm.compilation.counter import compilation_counter
++from vllm.v1 import sm75_kv_report
+ from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+ from vllm.compilation.cudagraph_pool import (
+     capture_outside_cumem_pool,
+@@ -609,7 +610,10 @@
+         # cannot see. Without this, replay could overwrite static buffers
+         # while those copies are still in flight.
+         get_offloader().sync_prev_onload()
+-        self.graphs[desc].replay()
++        if sm75_kv_report.PROBE and isinstance(self, ModelCudaGraphManager):
++            sm75_kv_report.replay(self.graphs[desc], desc)
++        else:
++            self.graphs[desc].replay()
+ 
+     def init_breakable_cg_runner(
+         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
