@@ -19,7 +19,7 @@
 
 ## 工作台
 
-[共享规则](../docker/vllm-sm75-beta7/cards/card-rules.mjs)按模型与场景生成参数。[存储迁移](../docker/vllm-sm75-beta7/cards/card-store.mjs)保留旧 ID 映射、个人模板和开机选择。模型切换时重新读取每卡显存，数据不完整时有限重试。
+[共享规则](../docker/vllm-sm75-beta7/cards/card-rules.mjs)按模型和场景生成参数，并校验主 KV 精度、推测解码和并发数的组合。[配置存储](../docker/vllm-sm75-beta7/cards/card-store.mjs)分别记录下次启动参数和开机默认选择。工作台在切换模型时重新读取每卡显存。
 
 [侧栏补丁](../docker/vllm-sm75-beta7/cards/patch_sidebar.py)把 DSH 的原生滚动控制器传给工作区插槽，同时更新已安装插件及源副本。验收覆盖真实登录与创建会话，详见[验证记录](validation/v0.1.7.md)。
 

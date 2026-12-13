@@ -39,7 +39,6 @@
       "dsh": "0.2.2-rc.5",
       "workbench": "0.1.7",
       "cards": 4,
-      "legacy_profiles": 14,
       "sidebar_sha256": "89db0e9e74c980a3f72dd95367fbb788a7866a0ac7d8c0a820f12c96e974261b",
       "brand_sha256": "1dc5324daff67999a1d79ddd611764549c94fc2ed0909a2d959878b504d59e82",
       "conversation_sha256": "5136fa3e5e06ad506c69258ef357341ecdda006cedde5f76e186bb0098fbfa08"
@@ -59,8 +58,7 @@
     ],
     "ultra": [
       "90/90 client bundles",
-      "18/18 CLI IDs",
-      "profile migration and restart",
+      "profile selection, configuration persistence and restart",
       "Chrome sign-in, workspace, session, cards and refresh",
       "cold DSH startup without production data or hotfix mounts",
       "prefill and decode timing, streaming usage, input cache hits and missing counters",

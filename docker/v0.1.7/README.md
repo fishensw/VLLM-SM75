@@ -9,6 +9,7 @@
 | Standard | `vllm/vllm-openai:v0.35.0` | `vllm-sm75:v0.1.7` |
 | Ultra | 已整合四张卡片的 `vllm-sm75:v0.1.7-ultra-beta7`，ID 前缀 `1011ed113f0e` | `vllm-sm75:v0.1.7-ultra` |
 
+<a id="standard"></a>
 ## Standard
 
 ```bash
@@ -22,6 +23,7 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7 \
 
 [基础层](../vllm-main-sm75/README.md)从源码编译 FlashQLA，核验 vLLM 扩展的 SM75 支持。[Standard 构建尾段](Dockerfile.standard)依次应用 0007–0011，安装分窗预填充、KV 规划和锁页复制修复。直接启动镜像时入口为 `vllm serve`。使用 [run.sh](run.sh) 则选用四路 Qwen4 NVFP4 的 `sm75-serve-four` 入口。
 
+<a id="ultra"></a>
 ## Ultra
 
 Ultra 走增量构建，需提前导入包含工作台的兼容基础镜像。Standard 不能代替这个输入。源码包不含旧镜像、Node 运行时、模型或第三方二进制包。
@@ -33,9 +35,19 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7-ultra \
   -B /opt/sm75-release/release.py ultra --verify
 ```
 
-[Ultra 配方](Dockerfile.ultra)直接在镜像层内更新 DSH 原生侧栏、已安装的 SM75 插件和插件源副本。工作台版本、镜像标签、BenchLocal 引擎标识和元数据一并更新。构建检查三个前端文件的摘要、90 个客户端包、两处各 4 张卡及 14 个旧入口。[浏览器验收](../vllm-sm75-beta7/cards/README.md)另用临时实例完成。
+[Ultra 配方](Dockerfile.ultra)直接在镜像层内更新 DSH 原生侧栏、已安装的 SM75 插件和插件源副本。工作台版本、镜像标签、BenchLocal 引擎标识和元数据一并更新。构建时检查三个前端文件的摘要、90 个客户端包和四张场景卡。[浏览器验收](../vllm-sm75-beta7/cards/README.md)另用临时实例完成。
 
 [监控与布局安装器](metrics/install_metrics.py)安装顶栏统计、会话用量和标签适配。构建时运行[计数回归测试](metrics/test-metrics.mjs)。在隔离浏览器测试中设置 `SM75_TEST_TOOLBAR=1`，可额外检查六组窗口尺寸、两枚原生标签的点击、流式计数回放和单路至四路的容量预览。
+
+## 构建目录
+
+| 文件 | 用途 |
+| --- | --- |
+| [build.py](build.py) | 校验父镜像，生成最小构建目录并验证产物 |
+| [Dockerfile.standard](Dockerfile.standard) · [Dockerfile.ultra](Dockerfile.ultra) | 分别组装推理服务和工作台镜像 |
+| [run.sh](run.sh) | 用本地模型缓存启动四卡示例 |
+| [release.py](release.py) · [engine.sha256](engine.sha256) | 核验运行时版本、推理源码与 GPU 架构 |
+| [metrics](metrics/) | 顶栏与会话统计、布局和回归测试 |
 
 ## 复核与重建
 
