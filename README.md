@@ -1,6 +1,6 @@
 # vLLM-SM75 · Qwen4-35B-A3B 1M 单并发版（qwen4-v039）
 
-[参数与实测详情](docs/qwen4-v039-1m.md) · [构建与启动文件](qwen4-sm75/) · [v0.1.6 说明（旧版）](docs/releases/v0.1.6-readme.zh-CN.md) · [English README (v0.1.6)](README.en.md)
+[上游原项目 (fishensw/VLLM-SM75)](https://github.com/fishensw/VLLM-SM75) · [参数与实测详情](docs/qwen4-v039-1m.md) · [构建与启动文件](qwen4-sm75/) · [v0.1.6 说明（旧版）](docs/releases/v0.1.6-readme.zh-CN.md) · [English README (v0.1.6)](README.en.md)
 
 ## 1. 简介
 
@@ -8,7 +8,7 @@
 
 主要做法是用手写的 SM75 CUDA 内核替换几个在 Turing 上效率很低的 Triton 内核。原内核虽然让 `nvidia-smi` 显示 GPU 利用率 97-100%，但 Tensor Core 几乎空转，功耗只有 85-99W。
 
-QQ 交流群：**878924874**
+上游原项目：[fishensw/VLLM-SM75](https://github.com/fishensw/VLLM-SM75)（vLLM 上游：[vllm-project/vllm](https://github.com/vllm-project/vllm)）
 
 ## 2. 本版更新
 

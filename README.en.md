@@ -1,12 +1,12 @@
 # vLLM-SM75 v0.1.6
 
-[中文 / full deployment guide](README.md) · [Release notes](docs/releases/v0.1.6.md) · [Configuration templates](docs/configuration-v0.1.6.md)
+[中文 / full deployment guide](README.md) · [Upstream (fishensw/VLLM-SM75)](https://github.com/fishensw/VLLM-SM75) · [Release notes](docs/releases/v0.1.6.md) · [Configuration templates](docs/configuration-v0.1.6.md)
 
 ## 1. Overview
 
 A vLLM adaptation for NVIDIA Turing / SM75 GPUs, including Tesla T4 and T10. It focuses on Qwen hybrid GDN models, FP8/AWQ weights, FP8 KV, and DFlash2. GDN uses FlashQLA-SM75 prefill and Triton decode.
 
-QQ community group: **878924874**
+Upstream repository: [fishensw/VLLM-SM75](https://github.com/fishensw/VLLM-SM75)
 
 ## 2. Updates
 

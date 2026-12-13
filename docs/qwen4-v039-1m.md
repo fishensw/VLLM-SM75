@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B 1M 单并发 SM75 参数与实测详情（qwen4-v039）
 
-[返回首页](../README.md) · [构建目录](../qwen4-sm75/)
+[返回首页](../README.md) · [上游原项目 (fishensw/VLLM-SM75)](https://github.com/fishensw/VLLM-SM75) · [构建目录](../qwen4-sm75/)
 
 ## 1. 硬件与软件环境
 
