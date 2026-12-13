@@ -15,8 +15,8 @@
 
 - **保存下次启动**只写入当前卡的选择，不重启服务。**应用并重启**会检查模型、GPU、缓存和在途请求。**设为开机默认**锁定已保存的组合。
 - 旧配置可在“高级设置 → 载入旧档参数”中恢复。原有 14 个 ID 仍能用于命令行和开机导入。只有“另存为个人模板”会新建个人条目。
-- Qwen4 支持 DFlash2-7、MTP4 或关闭。四路要求 DFlash2-7。Qwen4 暂无匹配的 DSpark 草稿。
-- Qwen3.8 支持 DFlash2-7、MTP3、DSpark-7 或关闭。FP8 权重搭配 DSpark 上限为 196,608，其余内置组合上限为 262,144。上限包含输入、模板和输出。
+- Qwen4-35B-A3B 可选 DFlash2-7、MTP4 或关闭推测解码。四路要求 DFlash2-7。
+- Qwen3.8-27B 可选 DFlash2-7、MTP3、DSpark-7 或关闭推测解码。DSpark-7 仅适用于此模型。FP8 权重搭配 DSpark 上限为 196,608，其余内置组合上限为 262,144。上限包含输入、模板和输出。
 
 ## 模型文件
 
@@ -30,7 +30,7 @@
 | 解码方式 | Qwen4 | Qwen3.8 |
 | --- | --- | --- |
 | DFlash2 | `RadixArk/Qwen4-35B-A3B-Dflash2` | `incoai/Qwen3.8-27B-DFlash2` |
-| DSpark | 未开放 | `RadixArk/Qwen3.8-27B-DSpark` |
+| DSpark-7 | 不支持 | `RadixArk/Qwen3.8-27B-DSpark` |
 | MTP | 使用主权重中的 MTP4 | 使用主权重中的 MTP3 |
 
 ## 长上下文和四路预算

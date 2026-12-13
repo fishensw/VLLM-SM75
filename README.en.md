@@ -4,6 +4,7 @@
   <a href="docs/releases/v0.1.7.en.md"><img alt="v0.1.7" src="https://img.shields.io/badge/version-v0.1.7-217346?style=flat-square"></a>
   <img alt="vLLM 0.35.0" src="https://img.shields.io/badge/vLLM-0.35.0-0969da?style=flat-square">
   <img alt="FlashInfer 0.7.6.post1" src="https://img.shields.io/badge/FlashInfer-0.7.6.post1-c26700?style=flat-square">
+  <a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5"><img alt="Ultra DSH 0.2.2-rc.5" src="https://img.shields.io/badge/Ultra_DSH-0.2.2--rc.5-5a46ad?style=flat-square"></a>
   <img alt="SM75" src="https://img.shields.io/badge/NVIDIA-SM75-527812?style=flat-square">
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555?style=flat-square"></a>
 </p>
@@ -16,12 +17,14 @@
 4 × Tesla T10 16 GiB, Qwen4-35B-A3B with NVFP4 weights and main KV, DFlash2-7, 5376-token batch budget. The KV pool and model API establish the context limit. The four-client benchmark generated 512 tokens per request. [Method and results](docs/validation/v0.1.7.md)
 
 <a id="changes"></a>
-## Changes in v0.1.7
+## Changes from v0.1.6 to v0.1.7
 
-- **Long context** — Qwen4 NVFP4 KV fits the window to available GPU memory and concurrency, up to 1,048,576 tokens for one client. At the same four-client streaming budget, capacity rose from 230,400 tokens per request with FP8 KV to 418,560 with NVFP4 KV, up 81.7%.
-- **Concurrency and prefix reuse** — Prefill processes each request in windows. Four-GPU PCIe collectives warm up at startup. FlashQLA exports shared-prefix checkpoints, with GDS eviction and Leaf-Last support.
-- **Model compatibility** — Fixed Qwen4 tool messages and reasoning parsing, plus the asynchronous copy in DSpark multi-token decode. Both editions use vLLM 0.35.0 and FlashInfer 0.7.6.post1.
-- **Ultra workbench** — Four cards replace 14 separate profiles while keeping old IDs and personal templates. Fixed sidebar loading, missing P/D rates and overlapping conversation tabs. Quick chat shows reused tokens and total input tokens.
+- **Ultra workbench** — DeepSeek Harness (DSH) moves from `0.1.7-alpha.2` to [`0.2.2-rc.5`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5), tagged `latest` on npm at build time. Node.js moves from `22.23.2` to `24.24.0`. Ultra fixes the sign-in hang and overlapping Conversation and Trajectory tabs. The toolbar shows prefill and decode rates. Quick chat shows cached and total input tokens.
+- **Ultra configuration** — Each model has a long-context card and a concurrency card. Select weights, speculative decoding and main KV precision within each card. Personal templates and 14 legacy profile IDs still work.
+- **Qwen4-35B-A3B** — New support for FP8 and NVFP4 weights with DFlash2-7 or MTP4. With NVFP4 weights and DFlash2-7, choose FP8 or NVFP4 main KV and run up to four concurrent requests.
+- **Qwen3.8-27B** — Adds NVFP4 weights and DSpark-7 alongside DFlash2-7 and MTP3. Main KV stays in FP8.
+- **Context and prefix reuse** — With Qwen4 NVFP4 KV, the engine sizes each context at startup using available GPU memory and concurrency, up to 1,048,576 tokens for one client. FlashQLA shared-prefix checkpoints, GDS eviction and Leaf-Last are now available.
+- **Inference engine** — Standard and Ultra upgrade vLLM (0.30.0 → 0.35.0), FlashInfer (0.6.18 → 0.7.6.post1) and CUDA (12.9 → 13.2.1).
 
 <a id="start"></a>
 ## Quick start
@@ -74,7 +77,7 @@ docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 Four clients require Qwen4 DFlash2-7. Select weights and main KV independently. Advanced settings include DCP, GPU memory utilization, CPU KV and LMCache. [Configuration guide](docs/configuration-v0.1.7.md)
 
 <a id="results"></a>
-## Four-GPU benchmarks
+## v0.1.7 benchmarks · FP8 vs. NVFP4 KV
 
 Only main KV changed. Both runs used NVFP4 weights, TP4, DCP2 and a 5376-token batch budget. Each client supplied 65,536 tokens. All four generated 2,048 tokens in total.
 
@@ -83,7 +86,7 @@ Only main KV changed. Both runs used NVFP4 weights, TP4, DCP2 and a 5376-token b
 | FP8 | 230,400 | 2,937.74 tok/s | 99.95 s | 182.27 tok/s |
 | NVFP4 | 418,560 | 2,911.85 tok/s | 100.37 s | 188.31 tok/s |
 
-Cold wall times differed by 0.42 seconds. New four-client NVFP4 KV selections in Ultra prioritize capacity. The 4096-token budget and 1920-token threshold yielded **436,480 tokens per request**. Each case ran once. The largest input tested was 64K per client. Full-window stress testing remains outside this data set.
+At the same batch budget, NVFP4 KV provided **81.7%** more context per request than FP8 KV and took 0.42 seconds longer on the cold run. New four-client NVFP4 KV selections in Ultra prioritize capacity. The 4096-token budget and 1920-token threshold yielded **436,480 tokens per request**. Each case ran once. The largest input tested was 64K per client. Full-window stress testing remains outside this data set.
 
 <a id="docs"></a>
 ## Documentation

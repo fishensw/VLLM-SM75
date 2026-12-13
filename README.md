@@ -4,6 +4,7 @@
   <a href="docs/releases/v0.1.7.zh-CN.md"><img alt="v0.1.7" src="https://img.shields.io/badge/version-v0.1.7-217346?style=flat-square"></a>
   <img alt="vLLM 0.35.0" src="https://img.shields.io/badge/vLLM-0.35.0-0969da?style=flat-square">
   <img alt="FlashInfer 0.7.6.post1" src="https://img.shields.io/badge/FlashInfer-0.7.6.post1-c26700?style=flat-square">
+  <a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5"><img alt="Ultra DSH 0.2.2-rc.5" src="https://img.shields.io/badge/Ultra_DSH-0.2.2--rc.5-5a46ad?style=flat-square"></a>
   <img alt="SM75" src="https://img.shields.io/badge/NVIDIA-SM75-527812?style=flat-square">
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555?style=flat-square"></a>
 </p>
@@ -16,12 +17,14 @@
 4 × Tesla T10 16 GiB，Qwen4-35B-A3B NVFP4 权重和主 KV，DFlash2-7，批预算 5376。上下文上限由实际 KV 池与引擎 API 确认。速度取自同配置的四路测试，每路生成 512 tokens。[测试方法与结果](docs/validation/v0.1.7.md)
 
 <a id="changes"></a>
-## v0.1.7 更新
+## v0.1.7 相比 v0.1.6 的更新
 
-- **长上下文**　Qwen4 的 NVFP4 KV 按显存和并发数自动取最大可用窗口，单路原生上限为 1,048,576 tokens。四路流式优先时，每路上限从 FP8 KV 的 230,400 提至 418,560，增加 81.7%。
-- **并发与前缀复用**　按请求分窗预填充，预热四卡 PCIe 通信。FlashQLA 导出共享前缀检查点，支持 GDS 淘汰和 Leaf-Last。
-- **模型适配**　修复 Qwen4 工具消息和思考解析，以及 DSpark 多 token 解码的异步拷贝。两版使用 vLLM 0.35.0 和 FlashInfer 0.7.6.post1。
-- **Ultra 工作台**　14 个旧入口合并为 4 张卡，保留旧 ID 和个人模板。修复侧栏加载、顶栏 P/D 缺数及“对话 / 轨迹”重叠。快速会话显示缓存命中数和输入总数。
+- **Ultra 工作台**　DeepSeek Harness（DSH）从 `0.1.7-alpha.2` 升至构建时 npm 最新版 [`0.2.2-rc.5`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)，Node.js 从 `22.23.2` 升至 `24.24.0`。修复登录后持续加载和“对话 / 轨迹”标签重叠。顶栏显示预填充和生成速度，快速会话显示缓存命中数与输入总数。
+- **Ultra 运行配置**　每个模型各有“长上下文”和“多并发”两张卡。权重、推测解码和主 KV 精度在卡内选择，保留个人模板，兼容 14 个旧配置 ID。
+- **Qwen4-35B-A3B**　新增 FP8 和 NVFP4 权重支持，可选 DFlash2-7 或 MTP4。使用 NVFP4 权重和 DFlash2-7 时，主 KV 可选 FP8 或 NVFP4，支持四路并发。
+- **Qwen3.8-27B**　新增 NVFP4 权重和 DSpark-7 推测解码，也可选 DFlash2-7 或 MTP3。主 KV 使用 FP8。
+- **长上下文与前缀复用**　Qwen4 的 NVFP4 KV 按启动时可用显存和并发数自动计算每路上下文，单路可达模型原生上限 1,048,576 tokens。新增 FlashQLA 共享前缀检查点、GDS 淘汰策略和 Leaf-Last。
+- **推理引擎**　Standard 和 Ultra 同步升级 vLLM（0.30.0 → 0.35.0）、FlashInfer（0.6.18 → 0.7.6.post1）和 CUDA（12.9 → 13.2.1）。
 
 <a id="start"></a>
 ## 快速启动
@@ -74,7 +77,7 @@ docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 四路使用 Qwen4 DFlash2-7。权重和主 KV 分开选择。DCP、显存比例、CPU KV 和 LMCache 在高级设置中调整。[配置速查](docs/configuration-v0.1.7.md)
 
 <a id="results"></a>
-## 四卡实测
+## v0.1.7 四卡实测 · FP8 KV 与 NVFP4 KV
 
 固定 NVFP4 权重、TP4、DCP2 和 5376 批预算，仅切换主 KV。每路输入 65,536 tokens，四路共生成 2,048 tokens。
 
@@ -83,7 +86,7 @@ docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 | FP8 | 230,400 | 2,937.74 tok/s | 99.95 s | 182.27 tok/s |
 | NVFP4 | 418,560 | 2,911.85 tok/s | 100.37 s | 188.31 tok/s |
 
-两组冷请求完成时间相差 0.42 秒。Ultra 新选四路 NVFP4 KV 默认优先容量，批预算 4096、长预填充阈值 1920，每路上限为 **436,480 tokens**。实发最长为四路各 64K，每组一次，未做满窗口压测。
+同一版本、同一批预算下，NVFP4 KV 的每路上下文上限比 FP8 KV 高 **81.7%**，冷请求整组用时多 0.42 秒。Ultra 新选四路 NVFP4 KV 默认优先容量，批预算 4096、长预填充阈值 1920，每路上限为 **436,480 tokens**。实发最长为四路各 64K，每组一次，未做满窗口压测。
 
 <a id="docs"></a>
 ## 文档
