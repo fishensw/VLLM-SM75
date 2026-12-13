@@ -7,7 +7,7 @@
 - [card-rules.mjs](card-rules.mjs) 根据[模型参数](../profiles/)生成四张场景卡，检查权重、主 KV、并发数和推测解码的组合。[generate.mjs](generate.mjs) 负责生成配置文件。
 - [card-ui.js](card-ui.js) 提供卡内切换、按分支保留用户值、缓存切换确认和预览。高级设置可改 DCP、显存利用率、批处理、草稿和缓存。LMCache 仍执行后端预检。原生 CPU KV、自定义连接器和 LMCache 互斥。LMCache 打开后关闭推测，切回时恢复原值。
 - [card-store.mjs](card-store.mjs) 管理参数保存和开机选择。保存后可以继续修改下次启动参数，已经运行的实例保持当前设置。
-- [install.py](install.py) 在构建期为已知 beta7 控制台安装路由、校验、运行快照、切换保护、FP8 按路拟合和 [CLI 入口](patch_entry.py)。需要 FP8 按路拟合的卡片设置 `SM75_FIT_FP8_PER_SEQ=1` 并指定 `--max-model-len -1`。Qwen4 默认 FP8 多并发配置使用共享池，单请求上限为 262,144 tokens。
+- [install.py](install.py) 在构建期为已知 beta7 控制台安装路由、校验、运行快照、切换保护、FP8 按路拟合和 [CLI 入口](patch_entry.py)。需要 FP8 按路拟合的卡片设置 `SM75_FIT_FP8_PER_SEQ=1` 并指定 `--max-model-len -1`。Qwen4 默认 FP8 多并发配置使用共享池，预设上下文长度为 262,144 tokens。
 - [patch_flashinfer.py](patch_flashinfer.py) 校验 FlashInfer 0.7.6.post1 的版本和源码摘要，只对多 token 的异步规划路径复用锁页的 int32 偏移表。按请求数与步长缓存，最多 64 种形状。它不修改其他调用方共享的 CPU 原始索引，也不关闭 GPU 同步检查。
 - [patch_sidebar.py](patch_sidebar.py) 让 DSH 0.2.2-rc.5 的侧栏把原生滚动控制器传给工作区插槽，保留父容器与列表的滚动交接。同时更新安装目录和插件源目录。构建时验证源文件并做 JavaScript 语法检查。
 - 使用 `SM75_PROFILE` 或 `--profile` 指定场景。Ultra 通过 Python 入口启动，例如 `docker run … IMAGE /opt/vllm-sm75/runtime-entrypoint.py --profile qwen4-35b-a3b-multi`。

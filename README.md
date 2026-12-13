@@ -15,7 +15,7 @@
 
 | **418,560 tokens** | **2,912 tok/s** | **58.55 ms** | **188.31 tok/s** |
 | :---: | :---: | :---: | :---: |
-| 四路并发每路上限 | 四路冷预填充总速度 | 冷请求平均流式间隔 | 复用前缀后四路总输出 |
+| 四路测试每路参考容量 | 四路冷预填充总速度 | 冷请求平均流式间隔 | 复用前缀后四路总输出 |
 
 4 × Tesla T10 16 GiB，Qwen4-35B-A3B，NVFP4 权重与主 KV，DFlash2-7。每路输入 64K、生成 512 tokens。容量按实际 KV 池计算。[查看测试条件](#results)
 
@@ -23,9 +23,9 @@
 ## v0.1.7 相比 v0.1.6 的更新
 
 - **推理引擎**　Standard 和 Ultra 同步升级 vLLM（0.30.0 → 0.35.0）、FlashInfer（0.6.18 → 0.7.6.post1）和 CUDA（12.9 → 13.2.1）。
-- **Qwen4 适配**　新增 Qwen4-35B-A3B 的 FP8 和 NVFP4 权重支持，适配原生工具调用与思考解析。推测解码可选 DFlash2-7 或 MTP4，DFlash2-7 支持四路并发。
-- **长上下文与前缀复用**　Qwen4 使用 NVFP4 权重和 DFlash2-7 时可启用 NVFP4 KV。引擎按可用显存和并发数计算每路上限，单路最高 1,048,576 tokens。FlashQLA 共享前缀检查点可复用多轮对话的计算结果，支持 GDS 和 Leaf-Last 淘汰策略。
-- **Ultra 工作台**　DeepSeek Harness（DSH）从 `0.1.7-alpha.2` 升至构建时的最新版 [`0.2.2-rc.5`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)，Node.js 从 `22.23.2` 升至 `24.24.0`。按“长上下文”和“多并发”选配置，在卡内切换权重、解码方式和 KV 精度。
+- **Qwen4 适配**　新增 Qwen4-35B-A3B 的 FP8 和 NVFP4 权重支持，适配原生工具调用与思考解析。推测解码可选 DFlash2-7 或 MTP4。
+- **长上下文与前缀复用**　Qwen4 使用 NVFP4 权重和 DFlash2-7 时可启用 NVFP4 KV。Qwen4 原生支持 1M 上下文，自动模式按可用显存和并发数分配 KV 空间。FlashQLA 共享前缀检查点可复用多轮对话的计算结果，支持 GDS 和 Leaf-Last 淘汰策略。
+- **Ultra 工作台**　DeepSeek Harness（DSH）从 `0.1.7-alpha.2` 升至构建时的最新版 [`0.2.2-rc.5`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)，Node.js 从 `22.23.2` 升至 `24.24.0`。提供“长上下文”和“多并发”快捷配置，可在界面中按需调整并发数和上下文长度。
 
 <a id="start"></a>
 ## 快速上手
@@ -42,7 +42,7 @@ export VLLM_API_KEY="$(openssl rand -hex 32)"
 <a id="standard"></a>
 ### Standard · 启动推理 API
 
-默认使用 `RadixArk/Qwen4-35B-A3B-NVFP4` 和 `RadixArk/Qwen4-35B-A3B-Dflash2`，开启四路并发。
+启动脚本采用 4 seq 快捷配置，默认加载 `RadixArk/Qwen4-35B-A3B-NVFP4` 和 `RadixArk/Qwen4-35B-A3B-Dflash2`。
 
 ```bash
 docker pull vllm/vllm-openai:v0.35.0
@@ -50,7 +50,7 @@ python3 docker/v0.1.7/build.py standard
 bash docker/v0.1.7/run.sh standard
 ```
 
-首次加载和编译完成后，确认服务状态和实际上下文上限。
+首次加载和编译完成后，确认服务状态和本次启动的上下文长度。
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
@@ -74,31 +74,33 @@ docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 <a id="profiles"></a>
 ## 四张配置卡怎么选
 
-| 模型 | 场景 | 并发 | 推测解码 | 主 KV |
+| 模型 | 场景 | 默认并发（seq） | 默认权重 | 默认主 KV |
 | --- | --- | ---: | --- | --- |
-| Qwen4-35B-A3B | 长上下文 | 1 | DFlash2-7、MTP4 | FP8 或 NVFP4 |
-| Qwen4-35B-A3B | 多并发 | 2 或 4 | 双路 DFlash2-7 或 MTP4，四路 DFlash2-7 | FP8 或 NVFP4 |
-| Qwen3.8-27B | 长上下文 | 1 | DFlash2-7、MTP3、DSpark-7 | FP8 |
-| Qwen3.8-27B | 多并发 | 2 | DFlash2-7、MTP3、DSpark-7 | FP8 |
+| Qwen4-35B-A3B | 长上下文 | 1 | NVFP4 | NVFP4 |
+| Qwen4-35B-A3B | 多并发 | 4 | FP8 | FP8 |
+| Qwen3.8-27B | 长上下文 | 1 | NVFP4 | FP8 |
+| Qwen3.8-27B | 多并发 | 2 | FP8 | FP8 |
 
-- **需要更长上下文**　仅 Qwen4 的 NVFP4 权重配合 DFlash2-7 可启用 NVFP4 KV，选“自动”即可。下表的四卡环境中，四路容量优先时每路上限为 **436,480 tokens**，流式优先时为 **418,560 tokens**。
-- **使用 Qwen3.8-27B**　新版增加 NVFP4 权重和 DSpark-7。选择 FP8 权重和 DSpark-7 时，上限为 196,608 tokens。
+**按需调整**　4 seq 是 Qwen4 多并发卡的默认值。在 Ultra 的“运行配置 → 我的配置”中，可以按需调整“最大并发请求”和“最大上下文长度”。
 
-DCP、显存比例、CPU KV 和 LMCache 可在高级设置中调整。[查看配置与限制](docs/configuration-v0.1.7.md)
+- **Qwen4-35B-A3B**　选择 NVFP4 权重、DFlash2-7 和“自动”主 KV。以 4 × T10、4 seq 为例，按启动时 KV 池估算，容量优先时每路约 **436,480 tokens**，流式优先时约 **418,560 tokens**。
+- **Qwen3.8-27B**　新增 NVFP4 权重和 DSpark-7，推测解码也可选 DFlash2-7 或 MTP3。搭配 FP8 权重和 DSpark-7 时，建议从 **196,608 tokens** 起步，再按可用显存和并发需求调整。
+
+DCP、显存比例、CPU KV 和 LMCache 可在高级设置中调整。[查看界面配置步骤](docs/configuration-v0.1.7.md#editor)
 
 <a id="results"></a>
 ## 4 × T10 实测 · FP8 KV 与 NVFP4 KV
 
 v0.1.7 发布前在 4 × Tesla T10 16 GiB 上测试。固定 Qwen4-35B-A3B NVFP4 权重、DFlash2-7、TP4 / DCP2 和 5376 批预算，仅切换主 KV。四路同时请求，每路生成 512 tokens。
 
-| 每路输入 | 主 KV | 每路上限（tokens） | 冷预填充（tok/s） | 冷请求总耗时（s） | 复用前缀总输出（tok/s） |
+| 每路输入 | 主 KV | 每路参考容量（tokens） | 冷预填充（tok/s） | 冷请求总耗时（s） | 复用前缀总输出（tok/s） |
 | ---: | --- | ---: | ---: | ---: | ---: |
 | 32K | FP8 | 230,400 | 3,412.48 | 48.33 | 213.56 |
 | 32K | NVFP4 | 418,560 | 3,361.64 | 49.31 | 206.86 |
 | 64K | FP8 | 230,400 | 2,937.74 | 99.95 | 182.27 |
 | 64K | NVFP4 | 418,560 | 2,911.85 | 100.37 | 188.31 |
 
-四路 64K 下，NVFP4 KV 的每路上限比 FP8 KV 高 **81.7%**，整组冷请求多用 **0.42 秒**。上限由实际 KV 块池和模型 API 确认。每组测一次，实发最长为每路 64K。
+这组测试中，NVFP4 KV 的每路参考容量比 FP8 KV 高 **81.7%**。四路各输入 64K 时，整组冷请求多用 **0.42 秒**。容量根据启动时的 KV 块池计算，并通过模型 API 核对。每组测一次，实发最长为每路 64K。
 
 预填充和输出均为四路合计。复用前缀的输出速度从首个回复开始计时。[查看端到端速度、首字时间与容量计算](docs/validation/v0.1.7.md) · [原始数据 CSV](docs/validation/v0.1.7/kv-four.csv)
 

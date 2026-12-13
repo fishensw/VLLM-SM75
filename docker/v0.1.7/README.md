@@ -21,7 +21,7 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7 \
 
 验收时官方基础镜像的仓库摘要为 `sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56`。脚本比对本地镜像 ID，仓库摘要与本地镜像 ID 属于两个不同字段。
 
-[基础层](../vllm-main-sm75/README.md)从源码编译 FlashQLA，核验 vLLM 扩展的 SM75 支持。[Standard 构建尾段](Dockerfile.standard)依次应用 0007–0011，安装分窗预填充、KV 规划和锁页复制修复。直接启动镜像时入口为 `vllm serve`。使用 [run.sh](run.sh) 则选用四路 Qwen4 NVFP4 的 `sm75-serve-four` 入口。
+[基础层](../vllm-main-sm75/README.md)从源码编译 FlashQLA，核验 vLLM 扩展的 SM75 支持。[Standard 构建尾段](Dockerfile.standard)依次应用 0007–0011，安装分窗预填充、KV 规划和锁页复制修复。直接启动镜像时入口为 `vllm serve`。[run.sh](run.sh) 使用 `sm75-serve-four` 提供 Qwen4 NVFP4 的 4 seq 快捷配置。
 
 <a id="ultra"></a>
 ## Ultra
