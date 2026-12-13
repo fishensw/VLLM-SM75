@@ -28,7 +28,7 @@
 
 **vLLM-SM75** builds on official `vllm/vllm-openai:v0.35.0` to add FlashQLA-SM75 GDN, NVFP4 KV, DFlash2 / DSpark / MTP speculative decoding, and a standalone web workbench for NVIDIA Turing (SM75).
 
-**Latest release: [v0.1.7](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7)** · `vllm-sm75:v0.1.7` (Standard, 25.9 GB) / `vllm-sm75:v0.1.7-ultra` (Ultra, 27.0 GB, standalone source build)
+**Latest release: [v0.1.7](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7)** · `vllm-sm75:v0.1.7` (Standard) / `vllm-sm75:v0.1.7-ultra` (Ultra)
 
 | **418,560 tokens** | **2,912 tok/s** | **188.31 tok/s** | **58.55 ms** |
 | :---: | :---: | :---: | :---: |
@@ -36,8 +36,8 @@
 
 - **Engine stack**: vLLM `0.35.0`, FlashInfer `0.7.6.post1`, CUDA `13.2.1`, FlashQLA shared prefix checkpoints, and GDS / Leaf-Last eviction.
 - **Models**: **Qwen4-35B-A3B** (FP8 / NVFP4, DFlash2-7 / MTP4, native 1M context, NVFP4 KV) and **Qwen3.8-27B** (FP8 / NVFP4, DFlash2-7 / DSpark-7 / MTP3).
-- **Zero beta-image dependency**: Standard builds from `vllm/vllm-openai:v0.35.0`; Ultra builds directly from Standard (`vllm-sm75:v0.1.7`) from source.
-- **Workbench & telemetry (Ultra)**: DeepSeek Harness `0.2.2-rc.5`, Node.js `24.24.0`, full `pstated` P8/sleep controls, 1s peak plain-integer topbar rates, and on-demand BenchLocal execution.
+- **Two editions**: Standard builds from `vllm/vllm-openai:v0.35.0` for the OpenAI API; Ultra builds on Standard to add the web workbench.
+- **Workbench (Ultra)**: DeepSeek Harness `0.2.2-rc.5`, Node.js `24.24.0`, four built-in profile cards, live monitoring, power management, and BenchLocal.
 
 <a id="editions"></a>
 ## Editions
@@ -50,7 +50,7 @@
 | Default ports | `8000` (OpenAI API) | `1615` (Web Workbench) + `8000` (OpenAI API) |
 | Configuration | CLI flags / environment variables | 4 profile cards + custom profiles + advanced panel |
 | Chat & agent tools | External clients | Built-in quick chat + DeepSeek Harness (`0.2.2-rc.5`) |
-| Monitoring & power | Engine metrics | 1s peak topbar, trend chart, PCIe `KiB/s → GiB/s`, `pstated` UI, BenchLocal |
+| Monitoring & power | Engine metrics | Live throughput & trends, GPU telemetry, power management, BenchLocal |
 | Local image size | 25.9 GB | 27.0 GB |
 
 <a id="results"></a>
@@ -152,8 +152,7 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7 \
 | **Inference engine** | vLLM `0.30.0 → 0.35.0`, FlashInfer `0.6.18 → 0.7.6.post1`, CUDA `12.9 → 13.2.1` |
 | **Qwen4 support** | Qwen4-35B-A3B FP8 / NVFP4, native tool calling & reasoning parser, DFlash2-7 / MTP4, **NVFP4 KV** (+81.7% capacity), native 1M context |
 | **Prefix reuse & Qwen3.8** | FlashQLA shared prefix checkpoints with GDS / Leaf-Last eviction; Qwen3.8-27B NVFP4 & DSpark-7 |
-| **Standalone Ultra build** | Removed all `beta*` parent image dependencies; builds cleanly from `vllm-sm75:v0.1.7` (27.0 GB, -1.3 GB); multi-stage Go build of `host-broker` (`executorImage` support) |
-| **Workbench, power & metrics** | DSH `0.1.7-alpha.2 → 0.2.2-rc.5`, Node `22.23.2 → 24.24.0`; editable concurrency & full `pstated` controls on all 4 cards; 1s plain-integer peak topbar, fixed dashboard trend/stale header, PCIe `KiB/s → MiB/s → GiB/s` scaling |
+| **Ultra workbench** | DSH `0.1.7-alpha.2 → 0.2.2-rc.5`, Node.js `22.23.2 → 24.24.0`, four editable profile cards, built directly on Standard |
 
 <a id="docs"></a>
 ## Documentation

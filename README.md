@@ -28,7 +28,7 @@
 
 **vLLM-SM75** 基于官方 `vllm/vllm-openai:v0.35.0`，为 NVIDIA Turing（SM75）补齐 FlashQLA-SM75 GDN、NVFP4 KV、DFlash2 / DSpark / MTP 投机解码和独立本地工作台。
 
-**当前正式版：[v0.1.7](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7)** · `vllm-sm75:v0.1.7`（Standard，25.9 GB） / `vllm-sm75:v0.1.7-ultra`（Ultra，27.0 GB，全源码独立构建）
+**当前正式版：[v0.1.7](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7)** · `vllm-sm75:v0.1.7`（Standard） / `vllm-sm75:v0.1.7-ultra`（Ultra）
 
 | **418,560 tokens** | **2,912 tok/s** | **188.31 tok/s** | **58.55 ms** |
 | :---: | :---: | :---: | :---: |
@@ -36,8 +36,8 @@
 
 - **引擎基座**：vLLM `0.35.0` + FlashInfer `0.7.6.post1` + CUDA `13.2.1`，含 FlashQLA 共享前缀检查点、GDS 与 Leaf-Last 淘汰策略。
 - **主力模型**：**Qwen4-35B-A3B**（FP8 / NVFP4，DFlash2-7 / MTP4，原生 1M 上下文，NVFP4 KV）与 **Qwen3.8-27B**（FP8 / NVFP4，DFlash2-7 / DSpark-7 / MTP3）。
-- **独立构建**：Standard 基于官方 `vllm/vllm-openai:v0.35.0`；Ultra 直接基于 Standard 从源码构建，不依赖任何历史 beta 镜像。
-- **控制与监控（Ultra）**：DeepSeek Harness `0.2.2-rc.5`、Node.js `24.24.0`、内置 `pstated` 常驻 P8 省电/休眠配置、1 秒实时峰值顶栏（纯整数 P/D）与 BenchLocal 按需评测。
+- **两个版本**：Standard 基于官方 `vllm/vllm-openai:v0.35.0` 提供 OpenAI API；Ultra 基于 Standard 构建，增加 Web 管理与工作台。
+- **工作台（Ultra）**：DeepSeek Harness `0.2.2-rc.5`、Node.js `24.24.0`，内置四张场景配置卡、实时监控、电源管理与 BenchLocal。
 
 <a id="editions"></a>
 ## 选哪个版本
@@ -50,7 +50,7 @@
 | 默认端口 | `8000`（OpenAI API） | `1615`（Web 工作台）+ `8000`（OpenAI API） |
 | 模型与参数管理 | 环境变量 / CLI 参数 | 4 张场景快捷卡 + 自定义配置 + 高级参数 |
 | 对话与 Agent 工具 | 接外部客户端 | 内置快速会话 + DeepSeek Harness（DSH `0.2.2-rc.5`） |
-| 监控与电源 | 引擎指标 | 1 秒峰值顶栏、吞吐趋势、GPU PCIe 动态换算、`pstated` UI、BenchLocal |
+| 监控与电源 | 引擎指标 | 实时速率与吞吐趋势、GPU 状态、电源管理、BenchLocal |
 | 本地镜像体积 | 25.9 GB | 27.0 GB |
 
 <a id="results"></a>
@@ -152,8 +152,7 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7 \
 | **推理引擎** | vLLM `0.30.0 → 0.35.0`、FlashInfer `0.6.18 → 0.7.6.post1`、CUDA `12.9 → 13.2.1` |
 | **Qwen4 支持** | 新增 Qwen4-35B-A3B FP8 / NVFP4、原生工具调用与思考解析、DFlash2-7 / MTP4、**NVFP4 KV**（+81.7% 容量）、原生 1M 上下文 |
 | **前缀缓存与 Qwen3.8** | FlashQLA 共享前缀检查点（支持 GDS / Leaf-Last 淘汰）；Qwen3.8-27B 新增 NVFP4 与 DSpark-7 |
-| **Ultra 独立构建** | 彻底移除对 `beta*` 基础镜像的依赖，从 `vllm-sm75:v0.1.7` 全源码构建（27.0 GB，瘦身 1.3 GB）；多阶段 Go 编译 `host-broker`（支持 `executorImage`） |
-| **工作台、电源与监控** | DSH `0.1.7-alpha.2 → 0.2.2-rc.5`、Node `22.23.2 → 24.24.0`；四卡开放并发调整与 `pstated` 完整配置表单；顶栏/看板 1 秒采样纯整数峰值（去 `k` 缩写）、修复趋势图与“数据已过期”、PCIe `KiB/s → MiB/s → GiB/s` 自动换算 |
+| **Ultra 工作台** | DSH `0.1.7-alpha.2 → 0.2.2-rc.5`、Node.js `22.23.2 → 24.24.0`，提供四张内置场景配置卡（支持调整并发与上下文），Ultra 直接基于 Standard 构建 |
 
 <a id="docs"></a>
 ## 文档导航
