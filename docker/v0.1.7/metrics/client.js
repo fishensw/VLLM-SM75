@@ -41,9 +41,10 @@ export function chatCacheInfo(reading) {
 // Older managers supply the same engine samples as windowPrefill/windowDecode.
 // Discard retained rates after an interruption, engine change or sampling gap.
 export function headerState() {
-  let last={}, chat=null, previousAt=null;
+  let last={}, chat=null, chatPeak={}, previousAt=null;
   function reset(){
     chat=null;
+    chatPeak={};
     last={};
     previousAt=null;
   }
@@ -63,7 +64,10 @@ export function headerState() {
         continue;
       }
       const rate = data[key] ?? fallback;
-      if (Number.isFinite(rate) && rate>0) last[key]={rate,t};
+      const ttl = key === 'decode' ? 15000 : 60000;
+      if (Number.isFinite(rate) && rate>0) {
+        if (!last[key] || t - last[key].t > ttl || rate >= last[key].rate) last[key]={rate,t};
+      }
       out[key]=last[key] && t-last[key].t<=60000 ? last[key].rate : rate===0 ? 0 : null;
     }
     return out;
@@ -71,7 +75,22 @@ export function headerState() {
   return {
     sample, reset,
     update(reading){
-      chat=reading;
+      if (!reading) {
+        chat=null;
+        chatPeak={};
+        return;
+      }
+      for (const key of ['prefill','decode']) {
+        const v = reading[key];
+        if (Number.isFinite(v) && v > 0) {
+          chatPeak[key] = Number.isFinite(chatPeak[key]) ? Math.max(chatPeak[key], v) : v;
+        }
+      }
+      chat={
+        ...reading,
+        prefill: chatPeak.prefill ?? reading.prefill,
+        decode: chatPeak.decode ?? reading.decode,
+      };
     },
     view(snapshot,inChat){
       if(!inChat || !chat || snapshot.running===false) return snapshot;

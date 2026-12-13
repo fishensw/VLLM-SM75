@@ -45,6 +45,33 @@ const mix=metrics.parsePrometheus('vllm:prompt_tokens_total 500\nvllm:prompt_tok
 assert.equal(metrics.promptReuse(mix).percent,80);
 const during=summary([a,sample(n,{...base,num_requests_running:1},{decode:189,prefill:950})]);
 assert.deepEqual([during.prefill,during.decode],[950,189]);
+// Fast 1s peak capture: prefill peak over 60s and decode peak over recent 15s.
+const burst=summary([
+  sample(n-4000,base,{prefill:0,decode:0}),
+  sample(n-3000,base,{prefill:9452,decode:88}),
+  sample(n-2000,base,{prefill:1893,decode:142}),
+  sample(n-1000,base,{prefill:0,decode:115}),
+  sample(n,base,{prefill:0,decode:95}),
+]);
+assert.deepEqual([burst.prefill,burst.decode],[9452,142]);
+// Recent 15s decode peak supersedes older decode peak while prefill keeps 60s peak.
+const decay=summary([
+  sample(n-30000,base,{prefill:0,decode:0}),
+  sample(n-25000,base,{prefill:8200,decode:180}),
+  sample(n-15000,base,{prefill:0,decode:110}),
+  sample(n-5000,base,{prefill:0,decode:105}),
+  sample(n,base,{prefill:0,decode:95}),
+]);
+assert.deepEqual([decay.prefill,decay.decode],[8200,110]);
+// Trend keeps completed phase burst even when sample-window rate was diluted.
+const trend=metrics.throughputTrend([a,b,idle]);
+assert.equal(trend[1].prefill,1600);
+assert.equal(trend[1].decode,150);
+assert.equal(trend[2].prefill,null);
+// Compaction keeps needed vllm metrics and drops unrelated process/gc metrics.
+const compacted=metrics.compactMetrics(metrics.parsePrometheus(
+  'python_gc_objects_collected_total 99\nvllm:kv_offload_size_bucket{le="1"} 5\nvllm:prompt_tokens_total 42\nvllm:spec_decode_num_drafts_total 7\nvllm:spec_decode_num_drafts_created 123'));
+assert.deepEqual(Object.keys(compacted).sort(),['vllm:prompt_tokens_total','vllm:spec_decode_num_drafts_total']);
 const gauge=summary([sample(n,{sm75_request_timing_updated_seconds:n/1000,
   sm75_request_prefill_tokens_per_second:222,sm75_request_decode_tokens_per_second:115})]);
 assert.deepEqual([gauge.prefill,gauge.decode],[222,115]);
@@ -70,6 +97,13 @@ assert.equal(active.prefill,2000);assert.equal(active.decode,190);
 assert.equal(state.sample({...snap,windowDecode:0,sampledAt:n+5000}).decode,190);
 state.update(value);
 assert.equal(state.view(active,true).decode,200);
+// Chat peak keeps max decode during the same stream and resets on null.
+state.update({...value,decode:150});
+assert.equal(state.view(active,true).decode,200);
+state.update({...value,decode:240});
+assert.equal(state.view(active,true).decode,240);
+state.update(null);
+assert.equal(state.view(active,true).decode,190);
 assert.equal(state.view(active,false).decode,190);
 assert.equal(state.view(active,false).cacheHit,0);
 state.reset();
@@ -77,5 +111,17 @@ assert.equal(state.view({},true).decode,undefined);
 assert.equal(state.sample({...snap,fresh:false}).cacheHit,null);
 const header=readFileSync(resolve(root,'public/live-summary.js'),'utf8');
 assert(!/llm[ _-]*(test|speedtest)|口径/i.test(header));
-assert(readFileSync(resolve(root,'server.mjs'),'utf8').includes('continuous_usage_stats: true'));
-console.log('PASS phase/stream/window rates, prompt reuse, idle, restart, missing data, UI and hints');
+assert(!header.includes('compactRate(data[key])'));
+assert(header.includes('setTimeout(tick, 1000)'));
+const srv=readFileSync(resolve(root,'server.mjs'),'utf8');
+assert(srv.includes('continuous_usage_stats: true'));
+assert(srv.includes('}, 1000);'));
+const dash=readFileSync(resolve(root,'../vllm/entrypoints/serve/instrumentator/dashboard.html'),'utf8');
+assert(dash.includes('POLL=1000'));
+assert(dash.includes('当前范围暂无推理吞吐'));
+const dashIds=new Set([...dash.matchAll(/id="([^"]+)"/g)].map(m=>m[1]));
+const missingIds=[...new Set([...dash.matchAll(/(?:set|\$)\('([^']+)'/g)].map(m=>m[1]))].filter(id=>!dashIds.has(id));
+assert.deepEqual(missingIds,[]);
+const appJs=readFileSync(resolve(root,'public/app.js'),'utf8');
+assert(appJs.includes('1048576') && appJs.includes('GiB/s'));
+console.log('PASS 1s peak rates, plain integer display, trend points, compaction, prompt reuse, PCIe GiB/s and UI');

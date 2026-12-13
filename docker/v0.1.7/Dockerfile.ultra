@@ -1,27 +1,109 @@
-# Finalize the four-card Ultra base. No files are copied from a live container.
-ARG BASE_IMAGE=vllm-sm75:v0.1.7-ultra-beta7
+# Build VLLM-SM75 Ultra from scratch on top of vllm-sm75:v0.1.7 (Standard).
+# No pre-built beta base image is required.
+ARG BASE_IMAGE=vllm-sm75:v0.1.7
+ARG GO_BUILDER_IMAGE=golang:1.24-alpine
+ARG NODE_VERSION=24.24.0
+ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+ARG NODE_BASE_URL=https://nodejs.org/dist
+ARG DSH_VERSION=0.2.2-rc.5
+ARG PNPM_VERSION=11.7.0
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG PSTATE_VERSION=v1.0.9
+ARG PSTATE_SHA256=4bf5b5eba202c65f5955e2981d184b4b4baa833d1d5df36b062445d736d1eda6
+ARG PSTATE_URL=https://github.com/sasha0552/nvidia-pstated/releases/download/${PSTATE_VERSION}/nvidia-pstated
+
+FROM ${GO_BUILDER_IMAGE} AS broker_builder
+WORKDIR /src
+COPY ultra/workbench/benchlocal-verifiers/host-broker.go /src/host-broker.go
+RUN set -eux; \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+      go build -trimpath -ldflags="-s -w" -o /out/host-broker /src/host-broker.go
+
 FROM ${BASE_IMAGE}
+ARG NODE_VERSION
+ARG NODE_SHA256
+ARG NODE_BASE_URL
+ARG DSH_VERSION
+ARG PNPM_VERSION
+ARG NPM_REGISTRY
+ARG PSTATE_SHA256
+ARG PSTATE_URL
+
+# 1. Install Node.js LTS (SHA-256 verified), nvidia-pstated (SHA-256 verified), DSH and pnpm.
+RUN set -eux; \
+    TMPD=$(mktemp -d); \
+    curl -fsSL "${NODE_BASE_URL}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o "${TMPD}/node.tar.xz"; \
+    echo "${NODE_SHA256}  ${TMPD}/node.tar.xz" | sha256sum -c -; \
+    tar -xJf "${TMPD}/node.tar.xz" -C "${TMPD}"; \
+    install -m 0755 "${TMPD}/node-v${NODE_VERSION}-linux-x64/bin/node" /usr/local/bin/node; \
+    rm -rf /usr/local/lib/node_modules; \
+    cp -a "${TMPD}/node-v${NODE_VERSION}-linux-x64/lib/node_modules" /usr/local/lib/node_modules; \
+    ln -sfn /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -sfn /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    curl -fsSL "${PSTATE_URL}" -o /usr/local/bin/nvidia-pstated; \
+    echo "${PSTATE_SHA256}  /usr/local/bin/nvidia-pstated" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/nvidia-pstated; \
+    mkdir -p /opt/harness; \
+    npm --prefix /opt/harness install --no-audit --no-fund --registry="${NPM_REGISTRY}" \
+      "@deepseek-ai/dsh@${DSH_VERSION}" "pnpm@${PNPM_VERSION}"; \
+    ln -sfn /opt/harness/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm; \
+    /usr/local/bin/node /opt/harness/node_modules/@deepseek-ai/dsh-subprocess-local/scripts/ensure-spawn-helper.mjs; \
+    rm -rf "${TMPD}" /root/.npm
+
+# 2. Install audited Ultra workbench, runtime scripts, compiled host-broker and release checks.
+COPY ultra/workbench/ /opt/sm75-workbench/
+COPY ultra/runtime/ /opt/vllm-sm75/
+COPY --from=broker_builder /out/host-broker /opt/sm75-workbench/benchlocal-verifiers/host-broker
+COPY legacy-profiles/ /opt/vllm-sm75/legacy-profiles/
+COPY legacy-profiles/ /opt/sm75-workbench/legacy-profiles/
 COPY patch_sidebar.py release.py engine.sha256 /opt/sm75-release/
 COPY metrics/ /opt/sm75-release/metrics/
 COPY cards/ /opt/sm75-release/cards/
-RUN set -eu; cd /opt/sm75-release; \
+
+# 3. Generate the four scene cards, wire DSH plugins/branding/sidebar/tabs, and run build gates.
+RUN set -eux; \
+    chmod 0755 /opt/vllm-sm75/runtime-entrypoint.py /opt/vllm-sm75/benchlocal-entrypoint.py \
+               /opt/vllm-sm75/pstate-supervisor.sh /opt/vllm-sm75/pstate-entrypoint.sh \
+               /opt/vllm-sm75/lmcache-entrypoint.sh /opt/vllm-sm75/benchlocal-host/benchlocal.sh \
+               /opt/sm75-workbench/benchlocal-verifiers/host-broker \
+               /opt/sm75-workbench/benchlocal-verifiers/chromium-sandbox.sh; \
+    mkdir -p /opt/vllm-sm75/profiles /opt/sm75-workbench/profiles; \
+    install -m 0644 /opt/sm75-release/cards/card-rules.mjs \
+                    /opt/sm75-release/cards/card-ui.js \
+                    /opt/sm75-release/cards/card-ui.css \
+                    /opt/sm75-workbench/console/public/; \
+    /usr/local/bin/node /opt/sm75-release/cards/generate.mjs /opt/sm75-workbench/console /opt/vllm-sm75; \
+    /usr/local/bin/node /opt/sm75-workbench/console/install-native-plugins.mjs /opt/harness/node_modules /opt/sm75-workbench/console; \
+    cd /opt/sm75-release; \
     python3 -B patch_sidebar.py; \
-    install -m 0644 cards/card-rules.mjs cards/card-ui.js /opt/sm75-workbench/console/public/; \
     python3 -B metrics/install_metrics.py; \
-    python3 -B release.py ultra; \
-    node metrics/test-metrics.mjs; \
-    node cards/test-rules.mjs /opt/vllm-sm75/legacy-profiles; \
-    node cards/test_ui.mjs /opt/sm75-workbench/console /opt/vllm-sm75/legacy-profiles; \
+    python3 -B release.py ultra --verify; \
+    /usr/local/bin/node metrics/test-metrics.mjs; \
+    /usr/local/bin/node cards/test-rules.mjs /opt/vllm-sm75/legacy-profiles; \
+    /usr/local/bin/node cards/test_ui.mjs /opt/sm75-workbench/console /opt/vllm-sm75/legacy-profiles; \
     cd /opt/sm75-workbench/console; \
-    node --check server.mjs; node --check config.mjs; node --check public/app.js; \
-    node verify-client-bundles.mjs
-ENV SM75_EDITION=ultra SM75_VERSION=v0.1.7-ultra SM75_SINGLE_CONTAINER=1
+    /usr/local/bin/node --check server.mjs; \
+    /usr/local/bin/node --check config.mjs; \
+    /usr/local/bin/node --check public/app.js; \
+    /usr/local/bin/node verify-client-bundles.mjs /opt/harness/node_modules; \
+    python3 -m py_compile /opt/vllm-sm75/runtime-entrypoint.py /opt/vllm-sm75/benchlocal-entrypoint.py /opt/vllm-sm75/cpu-kv-check.py; \
+    id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash ubuntu; \
+    rm -rf /root/.triton/cache /root/.cache/vllm /root/.cache/torch_extensions /root/.cache/inductor
+
+ENV SM75_EDITION=ultra \
+    SM75_VERSION=v0.1.7-ultra \
+    SM75_SINGLE_CONTAINER=1 \
+    VLLM_SM75_QSA_FLASHINFER_PREFILL=1
 LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
       org.opencontainers.image.version="v0.1.7-ultra" \
-      org.opencontainers.image.description="vLLM 0.35.0, SM75 inference, four workbench profiles and DSH 0.2.2-rc.5" \
+      org.opencontainers.image.description="vLLM 0.35.0, SM75 inference, four workbench profiles, pstated and DSH 0.2.2-rc.5" \
       org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
+      io.sm75.harness.version="0.2.2-rc.5" \
+      io.sm75.node.version="24.24.0" \
+      io.vllm-sm75.cards="four-v1" \
       io.vllm-sm75.sidebar="rc5-scroll-handoff-v1" \
-      io.vllm-sm75.metrics="phase-usage-v1" \
+      io.vllm-sm75.metrics="phase-peak-1s-v2" \
+      io.sm75.benchlocal.execution="ondemand-v1" \
       io.vllm-sm75.release="0.1.7"
 WORKDIR /opt/sm75-workbench
 ENTRYPOINT ["python3"]

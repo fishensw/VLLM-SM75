@@ -26,6 +26,12 @@
 #scenarioCards summary{cursor:pointer;font-weight:600}
 #scenarioCards details[open] summary{margin-bottom:14px}
 #scenarioCards .rc-fields{margin-bottom:12px}
+#scenarioCards .rc-primary{grid-template-columns:1fr 1fr 1fr minmax(195px,1.2fr) minmax(215px,1.45fr);align-items:end}
+#scenarioCards .rc-seqs{display:flex;align-items:stretch;gap:4px;min-width:0}
+#scenarioCards .rc-seqs input{flex:1;min-width:0;padding-inline:8px}
+#scenarioCards .rc-seqs button{flex:0 0 32px;min-width:0;padding:0;border-radius:6px;font-variant-numeric:tabular-nums}
+#scenarioCards .rc-seqs button[aria-pressed=true]{background:var(--active)!important;border-color:var(--primary)!important;color:var(--primary)!important;font-weight:600}
+@container (max-width:1020px){#scenarioCards .rc-primary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #scenarioCards .rc-muted,#scenarioCards small,#scenarioCards .rc-tag,#scenarioCards .rc-title>span{color:var(--muted);line-height:1.6}
 #scenarioCards .rc-err{color:var(--error-text);overflow-wrap:anywhere}
 #scenarioCards .rc-err:empty{display:none}

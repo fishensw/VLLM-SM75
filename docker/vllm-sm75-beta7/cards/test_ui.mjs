@@ -28,6 +28,21 @@ for (const [count,ref] of [[1,'1,048,576'],[2,'942,080'],[4,'436,480']]) {
   data.args[data.args.indexOf('--gpu-memory-utilization')+1]='0.80';
   assert.equal(referenceWindow(data,templates),'');
 }
+for (const card of CARDS) {
+  const orig=base.find(p=>p.id===card.id);
+  let edit=makeDraft(templates,card,orig);
+  const next=()=>materialize(templates,card,orig,edit);
+  edit=choose(edit,'context','65536');
+  edit=choose(edit,'seqs','3');
+  assert.equal(edit.manual.context,undefined);
+  const custom=next();
+  assert.equal(selectionOf(custom).seqs,3);
+  assert.equal(referenceWindow(custom,templates),'');
+  edit=makeDraft(templates,card,JSON.parse(JSON.stringify(custom)));
+  assert.equal(selectionOf(next()).seqs,3);
+  edit=choose(edit,'seqs',card.defaults.seqs);
+  assert.equal(selectionOf(next()).context,65536);
+}
 const manual=choose(makeDraft(templates,c,f),'context','262144');
 const changed=choose(manual,'weight','nvfp4');
 assert.equal(selectionOf(materialize(templates,c,f,changed)).context,-1);
@@ -49,9 +64,21 @@ assert.equal(selectionOf(build()).draftTokens,7);
 pick('cache','lmcache');assert.equal(selectionOf(build()).cache,'lmcache');
 pick('cache','native');assert.equal(selectionOf(build()).kv,'nvfp4');
 pick('extra','["--seed","42"]');assert.equal(build().args.at(-1),'42');
+// pstated power controls: persist, validate and restore recommended values.
+pick('powerIdle','5');pick('powerConfirm','30');pick('powerUtil','10');pick('powerPoll','3');pick('powerGpus','0,1,2,3');
+assert.deepEqual([build().power.idleSeconds,build().power.confirm,build().power.util,build().power.poll],[5,30,10,3]);
 const again=makeDraft(templates,c,build());
 assert.deepEqual(JSON.parse(JSON.stringify(again)),JSON.parse(JSON.stringify(state)));
 assert.equal(selectionOf(materialize(templates,c,build(),again)).batch,4832);
+assert.equal(materialize(templates,c,build(),again).power.idleSeconds,5);
+const badPower=choose(choose(again,'powerLow','0'),'powerHigh','0');
+assert.throws(()=>materialize(templates,c,build(),badPower));
+const restoredPower=choose(again,'powerIdle',undefined);
+assert.equal(materialize(templates,c,build(),restoredPower).power.idleSeconds,1);
+const sleepDraft=choose(choose(makeDraft(templates,c,f),'powerMode','sleep'),'sleepIdle','45');
+const sleepProfile=materialize(templates,c,f,sleepDraft);
+assert.equal(sleepProfile.power.mode,'sleep');
+assert.equal(sleepProfile.args[sleepProfile.args.indexOf('--auto-sleep-idle-timeout')+1],'2700');
 const h=CARDS[3],orig=base[3];
 let draft=makeDraft(templates,h,orig);
 const other=()=>selectionOf(materialize(templates,h,orig,draft));
@@ -64,7 +91,7 @@ const root={addEventListener(event,handler){handlers[event]=handler;},querySelec
 const api=async(url,data)=>{
   if(!data)return templates;
   calls.push(url);
-  if(url==='/console-api/profiles')base[1]=data;
+  if(url==='/console-api/profiles')base[base.findIndex(p=>p.id===data.id)]=data;
 };
 const doc={getElementById(){return root;}};
 const settings={defaultProfile:f.id,autoStart:true};
@@ -90,6 +117,20 @@ ui.runtime({profile:f.id,phase:'ready',runningProfile:base[1],maxModelLen:401920
 assert(live.innerHTML.includes('401,920') && live.innerHTML.includes('1,609,024'));
 await action('pin');assert(calls.at(-1).endsWith('/default'));
 await action('apply');assert(calls.at(-1).endsWith('/apply'));
+await handlers.click({target:{closest:()=>({dataset:{card:CARDS[0].id}})}});
+assert(root.innerHTML.includes('data-field="seqs"'));
+assert(root.innerHTML.includes('data-seqs="4"'));
+assert.equal(selectionOf(base[0]).seqs,1);
+await handlers.click({target:{closest:()=>({dataset:{do:'seq',seqs:'4'}})}});
+assert(root.innerHTML.includes('436,480'));
+await action('save');
+assert.equal(selectionOf(base[0]).seqs,4);
+assert.equal(selectionOf(base[0]).threshold,1920);
+await handlers.click({target:{closest:()=>({dataset:{do:'restore',key:'seqs'}})}});
+await action('save');
+assert.equal(selectionOf(base[0]).seqs,1);
+assert.equal(selectionOf(base[0]).threshold,0);
+assert(!base[0].env.SM75_FOUR_WAY_PREFILL);
 globalThis.confirm=()=>false;
 change('cache','lmcache');
 assert.equal(ui.dirty(),false);

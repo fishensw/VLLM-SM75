@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "version": "0.1.7-beta3",
+  "base_runner_sha256": "5c18b8c63aaf468dd1499ab768da67b579c351c1f2f83dc1d2ccb986ca6b0faa",
+  "installed_runner_sha256": "363263ccbb20dfcd66862f472734f76e811e68f29ec1e95a9d6768af512cffaf",
+  "modules": {
+    "sm75_gdn_kernels.py": "bd5d8ec3676387581fe434f8afd58f530a96c811562a75ef5d014d90fc2b6cc9",
+    "sm75_gdn_runtime.py": "24ebbb8ce2abdda0156431b9fd60bf3169700e9a2545af0f6de917ea926c6790"
+  },
+  "defaults": {
+    "SM75_GDN_DECODE_STAGE": "0",
+    "SM75_GDN_SKIP_UNUSED_CHUNKS": "0"
+  },
+  "scope": "SM75 V2 dense Qwen GDN metadata only; original arithmetic and fallback preserved"
+}

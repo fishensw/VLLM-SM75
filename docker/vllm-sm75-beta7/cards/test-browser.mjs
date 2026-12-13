@@ -36,6 +36,32 @@ try{
   await reload();
   ui.runtime({profile:cards[1].id,runningProfile:cards[1],phase:'ready',kvPoolTokens:385902,maxModelLen:262144});
   check(document.querySelectorAll('[data-card]').length===4,'card count');
+  const press=n=>$('[data-do="seq"][data-seqs="'+n+'"]').click();
+  const seq=()=>$('[data-field="seqs"]');
+  const type=n=>{
+    const el=seq();
+    el.focus();el.value=String(n);
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+    check(document.activeElement===el,'numeric focus');
+  };
+  for(const card of cards.filter(p=>p.id.endsWith('-long'))){
+    $('[data-card="'+card.id+'"]').click();await tick();
+    check(seq().value==='1'&&seq().getBoundingClientRect().width>35,'editable long default');
+    press(2);check(seq().value==='2','quick pick');
+    if(card.id.startsWith('qwen4-'))check($('.rc-compare').innerText.includes('942,080'),'two-way context');
+    type(4);check(seq().value==='4','manual four');
+    if(card.id.startsWith('qwen4-'))check($('[data-field="contextMode"] option[value="streaming"]'),'streaming mode');
+    type(0);check(button('save').disabled&&button('apply').disabled,'zero rejected');
+    type(2.5);check(button('save').disabled,'fraction rejected');
+    type(3);check(!button('save').disabled&&!$('.rc-compare').innerText.includes('436,480'),'custom three');
+    button('save').click();await tick();
+    const p=cards.find(x=>x.id===card.id);
+    check(p.args[p.args.indexOf('--max-num-seqs')+1]==='3'&&seq().value==='3','persist custom');
+    $('[data-do="restore"][data-key="seqs"]').click();
+    check(seq().value==='1','restore single');
+    button('save').click();await tick();
+  }
+  $('[data-card="qwen4-35b-a3b-multi"]').click();await tick();
   check($('[data-live]').innerText.includes('385,902'),'FP8 running pool');
   set('weight','nvfp4');check(!button('save').disabled,'weight');
   check(!$('.rc-compare').innerText.includes('385,902'),'stale pool');
@@ -49,7 +75,15 @@ try{
   $('[data-card="qwen38-27b-multi"]').click();await tick();
   set('method','dspark');check($('.rc-compare').innerText.includes('196,608'),'dspark');
   button('cancel').click();$('[data-card="qwen4-35b-a3b-multi"]').click();await tick();
-  $('.rc-adv').open=true;set('cache','lmcache');
+  $('.rc-adv').open=true;
+  check($('[data-field="powerMode"]').value==='pstate'&&$('[data-field="powerIdle"]').value==='1','pstate controls');
+  const pIdle=$('[data-field="powerIdle"]');pIdle.focus();pIdle.value='15';pIdle.dispatchEvent(new Event('input',{bubbles:true}));
+  button('save').click();await tick();
+  check(cards[1].power.idleSeconds===15,'save pstate idle');
+  $('[data-do="restore"][data-key="powerIdle"]').click();await tick();
+  button('save').click();await tick();
+  check(cards[1].power.idleSeconds===1,'restore pstate idle');
+  set('cache','lmcache');
   check($('[data-field="method"]').value==='none','lmcache');
   set('cache','native');check($('[data-field="method"]').value==='dflash','restore');
   button('cancel').click();$('.rc-adv').open=false;
@@ -76,7 +110,10 @@ try{
     const tool=spawn(process.argv[3],args,{windowsHide:true,stdio:['ignore','pipe','pipe']});
     let html='',log='';tool.stdout.on('data',x=>html+=x);tool.stderr.on('data',x=>log+=x);
     const [status]=await once(tool,'close');
-    fs.rmSync(dest,{recursive:true,force:true,maxRetries:3,retryDelay:500});
+    const scratch=fs.realpathSync(dest);
+    assert.equal(path.dirname(scratch),fs.realpathSync(path.dirname(folder)));
+    assert.match(path.basename(scratch),/^check-chrome-[A-Za-z0-9]+$/);
+    fs.rmSync(scratch,{recursive:true,force:true,maxRetries:3,retryDelay:500});
     if(status!==0 || !html.includes('data-smoke="passed"')) console.error(status,html.match(/<div id="result">(.*?)<\/div>/)?.[1],log.slice(-350));
     assert.match(html.slice(0,600), /data-smoke="passed"/);
     console.log(width,'px browser controls and layout OK');

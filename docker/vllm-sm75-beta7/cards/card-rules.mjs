@@ -56,22 +56,28 @@ function tokenCount(value) {
   return Number(m[1]) * factor ** ("kmg".indexOf(m[2].toLowerCase()) + 1);
 }
 
+// A scene selects defaults. The optimized four-way scheduler is independent
+// of the card identity and must never be inherited by another model/method.
+function fourWay(c, s) {
+  return c.model === "qwen4" && s.method === "dflash" && s.seqs === 4;
+}
+
 export function recommend(cardId, selection = {}) {
   const c = definition(cardId);
   const q4 = c.model === "qwen4";
   const weight = selection.weight ?? c.defaults.weight;
   const method = selection.method ?? c.defaults.method;
   const kv = selection.kv ?? "auto";
-  const seqs = Number(selection.seqs ?? (c.scene === "long" ? 1 : q4 && method === "dflash" ? 4 : 2));
+  const seqs = Number(selection.seqs ?? c.defaults.seqs);
   const nvWeight = q4 && weight === "nvfp4";
   const nvPreferred = nvWeight && method === "dflash";
   const resolvedKV = kv === "auto" ? (nvPreferred ? "nvfp4" : "fp8") : kv;
   // -1 asks the engine to fit the actual block pool up to the model's limit.
   // Explicit lengths imported via legacy IDs still override this recommendation.
-  const fit = q4 && (c.scene === "long" || resolvedKV === "nvfp4" ||
+  const fit = q4 && (seqs === 1 || resolvedKV === "nvfp4" ||
                        (nvPreferred && seqs === 4));
   const context = fit ? -1 : (!q4 && weight === "fp8" && method === "dspark") ? 196608 : 262144;
-  const four = q4 && seqs === 4 && method === "dflash";
+  const four = fourWay(c, {method, seqs});
   const draftTokens = method === "none" ? 0 : method === "mtp" ? (q4 ? 4 : 3) : 7;
   return {weight, method, kv, seqs, resolvedKV, context, draftTokens,
     batch: 4096, threshold: four ? 1920 : 0,
@@ -86,10 +92,8 @@ export function conflict(cardId, selection = {}) {
   if (!["none", "mtp", "dflash", "dspark"].includes(method)) return "未知推测解码方法";
   if (q4 && method === "dspark") return "Qwen4 暂无匹配的 DSpark 草稿";
   if (!["auto", "fp8", "nvfp4"].includes(kv)) return "主 KV 仅支持自动、FP8 或 NVFP4";
-  if (c.scene === "long" ? seqs !== 1 : ![2, 4].includes(seqs))
-    return c.scene === "long" ? "长上下文卡仅支持单路" : "多并发卡请选择 2 路或 4 路";
-  if (seqs === 4 && (!q4 || method !== "dflash"))
-    return "该组合四路并发待验证，请使用双路。四路仅开放 Qwen4 DFlash2";
+  if (!Number.isSafeInteger(seqs) || seqs < 1)
+    return "并发数（seq）须为正整数";
   if (resolvedKV === "nvfp4") {
     if (!q4) return "Qwen3.8 仅支持 FP8 主 KV";
     if (weight !== "nvfp4") return "FP8 权重搭配 NVFP4 主 KV 待验证";
@@ -172,9 +176,9 @@ function sourceId(c, r) {
     const size = r.weight === "fp8" && method === "dspark" ? "192k" : "256k";
     return `${Q38}-${r.weight}-tp4-${method}-${size}`;
   }
-  if (r.resolvedKV === "nvfp4" || (r.weight === "nvfp4" && r.seqs === 4))
+  if (r.resolvedKV === "nvfp4" || (r.weight === "nvfp4" && fourWay(c, r)))
     return compressed + (r.seqs === 1 ? "long" : "agent");
-  const size = r.weight === "fp8" && c.scene === "long" ? "131k" : "256k";
+  const size = r.weight === "fp8" && r.seqs === 1 ? "131k" : "256k";
   return `${Q4}-${r.weight}-tp4-${method}-${size}`;
 }
 
@@ -208,7 +212,7 @@ export function resolveCard(templates, cardId, selection = {}) {
   const env = profile.env ??= {};
   for (const key of ["SM75_FP8_WINDOWS", "SM75_FOUR_WAY_PREFILL", "SM75_FIT_FP8_PER_SEQ"])
     delete env[key];
-  if (r.seqs === 4) {
+  if (fourWay(c, r)) {
     env.SM75_FP8_WINDOWS = "1";
     env.SM75_FOUR_WAY_PREFILL = "1";
     if (r.weight === "nvfp4") env.VLLM_GPU_SYNC_CHECK = "error";
@@ -317,10 +321,12 @@ export function validateCard(profile) {
         throw Error("草稿需使用 FP16 KV、TRITON_ATTN 和对应方法的采样方式");
     }
   }
-  if (s.kv === "nvfp4" || s.seqs === 4) {
+  if (!fourWay(c, s) && (env.SM75_FOUR_WAY_PREFILL === "1" || env.SM75_FP8_WINDOWS === "1"))
+    throw Error("四路预填充开关与当前模型、解码方式或并发数不匹配");
+  if (s.kv === "nvfp4" || fourWay(c, s)) {
     if (tp !== 4 || pcp !== 1 || dcp !== 2 || pp !== 1 || s.draftTokens !== 7
         || !["half","float16"].includes(arg(a, "--dtype")))
-      throw Error("NVFP4 KV 与四路配置需要 TP4、PCP1、DCP2、PP1、FP16 和 DFlash2-7");
+      throw Error("NVFP4 KV 与四路优化需要 TP4、PCP1、DCP2、PP1、FP16 和 DFlash2-7");
     if (s.kv === "nvfp4" && ![null, "[]"].includes(arg(a, "--kv-cache-dtype-skip-layers")))
       throw Error("NVFP4 主 KV 不能跳过 QSA 层");
   }

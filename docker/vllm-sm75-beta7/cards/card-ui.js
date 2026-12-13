@@ -16,12 +16,17 @@ const flags = {tp:'--tensor-parallel-size',pcp:'--prefill-context-parallel-size'
   context:'--max-model-len',cpuGiB:'--kv-offloading-size'};
 const switches = {prefix:'--enable-prefix-caching',checkpoint:'--enable-mamba-shared-prefix-checkpoint',
   leaf:'--prefix-cache-leaf-last'};
-const captions = {weight:'权重',kv:'主 KV',method:'推测解码',seqs:'并发数',context:'上下文',
+const captions = {weight:'权重',kv:'主 KV',method:'推测解码',seqs:'并发数（seq）',context:'上下文',
   tp:'TP',pcp:'PCP',dcp:'DCP',util:'显存比例',batch:'批预算',threshold:'长预填充阈值',
   draftTokens:'草稿数',draftModel:'草稿路径',graph:'CUDA Graph',prefix:'前缀缓存',
   checkpoint:'共享检查点',gds:'GDS',leaf:'Leaf-Last',cpuGiB:'CPU KV (GiB)',cache:'缓存后端',
   extra:'扩展参数',cpu:'LMCache 内存 (GiB)',chunk:'块大小 (tokens)',disk:'磁盘目录',
-  free:'最少磁盘余量 (GiB)',rpc:'RPC 端口',http:'HTTP 端口'};
+  free:'最少磁盘余量 (GiB)',rpc:'RPC 端口',http:'HTTP 端口',
+  powerMode:'电源模式',powerIdle:'空闲进 P8（秒）',powerUtil:'负载阈值（%）',powerConfirm:'确认时长（秒）',
+  powerLow:'P8 值',powerHigh:'高态值',powerPoll:'轮询间隔（秒）',powerGpus:'管理 GPU',sleepIdle:'空闲休眠（分钟）'};
+const powerFields={powerMode:'mode',powerIdle:'idleSeconds',powerUtil:'util',powerConfirm:'confirm',
+  powerLow:'low',powerHigh:'high',powerPoll:'poll',powerGpus:'gpus'};
+const powerDefaults={mode:'pstate',idleSeconds:1,util:5,confirm:0,low:8,high:16,poll:5,gpus:'0,1,2,3'};
 const lmFields={cpu:'cpuGiB',chunk:'chunkSize',disk:'diskPath',free:'minFreeDiskGiB',rpc:'port',http:'httpPort'};
 const lmDefaults={cpuGiB:8,chunkSize:640,diskPath:'',minFreeDiskGiB:4,port:5555,httpPort:5556};
 const primary=['weight','method','kv','seqs'];
@@ -48,12 +53,30 @@ const groupKey = a=>a[0].split('=')[0];
 const reserved=new Set([...Object.values(flags), ...Object.values(switches), '--kv-cache-dtype',
   '--max-num-seqs','--compilation-config','--speculative-config','--kv-transfer-config',
   '--kv-offloading-backend','--prefix-cache-eviction','--prefix-cache-leaf-idle-seconds',
-  '--prefill-cost-coefficients','--api-key','--model','--host','--port']);
+  '--prefill-cost-coefficients','--auto-sleep-idle-timeout','--api-key','--model','--host','--port']);
 const layoutKeys=['VLLM_KV_CACHE_LAYOUT','VLLM_SM75_QSA_FLASHINFER_PREFILL','SM75_FP8_WINDOWS','SM75_FOUR_WAY_PREFILL','SM75_FIT_FP8_PER_SEQ','VLLM_GPU_SYNC_CHECK'];
+function normPower(p) {
+  const q=p?.power||{};
+  const idle=q.idleSeconds??(q.idleMinutes!=null?q.idleMinutes*60:powerDefaults.idleSeconds);
+  return {
+    mode:q.mode||powerDefaults.mode,
+    idleSeconds:Number(idle),
+    util:Number(q.util??powerDefaults.util),
+    confirm:Number(q.confirm??powerDefaults.confirm),
+    low:Number(q.low??powerDefaults.low),
+    high:Number(q.high??powerDefaults.high),
+    poll:Number(q.poll??powerDefaults.poll),
+    gpus:typeof q.gpus==='string'&&q.gpus.trim()?q.gpus.trim():powerDefaults.gpus,
+  };
+}
 function fieldValues(p) {
-  const sel=selectionOf(p), args=p.args;
+  const sel=selectionOf(p), args=p.args, pw=normPower(p);
+  const sleepSec=Number(argValue(args,'--auto-sleep-idle-timeout',0));
   const vals={...sel, graph:jsonArg(args,'--compilation-config').cudagraph_mode||'NONE',
-    gds:argValue(args,'--prefix-cache-eviction')==='gds'};
+    gds:argValue(args,'--prefix-cache-eviction')==='gds',
+    powerMode:pw.mode,powerIdle:pw.idleSeconds,powerUtil:pw.util,powerConfirm:pw.confirm,
+    powerLow:pw.low,powerHigh:pw.high,powerPoll:pw.poll,powerGpus:pw.gpus,
+    sleepIdle:sleepSec>0?Math.max(1,Math.round(sleepSec/60)):30};
   for (const [name,flag] of Object.entries(flags)) {
     const v=argValue(args,flag);
     if (name==='context') continue;
@@ -100,12 +123,23 @@ export function makeDraft(templates, card, p) {
     // Keep the prior streaming budget when editing a saved four-lane card.
     if(stored.kv==='nvfp4' && stored.seqs===4 && stored.batch===5376 && stored.threshold===1280 &&
        draft.manual.batch==null && draft.manual.threshold==null) draft.streaming=true;
+    // Backfill power overrides from saved profiles created before power controls existed.
+    if(!draft.powerSynced) {
+      let ref;
+      try {ref=baseline(templates,card.id,draft.choice,draft.manual.cache||'native');}
+      catch {ref=p;}
+      const now=fieldValues(p), def=fieldValues(ref);
+      for(const key of [...Object.keys(powerFields),'sleepIdle']) {
+        if(!Object.hasOwn(draft.manual,key) && !eq(def[key],now[key])) draft.manual[key]=now[key];
+      }
+      draft.powerSynced=true;
+    }
     return draft;
   }
   const now=fieldValues(p);
   const choice=baseChoice(card,p);
   const manual={},branches={},branch={};
-  const state={version:1,id:card.id,choice,manual,branches,explicitSeq:false};
+  const state={version:1,id:card.id,choice,manual,branches,explicitSeq:false,powerSynced:true};
   const cache=p.lmcache?.enabled?'lmcache':has(p.args,'--kv-transfer-config')?'custom':now.cache||'native';
   if(cache!=='native') manual.cache=cache;
   if(p.lmcache) state.lm=copy(p.lmcache);
@@ -114,7 +148,7 @@ export function makeDraft(templates, card, p) {
   try {ref=baseline(templates,card.id,choice,cache);}
   catch {ref=p;}
   const def=fieldValues(ref);
-  for(const key of [...Object.keys(flags),...Object.keys(switches),'gds','graph','draftTokens','draftModel']){
+  for(const key of [...Object.keys(flags),...Object.keys(switches),'gds','graph','draftTokens','draftModel',...Object.keys(powerFields),'sleepIdle']){
     if(now[key]!=null && now[key]!=='' && !eq(def[key],now[key])) {
       (key.startsWith('draft')?branch:manual)[key]=now[key];
     }
@@ -154,7 +188,35 @@ export function materialize(templates,card,saved,state) {
     ...(state.streaming && c.seqs===4 && recommend(card.id,c).resolvedKV==='nvfp4' ? {batch:5376,threshold:1280} : {}),
     ...Object.fromEntries(['context','batch','threshold','cpuGiB'].filter(key=>Object.hasOwn(params,key)).map(key=>[key,number(params[key],key)]))});
   const out={...copy(saved),...copy(next),id:card.id,name:card.name,
-    binds:copy(saved.binds||[]),power:copy(saved.power||next.power),cacheRoot:saved.cacheRoot||next.cacheRoot};
+    binds:copy(saved.binds||[]),power:normPower(next),cacheRoot:saved.cacheRoot||next.cacheRoot};
+  for(const [key,prop] of Object.entries(powerFields)){
+    if(Object.hasOwn(params,key)) out.power[prop]=params[key];
+  }
+  const pNum=(v,lo,hi,label,intOnly=false)=>{
+    const x=Number(v);
+    if(v===''||!Number.isFinite(x)||x<lo||x>hi||(intOnly&&!Number.isSafeInteger(x))) throw Error(label+' 超出范围（'+lo+'–'+hi+'）');
+    return x;
+  };
+  if(!['pstate','sleep'].includes(out.power.mode)) throw Error('电源模式无效');
+  out.power={
+    mode:out.power.mode,
+    idleSeconds:pNum(out.power.idleSeconds,1,86400,captions.powerIdle,true),
+    util:pNum(out.power.util,0,100,captions.powerUtil),
+    confirm:pNum(out.power.confirm,0,600,captions.powerConfirm),
+    low:pNum(out.power.low,0,16,captions.powerLow,true),
+    high:pNum(out.power.high,0,16,captions.powerHigh,true),
+    poll:pNum(out.power.poll,1,60,captions.powerPoll),
+    gpus:String(out.power.gpus??'').trim(),
+  };
+  if(!/^[0-9]+(,[0-9]+)*$/.test(out.power.gpus)) throw Error('管理 GPU 格式无效，例如 0,1,2,3');
+  if(out.power.low===0 && out.power.high===0) throw Error('P8/高态不能同时为 0（会钉在 645MHz）');
+  if(out.power.mode==='sleep'){
+    if(cache==='lmcache') throw Error('请先将电源模式改为常驻 P-State；LMCache 暂不支持释放显存的休眠。');
+    const mins=pNum(Object.hasOwn(params,'sleepIdle')?params.sleepIdle:fieldValues(saved).sleepIdle,1,1440,captions.sleepIdle,true);
+    out.args=setArg(out.args,'--auto-sleep-idle-timeout',mins*60);
+  }else if(has(out.args,'--auto-sleep-idle-timeout')){
+    out.args=setArg(out.args,'--auto-sleep-idle-timeout',0);
+  }
   if(!next.defaultDraftModel) delete out.defaultDraftModel;
   const extraEnv={...saved.env};
   for(const key of layoutKeys) delete extraEnv[key];
@@ -214,13 +276,12 @@ export function choose(state,key,value) {
   if(primary.includes(key)) {
     c[key]=key==='seqs'?Number(value):value;
     if(key==='seqs') s.explicitSeq=true;
-    if(key==='method' && c.method!=='dflash' && !s.explicitSeq && c.seqs===4) c.seqs=2;
   } else if (key==='cache'){
     if(value==='lmcache' && s.manual.cache!=='lmcache'){
-      s.beforeLM={method:c.method,kv:c.kv,seqs:c.seqs};
-      Object.assign(c,{method:'none',kv:'fp8',seqs:c.seqs===4?2:c.seqs});
+      s.beforeLM={method:c.method,kv:c.kv};
+      Object.assign(c,{method:'none',kv:'fp8'});
     }else if(s.manual.cache==='lmcache' && s.beforeLM){
-      Object.assign(c,s.beforeLM); delete s.beforeLM;
+      Object.assign(c,s.beforeLM,{seqs:c.seqs}); delete s.beforeLM;
     }
     s.manual.cache=value;
   } else {
@@ -278,6 +339,12 @@ function facts(profile, runtime=null, models=[]) {
 function input(key,value,type='number') {
   return '<input type="'+type+'" '+(type==='number'?'step="'+(key==='util'?'0.01':'1')+'" min="0"':'')+
     ' data-field="'+key+'" aria-label="'+esc(captions[key])+'" value="'+esc(value)+'">';
+}
+function sequenceControl(count) {
+  return '<div class="rc-seqs"><input type="number" inputmode="numeric" min="1" step="1" '+
+    'data-field="seqs" aria-label="'+captions.seqs+'" value="'+esc(count)+'">'+
+    [1,2,4].map(n=>btn('seq',n,'data-seqs="'+n+'" aria-label="设置为 '+n+' 路" aria-pressed="'+(count===n)+'"')).join('')+
+    '</div>';
 }
 function viewDiff(saved,next) {
   const a=fieldValues(saved), b=fieldValues(next);
@@ -354,7 +421,7 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       if(!p)return '';
       const isDefault=defaults.autoStart&&defaults.defaultProfile===card.id;
       return '<button type="button" data-card="'+card.id+'" aria-pressed="'+(card.id===selected.id)+'">'+
-        '<span class="rc-tag">'+(card.scene==='long'?'单路长上下文':'多并发')+
+        '<span class="rc-tag">'+(card.scene==='long'?'长上下文':'多并发')+
         '<span class="rc-live"></span></span><strong>'+esc(card.name.split(' · ')[0])+'</strong>'+
         '<span>已保存 · '+esc(p.format.toUpperCase())+'　'+esc(methods[selectionOf(p).method]||'自定义')+' · '+selectionOf(p).seqs+' 路</span>'+
         (isDefault?'<span class="rc-pin">开机默认卡</span>':'')+'</button>';
@@ -362,10 +429,10 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       '<span>'+ (dirty?'有未保存的修改':'已保存')+'</span>'+btn('reset','整卡恢复推荐')+'</div>';
     ui+='<div class="rc-compare"><div data-live></div><div><strong>下次启动'+(dirty?' · 草稿':'')+'</strong><div class="rc-facts">'+
       (next?facts(next,null,models)+referenceWindow(next,templates,models):'<span class="rc-err">'+esc(reason)+'</span>')+'</div></div></div>';
-    ui+='<div class="rc-fields">'+field('weight',list('weight',[['fp8','FP8'],['nvfp4','NVFP4']],c.weight))+
+    ui+='<div class="rc-fields rc-primary">'+field('weight',list('weight',[['fp8','FP8'],['nvfp4','NVFP4']],c.weight))+
       field('method',list('method',Object.entries(methods).map(([id,v])=>[id,id==='dspark'&&q4?'DSpark · 暂无匹配草稿':v,(id==='dspark'&&q4)||(cache==='lmcache'&&id!=='none')]),c.method))+
       field('kv',list('kv',[['auto','自动 · '+rec.resolvedKV.toUpperCase()],['fp8','FP8'],['nvfp4',q4?'NVFP4':'NVFP4 · 待验证',!q4||cache==='lmcache']],c.kv),c.kv!=='auto')+
-      (selected.scene==='multi'?field('seqs',list('seqs',[[2,'2 路'],[4,q4&&c.method==='dflash'?'4 路':'4 路 · 待验证',!q4||c.method!=='dflash']],c.seqs),state.explicitSeq):'')+
+      field('seqs',sequenceControl(c.seqs),c.seqs!==selected.defaults.seqs)+
       field('context',list('contextMode',[['auto',nvFour?'自动最大 · 容量优先':rec.context===-1?'自动最大 · 按可用显存':'推荐 · '+fmt(rec.context)],
         ...(nvFour?[['streaming','自动拟合 · 流式优先']]:[]),['manual','手动输入 tokens']],
         manual.context!=null?'manual':nvFour&&state.streaming?'streaming':'auto')+
@@ -380,6 +447,13 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       (cache==='native'?num('cpuGiB'):cache==='lmcache'?Object.entries(lmFields).map(([k,l])=>field(k,input(k,manual[k]??state.lm?.[l]??lmDefaults[l],k==='disk'?'text':'number'))).join(''):'')+'</div>';
     if(cache==='custom') ui+='<p>已保留原自定义连接器。如需切换，请先确认停用原配置。</p>';
     if(cache==='lmcache') ui+='<p>LMCache · 实验性配置。磁盘留空时不落盘，应用时检查端口与容量。</p>';
+    const pMode=val('powerMode')||'pstate';
+    ui+='<h4>电源与省电（pstated）</h4><div class="rc-fields">'+
+      field('powerMode',list('powerMode',[['pstate','常驻 P-State（空闲 P8 / 负载回 16）'],['sleep','自动休眠（exit，可选）']],pMode))+
+      (pMode==='pstate'
+        ? ['powerIdle','powerUtil','powerConfirm','powerLow','powerHigh','powerPoll'].map(num).join('')+
+          field('powerGpus',input('powerGpus',val('powerGpus'),'text'))
+        : num('sleepIdle'))+'</div>';
     ui+=field('extra','<textarea rows="3" spellcheck="false" aria-label="扩展参数" data-field="extra">'+esc(manual.extra??'[]')+'</textarea>')+
       '<small>按 JSON 数组填写额外启动参数，例如 ["--seed","42"]。专用字段请在上方调整。</small>'+
       '<div class="rc-row">'+list('source',[['','载入旧档参数…'],...templates.filter(t=>identify(t)===selected.id).map(t=>[t.id,t.name])],'')+btn('export','导出当前草稿')+'</div></details>';
@@ -410,6 +484,16 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       const selector='[data-field="'+editing.dataset.field+'"]';
       editing.closest('.rc-field').querySelector('.rc-label').replaceWith(
         tmp.content.querySelector(selector).closest('.rc-field').querySelector('.rc-label'));
+      if(editing.dataset.field==='seqs'){
+        // Keep focus in the number input. Context choices, auto-fit and the
+        // recommended budget can all change while the user edits the count.
+        for(const key of ['contextMode','batch','threshold']){
+          const field='[data-field="'+key+'"]';
+          root.querySelector(field).closest('.rc-field').replaceWith(tmp.content.querySelector(field).closest('.rc-field'));
+        }
+        root.querySelectorAll('[data-seqs]').forEach(b=>
+          b.setAttribute('aria-pressed',String(Number(b.dataset.seqs)===c.seqs)));
+      }
     } else root.innerHTML=ui;
     root.inert=busy;
     showRuntime();
@@ -436,7 +520,7 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       }
     }else{
       if(key==='cache'){
-        const msg=v==='lmcache'?'启用 LMCache 将关闭推测解码、关闭原生 CPU KV，使用 FP8 主 KV，四路调整为双路。切回后可恢复上一组选择。':
+        const msg=v==='lmcache'?'启用 LMCache 将关闭推测解码、关闭原生 CPU KV，使用 FP8 主 KV。切回后可恢复上一组选择。':
           state.manual.cache==='custom'?'切换后下次启动不使用自定义连接器，原参数仍保留在此卡。':'';
         if(msg&&!confirm(msg)){render();return;}
       }
@@ -449,7 +533,9 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     if(['INPUT','TEXTAREA'].includes(e.target.tagName)) change(e.target,true);
   });
   root.addEventListener('change',e=>{
-    if(!['INPUT','TEXTAREA'].includes(e.target.tagName)) change(e.target);
+    if(e.target.dataset.field==='seqs'){
+      if(Number(e.target.value)!==state.choice.seqs) change(e.target,true);
+    }else if(!['INPUT','TEXTAREA'].includes(e.target.tagName)) change(e.target);
   });
   root.addEventListener('click',async e=>{
     const button=e.target.closest('button');
@@ -460,6 +546,9 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
         if(!discard() || !(await guard()))return;
         reset(profiles.find(p=>p.id===button.dataset.card));
         advanced=false;render();return;
+      }
+      if(action==='seq'){
+        change({dataset:{field:'seqs'},value:button.dataset.seqs});return;
       }
       if(action==='cancel'){reset(saved);render();return;}
       if(action==='personal'){
@@ -477,7 +566,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
           state.reset=true;
         }else if(key==='kv')state=choose(state,'kv','auto');
         else if(key==='seqs'){
-          state.explicitSeq=false;state.choice.seqs=state.choice.method==='dflash'?selected.defaults.seqs:2;
+          state=choose(state,'seqs',selected.defaults.seqs);
+          state.explicitSeq=false;
         }else if(key==='cache'){
           state=choose(state,'cache','native'); delete state.manual.cache;
         }else state=choose(state,key,undefined);

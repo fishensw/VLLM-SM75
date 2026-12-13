@@ -28,3 +28,8 @@ docker/vllm-sm75-beta7/*.sha256 text eol=lf
 docker/vllm-sm75-beta7/cards/* text eol=lf
 docker/vllm-sm75-beta7/profiles/*.json text eol=lf
 docs/validation/v0.1.7/*.csv text eol=lf
+
+# Standalone v0.1.7 Ultra sources and brand icons
+docker/v0.1.7/ultra/** text eol=lf
+*.png binary
+*.ico binary

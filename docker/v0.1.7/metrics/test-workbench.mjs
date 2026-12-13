@@ -49,7 +49,7 @@ export async function checkToolbar({call, evaluate, delay, waitFor, click}) {
     window.fetch=(url,opts)=>{
       const p=new URL(url,location.href).pathname;
       if(p==='/console-api/live-summary')return Promise.resolve(asJSON({running:true,fresh:true,
-        sampledAt:Date.now(),rateVersion:1,prefill:1357,decode:186,cacheHit:34.4,kv:6.3}));
+        sampledAt:Date.now(),rateVersion:2,prefill:1357,decode:186,cacheHit:34.4,kv:6.3}));
       if(p.endsWith('/models') && p.includes('/profiles/'))
         return Promise.resolve(asJSON({data:[{id:"test-model"}]}));
       if(p.endsWith('/chat') && p.includes('/profiles/')){
@@ -82,7 +82,7 @@ export async function checkToolbar({call, evaluate, delay, waitFor, click}) {
     await evaluate("document.getElementById('prompt').value='统计验证';document.getElementById('chatForm').requestSubmit();void 0");
     await delay(620);
     const during=await readings();
-    if(idx<2)assert(during.header.slice(0,2).every(([n])=>n!=='—' && n!=='0'),JSON.stringify(during));
+    if(idx<2)assert(during.header.slice(0,2).every(([n])=>n!=='—' && n!=='0' && !/[kKmM]/.test(n)),JSON.stringify(during));
     await waitFor("document.getElementById('chatStats').dataset.phase==='已完成'","SSE completion");
     const result=await readings();
     console.log('cache',idx,result.header[2][0]);
@@ -96,6 +96,11 @@ export async function checkToolbar({call, evaluate, delay, waitFor, click}) {
   await click('[data-card="qwen4-35b-a3b-long"]');
   const preview=async()=>evaluate("document.querySelector('.rc-compare').innerText");
   assert((await preview()).includes('1,048,576'),await preview());
+  await click('[data-do="seq"][data-seqs="2"]');
+  assert((await preview()).includes('942,080'),await preview());
+  await click('[data-do="seq"][data-seqs="4"]');
+  assert((await preview()).includes('436,480'),await preview());
+  await click('[data-do="cancel"]');
   await click('[data-card="qwen4-35b-a3b-multi"]');
   await select('weight','nvfp4');
   assert((await preview()).includes('436,480'),await preview());

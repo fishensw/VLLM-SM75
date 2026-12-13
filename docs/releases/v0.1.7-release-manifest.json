@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "release": "0.1.7",
+  "status": "released",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.1.7",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.1.7",
+  "source_tag": "v0.1.7",
+  "build_date": "2026-12-13",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds.",
+  "target": "linux/amd64, NVIDIA Turing SM75",
+  "runtime": {
+    "vllm": "0.35.0",
+    "flashinfer": "0.7.6.post1",
+    "cuda": "13.2.1"
+  },
+  "common_sources": "docker/v0.1.7/engine.sha256",
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75:v0.1.7",
+      "local_image_id": "sha256:e29a609693b421b6819da529ba83d36993116917819033052e1456328dccdcd0",
+      "base": "vllm/vllm-openai:v0.35.0",
+      "base_digest": "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56",
+      "base_image_id": "sha256:0096fc94b83c5ebd83f41dfd64b2a15760996a07b5bea8a40bcb0f279bca5bbf",
+      "entrypoint": [
+        "vllm",
+        "serve"
+      ],
+      "context_hash": "320dcc9d4733038c9de5c03d655a6f83b30ae59dc71f3f7a28eeb63f5eb40780"
+    },
+    "ultra": {
+      "tag": "vllm-sm75:v0.1.7-ultra",
+      "local_image_id": "sha256:5bcd25159e8ec4c05c3da4fae313af1a1ee279914b167b469c7c4fe9f0b22f33",
+      "base": "vllm-sm75:v0.1.7",
+      "base_image_id": "sha256:e29a609693b421b6819da529ba83d36993116917819033052e1456328dccdcd0",
+      "entrypoint": [
+        "python3"
+      ],
+      "command": [
+        "/opt/vllm-sm75/runtime-entrypoint.py"
+      ],
+      "context_hash": "200ac0024a0ab55137ad467b589d94831bc52ef65752c9ccda268d954214aea5",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.1.7",
+      "cards": 4,
+      "sidebar_sha256": "89db0e9e74c980a3f72dd95367fbb788a7866a0ac7d8c0a820f12c96e974261b",
+      "brand_sha256": "1dc5324daff67999a1d79ddd611764549c94fc2ed0909a2d959878b504d59e82",
+      "conversation_sha256": "bd1ec072eb97b4a19df1df06bd7d40c0fbfa3b226a84f90f1c9c494d04b30fa5"
+    }
+  },
+  "acceptance": {
+    "common": [
+      "version checks",
+      "16 source hashes",
+      "SM75 cubins",
+      "four-way CLI preview"
+    ],
+    "standard": [
+      "synchronous and async tool content",
+      "reasoning parser",
+      "vllm serve --help"
+    ],
+    "ultra": [
+      "90/90 client bundles",
+      "profile selection, configuration persistence and restart",
+      "Chrome sign-in, workspace, session, cards and refresh",
+      "cold DSH startup without production data or hotfix mounts",
+      "1s peak prefill and decode sampling, plain integer header display, trend burst markers, dashboard DOM ID check, PCIe GiB/s scaling and metrics compaction",
+      "six tab layouts, navigation, 1/2/4 concurrency presets, pstated power settings and context previews",
+      "io.sm75.benchlocal.execution=ondemand-v1 image label and three-role verifier handshake"
+    ]
+  },
+  "benchmarks": {
+    "file": "docs/validation/v0.1.7/kv-four.csv",
+    "hardware": "4 x Tesla T10 16 GiB",
+    "workload": "Qwen4-35B-A3B-NVFP4, DFlash2-7, TP4 / DCP2",
+    "scope": "Pre-release measurements; not rerun on the final image tags",
+    "requests": 80,
+    "largest_prompt_per_client": 65536,
+    "output_per_client": 512
+  },
+  "context_hash_method": "SHA-256 of the concatenation of UTF-8 relative path, NUL and raw SHA-256 per file in UTF-8 byte order (forward slashes)."
+}

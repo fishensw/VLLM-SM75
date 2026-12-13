@@ -47,6 +47,25 @@ for (const c of CARDS) {
   v.env.CUDA_VISIBLE_DEVICES="test";
   assert.notEqual(build(c.id).env.CUDA_VISIBLE_DEVICES, "test");
 }
+for (const card of CARDS) {
+  for (const seqs of [1, 2, 3, 4, 8]) {
+    const p = build(card.id, {seqs});
+    const optimized = card.model === "qwen4" && seqs === 4;
+    assert.equal(p.id, card.id);
+    assert.equal(selectionOf(p).seqs, seqs);
+    assert.equal(p.env.SM75_FOUR_WAY_PREFILL, optimized ? "1" : undefined);
+    assert.equal(p.env.SM75_FP8_WINDOWS, optimized ? "1" : undefined);
+    assert.equal(selectionOf(p).threshold, optimized ? 1920 : 0);
+    assert.equal(p.args.filter(x=>x==="--max-num-seqs").length, 1);
+  }
+  for(const method of ["none","mtp",...(card.model==="qwen38"?["dspark"]:[])]) {
+    const p = build(card.id,{seqs:4,method});
+    assert.equal(selectionOf(p).seqs,4);
+    assert.equal(selectionOf(p).method,method);
+    assert.equal(p.env.SM75_FOUR_WAY_PREFILL,undefined);
+  }
+}
+assert.throws(()=>build(long,{seqs:5,batch:4}),/批预算/);
 const prod = build(multi);
 const legacy = expanded.find(x=>x.id==="qwen4-35b-a3b-fp8-tp4-dflash2-256k");
 assert.deepEqual({...prod,name:legacy.name,id:legacy.id}, legacy);
@@ -85,10 +104,10 @@ for (const c of CARDS) {
   assert.equal(off.defaultDraftModel,undefined);
 }
 for (const [id,sel] of [
-  [long,{seqs:2}],[q38Long,{kv:"nvfp4"}],[q38Multi,{seqs:4}],
+  [long,{seqs:0}],[q38Long,{kv:"nvfp4"}],[q38Multi,{seqs:2.5}],
   [q38Multi,{weight:"fp8",method:"dspark",context:262144}],
   [multi,{kv:"nvfp4",weight:"fp8"}],[multi,{weight:"nvfp4",kv:"nvfp4",method:"mtp"}],
-  [multi,{seqs:4,method:"none"}],[multi,{seqs:4,method:"mtp"}],[multi,{method:"dspark"}],
+  [multi,{seqs:-1}],[multi,{seqs:""}],[multi,{method:"dspark"}],
   [long,{draftTokens:5}],[long,{cache:"lmcache"}],
 ]) {
   assert.ok(conflict(id,sel));

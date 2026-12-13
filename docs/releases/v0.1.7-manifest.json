@@ -25,23 +25,23 @@
     },
     "ultra": {
       "tag": "vllm-sm75:v0.1.7-ultra",
-      "local_image_id": "sha256:156eca6136a1745c402aca7aeb7b25fa3c998eaf95031d5ebc626c9ec8c37d0f",
-      "base": "vllm-sm75:v0.1.7-ultra-beta7",
-      "base_image_id": "sha256:1011ed113f0e82db701ed6cab99d82a2c5a75207638b8f96bff32f65b5721f44",
+      "local_image_id": "sha256:5bcd25159e8ec4c05c3da4fae313af1a1ee279914b167b469c7c4fe9f0b22f33",
+      "base": "vllm-sm75:v0.1.7",
+      "base_image_id": "sha256:e29a609693b421b6819da529ba83d36993116917819033052e1456328dccdcd0",
       "entrypoint": [
         "python3"
       ],
       "command": [
         "/opt/vllm-sm75/runtime-entrypoint.py"
       ],
-      "context_hash": "ccfe83f5ac8095ef18c7e2e07099fce077c4886c2ea253e2e5fafe4534034a0e",
+      "context_hash": "200ac0024a0ab55137ad467b589d94831bc52ef65752c9ccda268d954214aea5",
       "node": "24.24.0",
       "dsh": "0.2.2-rc.5",
       "workbench": "0.1.7",
       "cards": 4,
       "sidebar_sha256": "89db0e9e74c980a3f72dd95367fbb788a7866a0ac7d8c0a820f12c96e974261b",
       "brand_sha256": "1dc5324daff67999a1d79ddd611764549c94fc2ed0909a2d959878b504d59e82",
-      "conversation_sha256": "5136fa3e5e06ad506c69258ef357341ecdda006cedde5f76e186bb0098fbfa08"
+      "conversation_sha256": "bd1ec072eb97b4a19df1df06bd7d40c0fbfa3b226a84f90f1c9c494d04b30fa5"
     }
   },
   "acceptance": {
@@ -61,8 +61,9 @@
       "profile selection, configuration persistence and restart",
       "Chrome sign-in, workspace, session, cards and refresh",
       "cold DSH startup without production data or hotfix mounts",
-      "prefill and decode timing, streaming usage, input cache hits and missing counters",
-      "six tab layouts, navigation and context previews"
+      "1s peak prefill and decode sampling, plain integer header display, trend burst markers, dashboard DOM ID check, PCIe GiB/s scaling and metrics compaction",
+      "six tab layouts, navigation, 1/2/4 concurrency presets, pstated power settings and context previews",
+      "io.sm75.benchlocal.execution=ondemand-v1 image label and three-role verifier handshake"
     ]
   },
   "benchmarks": {

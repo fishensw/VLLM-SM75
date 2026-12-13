@@ -2,15 +2,15 @@
 
 [使用说明](../../README.md#start) · [配置](../../docs/configuration-v0.1.7.md) · [验收](../../docs/validation/v0.1.7.md)
 
-在仓库根目录使用 Linux x86_64、Docker BuildKit 和 Python 3.10+。构建脚本只复制清单中的文本文件，先按镜像 ID 验收，再添加本地标签。构建期间不读取运行容器、用户配置、模型或登录信息，也不会启动或切换现网服务。
+在仓库根目录使用 Linux x86_64、Docker BuildKit 和 Python 3.10+。Standard 与 Ultra 均支持**从源码完整独立构建**，不依赖任何历史测试镜像，不读取运行容器、用户配置、模型或登录信息，也不会启动或切换现网服务。
 
-| 构建目标 | 已验证父镜像 | 本地结果 |
+| 构建目标 | 父镜像 | 本地结果 |
 | --- | --- | --- |
-| Standard | `vllm/vllm-openai:v0.35.0` | `vllm-sm75:v0.1.7` |
-| Ultra | 已整合四张卡片的 `vllm-sm75:v0.1.7-ultra-beta7`，ID 前缀 `1011ed113f0e` | `vllm-sm75:v0.1.7-ultra` |
+| Standard | 官方 `vllm/vllm-openai:v0.35.0` | `vllm-sm75:v0.1.7` |
+| Ultra | 上一步构建的 `vllm-sm75:v0.1.7`（`e29a609693b4`） | `vllm-sm75:v0.1.7-ultra` |
 
 <a id="standard"></a>
-## Standard
+## 1. Standard（`vllm-sm75:v0.1.7`）
 
 ```bash
 docker pull vllm/vllm-openai:v0.35.0
@@ -24,34 +24,54 @@ docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7 \
 [基础层](../vllm-main-sm75/README.md)从源码编译 FlashQLA，核验 vLLM 扩展的 SM75 支持。[Standard 构建尾段](Dockerfile.standard)依次应用 0007–0011，安装分窗预填充、KV 规划和锁页复制修复。直接启动镜像时入口为 `vllm serve`。[run.sh](run.sh) 使用 `sm75-serve-four` 提供 Qwen4 NVFP4 的 4 seq 快捷配置。
 
 <a id="ultra"></a>
-## Ultra
+## 2. Ultra（`vllm-sm75:v0.1.7-ultra`）
 
-Ultra 走增量构建，需提前导入包含工作台的兼容基础镜像。Standard 不能代替这个输入。源码包不含旧镜像、Node 运行时、模型或第三方二进制包。
+Ultra 直接以正式版 Standard 镜像（`vllm-sm75:v0.1.7`）为父镜像，在构建期完成全部工作台组件组装：
+- 下载并校验 **Node.js `24.24.0` LTS**（SHA-256 强校验）与 **`nvidia-pstated v1.0.9`**（SHA-256 强校验）；
+- 安装 **`@deepseek-ai/dsh@0.2.2-rc.5`** 与 **`pnpm@11.7.0`**，并恢复 `node-pty` `spawn-helper` 权限；
+- 多阶段编译 **`host-broker`**（基于 Go 标准库源码 `ultra/workbench/benchlocal-verifiers/host-broker.go`，零预编译二进制入库）；
+- 安装脱敏工作台源码（`ultra/workbench/` 与 `ultra/runtime/`），由 14 份基础模板自动生成 4 张场景卡（均支持 `1/2/4` 及手动并发与 `pstated` 电源管理）；
+- 装配 DSH 原生侧栏、SM75 品牌与下载插件、1 秒峰值纯整数顶栏、吞吐趋势图修复与 PCIe `GiB/s` 换算，并写入 `io.sm75.benchlocal.execution=ondemand-v1` 标签。
 
 ```bash
-docker image inspect vllm-sm75:v0.1.7-ultra-beta7 --format '{{.Id}}'
 python3 docker/v0.1.7/build.py ultra
 docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.7-ultra \
   -B /opt/sm75-release/release.py ultra --verify
 ```
 
-[Ultra 配方](Dockerfile.ultra)直接在镜像层内更新 DSH 原生侧栏、已安装的 SM75 插件和插件源副本。工作台版本、镜像标签、BenchLocal 引擎标识和元数据一并更新。构建时检查三个前端文件的摘要、90 个客户端包和四张场景卡。[浏览器验收](../vllm-sm75-beta7/cards/README.md)另用临时实例完成。
+如需在镜像源环境下加速下载，可通过 `--build-arg` 指定镜像站（SHA-256 校验同样生效）：
 
-[监控与布局安装器](metrics/install_metrics.py)安装顶栏统计、会话用量和标签适配。构建时运行[计数回归测试](metrics/test-metrics.mjs)。在隔离浏览器测试中设置 `SM75_TEST_TOOLBAR=1`，可额外检查六组窗口尺寸、两枚原生标签的点击、流式计数回放和单路至四路的容量预览。
+```bash
+python3 docker/v0.1.7/build.py ultra \
+  --build-arg NODE_BASE_URL=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+  --build-arg NPM_REGISTRY=https://registry.npmmirror.com
+```
+
+构建期自动运行全套门禁：`patch_sidebar.py`、`metrics/install_metrics.py`、`release.py ultra --verify`、[计数回归测试](metrics/test-metrics.mjs)（含看板 DOM ID 完整性校验）、四卡规则与 UI 测试（含 `1/2/4` 并发与 `pstated` 电源校验）、`node --check` 与 `verify-client-bundles.mjs`（90/90 客户端包）。
+
+## 3. 隔离浏览器验收与发布校验流程
+
+1. **隔离浏览器回归（不触碰现网数据与 GPU）**
+   - 用空白临时目录启动 `vllm-sm75:v0.1.7-ultra`（仅监听 `127.0.0.1:19615`，`SM75_AUTO_START=0`）；
+   - 运行 `SM75_TEST_TOOLBAR=1 node docker/vllm-sm75-beta7/cards/test-dsh.mjs <chromium> <token-file>`，验收真实登录、DSH 侧栏、六组窗口尺寸（900–1920px）、流式纯整数顶栏与四卡 1/2/4 并发容量预览。
+2. **同步清单与校验摘要**
+   - 核对 `docs/releases/v0.1.7-manifest.json` 中的 `local_image_id` 与 `context_hash`、`docs/validation/v0.1.7.md` 及中英文发布说明。
+   - 若宿主机启用了 BenchLocal 按需执行，切换新镜像后需更新启动器绑定的目标镜像 ID 并重启宿主机启动器服务。
 
 ## 构建目录
 
-| 文件 | 用途 |
+| 文件 / 目录 | 用途 |
 | --- | --- |
-| [build.py](build.py) | 校验父镜像，生成最小构建目录并验证产物 |
-| [Dockerfile.standard](Dockerfile.standard) · [Dockerfile.ultra](Dockerfile.ultra) | 分别组装推理服务和工作台镜像 |
-| [run.sh](run.sh) | 用本地模型缓存启动四卡示例 |
-| [release.py](release.py) · [engine.sha256](engine.sha256) | 核验运行时版本、推理源码与 GPU 架构 |
-| [metrics](metrics/) | 顶栏与会话统计、布局和回归测试 |
+| [build.py](build.py) | 校验父镜像，生成白名单最小构建上下文并验证产物 |
+| [Dockerfile.standard](Dockerfile.standard) · [Dockerfile.ultra](Dockerfile.ultra) | 分别独立构建推理服务与完整工作台镜像 |
+| [run.sh](run.sh) | 用本地模型缓存启动 Standard 或 Ultra 四卡示例 |
+| [release.py](release.py) · [engine.sha256](engine.sha256) | 核验运行时版本、16 个推理源码摘要与 SM75 cubin |
+| [metrics/](metrics/) | 1 秒峰值顶栏、吞吐趋势图、PCIe `GiB/s`、布局与回归测试 |
+| [ultra/](ultra/) | 独立构建 Ultra 所需的全部脱敏工作台、运行时脚本与 `host-broker.go` 源码 |
 
-## 复核与重建
+## 复核与候选构建
 
-- [build.py](build.py) 中列出已验证父镜像的完整 ID。镜像只是本地改名时传入 `--base`。自行重建的基础镜像需独立核对后指定 `--base-id sha256:…`，后续核心源码和侧栏摘要校验仍生效。
-- 正式标签已存在时默认拒绝覆盖。使用 `python3 docker/v0.1.7/build.py ultra --iidfile ./candidate.iid` 可只输出待验收的镜像 ID。文件名必须是新路径。
-- 使用 `python3 docker/v0.1.7/build.py standard --context ./context-standard` 可仅导出最小构建目录。将参数改为 `ultra` 也可导出 Ultra 目录。需要独立构建机时在导出目录运行 `docker build --network=none --iidfile ../candidate.iid .`。先按脚本核对父镜像 ID。
-- [engine.sha256](engine.sha256) 覆盖两版共用的 16 个推理源码文件。[release.py](release.py) 还检查依赖版本和 CUDA cubin。只有本项目编译的 FlashQLA 扩展要求仅含 `sm_75`。官方通用扩展允许包含其他架构。
+- 正式标签已存在时默认拒绝覆盖。使用 `python3 docker/v0.1.7/build.py ultra --iidfile ./candidate.iid` 可只输出待验收的镜像 ID；验证通过后再手动 `docker image tag`。
+- 自行重建 `vllm-sm75:v0.1.7`（Standard）后，若其镜像 ID 变化，构建 Ultra 时传入 `--base-id "$(docker image inspect vllm-sm75:v0.1.7 --format '{{.Id}}')"`，后续核心源码、侧栏与客户端包校验仍全部生效。
+- 使用 `python3 docker/v0.1.7/build.py standard --context ./ctx-standard` 或 `ultra --context ./ctx-ultra` 可仅导出最小构建目录用于独立构建机。
+- [engine.sha256](engine.sha256) 覆盖两版共用的 16 个推理源码文件。[release.py](release.py) 还检查依赖版本和 CUDA cubin：本项目编译的 FlashQLA 扩展要求仅含 `sm_75`，官方通用扩展允许包含其他架构。
