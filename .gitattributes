@@ -29,7 +29,10 @@ docker/vllm-sm75-beta7/cards/* text eol=lf
 docker/vllm-sm75-beta7/profiles/*.json text eol=lf
 docs/validation/v0.1.7/*.csv text eol=lf
 
-# Standalone v0.1.7 Ultra sources and brand icons
+# Standalone v0.1.7 and v0.1.8 sources and brand icons
+docker/VERSION text eol=lf
 docker/v0.1.7/ultra/** text eol=lf
+docker/v0.1.8/** text eol=lf
+docker/v0.1.8/ultra/workbench/lmcache/patches/packed4d.patch text eol=lf -whitespace
 *.png binary
 *.ico binary

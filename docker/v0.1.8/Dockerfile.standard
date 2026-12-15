@@ -1,0 +1,72 @@
+# vLLM-SM75 v0.1.8-beta Standard (TP4/TP8 + DCP2/4 + QSA FP16 Indexer + Fused SM75 topk_softmax token_alpha)
+ARG BASE_IMAGE=vllm-sm75:v0.1.7
+FROM ${BASE_IMAGE}
+USER root
+
+ARG MAX_JOBS=4
+
+# Stage 1: Compile all 6 SM75 CUDA extensions cleanly from source (version-independent for cache hits)
+COPY build_extensions.py gdn_forward.cu gdn_chunk.cu qsa_sm75_paged.cu qsa_sm75_wmma.cu \
+     dcp_direct_a2a_fp32.cu dcp_direct_common.cuh topk_softmax_sm75.cu /tmp/sm75-v018-cu/
+RUN set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /tmp/sm75-v018-cu/build_extensions.py "$site"; \
+    rm -rf /tmp/sm75-v018-cu
+
+# Stage 2: Install standalone SM75 Python modules, apply unified upstream hooks, compileall & verify
+COPY apply_v018_sm75.py release_v018.py test_v018_kernels.py \
+     sm75_config.py sm75_gdn_tc.py sm75_fused_fragments.py \
+     qsa_sm75_paged.py qsa_sm75_wmma.py qsa_sm75_prefill.py \
+     qsa_direct_dcp_fp32.py /tmp/sm75-v018/
+RUN set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    install -m 0644 /tmp/sm75-v018/sm75_config.py "$site/vllm/sm75_config.py"; \
+    install -m 0644 /tmp/sm75-v018/sm75_gdn_tc.py "$site/vllm/third_party/flash_linear_attention/ops/sm75_gdn_tc.py"; \
+    install -m 0644 /tmp/sm75-v018/sm75_fused_fragments.py "$site/vllm/model_executor/layers/sm75_fused_fragments.py"; \
+    install -m 0644 /tmp/sm75-v018/qsa_sm75_paged.py "$site/vllm/models/qwen4_exp/nvidia/ops/qsa_sm75_paged.py"; \
+    install -m 0644 /tmp/sm75-v018/qsa_sm75_wmma.py "$site/vllm/models/qwen4_exp/nvidia/qsa_sm75_wmma.py"; \
+    install -m 0644 /tmp/sm75-v018/qsa_sm75_prefill.py "$site/vllm/models/qwen4_exp/nvidia/qsa_sm75_prefill.py"; \
+    install -m 0644 /tmp/sm75-v018/qsa_direct_dcp_fp32.py "$site/vllm/models/qwen4_exp/nvidia/qsa_direct_dcp_fp32.py"; \
+    python3 /tmp/sm75-v018/apply_v018_sm75.py; \
+    python3 -m compileall -q \
+      "$site/humming/config/config.py" \
+      "$site/humming/kernel/humming.py" \
+      "$site/vllm/envs.py" \
+      "$site/vllm/sm75_config.py" \
+      "$site/vllm/transformers_utils/config.py" \
+      "$site/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py" \
+      "$site/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" \
+      "$site/vllm/v1/core/kv_cache_manager.py" \
+      "$site/vllm/v1/sm75_kv_report.py" \
+      "$site/vllm/v1/core/kv_cache_coordinator.py" \
+      "$site/vllm/v1/core/single_type_kv_cache_manager.py" \
+      "$site/vllm/v1/core/sched/scheduler.py" \
+      "$site/vllm/v1/attention/ops/triton_attention_helpers.py" \
+      "$site/vllm/v1/attention/ops/triton_unified_attention.py" \
+      "$site/vllm/model_executor/kernels/linear/scaled_mm/humming.py" \
+      "$site/vllm/model_executor/layers/quantization/utils/humming/priority.py" \
+      "$site/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py" \
+      "$site/vllm/model_executor/layers/fused_moe/moe_fused_mul_sum.py" \
+      "$site/vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py" \
+      "$site/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py" \
+      "$site/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py" \
+      "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
+      "$site/vllm/model_executor/models/config.py" \
+      "$site/vllm/third_party/flash_linear_attention/ops/sm75_gdn_tc.py" \
+      "$site/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py" \
+      "$site/vllm/models/qwen4_exp/nvidia"; \
+    install -d /opt/sm75-release; \
+    install -m 0755 /tmp/sm75-v018/release_v018.py /opt/sm75-release/release_v018.py; \
+    install -m 0755 /tmp/sm75-v018/test_v018_kernels.py /opt/sm75-release/test_v018_kernels.py; \
+    python3 -B /opt/sm75-release/release_v018.py standard --verify; \
+    rm -rf /tmp/sm75-v018
+
+ARG VERSION_TAG=v0.1.8-beta
+LABEL org.opencontainers.image.title="vLLM-SM75 ${VERSION_TAG} Standard" \
+      org.opencontainers.image.version="${VERSION_TAG}" \
+      io.vllm-sm75.upstream-version="v0.35.0" \
+      io.vllm-sm75.flashinfer-version="0.7.6.post1" \
+      io.vllm-sm75.humming-version="0.1.20"
+
+ENV SM75_VERSION="${VERSION_TAG}" \
+    VLLM_SM75_PROFILE=auto
