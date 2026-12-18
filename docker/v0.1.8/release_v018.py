@@ -83,6 +83,8 @@ def verify_standard() -> None:
         "VLLM_QWEN4_SM75_GDN_WARPS",
         "VLLM_SM75_DIRECT_DCP",
         "VLLM_SM75_SYMM_HC",
+        "VLLM_SM75_DRAFT_LOCAL_ARGMAX",
+        "VLLM_SM75_BATCH_SHARDED_SAMPLING",
         "VLLM_SM75_GDN_TC",
         "VLLM_SM75_GDN_TC_WU",
         "VLLM_MOE_TOPK_NORM_CALIBRATION",
@@ -96,7 +98,15 @@ def verify_standard() -> None:
         for k in saved_env:
             os.environ.pop(k, None)
         cfg_auto = get_sm75_config()
-        assert cfg_auto.resolved_profile == "full" and cfg_auto.gdn_tc and cfg_auto.prefer_humming and cfg_auto.gdn_warps == 2
+        assert (
+            cfg_auto.resolved_profile == "full"
+            and cfg_auto.gdn_tc
+            and cfg_auto.prefer_humming
+            and cfg_auto.gdn_warps == 2
+            and not cfg_auto.symm_hc
+            and cfg_auto.draft_local_argmax
+            and cfg_auto.batch_sharded_sampling
+        )
         from vllm.model_executor.layers.quantization.utils.humming.priority import prefers_humming
         assert prefers_humming(75) is True
 
@@ -123,8 +133,23 @@ def verify_standard() -> None:
     assert "SPLIT_ACTIVE_WINDOW" in (site / "vllm/v1/attention/ops/triton_unified_attention.py").read_text()
     assert "_prefill_logits_cublas" in (qwen4 / "ops/qsa_indexer.py").read_text()
     assert "launch_paged_wmma" in (qwen4 / "ops/qsa.py").read_text()
+    assert "want_wmma" in (qwen4 / "ops/qsa.py").read_text()
     assert "direct_sm75_dcp_workspace" in (qwen4 / "qsa.py").read_text()
+    assert "and not use_prefill_config" not in (qwen4 / "qsa.py").read_text()
+    assert "_fp8_lut(torch.device" in (qwen4 / "qsa.py").read_text()
     assert "_prefill_hc_gather" in (qwen4 / "model.py").read_text()
+    assert "def compute_logits_local(" in (qwen4 / "model.py").read_text()
+    mtp_src = (qwen4 / "mtp.py").read_text()
+    assert "def get_top_tokens(" in mtp_src
+    assert "hc_sequence_parallel=hc_sequence_parallel" in mtp_src, "Qwen4 MTP must forward hc_sequence_parallel"
+    assert "def get_top_tokens(" in (site / "vllm/model_executor/models/qwen3_dflash.py").read_text()
+    assert "get_sm75_config().draft_local_argmax" in (site / "vllm/v1/worker/gpu/spec_decode/speculator.py").read_text()
+    assert "get_sm75_config().batch_sharded_sampling" in (site / "vllm/config/vllm.py").read_text()
+    hm_src = (site / "vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py").read_text()
+    assert "not current_platform.is_device_capability(75)" in hm_src, "SM75 EP must keep Humming indexed GEMM"
+    assert 'self.w13_tuning_config = [\n                (lo, hi, {**config, "use_stream_k": False})' not in hm_src, (
+        "NVFP4 w13 must keep stream_k enabled"
+    )
     assert "SM75 GDN decode uses 16 state columns" in (fla_ops / "fused_sigmoid_gating.py").read_text()
     assert "sm75_gdn_tc.install()" in (site / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py").read_text()
     assert "gpu_sync_allowed" in (
@@ -196,12 +221,20 @@ def verify_ultra() -> None:
     multi = json.loads(Path("/opt/sm75-workbench/profiles/qwen4-35b-a3b-multi.json").read_text(encoding="utf-8"))
     assert "--moe-backend" not in multi["args"], "Qwen4 card must not force --moe-backend marlin"
     assert "--enable-hc-sp" in multi["args"], "Qwen4 card missing --enable-hc-sp"
+    assert "--enable-expert-parallel" in multi["args"], "Qwen4 TP4 card must default to EP4"
+    assert "--hf-overrides" not in multi["args"], "Qwen4 card must default to k=8 (no hf_overrides)"
     add_idx = multi["args"].index("--additional-config")
     add_cfg = json.loads(multi["args"][add_idx + 1])
     assert add_cfg.get("gdn_prefill_backend") == "triton", f"Expected triton GDN backend for gdn_tc, got {add_cfg}"
     assert multi["env"].get("VLLM_SM75_PROFILE") == "auto", "Qwen4 card must use unified VLLM_SM75_PROFILE=auto"
-    for obsolete in ("VLLM_SM75_PREFER_HUMMING", "VLLM_QWEN4_SM75_TUNING", "VLLM_SM75_GDN_TC"):
+    for obsolete in ("VLLM_SM75_PREFER_HUMMING", "VLLM_QWEN4_SM75_TUNING", "VLLM_SM75_GDN_TC", "VLLM_SM75_QSA_FLASHINFER_PREFILL"):
         assert obsolete not in multi["env"], f"Obsolete fragmented env still in card: {obsolete}"
+
+    q38 = json.loads(Path("/opt/sm75-workbench/profiles/qwen38-27b-long.json").read_text(encoding="utf-8"))
+    q38_add = json.loads(q38["args"][q38["args"].index("--additional-config") + 1])
+    assert q38_add.get("gdn_prefill_backend") == "triton", f"Qwen3.8 card must enable triton/gdn_tc: {q38_add}"
+    assert q38["env"].get("VLLM_SM75_PROFILE") == "auto", "Qwen3.8 card must set VLLM_SM75_PROFILE=auto"
+    assert Path("/opt/sm75-workbench/console/public/speedtest-history-bridge.js").is_file()
 
     dash = Path("/opt/sm75-workbench/vllm/entrypoints/serve/instrumentator/dashboard.html").read_text(encoding="utf-8")
     assert "sm75-native-metrics-v3" in dash and "sm75_request_" not in dash

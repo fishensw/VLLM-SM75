@@ -40,6 +40,8 @@ class SM75Config:
     gdn_warps: int
     direct_dcp: bool
     symm_hc: bool
+    draft_local_argmax: bool
+    batch_sharded_sampling: bool
     gdn_tc: bool
     gdn_tc_wu: bool
     humming_fp8_dense: bool
@@ -66,6 +68,8 @@ class SM75Config:
             f"gdn_warps={self.gdn_warps}, "
             f"direct_dcp={int(self.direct_dcp)}, "
             f"symm_hc={int(self.symm_hc)}, "
+            f"draft_local_argmax={int(self.draft_local_argmax)}, "
+            f"batch_sharded_sampling={int(self.batch_sharded_sampling)}, "
             f"gdn_tc={int(self.gdn_tc)}, "
             f"gdn_tc_wu={int(self.gdn_tc_wu)}, "
             f"moe_calib={calib})"
@@ -83,7 +87,9 @@ _PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
         "fused_fragments": True,
         "gdn_warps": 2,
         "direct_dcp": True,
-        "symm_hc": True,
+        "symm_hc": False,
+        "draft_local_argmax": True,
+        "batch_sharded_sampling": True,
         "gdn_tc": True,
         "gdn_tc_wu": True,
         "humming_fp8_dense": True,
@@ -102,6 +108,8 @@ _PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
         "gdn_warps": 2,
         "direct_dcp": False,
         "symm_hc": False,
+        "draft_local_argmax": False,
+        "batch_sharded_sampling": False,
         "gdn_tc": False,
         "gdn_tc_wu": True,
         "humming_fp8_dense": False,
@@ -120,6 +128,8 @@ _PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
         "gdn_warps": 4,
         "direct_dcp": False,
         "symm_hc": False,
+        "draft_local_argmax": False,
+        "batch_sharded_sampling": False,
         "gdn_tc": False,
         "gdn_tc_wu": False,
         "humming_fp8_dense": False,
@@ -142,6 +152,8 @@ _LEGACY_ENV_MAP: dict[str, tuple[str, str]] = {
     "gdn_warps": ("VLLM_QWEN4_SM75_GDN_WARPS", "int"),
     "direct_dcp": ("VLLM_SM75_DIRECT_DCP", "bool"),
     "symm_hc": ("VLLM_SM75_SYMM_HC", "bool"),
+    "draft_local_argmax": ("VLLM_SM75_DRAFT_LOCAL_ARGMAX", "bool"),
+    "batch_sharded_sampling": ("VLLM_SM75_BATCH_SHARDED_SAMPLING", "bool"),
     "gdn_tc": ("VLLM_SM75_GDN_TC", "bool"),
     "gdn_tc_wu": ("VLLM_SM75_GDN_TC_WU", "bool"),
     "moe_topk_calibration": ("VLLM_MOE_TOPK_NORM_CALIBRATION", "str"),

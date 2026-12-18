@@ -71,5 +71,5 @@ def launch_paged_wmma(
         partial_output, partial_lse, output, gate, softmax_scale,
         output_scale, num_splits, return_lse, lut,
     )
-    logger.info_once("Using SM75 WMMA paged QSA prefill")
+    logger.info_once("Using SM75 WMMA paged QSA (prefill + decode)")
     return True

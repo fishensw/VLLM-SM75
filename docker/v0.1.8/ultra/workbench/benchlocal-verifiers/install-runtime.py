@@ -58,7 +58,10 @@ def install():
    item=assets[key];cached=Path(os.environ.get('SM75_BENCH_DOWNLOAD_CACHE',str(temp)))/item['file']
    if not cached.is_file():
     cached=temp/item['file']
-    with urllib.request.urlopen(item['url'],timeout=120) as inp,cached.open('wb') as out:shutil.copyfileobj(inp,out)
+    if shutil.which('curl'):
+     run('curl','-fsSL','--retry','5','--retry-delay','3','--retry-all-errors','--connect-timeout','30',item['url'],'-o',str(cached))
+    else:
+     with urllib.request.urlopen(item['url'],timeout=120) as inp,cached.open('wb') as out:shutil.copyfileobj(inp,out)
    if hashlib.sha256(cached.read_bytes()).hexdigest()!=item['sha256']:raise RuntimeError('Download hash mismatch: '+key)
    return cached
   if not Path('/usr/local/go/bin/go').is_file():

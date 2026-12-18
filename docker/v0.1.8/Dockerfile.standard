@@ -1,4 +1,4 @@
-# vLLM-SM75 v0.1.8-beta Standard (TP4/TP8 + DCP2/4 + QSA FP16 Indexer + Fused SM75 topk_softmax token_alpha)
+# vLLM-SM75 v0.1.8-beta2 Standard (TP4/TP8 + EP4 Indexed + DCP2/4 + QSA WMMA Decode + BSS/LocalArgmax)
 ARG BASE_IMAGE=vllm-sm75:v0.1.7
 FROM ${BASE_IMAGE}
 USER root
@@ -33,6 +33,7 @@ RUN set -eux; \
       "$site/humming/kernel/humming.py" \
       "$site/vllm/envs.py" \
       "$site/vllm/sm75_config.py" \
+      "$site/vllm/config/vllm.py" \
       "$site/vllm/transformers_utils/config.py" \
       "$site/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py" \
       "$site/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" \
@@ -41,6 +42,7 @@ RUN set -eux; \
       "$site/vllm/v1/core/kv_cache_coordinator.py" \
       "$site/vllm/v1/core/single_type_kv_cache_manager.py" \
       "$site/vllm/v1/core/sched/scheduler.py" \
+      "$site/vllm/v1/worker/gpu/spec_decode/speculator.py" \
       "$site/vllm/v1/attention/ops/triton_attention_helpers.py" \
       "$site/vllm/v1/attention/ops/triton_unified_attention.py" \
       "$site/vllm/model_executor/kernels/linear/scaled_mm/humming.py" \
@@ -52,6 +54,7 @@ RUN set -eux; \
       "$site/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py" \
       "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
       "$site/vllm/model_executor/models/config.py" \
+      "$site/vllm/model_executor/models/qwen3_dflash.py" \
       "$site/vllm/third_party/flash_linear_attention/ops/sm75_gdn_tc.py" \
       "$site/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py" \
       "$site/vllm/models/qwen4_exp/nvidia"; \
@@ -61,7 +64,7 @@ RUN set -eux; \
     python3 -B /opt/sm75-release/release_v018.py standard --verify; \
     rm -rf /tmp/sm75-v018
 
-ARG VERSION_TAG=v0.1.8-beta
+ARG VERSION_TAG=v0.1.8-beta2
 LABEL org.opencontainers.image.title="vLLM-SM75 ${VERSION_TAG} Standard" \
       org.opencontainers.image.version="${VERSION_TAG}" \
       io.vllm-sm75.upstream-version="v0.35.0" \

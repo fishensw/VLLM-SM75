@@ -1,8 +1,9 @@
-# Build VLLM-SM75 v0.1.8-ultra-beta standalone & self-contained on top of vllm-sm75:v0.1.8-beta (Standard).
-# Zero build-time source patching: all workbench UI, native /metrics, cards, Qwen4 defaults, and
-# full BenchLocal sandbox runtimes (Go/Rust/Chrome/agent-browser/Hermes/host-broker) live in ultra/.
-ARG BASE_IMAGE=vllm-sm75:v0.1.8-beta
-ARG VERSION_TAG=v0.1.8-ultra-beta
+# Build VLLM-SM75 v0.1.8-ultra-beta2 standalone & self-contained on top of vllm-sm75:v0.1.8-beta2 (Standard).
+# Zero build-time source patching: all workbench UI, native /metrics, cards, Qwen4/Qwen3.8 defaults,
+# personal template CRUD, SQLite speedtest history, and BenchLocal sandbox runtimes live in ultra/.
+ARG BASE_IMAGE=vllm-sm75:v0.1.8-beta2
+ARG RUNTIME_IMAGE=runtime
+ARG VERSION_TAG=v0.1.8-ultra-beta2
 ARG NODE_VERSION=24.24.0
 ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 ARG NODE_BASE_URL=https://nodejs.org/dist
@@ -13,8 +14,7 @@ ARG PSTATE_VERSION=v1.0.9
 ARG PSTATE_SHA256=4bf5b5eba202c65f5955e2981d184b4b4baa833d1d5df36b062445d736d1eda6
 ARG PSTATE_URL=https://github.com/sasha0552/nvidia-pstated/releases/download/${PSTATE_VERSION}/nvidia-pstated
 
-FROM ${BASE_IMAGE}
-ARG VERSION_TAG
+FROM ${BASE_IMAGE} AS runtime
 ARG NODE_VERSION
 ARG NODE_SHA256
 ARG NODE_BASE_URL
@@ -53,6 +53,7 @@ RUN set -eux; \
     python3 /opt/sm75-workbench/benchlocal-verifiers/install-runtime.py
 
 # 3. Install self-contained Ultra workbench, runtime scripts and verification tools.
+FROM ${RUNTIME_IMAGE} AS final
 COPY ultra/workbench/ /opt/sm75-workbench/
 COPY ultra/runtime/ /opt/vllm-sm75/
 COPY ultra/legacy-profiles/ /opt/vllm-sm75/legacy-profiles/
@@ -81,12 +82,15 @@ RUN set -eux; \
     /usr/local/bin/node --check live-summary.mjs; \
     /usr/local/bin/node --check telemetry.mjs; \
     /usr/local/bin/node --check public/live-summary.js; \
+    /usr/local/bin/node --check public/speedtest-history-bridge.js; \
+    /usr/local/bin/node --check public/card-ui.js; \
     /usr/local/bin/node --check public/app.js; \
     /usr/local/bin/node verify-client-bundles.mjs /opt/harness/node_modules; \
     python3 -m py_compile /opt/vllm-sm75/runtime-entrypoint.py /opt/vllm-sm75/benchlocal-entrypoint.py /opt/vllm-sm75/cpu-kv-check.py; \
     id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash ubuntu; \
     rm -rf /root/.triton/cache /root/.cache/vllm /root/.cache/torch_extensions /root/.cache/inductor
 
+ARG VERSION_TAG=v0.1.8-ultra-beta2
 ENV SM75_EDITION=ultra \
     SM75_VERSION="${VERSION_TAG}" \
     SM75_SINGLE_CONTAINER=1 \
@@ -100,7 +104,7 @@ LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
       io.vllm-sm75.cards="four-v1" \
       io.vllm-sm75.metrics="native-prometheus-1s-v3" \
       io.sm75.benchlocal.execution="ondemand-v1" \
-      io.vllm-sm75.release="0.1.8-beta"
+      io.vllm-sm75.release="0.1.8-beta2"
 WORKDIR /opt/sm75-workbench
 ENTRYPOINT ["python3"]
 CMD ["/opt/vllm-sm75/runtime-entrypoint.py"]

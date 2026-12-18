@@ -25,10 +25,12 @@
     "--trust-remote-code",
     "--kernel-config.enable_jit_warmup=false",
     "--additional-config",
-    "{\"gdn_prefill_backend\":\"flashqla_legacy\"}",
+    "{\"gdn_prefill_backend\":\"triton\"}",
     "--enable-chunked-prefill",
     "--max-num-batched-tokens",
     "4096",
+    "--long-prefill-token-threshold",
+    "2048",
     "--max-num-seqs",
     "2",
     "--max-model-len",
@@ -85,7 +87,8 @@
     "NCCL_SOCKET_IFNAME": "=lo",
     "PYTORCH_ALLOC_CONF": "max_split_size_mb:128",
     "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128",
-    "OMP_NUM_THREADS": "2"
+    "OMP_NUM_THREADS": "2",
+    "VLLM_SM75_PROFILE": "auto"
   },
   "power": {
     "mode": "pstate",

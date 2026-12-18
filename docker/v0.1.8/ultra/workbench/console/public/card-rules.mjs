@@ -72,22 +72,24 @@ export function recommend(cardId, selection = {}) {
   const defaultSeqs = tp >= 8 && c.scene === "multi" ? (q4 ? 8 : 4) : c.defaults.seqs;
   const seqs = Number(selection.seqs ?? defaultSeqs);
   const nvWeight = q4 && weight === "nvfp4";
-  const nvPreferred = nvWeight && method === "dflash";
+  const nvPreferred = nvWeight && tp >= 4 && selection.cache !== "lmcache";
   const resolvedKV = kv === "auto" ? (nvPreferred ? "nvfp4" : "fp8") : kv;
   const dcp = q4 ? (tp >= 8 ? 4 : tp >= 4 ? 2 : 1) : 1;
-  // -1 asks the engine to fit the actual block pool up to the model's limit.
-  // Explicit lengths imported via legacy IDs still override this recommendation.
-  const fit = q4
-    ? (seqs === 1 || resolvedKV === "nvfp4" || (nvPreferred && seqs === 4) || tp >= 8)
-    : tp >= 8;
-  const context = fit ? -1 : (!q4 && weight === "fp8" && method === "dspark") ? 196608 : 262144;
-  const four = fourWay(c, {method, seqs});
+  // -1 asks the engine to fit the actual block pool up to the model's limit
+  // across all models, weights, speculative methods and concurrency counts.
+  const context = -1;
   const draftTokens = method === "none" ? 0 : method === "mtp" ? (q4 ? 4 : 3) : 7;
   const batch = tp >= 8
     ? (q4 ? (resolvedKV === "nvfp4" ? 10240 : 9216) : 8192)
     : (q4 ? 5120 : 4096);
-  return {weight, method, kv, tp, dcp, seqs, resolvedKV, context, draftTokens,
-    batch, threshold: four ? 1920 : 0,
+  const threshold = seqs <= 1
+    ? 0
+    : tp >= 8
+      ? (q4 ? 2560 : 2048)
+      : (q4 ? (seqs === 2 ? 2560 : 1920) : 2048);
+  const ep = q4 && tp === 4 ? (selection.ep !== undefined ? Boolean(selection.ep) : true) : false;
+  return {weight, method, kv, tp, dcp, ep, seqs, resolvedKV, context, draftTokens,
+    batch, threshold,
     cache: "native", cpuGiB: 16};
 }
 
@@ -100,6 +102,11 @@ export function conflict(cardId, selection = {}) {
   if (q4 && method === "dspark") return "Qwen4 暂无匹配的 DSpark 草稿";
   if (!["auto", "fp8", "nvfp4"].includes(kv)) return "主 KV 仅支持自动、FP8 或 NVFP4";
   if (![1, 2, 4, 8].includes(tp)) return "并行卡数（TP）须为 1、2、4 或 8";
+  if (selection.ep) {
+    if (!q4) return "仅 Qwen4 MoE 模型支持专家并行（EP）";
+    if (tp >= 8) return "8 卡无 NVLink 拓扑下 EP=8 Prefill 通信严重劣化，请关闭专家并行使用纯 TP8";
+    if (tp !== 4) return "当前仅四卡（TP4）开放 TP4 + EP4 专家并行模式";
+  }
   if (!Number.isSafeInteger(seqs) || seqs < 1)
     return "并发数（seq）须为正整数";
   if (resolvedKV === "nvfp4" && !q4) return "Qwen3.8 仅支持 FP8 主 KV";
@@ -110,9 +117,9 @@ export function conflict(cardId, selection = {}) {
   if (selection.cache === "lmcache" && (method !== "none" || resolvedKV !== "fp8"))
     return "LMCache 需要关闭推测解码并选择 FP8 主 KV";
   if (selection.context != null && !q4 && tp <= 4) {
-    const max = recommend(cardId, selection).context;
+    const max = (!q4 && weight === "fp8" && method === "dspark") ? 196608 : 262144;
     const size = tokenCount(selection.context);
-    if (size < 0 || size > max) return `此 Qwen3.8 组合上下文上限为 ${max} tokens`;
+    if (size !== -1 && (size < 0 || size > max)) return `此 Qwen3.8 组合上下文上限为 ${max} tokens`;
   }
   return null;
 }
@@ -168,6 +175,7 @@ export function selectionOf(profile) {
   const kv = arg(a, "--kv-cache-dtype", "auto");
   return {weight, method, kv: kv === "fp8_e4m3" ? "fp8" : kv,
     tp: Number(arg(a, "--tensor-parallel-size", 4)),
+    ep: a.includes("--enable-expert-parallel"),
     seqs: Number(arg(a, "--max-num-seqs")), context: tokenCount(arg(a, "--max-model-len")),
     batch: Number(arg(a, "--max-num-batched-tokens")),
     threshold: Number(arg(a, "--long-prefill-token-threshold", 0)),
@@ -191,8 +199,7 @@ function sourceId(c, r) {
 }
 
 function fitFP8(c, s) {
-  return c.model === "qwen4" && s.weight === "nvfp4" && s.method === "dflash"
-    && s.seqs === 4 && s.kv === "fp8" && s.context === -1;
+  return c.model === "qwen4" && s.seqs > 1 && s.kv === "fp8" && s.context === -1;
 }
 
 export function resolveCard(templates, cardId, selection = {}) {
@@ -213,8 +220,22 @@ export function resolveCard(templates, cardId, selection = {}) {
   const threshold = Number(selection.threshold ?? r.threshold);
   const dcp = Number(selection.dcp ?? r.dcp);
   put(a, "--tensor-parallel-size", r.tp);
+  if (r.ep) {
+    for (let i = a.length - 1; i >= 1; i--) {
+      if (a[i] === "--no-enable-expert-parallel") a.splice(i, 1);
+    }
+    if (!a.includes("--enable-expert-parallel")) {
+      const hcIdx = a.indexOf("--enable-hc-sp");
+      if (hcIdx >= 0) a.splice(hcIdx + 1, 0, "--enable-expert-parallel");
+      else a.push("--enable-expert-parallel");
+    }
+  } else {
+    for (let i = a.length - 1; i >= 1; i--) {
+      if (a[i] === "--enable-expert-parallel" || a[i] === "--no-enable-expert-parallel") a.splice(i, 1);
+    }
+  }
   put(a, "--kv-cache-dtype", r.resolvedKV);
-  if (r.resolvedKV === "nvfp4" || r.tp >= 8) {
+  if (c.model === "qwen4" || r.resolvedKV === "nvfp4" || r.tp >= 8) {
     put(a, "--decode-context-parallel-size", dcp > 1 ? dcp : null);
     put(a, "--prefill-context-parallel-size", 1);
     if (r.resolvedKV === "nvfp4" && ![null, "[]"].includes(arg(a, "--kv-cache-dtype-skip-layers")))
@@ -226,13 +247,20 @@ export function resolveCard(templates, cardId, selection = {}) {
   put(a, "--long-prefill-token-threshold", threshold === 0 ? null : threshold);
 
   const env = profile.env ??= {};
+  delete env.VLLM_SM75_QSA_FLASHINFER_PREFILL;
+  env.VLLM_SM75_PROFILE = "auto";
   const gpuIds = Array.from({length: r.tp}, (_, i) => String(i)).join(",");
   env.CUDA_VISIBLE_DEVICES = gpuIds;
   if (profile.power) profile.power.gpus = gpuIds;
-  if (r.tp >= 8) {
+  if (r.tp >= 2) {
     env.NCCL_P2P_LEVEL = "SYS";
-    env.NCCL_SOCKET_IFNAME = "lo";
+    env.NCCL_IB_DISABLE = "1";
+    env.GLOO_SOCKET_IFNAME = "lo";
+    env.NCCL_SOCKET_IFNAME = r.tp >= 8 ? "lo" : (env.NCCL_SOCKET_IFNAME || "=lo");
+    env.VLLM_ALLREDUCE_USE_FLASHINFER = "0";
     env.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC = "1";
+    env.VLLM_ALLREDUCE_USE_SYMM_MEM = "0";
+    env.VLLM_USE_NCCL_SYMM_MEM = "0";
   }
   for (const key of ["SM75_FP8_WINDOWS", "SM75_FOUR_WAY_PREFILL", "SM75_FIT_FP8_PER_SEQ"])
     delete env[key];
@@ -313,6 +341,8 @@ export function validateCard(profile) {
     throw Error(q4 ? "Qwen4 需要 PCP1，DCP 不能超过 KV 头复制倍数（TP4≤2、TP8≤4）" : "Qwen3.8 需要 PCP1，DCP 须为 1（TP8 可选 2）");
   if (tp >= 8 && a.includes("--enable-expert-parallel"))
     throw Error("8 卡无 NVLink 拓扑下 EP=8 Prefill 通信严重劣化，请关闭 --enable-expert-parallel 使用纯 TP8");
+  if (!q4 && a.includes("--enable-expert-parallel"))
+    throw Error("Qwen3.8 为稠密模型，不支持 --enable-expert-parallel");
   if (tp >= 8 && String(profile.env?.NCCL_P2P_LEVEL || "").toUpperCase() === "PIX")
     throw Error("8 卡下禁止设置 NCCL_P2P_LEVEL=PIX（大包劣化 3.9×），请改为 SYS");
   if (!(util > 0 && util <= 1)) throw Error("显存利用率应大于 0 且不超过 1");
@@ -384,5 +414,152 @@ export function validateCard(profile) {
   if (String(transfer?.kv_connector ?? "").toLowerCase().includes("lmcache")
       && (s.method !== "none" || s.kv !== "fp8"))
     throw Error("LMCache 需要关闭推测解码并选择 FP8 主 KV");
+  return profile;
+}
+
+export const SM75_OPTIMIZATION_SUMMARY = Object.freeze([
+  "Humming FP8/NVFP4",
+  "GDN-TC Tensor Core",
+  "QSA WMMA Prefill+Decode",
+  "Direct DCP",
+  "Prefill HC-SP",
+  "Local Argmax",
+  "Batch-Sharded Sampling",
+  "前缀缓存 GDS+Leaf-Last",
+  "PCIe-IPC AllReduce",
+]);
+
+/**
+ * Ensure EVERY profile (built-in card, personal template, model-library draft,
+ * or imported JSON) receives the complete SM75 optimization baseline unless the
+ * user explicitly opted out of a specific feature.
+ */
+export function ensureSm75Optimizations(input, {upgradeDefaults = false} = {}) {
+  if (!input || !Array.isArray(input.args) || !input.args.length) return input;
+  const profile = structuredClone(input);
+  const a = profile.args;
+  const env = profile.env ??= {};
+  const modelPath = String(a[0] === "${MODEL}" ? (profile.defaultModel || "") : a[0]);
+  const isQwen4 = profile.modelFamily === "qwen4_exp" || /qwen4/i.test(modelPath);
+  const isQwen38 = profile.modelFamily === "qwen3_5" || /qwen3[._]?[58]/i.test(modelPath);
+  const tp = Math.max(1, Number(arg(a, "--tensor-parallel-size", "4")) || 4);
+  const manual = profile.cardEditor?.manual || {};
+
+  // 1. Unified SM75 engine profile & multi-GPU PCIe-IPC / NCCL defaults
+  if (!env.VLLM_SM75_PROFILE) env.VLLM_SM75_PROFILE = "auto";
+  if (env.VLLM_SM75_PROFILE === "auto") delete env.VLLM_SM75_QSA_FLASHINFER_PREFILL;
+  if (env.VLLM_USE_FLASHINFER_SAMPLER === undefined) env.VLLM_USE_FLASHINFER_SAMPLER = "0";
+  if (env.VLLM_WORKER_MULTIPROC_METHOD === undefined) env.VLLM_WORKER_MULTIPROC_METHOD = "spawn";
+  if (tp >= 2) {
+    if (env.VLLM_ALLREDUCE_USE_FLASHINFER === undefined) env.VLLM_ALLREDUCE_USE_FLASHINFER = "0";
+    if (env.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC === undefined) env.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC = "1";
+    if (env.VLLM_ALLREDUCE_USE_SYMM_MEM === undefined) env.VLLM_ALLREDUCE_USE_SYMM_MEM = "0";
+    if (env.VLLM_USE_NCCL_SYMM_MEM === undefined) env.VLLM_USE_NCCL_SYMM_MEM = "0";
+    if (!env.NCCL_P2P_LEVEL || (tp >= 8 && String(env.NCCL_P2P_LEVEL).toUpperCase() === "PIX")) {
+      env.NCCL_P2P_LEVEL = "SYS";
+    }
+    if (env.NCCL_IB_DISABLE === undefined) env.NCCL_IB_DISABLE = "1";
+    if (env.GLOO_SOCKET_IFNAME === undefined) env.GLOO_SOCKET_IFNAME = "lo";
+    if (!env.NCCL_SOCKET_IFNAME) env.NCCL_SOCKET_IFNAME = tp >= 8 ? "lo" : "=lo";
+  }
+  if (isQwen4 && !env.VLLM_KV_CACHE_LAYOUT) env.VLLM_KV_CACHE_LAYOUT = "BLNHC";
+  if (isQwen38 && !env.VLLM_KV_CACHE_LAYOUT) env.VLLM_KV_CACHE_LAYOUT = "LBNHC";
+
+  // 2. Hybrid GDN models (Qwen4 & Qwen3.8): activate sm75_gdn_tc via triton backend
+  let smOv = {};
+  try { smOv = JSON.parse(env.VLLM_SM75_OVERRIDES || "{}"); } catch {}
+  if ((isQwen4 || isQwen38) && smOv.gdn_tc !== false) {
+    let add = {};
+    try { add = parseObject(arg(a, "--additional-config"), "--additional-config") || {}; } catch { add = {}; }
+    if (!add.gdn_prefill_backend || add.gdn_prefill_backend === "flashqla_legacy") {
+      add.gdn_prefill_backend = "triton";
+      put(a, "--additional-config", JSON.stringify(add));
+    }
+  }
+
+  // 3. Qwen4 MoE specific defaults: HC-SP, DCP (TP4->2, TP8->4), EP4 default on TP4
+  if (isQwen4) {
+    if (!a.includes("--enable-hc-sp") && !a.includes("--no-enable-hc-sp")) {
+      a.push("--enable-hc-sp");
+    }
+    if (tp >= 4 && !arg(a, "--decode-context-parallel-size")) {
+      put(a, "--decode-context-parallel-size", tp >= 8 ? 4 : 2);
+      if (!arg(a, "--prefill-context-parallel-size")) put(a, "--prefill-context-parallel-size", 1);
+    }
+    if (upgradeDefaults && tp === 4 && !a.includes("--enable-expert-parallel") && !a.includes("--no-enable-expert-parallel")) {
+      if (manual.ep !== false) {
+        const hcIdx = a.indexOf("--enable-hc-sp");
+        if (hcIdx >= 0) a.splice(hcIdx + 1, 0, "--enable-expert-parallel");
+        else a.push("--enable-expert-parallel");
+      }
+    }
+    if (tp >= 8) {
+      for (let i = a.length - 1; i >= 1; i--) {
+        if (a[i] === "--enable-expert-parallel") a.splice(i, 1);
+      }
+    }
+  }
+
+  // 3b. Optimal SM75 batching, long-prefill threshold & GPU utilization defaults
+  if (isQwen4 || isQwen38) {
+    const seqs = Math.max(1, Number(arg(a, "--max-num-seqs", "1")) || 1);
+    const kv = String(arg(a, "--kv-cache-dtype", "fp8")).toLowerCase();
+    const optBatch = tp >= 8
+      ? (isQwen4 ? (kv === "nvfp4" ? 10240 : 9216) : 8192)
+      : (isQwen4 ? 5120 : 4096);
+    const optThreshold = seqs <= 1
+      ? 0
+      : tp >= 8
+        ? (isQwen4 ? 2560 : 2048)
+        : (isQwen4 ? (seqs === 2 ? 2560 : 1920) : 2048);
+    const curBatch = Number(arg(a, "--max-num-batched-tokens", "0")) || 0;
+    const curThreshold = Number(arg(a, "--long-prefill-token-threshold", "0")) || 0;
+    if (!curBatch || (upgradeDefaults && [4096, 5120, 5376, 8192, 9216, 10240].includes(curBatch))) {
+      put(a, "--max-num-batched-tokens", optBatch);
+    }
+    if (upgradeDefaults && [0, 1280, 1920, 2048, 2560].includes(curThreshold)) {
+      put(a, "--long-prefill-token-threshold", optThreshold === 0 ? null : optThreshold);
+    }
+    if (!arg(a, "--gpu-memory-utilization")) {
+      put(a, "--gpu-memory-utilization", "0.91");
+    }
+  }
+
+  // 4. CUDA Graph FULL_DECODE_ONLY default
+  if (!arg(a, "--compilation-config")) {
+    put(a, "--compilation-config", JSON.stringify({mode: 0, cudagraph_mode: "FULL_DECODE_ONLY"}));
+  }
+
+  // 5. Prefix caching + shared checkpoint + GDS + Leaf-Last defaults (unless explicitly disabled)
+  if (!a.includes("--no-enable-prefix-caching")) {
+    if (!a.includes("--enable-prefix-caching")) a.push("--enable-prefix-caching");
+    if ((isQwen4 || isQwen38) && manual.checkpoint !== false && !a.includes("--enable-mamba-shared-prefix-checkpoint")) {
+      a.push("--enable-mamba-shared-prefix-checkpoint");
+    }
+    if (!arg(a, "--prefix-cache-eviction") && manual.gds !== false) {
+      put(a, "--prefix-cache-eviction", "gds");
+      if (!a.includes("--prefill-cost-coefficients")) {
+        a.push("--prefill-cost-coefficients", "2.230e-5", "4.34e-6");
+      }
+      if (manual.leaf !== false && !a.includes("--prefix-cache-leaf-last")) {
+        a.push("--prefix-cache-leaf-last");
+        if (!arg(a, "--prefix-cache-leaf-idle-seconds")) {
+          put(a, "--prefix-cache-leaf-idle-seconds", "60");
+        }
+      }
+    }
+  }
+
+  // 6. Native CPU KV offloading 16 GiB default when no offloading/LMCache/opt-out is set
+  const hasOffload = Boolean(
+    arg(a, "--kv-offloading-backend") ||
+    arg(a, "--kv-offloading-size") ||
+    arg(a, "--kv-transfer-config") ||
+    profile.lmcache?.enabled
+  );
+  if (!hasOffload && manual.cache !== "none" && manual.cache !== "lmcache" && manual.cache !== "custom") {
+    put(a, "--kv-offloading-backend", "native");
+    put(a, "--kv-offloading-size", "16");
+  }
   return profile;
 }

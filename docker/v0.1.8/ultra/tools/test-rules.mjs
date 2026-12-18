@@ -5,7 +5,7 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 
 const consoleDir = process.argv[3] ? path.resolve(process.argv[3]) : "/opt/sm75-workbench/console";
 const rulesMod = await import(pathToFileURL(path.join(consoleDir, "public/card-rules.mjs")).href);
-const {CARDS, LEGACY_IDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict} = rulesMod;
+const {CARDS, LEGACY_IDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict, ensureSm75Optimizations} = rulesMod;
 
 const dir = process.argv[2] ?? fileURLToPath(new URL("../profiles/", import.meta.url));
 const raw = fs.readdirSync(dir).filter(n => n.endsWith(".json")).map(n =>
@@ -54,11 +54,12 @@ for (const card of CARDS) {
   for (const seqs of [1, 2, 3, 4, 8]) {
     const p = build(card.id, {seqs});
     const optimized = card.model === "qwen4" && seqs === 4;
+    const expectedThreshold = seqs <= 1 ? 0 : (card.model === "qwen4" ? (seqs === 2 ? 2560 : 1920) : 2048);
     assert.equal(p.id, card.id);
     assert.equal(selectionOf(p).seqs, seqs);
     assert.equal(p.env.SM75_FOUR_WAY_PREFILL, optimized ? "1" : undefined);
     assert.equal(p.env.SM75_FP8_WINDOWS, optimized ? "1" : undefined);
-    assert.equal(selectionOf(p).threshold, optimized ? 1920 : 0);
+    assert.equal(selectionOf(p).threshold, expectedThreshold);
     assert.equal(p.args.filter(x=>x==="--max-num-seqs").length, 1);
   }
   for(const method of ["none","mtp",...(card.model==="qwen38"?["dspark"]:[])]) {
@@ -70,8 +71,11 @@ for (const card of CARDS) {
 }
 assert.throws(()=>build(long,{seqs:5,batch:4}),/批预算/);
 const prod = build(multi);
+assert.equal(get(prod, "--max-model-len"), "-1");
+assert.equal(prod.env.SM75_FIT_FP8_PER_SEQ, "1");
+const prod256 = build(multi, {context: 262144});
 const legacy = expanded.find(x=>x.id==="qwen4-35b-a3b-fp8-tp4-dflash2-256k");
-assert.deepEqual({...prod,name:legacy.name,id:legacy.id}, legacy);
+assert.deepEqual({...prod256,name:legacy.name,id:legacy.id}, legacy);
 const four = build(multi, {weight:"nvfp4",seqs:4});
 const two = build(multi, {weight:"nvfp4",seqs:2});
 const shared = build(multi, {weight:"nvfp4",seqs:2,kv:"fp8"});
@@ -79,8 +83,22 @@ const fp8Fit = build(multi, {weight:"nvfp4",seqs:4,kv:"fp8"});
 assert.deepEqual([four,two,shared,fp8Fit].map(p=>{
   const {seqs,kv,context,batch,threshold}=selectionOf(p);
   return [seqs,kv,context,batch,threshold,p.env.SM75_FIT_FP8_PER_SEQ];
-}), [[4,"nvfp4",-1,5120,1920,undefined],[2,"nvfp4",-1,5120,0,undefined],
-     [2,"fp8",262144,5120,0,undefined],[4,"fp8",-1,5120,1920,"1"]]);
+}), [[4,"nvfp4",-1,5120,1920,undefined],[2,"nvfp4",-1,5120,2560,undefined],
+     [2,"fp8",-1,5120,2560,"1"],[4,"fp8",-1,5120,1920,"1"]]);
+// All Qwen4 & Qwen3.8 methods (dflash, mtp, none, dspark) default to auto-max context (-1)
+for (const method of ["dflash", "mtp", "none"]) {
+  const q4Nv = build(multi, {weight: "nvfp4", method, seqs: 4});
+  assert.equal(selectionOf(q4Nv).kv, "nvfp4");
+  assert.equal(selectionOf(q4Nv).context, -1);
+  const q4Fp8 = build(multi, {weight: "fp8", method, seqs: 4});
+  assert.equal(selectionOf(q4Fp8).kv, "fp8");
+  assert.equal(selectionOf(q4Fp8).context, -1);
+  assert.equal(q4Fp8.env.SM75_FIT_FP8_PER_SEQ, "1");
+}
+for (const method of ["dflash", "mtp", "none", "dspark"]) {
+  const q38Auto = build(q38Multi, {weight: "fp8", method});
+  assert.equal(selectionOf(q38Auto).context, -1);
+}
 assert.equal(spec(four).model,spec(fp8Fit).model);
 assert.equal(get(four,"--quantization"),null);
 assert.equal(get(prod,"--quantization"),"fp8");
@@ -91,19 +109,24 @@ for (const seqs of [1, 2, 4]) {
   assert.equal(get(pick,"--gpu-memory-utilization"),"0.91");
   assert.equal(get(pick,"--max-num-seqs"),String(seqs));
 }
-assert.equal(get(build(long,{weight:"fp8"}),"--decode-context-parallel-size"),null);
-assert.equal(get(build(q38Long,{weight:"fp8",method:"dspark"}),"--max-model-len"),"196608");
+assert.equal(get(build(long,{weight:"fp8"}),"--decode-context-parallel-size"),"2");
+assert.equal(get(build(long,{weight:"fp8"}),"--prefill-context-parallel-size"),"1");
+assert.equal(selectionOf(build(long,{weight:"fp8"})).ep, true);
+assert.equal(build(q38Long).env.VLLM_SM75_PROFILE, "auto");
+assert.equal(JSON.parse(get(build(q38Long), "--additional-config")).gdn_prefill_backend, "triton");
+assert.equal(get(build(q38Long,{weight:"fp8",method:"dspark"}),"--max-model-len"),"-1");
 assert.deepEqual(spec(build(q38Multi,{method:"mtp"})),{method:"qwen3_5_mtp",num_speculative_tokens:3});
 assert.deepEqual(spec(build(multi,{method:"mtp"})),{method:"mtp",num_speculative_tokens:4});
 assert.equal(spec(build(q38Long,{method:"dspark"})).draft_sample_method,"probabilistic");
 assert.equal(spec(build(q38Long,{method:"dflash"})).draft_sample_method,"greedy");
-assert.equal(recommend(multi,{weight:"nvfp4",method:"none"}).resolvedKV,"fp8");
+assert.equal(recommend(multi,{weight:"nvfp4",method:"none"}).resolvedKV,"nvfp4");
+assert.equal(recommend(multi,{weight:"nvfp4",method:"none",cache:"lmcache"}).resolvedKV,"fp8");
 for (const c of CARDS) {
   const off=build(c.id,{method:"none",cache:"none"});
   assert.equal(get(off,"--speculative-config"),null);
   assert.equal(get(off,"--kv-offloading-size"),null);
   assert.equal(get(off,"--kv-offloading-backend"),null);
-  assert.equal(get(off,"--kv-cache-dtype"),"fp8");
+  assert.equal(get(off,"--kv-cache-dtype"),c.model==="qwen4"&&c.defaults.weight==="nvfp4"?"nvfp4":"fp8");
   assert.equal(off.defaultDraftModel,undefined);
 }
 for (const weight of ["fp8", "nvfp4"]) {
@@ -172,6 +195,7 @@ const q4Tp8Fp8 = build(multi, {weight:"fp8", method:"dflash", tp:8});
 assert.equal(get(q4Tp8Fp8, "--tensor-parallel-size"), "8");
 assert.equal(get(q4Tp8Fp8, "--decode-context-parallel-size"), "4");
 assert.equal(get(q4Tp8Fp8, "--max-num-batched-tokens"), "9216");
+assert.equal(get(q4Tp8Fp8, "--long-prefill-token-threshold"), "2560");
 assert.equal(get(q4Tp8Fp8, "--max-num-seqs"), "8");
 assert.equal(q4Tp8Fp8.env.CUDA_VISIBLE_DEVICES, "0,1,2,3,4,5,6,7");
 assert.equal(q4Tp8Fp8.env.NCCL_P2P_LEVEL, "SYS");
@@ -183,6 +207,7 @@ const q4Tp8Nv = build(long, {weight:"nvfp4", method:"none", kv:"nvfp4", tp:8});
 assert.equal(get(q4Tp8Nv, "--tensor-parallel-size"), "8");
 assert.equal(get(q4Tp8Nv, "--decode-context-parallel-size"), "4");
 assert.equal(get(q4Tp8Nv, "--max-num-batched-tokens"), "10240");
+assert.equal(get(q4Tp8Nv, "--long-prefill-token-threshold"), null);
 assert.equal(get(q4Tp8Nv, "--kv-cache-dtype"), "nvfp4");
 const q4Tp8Dcp2 = build(long, {weight:"nvfp4", method:"dflash", kv:"nvfp4", tp:8, dcp:2});
 assert.equal(get(q4Tp8Dcp2, "--decode-context-parallel-size"), "2");
@@ -191,9 +216,67 @@ const q38Tp8 = build(q38Multi, {weight:"fp8", method:"dspark", tp:8});
 assert.equal(get(q38Tp8, "--tensor-parallel-size"), "8");
 assert.equal(get(q38Tp8, "--decode-context-parallel-size"), null);
 assert.equal(get(q38Tp8, "--max-num-batched-tokens"), "8192");
+assert.equal(get(q38Tp8, "--long-prefill-token-threshold"), "2048");
 assert.equal(get(q38Tp8, "--max-num-seqs"), "4");
 assert.equal(get(q38Tp8, "--max-model-len"), "-1");
 
+// TP4 + EP4 default ON tests (Qwen4 TP4 default ON, opt-out valid, Qwen3.8 & TP8 rejected)
+const q4Tp4Default = build(multi, {weight:"nvfp4", method:"dflash", tp:4});
+assert.equal(selectionOf(q4Tp4Default).ep, true);
+assert.ok(q4Tp4Default.args.includes("--enable-expert-parallel"));
+assert.strictEqual(validateCard(q4Tp4Default), q4Tp4Default);
+const q4Tp4EpOff = build(multi, {weight:"nvfp4", method:"dflash", tp:4, ep:false});
+assert.equal(selectionOf(q4Tp4EpOff).ep, false);
+assert.ok(!q4Tp4EpOff.args.includes("--enable-expert-parallel"));
+assert.strictEqual(validateCard(q4Tp4EpOff), q4Tp4EpOff);
+assert.throws(()=>build(q38Multi, {tp:4, ep:true}), /MoE/);
+assert.throws(()=>build(multi, {tp:8, ep:true}), /EP=8/);
+
 assert.throws(()=>validateCard({...q4Tp8Fp8, args:[...q4Tp8Fp8.args, "--enable-expert-parallel"]}), /EP=8/);
 assert.throws(()=>validateCard({...q4Tp8Fp8, env:{...q4Tp8Fp8.env, NCCL_P2P_LEVEL:"PIX"}}), /PIX/);
-console.log("PASS: 4 cards, 14 legacy argv/env round trips from raw and expanded templates, TP4/TP8 automatic fit, method switches, validation and cache conflicts.");
+
+// Global SM75 optimization injector for arbitrary / legacy / personal profiles
+const bareQ4 = ensureSm75Optimizations({
+  id: "personal-bare",
+  personal: true,
+  format: "nvfp4",
+  args: ["/models/Qwen4-35B-A3B-NVFP4", "--dtype", "half", "--tensor-parallel-size", "4", "--max-num-seqs", "2"],
+  env: {},
+}, {upgradeDefaults: true});
+assert.equal(bareQ4.env.VLLM_SM75_PROFILE, "auto");
+assert.equal(bareQ4.env.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC, "1");
+assert.equal(bareQ4.env.NCCL_P2P_LEVEL, "SYS");
+assert.ok(bareQ4.args.includes("--enable-hc-sp"));
+assert.ok(bareQ4.args.includes("--enable-expert-parallel"));
+assert.equal(get(bareQ4, "--decode-context-parallel-size"), "2");
+assert.equal(JSON.parse(get(bareQ4, "--additional-config")).gdn_prefill_backend, "triton");
+assert.equal(get(bareQ4, "--prefix-cache-eviction"), "gds");
+assert.ok(bareQ4.args.includes("--prefix-cache-leaf-last"));
+assert.equal(get(bareQ4, "--kv-offloading-size"), "16");
+assert.equal(get(bareQ4, "--max-num-batched-tokens"), "5120");
+assert.equal(get(bareQ4, "--long-prefill-token-threshold"), "2560");
+assert.equal(get(bareQ4, "--gpu-memory-utilization"), "0.91");
+
+const staleStreamingQ4 = ensureSm75Optimizations({
+  id: "personal-stale-5376",
+  personal: true,
+  format: "nvfp4",
+  args: ["/models/Qwen4-35B-A3B-NVFP4", "--dtype", "half", "--tensor-parallel-size", "4",
+         "--max-num-seqs", "4", "--max-num-batched-tokens", "5376", "--long-prefill-token-threshold", "1280"],
+  env: {},
+}, {upgradeDefaults: true});
+assert.equal(get(staleStreamingQ4, "--max-num-batched-tokens"), "5120");
+assert.equal(get(staleStreamingQ4, "--long-prefill-token-threshold"), "1920");
+
+const legacyQ38 = ensureSm75Optimizations({
+  id: "personal-q38",
+  personal: true,
+  format: "fp8",
+  args: ["/models/Qwen3.8-27B-FP8", "--dtype", "half", "--tensor-parallel-size", "4", "--additional-config", '{"gdn_prefill_backend":"flashqla_legacy"}'],
+  env: {},
+}, {upgradeDefaults: true});
+assert.equal(legacyQ38.env.VLLM_SM75_PROFILE, "auto");
+assert.equal(JSON.parse(get(legacyQ38, "--additional-config")).gdn_prefill_backend, "triton");
+assert.ok(!legacyQ38.args.includes("--enable-expert-parallel"));
+
+console.log("PASS: 4 cards, 14 legacy argv/env round trips, global SM75 defaults (Qwen4 k=8+EP4 & Qwen3.8 GDN-TC), TP8 automatic fit, method switches, validation and cache conflicts.");

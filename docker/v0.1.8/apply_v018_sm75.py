@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply vLLM-SM75 v0.1.8 P0+P1+P2 patches cleanly onto vLLM v0.35.0 + v0.1.7 base.
+"""Apply vLLM-SM75 v0.1.8 unified SM75 optimizations cleanly onto vLLM v0.35.0 + v0.1.7 base.
 
 Supports --site-dir <path> for dry-run verification against an extracted tree.
 """
@@ -171,11 +171,14 @@ def apply_all(site: Path) -> None:
                 "    VLLM_SM75_QSA_FLASHINFER_PREFILL: bool = True\n"
                 "    VLLM_QWEN4_SM75_TUNING: bool = True\n"
                 "    VLLM_SM75_QSA_INDEXER_CUBLAS: bool = True\n"
+                "    VLLM_SM75_QSA_INDEXER_FP16_SCORES: bool = True\n"
                 "    VLLM_SM75_QSA_ATTN_CUDA: bool = True\n"
                 "    VLLM_QWEN4_SM75_FUSED_FRAGMENTS: bool = True\n"
                 "    VLLM_QWEN4_SM75_GDN_WARPS: int = 2\n"
                 "    VLLM_SM75_DIRECT_DCP: bool = True\n"
-                "    VLLM_SM75_SYMM_HC: bool = True\n"
+                "    VLLM_SM75_SYMM_HC: bool = False\n"
+                "    VLLM_SM75_DRAFT_LOCAL_ARGMAX: bool = True\n"
+                "    VLLM_SM75_BATCH_SHARDED_SAMPLING: bool = True\n"
                 "    VLLM_SM75_GDN_TC: bool = True\n"
                 "    VLLM_SM75_GDN_TC_WU: bool = True\n"
                 '    VLLM_MOE_TOPK_NORM_CALIBRATION: str = "none"\n'
@@ -205,6 +208,8 @@ def apply_all(site: Path) -> None:
                 '    "VLLM_QWEN4_SM75_GDN_WARPS": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().gdn_warps,\n'
                 '    "VLLM_SM75_DIRECT_DCP": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().direct_dcp,\n'
                 '    "VLLM_SM75_SYMM_HC": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().symm_hc,\n'
+                '    "VLLM_SM75_DRAFT_LOCAL_ARGMAX": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().draft_local_argmax,\n'
+                '    "VLLM_SM75_BATCH_SHARDED_SAMPLING": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().batch_sharded_sampling,\n'
                 '    "VLLM_SM75_GDN_TC": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().gdn_tc,\n'
                 '    "VLLM_SM75_GDN_TC_WU": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().gdn_tc_wu,\n'
                 '    "VLLM_MOE_TOPK_NORM_CALIBRATION": lambda: __import__("vllm.sm75_config", fromlist=["get_sm75_config"]).get_sm75_config().moe_topk_calibration,\n'
@@ -315,6 +320,16 @@ def apply_all(site: Path) -> None:
         site / "vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py",
         [
             (
+                "    elif moe_config is not None and moe_config.moe_parallel_config.use_ep:\n"
+                '        gemm_type = "grouped_contiguous"',
+                "    elif (\n"
+                "        moe_config is not None\n"
+                "        and moe_config.moe_parallel_config.use_ep\n"
+                "        and not current_platform.is_device_capability(75)\n"
+                "    ):\n"
+                '        gemm_type = "grouped_contiguous"',
+            ),
+            (
                 "        self.compute_config_str = json.dumps(self.compute_config)\n"
                 "        self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)\n"
                 "        self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)\n",
@@ -324,11 +339,6 @@ def apply_all(site: Path) -> None:
                 "        self.w2_compute_config_str = self.compute_config_str\n"
                 '        self.w2_applies_router_weights = getattr(self.humming_configs["w2"], "use_routed_output_scale", False)\n'
                 "        if self.w2_applies_router_weights:\n"
-                "            self.w13_tuning_config = [\n"
-                '                (lo, hi, {**config, "use_stream_k": False})\n'
-                "                for lo, hi, config in self.w13_tuning_config\n"
-                "            ]\n"
-                "            self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)\n"
                 "            self.w2_tuning_config = [\n"
                 '                (lo, hi, {**config, "use_stream_k": False})\n'
                 "                for lo, hi, config in self.w2_tuning_config\n"
@@ -747,7 +757,8 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # P1.1: ops/qsa.py -> dispatch FP8 & NVFP4 prefill to qsa_sm75_paged.cu WMMA
+    # P1.1: ops/qsa.py -> dispatch FP8 & NVFP4 prefill + decode (CUDA Graph safe)
+    #       to qsa_sm75_paged.cu WMMA with optimal num_splits, and allow DCP2/4
     # ------------------------------------------------------------------
     patch_file(
         site / "vllm/models/qwen4_exp/nvidia/ops/qsa.py",
@@ -757,20 +768,84 @@ def apply_all(site: Path) -> None:
                 "from functools import lru_cache\nfrom vllm.sm75_config import get_sm75_config\n",
             ),
             (
+                "    block_n, partial_warps, num_tiles, num_splits = _select_config(\n"
+                "        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8, nvfp4\n"
+                "    )\n\n"
+                "    out_lse = (\n"
+                "        torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)\n"
+                "        if return_lse\n"
+                "        else out\n"
+                "    )\n"
+                "    # Split=1 writes output directly and compiles out all workspace accesses.\n"
+                "    if num_splits == 1:\n"
+                "        partial_output = out\n"
+                "        partial_lse = out_lse\n"
+                "    else:\n"
+                "        # FP32 partials preserve accuracy when merging independently normalized\n"
+                "        # splits.\n"
+                "        partial_output = torch.empty(\n"
+                "            (num_splits, *q.shape), dtype=torch.float32, device=q.device\n"
+                "        )\n"
+                "        partial_lse = torch.empty(\n"
+                "            (num_splits, q.shape[0], q.shape[1]),\n"
+                "            dtype=torch.float32,\n"
+                "            device=q.device,\n"
+                "        )\n\n"
                 "    # Only overlap when a merge kernel follows; single-pass has no consumer to chain.\n"
                 "    use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()\n"
                 "    partial_grid = (q.shape[0], k_cache.shape[2], num_splits)\n"
                 "    _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](",
-                "    use_wmma = False\n"
-                "    if (\n"
-                "        use_prefill_config\n"
-                "        and get_sm75_config().qsa_attn_cuda\n"
+                "    block_n, partial_warps, num_tiles, num_splits = _select_config(\n"
+                "        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8, nvfp4\n"
+                "    )\n\n"
+                "    want_wmma = (\n"
+                "        get_sm75_config().qsa_attn_cuda\n"
                 "        and _is_sm75()\n"
                 "        and not physical_indices\n"
                 "        and q.shape[2] == 256\n"
                 "        and group_size <= 8\n"
-                "        and not torch.cuda.is_current_stream_capturing()\n"
-                "    ):\n"
+                "        and k_cache.dtype in (torch.uint8, torch.float16)\n"
+                "        and (is_fp8 or q.dtype == torch.float16)\n"
+                "        and (not is_fp8 or k_cache.dtype == torch.uint8)\n"
+                "        and k_cache.data_ptr() % 16 == 0\n"
+                "        and v_cache.data_ptr() % 16 == 0\n"
+                "        and all(st * k_cache.element_size() % 16 == 0 for st in k_cache.stride()[:3])\n"
+                "        and all(st * v_cache.element_size() % 16 == 0 for st in v_cache.stride()[:3])\n"
+                "    )\n"
+                "    if want_wmma:\n"
+                "        wmma_tiles = (selection_width + 31) // 32\n"
+                "        if q.shape[0] <= 64:\n"
+                "            if q.shape[0] <= 1:\n"
+                "                wmma_target = 32 if nvfp4 else 16\n"
+                "            elif q.shape[0] <= 4:\n"
+                "                wmma_target = 16\n"
+                "            else:\n"
+                "                wmma_target = 8\n"
+                "            num_splits = max(1, min(wmma_target, wmma_tiles))\n"
+                "        else:\n"
+                "            num_splits = max(1, min(num_splits, wmma_tiles))\n\n"
+                "    out_lse = (\n"
+                "        torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)\n"
+                "        if return_lse\n"
+                "        else out\n"
+                "    )\n"
+                "    # Split=1 writes output directly and compiles out all workspace accesses.\n"
+                "    if num_splits == 1:\n"
+                "        partial_output = out\n"
+                "        partial_lse = out_lse\n"
+                "    else:\n"
+                "        # FP32 partials preserve accuracy when merging independently normalized\n"
+                "        # splits.\n"
+                "        partial_output = torch.empty(\n"
+                "            (num_splits, *q.shape), dtype=torch.float32, device=q.device\n"
+                "        )\n"
+                "        partial_lse = torch.empty(\n"
+                "            (num_splits, q.shape[0], q.shape[1]),\n"
+                "            dtype=torch.float32,\n"
+                "            device=q.device,\n"
+                "        )\n\n"
+                "    use_wmma = False\n"
+                "    if want_wmma:\n"
                 "        from .qsa_sm75_paged import launch_paged_wmma\n\n"
                 "        q_wmma = q\n"
                 "        s_scale_wmma = softmax_scale\n"
@@ -807,6 +882,10 @@ def apply_all(site: Path) -> None:
                 "        launch_pdl=use_pdl,\n"
                 "    )\n"
                 "    if num_splits == 1:",
+            ),
+            (
+                "assert head_dim == 144 and query_dtype == torch.float16 and dcp_world_size == 2",
+                "assert head_dim == 144 and query_dtype == torch.float16 and dcp_world_size in (2, 4)",
             ),
         ],
     )
@@ -1011,7 +1090,6 @@ def apply_all(site: Path) -> None:
                 "        workspace = getattr(self, 'direct_sm75_dcp_workspace', None)\n"
                 "        if (\n"
                 "            workspace is not None\n"
-                "            and not use_prefill_config\n"
                 "            and query.shape[0] <= workspace.max_tokens\n"
                 "            and partial_out.dtype == torch.float32\n"
                 "        ):\n"
@@ -1045,6 +1123,9 @@ def apply_all(site: Path) -> None:
                 "            self.kv_cache_dtype,\n"
                 "            index_group=index_group,\n"
                 "        )\n"
+                "        if fp16_sm75 and get_sm75_config().qsa_attn_cuda:\n"
+                "            from .ops.qsa_sm75_paged import _fp8_lut\n"
+                '            _fp8_lut(torch.device("cuda", torch.cuda.current_device()), self.impl.nvfp4)\n'
                 "        self.impl.direct_sm75_dcp_workspace = None\n"
                 "        _dcp_sz = parallel_config.decode_context_parallel_size\n"
                 "        if (\n"
@@ -1374,6 +1455,22 @@ def apply_all(site: Path) -> None:
                 "        ):\n"
                 '            raise ValueError("DFlash2 capture requires PP1 and full-token auxiliary states")',
             ),
+            (
+                "    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:\n"
+                "        return self.logits_processor(self.lm_head, hidden_states)",
+                "    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:\n"
+                "        return self.logits_processor(self.lm_head, hidden_states)\n\n"
+                "    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:\n"
+                "        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)",
+            ),
+            (
+                "    def get_mtp_target_hidden_states(self) -> torch.Tensor | None:\n"
+                "        return self.language_model.get_mtp_target_hidden_states()",
+                "    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:\n"
+                "        return self.language_model.compute_logits_local(hidden_states)\n\n"
+                "    def get_mtp_target_hidden_states(self) -> torch.Tensor | None:\n"
+                "        return self.language_model.get_mtp_target_hidden_states()",
+            ),
         ],
     )
 
@@ -1640,7 +1737,8 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Beta7: Scheduler SM75 four-way prefill supports DCP2/4 & TP8 batch budgets
+    # Scheduler SM75 four-way prefill supports DCP2/4 & TP8 batch budgets;
+    # QSA prefill DCP2/4 relaxation (ops/qsa.py already updated in P1.1 above)
     # ------------------------------------------------------------------
     patch_file(
         site / "vllm/v1/core/sched/scheduler.py",
@@ -1656,16 +1754,6 @@ def apply_all(site: Path) -> None:
         ],
     )
 
-    # Beta7: Relax DCP=2 assertions in ops/qsa.py and ops/qsa_prefill_sm75.py for TP8+DCP4
-    patch_file(
-        site / "vllm/models/qwen4_exp/nvidia/ops/qsa.py",
-        [
-            (
-                "assert head_dim == 144 and query_dtype == torch.float16 and dcp_world_size == 2",
-                "assert head_dim == 144 and query_dtype == torch.float16 and dcp_world_size in (2, 4)",
-            ),
-        ],
-    )
     patch_file(
         site / "vllm/models/qwen4_exp/nvidia/ops/qsa_prefill_sm75.py",
         [
@@ -1677,7 +1765,199 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Beta6 Module 3: Unified Humming FP8 W8A16 Dense GEMM on SM75
+    # Opt 5: SM75 lm_head PCIe communication reduction
+    # 5a) Local argmax reduction for DFlash2 & Qwen4 MTP drafters (auto on SM75)
+    # 5b) Batch-sharded target sampling auto-enable on SM75 PCIe (incl. seq=1)
+    # ------------------------------------------------------------------
+    patch_file(
+        site / "vllm/model_executor/models/qwen3_dflash.py",
+        [
+            (
+                "    def compute_logits(\n"
+                "        self,\n"
+                "        hidden_states: torch.Tensor,\n"
+                "    ) -> torch.Tensor | None:",
+                "    def get_top_tokens(\n"
+                "        self,\n"
+                "        hidden_states: torch.Tensor,\n"
+                "    ) -> torch.Tensor:\n"
+                "        top = self.logits_processor.get_top_tokens(self.lm_head, hidden_states)\n"
+                "        if self.draft_id_to_target_id is not None:\n"
+                "            return top + self.draft_id_to_target_id[top].to(top.dtype)\n"
+                "        return top\n\n"
+                "    def compute_logits(\n"
+                "        self,\n"
+                "        hidden_states: torch.Tensor,\n"
+                "    ) -> torch.Tensor | None:",
+            ),
+        ],
+    )
+
+    patch_file(
+        site / "vllm/models/qwen4_exp/nvidia/mtp.py",
+        [
+            (
+                "        current_step_idx = spec_step_idx % self.num_mtp_layers\n"
+                "        full_num_tokens = positions.shape[-1]\n"
+                "        if self.use_hc_sequence_parallel:\n",
+                "        from vllm.sm75_config import get_sm75_config\n\n"
+                "        current_step_idx = spec_step_idx % self.num_mtp_layers\n"
+                "        full_num_tokens = positions.shape[-1]\n"
+                "        hc_sequence_parallel = self.use_hc_sequence_parallel and (\n"
+                "            not get_sm75_config().qwen4_tuning or full_num_tokens > 128\n"
+                "        )\n"
+                "        if hc_sequence_parallel:\n",
+            ),
+            (
+                "        layer = self.layers[current_step_idx]\n"
+                "        hidden_states, block_output, injection = layer(\n"
+                "            hidden_states=hidden_states,\n"
+                "            prev_block_output=prev_block_output,\n"
+                "            prev_injection=None,\n"
+                "            positions=positions,\n"
+                "            input_ids=None,\n"
+                "            query_start_loc=None,\n"
+                "            ngram_context=None,\n"
+                "        )",
+                "        layer = self.layers[current_step_idx]\n"
+                "        hidden_states, block_output, injection = layer(\n"
+                "            hidden_states=hidden_states,\n"
+                "            prev_block_output=prev_block_output,\n"
+                "            prev_injection=None,\n"
+                "            positions=positions,\n"
+                "            input_ids=None,\n"
+                "            query_start_loc=None,\n"
+                "            ngram_context=None,\n"
+                "            hc_sequence_parallel=hc_sequence_parallel,\n"
+                "        )",
+            ),
+            (
+                "        if self.use_hc_sequence_parallel:\n"
+                "            # Gather both outputs together, then restore their contiguous layouts.",
+                "        if hc_sequence_parallel:\n"
+                "            # Gather both outputs together, then restore their contiguous layouts.",
+            ),
+            (
+                "    def compute_logits(\n"
+                "        self, hidden_states: torch.Tensor, spec_step_idx: int = 0\n"
+                "    ) -> torch.Tensor | None:\n"
+                "        return self.logits_processor(self.lm_head, hidden_states)",
+                "    def get_top_tokens(\n"
+                "        self, hidden_states: torch.Tensor, spec_step_idx: int = 0\n"
+                "    ) -> torch.Tensor:\n"
+                "        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)\n\n"
+                "    def compute_logits(\n"
+                "        self, hidden_states: torch.Tensor, spec_step_idx: int = 0\n"
+                "    ) -> torch.Tensor | None:\n"
+                "        return self.logits_processor(self.lm_head, hidden_states)",
+            ),
+        ],
+    )
+
+    patch_file(
+        site / "vllm/v1/worker/gpu/spec_decode/speculator.py",
+        [
+            (
+                "    def _validate_local_argmax_reduction(self) -> None:\n"
+                "        if not self.use_local_argmax_reduction:\n"
+                "            return",
+                "    def _validate_local_argmax_reduction(self) -> None:\n"
+                "        if not self.use_local_argmax_reduction:\n"
+                "            from vllm.platforms import current_platform\n"
+                "            from vllm.sm75_config import get_sm75_config\n\n"
+                "            if (\n"
+                "                current_platform.is_device_capability(75)\n"
+                "                and get_sm75_config().draft_local_argmax\n"
+                "                and self.vllm_config.parallel_config.tensor_parallel_size > 1\n"
+                "                and not self.use_draft_logits\n"
+                "                and not self.use_acceptance_estimator\n"
+                "                and self.draft_watermarker is None\n"
+                '                and self.speculative_config.draft_sample_method != "probabilistic"\n'
+                '                and hasattr(self.model, "get_top_tokens")\n'
+                "            ):\n"
+                "                self.use_local_argmax_reduction = True\n"
+                "            else:\n"
+                "                return",
+            ),
+        ],
+    )
+
+    patch_file(
+        site / "vllm/config/vllm.py",
+        [
+            (
+                "    def _validate_batch_sharded_sampling(self) -> None:\n"
+                '        """Validate `enable_batch_sharded_sampling` against the rest of the config."""\n'
+                "        if not self.parallel_config.enable_batch_sharded_sampling:\n"
+                "            # Default to False if not set.\n"
+                "            self.parallel_config.enable_batch_sharded_sampling = False\n"
+                "            return\n\n"
+                "        blockers: list[str] = []\n"
+                "        tp_size = self.parallel_config.tensor_parallel_size\n\n"
+                "        if tp_size <= 1:\n"
+                '            blockers.append("tensor_parallel_size is 1, so there is nothing to shard")\n'
+                "        elif self.scheduler_config.max_num_seqs < tp_size:\n"
+                "            # Requests are assigned to ranks whole, so fewer slots than ranks\n"
+                "            # leaves some ranks without work in every step.\n"
+                "            blockers.append(\n"
+                '                f"max_num_seqs ({self.scheduler_config.max_num_seqs}) is below "\n'
+                '                f"tensor_parallel_size ({tp_size})"\n'
+                "            )",
+                "    def _validate_batch_sharded_sampling(self) -> None:\n"
+                '        """Validate `enable_batch_sharded_sampling` against the rest of the config."""\n'
+                "        is_sm75 = current_platform.is_device_capability(75)\n"
+                "        auto_requested = False\n"
+                "        if self.parallel_config.enable_batch_sharded_sampling is None:\n"
+                "            if is_sm75:\n"
+                "                from vllm.sm75_config import get_sm75_config\n\n"
+                "                if (\n"
+                "                    get_sm75_config().batch_sharded_sampling\n"
+                "                    and self.parallel_config.tensor_parallel_size > 1\n"
+                "                    and not self.cache_config.enable_extensible_kv_cache\n"
+                "                ):\n"
+                "                    auto_requested = True\n"
+                "                    self.parallel_config.enable_batch_sharded_sampling = True\n"
+                "            if not auto_requested:\n"
+                "                self.parallel_config.enable_batch_sharded_sampling = False\n"
+                "                return\n"
+                "        elif not self.parallel_config.enable_batch_sharded_sampling:\n"
+                "            self.parallel_config.enable_batch_sharded_sampling = False\n"
+                "            return\n\n"
+                "        blockers: list[str] = []\n"
+                "        tp_size = self.parallel_config.tensor_parallel_size\n\n"
+                "        if tp_size <= 1:\n"
+                '            blockers.append("tensor_parallel_size is 1, so there is nothing to shard")\n'
+                "        elif not is_sm75 and self.scheduler_config.max_num_seqs < tp_size:\n"
+                "            # On PCIe SM75 even max_num_seqs=1 cuts lm_head traffic by 75%.\n"
+                "            blockers.append(\n"
+                '                f"max_num_seqs ({self.scheduler_config.max_num_seqs}) is below "\n'
+                '                f"tensor_parallel_size ({tp_size})"\n'
+                "            )",
+            ),
+            (
+                "        if blockers:\n"
+                "            raise ValueError(\n"
+                '                "Batch-sharded sampling was explicitly enabled via "\n'
+                '                "the --enable-batch-sharded-sampling flag, but is not supported "\n'
+                '                "in this configuration for the following reason(s): "\n'
+                '                f"{\'; \'.join(blockers)}."\n'
+                "            )",
+                "        if blockers:\n"
+                "            if auto_requested:\n"
+                "                self.parallel_config.enable_batch_sharded_sampling = False\n"
+                "                return\n"
+                "            raise ValueError(\n"
+                '                "Batch-sharded sampling was explicitly enabled via "\n'
+                '                "the --enable-batch-sharded-sampling flag, but is not supported "\n'
+                '                "in this configuration for the following reason(s): "\n'
+                '                f"{\'; \'.join(blockers)}."\n'
+                "            )",
+            ),
+        ],
+    )
+
+    # ------------------------------------------------------------------
+    # Module 3: Unified Humming FP8 W8A16 Dense GEMM on SM75
     # Controlled by VLLM_SM75_PROFILE / VLLM_SM75_HUMMING_FP8_DENSE.
     # ------------------------------------------------------------------
     patch_file(
@@ -1702,7 +1982,7 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Beta6 Module 4: MoE Top-K Norm Calibration (Watch Your Norms Eq. 4)
+    # Module 4: MoE Top-K Norm Calibration (Watch Your Norms Eq. 4)
     # 1) Preserve original k_train before/independent of hf_overrides (supports text_config).
     # 2) Zero-sync, CUDA-graph-safe single-TopK token_alpha scaling in fused_topk_router.py.
     # ------------------------------------------------------------------
@@ -1893,7 +2173,7 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Beta7: Relax sm75_kv_report.check_views for DCP2/4 & none/MTP/DFlash2
+    # Relax sm75_kv_report.check_views for DCP2/4 & none/MTP/DFlash2
     # ------------------------------------------------------------------
     patch_file(
         site / "vllm/v1/sm75_kv_report.py",

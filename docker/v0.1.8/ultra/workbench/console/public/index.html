@@ -7,7 +7,7 @@
   ><link rel="icon" href="/brand/favicon.svg" /><link
     rel="manifest"
     href="/brand/manifest.webmanifest"
-  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.1.7" />
+  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.1.8-beta2" />
   <body>
     <aside id="consoleSidebar" hidden>
       <h2 class="brand">
@@ -149,8 +149,8 @@
         <div id="scenarioCards"></div>
         <div id="profileList">
           <div class="actions">
-            <p>我的配置</p>
-            <button id="createProfile">新建配置</button
+            <p>自定义模型与导入</p>
+            <button id="createProfile">新建自定义配置</button
             ><button id="importProfile">导入配置</button><button type="button" data-open-api-access>API 地址 / Key</button>
           </div>
           <div id="profileCards" class="profile-cards"></div>
@@ -541,117 +541,151 @@
           </details>
         </div>
       </section>
-      <section id="chat" hidden>
-        <div id="messages" role="log" aria-label="对话消息"></div>
-        <div class="chat-bottom">
-          <div class="chat-controls">
-            <label
-              >模型<select id="model" aria-label="会话模型">
-                <option value="">加载当前模型…</option>
-              </select></label
-            ><label
-              >思考强度<select id="chatThinking">
-                <option value="default">模型默认</option>
-                <option value="off">关闭</option>
-                <option value="low">低</option>
-                <option value="medium">中</option>
-                <option value="high">高</option>
-              </select></label
-            >
-            <details id="chatParameters">
-              <summary>生成参数</summary>
-              <div class="chat-parameter-panel">
-                <label
-                  >参数方案<select id="chatParameterMode">
-                    <option value="recommended">模型推荐</option>
-                    <option value="custom">自定义</option>
-                  </select></label
-                >
-                <div class="chat-sampling-grid">
-                  <label
-                    >温度 Temperature<input
-                      id="chatTemperature"
-                      type="number"
-                      min="0"
-                      max="2"
-                      step="0.05" /></label
-                  ><label
-                    >Top P<input
-                      id="chatTopP"
-                      type="number"
-                      min="0.01"
-                      max="1"
-                      step="0.01" /></label
-                  ><label
-                    >Top K<input
-                      id="chatTopK"
-                      type="number"
-                      min="-1"
-                      step="1"
-                      placeholder="-1 不限制" /></label
-                  ><label
-                    >Min P<input
-                      id="chatMinP"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.01" /></label
-                  ><label
-                    >存在惩罚 Presence<input id="chatPresence" type="number" min="-2" max="2" step="0.1" /></label
-                  ><label
-                    >重复惩罚<input
-                      id="chatRepetition"
-                      type="number"
-                      min="0.01"
-                      step="0.01" /></label
-                  ><label
-                    >最大输出 tokens<input
-                      id="maxTokens"
-                      type="number"
-                      min="1"
-                      step="1"
-                      placeholder="服务默认"
-                  /></label>
-                </div>
-                <div class="actions">
-                  <select
-                    id="samplingTemplate"
-                    aria-label="生成参数模板"
-                  ></select
-                  ><button type="button" id="loadSampling">套用</button>
-                </div>
-                <div class="actions">
-                  <input id="samplingName" placeholder="模板名称" /><button
-                    type="button"
-                    id="saveSampling"
-                  >
-                    保存模板
-                  </button>
-                </div>
-                <p id="chatParameterHint" class="help"></p>
-              </div>
-            </details>
-            <button id="clearChat" title="开始新会话" aria-label="开始新会话">
-              ＋
-            </button>
+      <section id="chat" hidden data-empty="true">
+        <div id="messages" class="dsh-surface" role="log" aria-label="对话消息"></div>
+        <div class="chat-bottom dsh-surface">
+          <div class="chat-hero" id="chatHero">
+            <h2 id="chatHeroTitle">快速会话</h2>
+            <p class="chat-hero-sub">直连当前本地推理引擎 · 支持流式思考、多图粘贴拖拽与生成参数微调</p>
           </div>
-          <form id="chatForm">
-              <input id="chatImages" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
-              <button type="button" id="pickChatImages">图片</button><span id="chatImageList"></span>
-            <textarea
-              id="prompt"
-              rows="2"
-              placeholder="输入消息 · Enter 发送，Shift + Enter 换行"
-              aria-label="输入消息"
-            ></textarea>
-            <div class="composer-actions">
-              <span>Shift + Enter 换行</span
-              ><button type="button" id="cancel" hidden>停止生成</button
-              ><button id="sendChat" class="primary">发送 ↑</button>
+          <form id="chatForm" class="chat-composer">
+            <input id="chatImages" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+            <div id="chatImageList" class="chat-attachment-rail" hidden></div>
+            <div class="chat-composer-scroll">
+              <textarea
+                id="prompt"
+                rows="1"
+                placeholder="输入消息…（Enter 发送，Shift + Enter 换行，支持粘贴或拖入图片）"
+                aria-label="输入消息"
+              ></textarea>
+            </div>
+            <div class="chat-composer-row">
+              <div class="chat-composer-tools">
+                <button type="button" id="pickChatImages" class="chat-circle-btn" title="添加图片（最多 8 张，支持粘贴/拖拽）" aria-label="添加图片">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2.5"/>
+                    <circle cx="7.2" cy="8.1" r="1.25" fill="currentColor" stroke="none"/>
+                    <path d="M3.5 14l4.1-4.1a1 1 0 0 1 1.4 0l2.2 2.2 1.8-1.8a1 1 0 0 1 1.4 0L16.8 13"/>
+                  </svg>
+                </button>
+                <button type="button" id="clearChat" class="chat-circle-btn" title="开始新会话" aria-label="开始新会话">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                    <path d="M8 3v10M3 8h10"/>
+                  </svg>
+                </button>
+                <details id="chatParameters" class="chat-param-menu">
+                  <summary class="chat-chip-trigger" title="生成参数与采样模板">
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                      <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+                      <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/>
+                      <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+                      <circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/>
+                    </svg>
+                    <span>生成参数</span>
+                    <i id="chatParamDot" class="chat-param-dot" hidden></i>
+                  </summary>
+                  <div class="chat-parameter-panel">
+                    <label
+                      >参数方案<select id="chatParameterMode">
+                        <option value="recommended">模型推荐</option>
+                        <option value="custom">自定义</option>
+                      </select></label
+                    >
+                    <div class="chat-sampling-grid">
+                      <label
+                        >温度 Temperature<input
+                          id="chatTemperature"
+                          type="number"
+                          min="0"
+                          max="2"
+                          step="0.05" /></label
+                      ><label
+                        >Top P<input
+                          id="chatTopP"
+                          type="number"
+                          min="0.01"
+                          max="1"
+                          step="0.01" /></label
+                      ><label
+                        >Top K<input
+                          id="chatTopK"
+                          type="number"
+                          min="-1"
+                          step="1"
+                          placeholder="-1 不限制" /></label
+                      ><label
+                        >Min P<input
+                          id="chatMinP"
+                          type="number"
+                          min="0"
+                          max="1"
+                          step="0.01" /></label
+                      ><label
+                        >存在惩罚 Presence<input id="chatPresence" type="number" min="-2" max="2" step="0.1" /></label
+                      ><label
+                        >重复惩罚<input
+                          id="chatRepetition"
+                          type="number"
+                          min="0.01"
+                          step="0.01" /></label
+                      ><label
+                        >最大输出 tokens<input
+                          id="maxTokens"
+                          type="number"
+                          min="1"
+                          step="1"
+                          placeholder="服务默认"
+                      /></label>
+                    </div>
+                    <div class="actions">
+                      <select
+                        id="samplingTemplate"
+                        aria-label="生成参数模板"
+                      ></select
+                      ><button type="button" id="loadSampling">套用</button>
+                    </div>
+                    <div class="actions">
+                      <input id="samplingName" placeholder="模板名称" /><button
+                        type="button"
+                        id="saveSampling"
+                      >
+                        保存模板
+                      </button>
+                    </div>
+                    <p id="chatParameterHint" class="help"></p>
+                  </div>
+                </details>
+              </div>
+              <div class="chat-composer-trailing">
+                <select id="model" class="chat-inline-select chat-model-select" aria-label="会话模型" title="会话模型">
+                  <option value="">加载当前模型…</option>
+                </select>
+                <select id="chatThinking" class="chat-inline-select chat-thinking-select" aria-label="思考强度" title="思考强度">
+                  <option value="default">思考 默认</option>
+                  <option value="off">思考 关</option>
+                  <option value="low">思考 低</option>
+                  <option value="medium">思考 中</option>
+                  <option value="high">思考 高</option>
+                </select>
+                <button type="button" id="cancel" class="chat-primary-btn chat-stop-btn" title="停止生成" aria-label="停止生成" hidden>
+                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                    <rect x="3" y="3" width="10" height="10" rx="2.8" fill="currentColor"/>
+                  </svg>
+                </button>
+                <button type="submit" id="sendChat" class="chat-primary-btn" title="发送消息 (Enter)" aria-label="发送消息">
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor"/>
+                  </svg>
+                </button>
+              </div>
             </div>
           </form>
-          <p id="chatStats" aria-live="polite"></p>
+          <p id="chatStats" class="chat-dock" aria-live="polite"></p>
         </div>
+        <dialog id="chatImagePreviewDialog" class="chat-image-dialog">
+          <img id="chatImagePreviewImg" alt="图片预览" />
+          <button type="button" id="closeChatImagePreview" class="chat-image-dialog-close" aria-label="关闭预览">×</button>
+        </dialog>
       </section>
       <section id="harness" hidden>
         <p id="harnessState">正在连接 DSH…</p>
@@ -964,6 +998,6 @@
         <pre id="logs"></pre>
       </dialog>
     </main>
-    <script type="module" src="/app.js?v=sm75-v0.1.7"></script>
+    <script type="module" src="/app.js?v=sm75-v0.1.8-beta2"></script>
   </body>
 </html>

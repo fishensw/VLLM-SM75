@@ -169,7 +169,17 @@ export function mountBenchLocal({api,run}) {
   }
   for(const[id,which]of [['blSelectSix','six'],['blSelectAll','all'],['blSelectNone','none']])$(id).onclick=()=>{selected=new Set((data?.packs||[]).filter(p=>which==='all'||which==='six'&&p.defaultSelected).map(p=>p.id));paintSelection();remember();if(!record)renderResults();};
   function fillSelect(select,empty,value){const options=[node('option',empty,{value:''})];for(const item of data.jobs){options.push(node('option',`${item.name?item.name+' · ':''}${new Date(item.created).toLocaleString()} · ${item.model.name} · ${item.options?.presetName||'默认'}${item.source==='imported'?' · 导入':''}${item.partialTest?' · 单题复测':''}`,{value:item.id}));}select.replaceChildren(...options);select.value=data.jobs.some(x=>x.id===value)?value:'';}
-  async function loadReport(id){if(!id)return null;if(reports.has(id))return reports.get(id);const row=await api('/console-api/benchlocal/result?id='+encodeURIComponent(id));reports.set(id,row);return row;}
+  function cacheReport(id, row) {
+    if (!id || !row) return;
+    reports.delete(id);
+    reports.set(id, row);
+    const keep = new Set([selectedId, $('blCompare')?.value, $('blCompareTwo')?.value, id].filter(Boolean));
+    for (const key of [...reports.keys()]) {
+      if (reports.size <= 4) break;
+      if (!keep.has(key)) reports.delete(key);
+    }
+  }
+  async function loadReport(id){if(!id)return null;if(reports.has(id)){const cached=reports.get(id);reports.delete(id);reports.set(id,cached);return cached;}const row=await api('/console-api/benchlocal/result?id='+encodeURIComponent(id));cacheReport(id,row);return row;}
   function compared(){const ids=[selectedId,$('blCompare').value,$('blCompareTwo').value].filter(Boolean);return [...new Set(ids)].map(id=>id===selectedId?record:reports.get(id)).filter(Boolean);}
   function overviewPacks(){return (data?.packs||[]).filter(p=>(record?.selection||[...selected]).includes(p.id));}
   function comparability(rows){
@@ -288,7 +298,7 @@ export function mountBenchLocal({api,run}) {
     }catch(error){loadError=true;$('blStatus').textContent=error.message||'能力评测暂时不可用';}finally{loading=false;}
   }
   $('benchToggle-benchlocal').onchange=run(async()=>{await api('/console-api/benchlocal',{enabled:$('benchToggle-benchlocal').checked});await refresh();});
-  async function start(body){remember();$('blRun').disabled=true;$('blStatus').textContent='正在准备评测…';try{const row=await api('/console-api/benchlocal/run',{...body,name:$('blRunName').value.trim()});reports.set(row.id,row);selectedId=row.id;record=row;revision='';data.activeId=row.id;renderResults();await refresh();rememberView();$('blStatus').textContent='';}catch(error){$('blStatus').textContent=error.message;throw error;}finally{paintSelection();}}
+  async function start(body){remember();$('blRun').disabled=true;$('blStatus').textContent='正在准备评测…';try{const row=await api('/console-api/benchlocal/run',{...body,name:$('blRunName').value.trim()});cacheReport(row.id,row);selectedId=row.id;record=row;revision='';data.activeId=row.id;renderResults();await refresh();rememberView();$('blStatus').textContent='';}catch(error){$('blStatus').textContent=error.message;throw error;}finally{paintSelection();}}
   $('blRun').onclick=run(()=>start({packIds:[...selected],options:readOptions()}));
   $('blReplay').onclick=run(()=>start({replayId:selectedId}));
   repair.onclick = run(async () => {
@@ -301,7 +311,7 @@ export function mountBenchLocal({api,run}) {
   $('blCancelName').onclick=()=>$('blNameDialog').close();
   $('blNameForm').onsubmit=event=>{event.preventDefault();run(async()=>{
     const id=nameEditId,row=await api('/console-api/benchlocal/name',{id,name:$('blEditName').value.trim()});
-    reports.set(id,row);if(selectedId===id)record=row;revision='';$('blNameDialog').close();
+    cacheReport(id,row);if(selectedId===id)record=row;revision='';$('blNameDialog').close();
     await refresh();renderResults();$('blStatus').textContent='测试名称已保存';
   })();};
   $('blStop').onclick=run(async()=>{if(data?.activeId)await api('/console-api/benchlocal/cancel',{id:data.activeId});await refresh();});
@@ -310,7 +320,7 @@ export function mountBenchLocal({api,run}) {
   $('blCloseDetail').onclick=()=>{detailCase=null;renderDetail();renderMatrix();rememberView();};
   $('blImport').onclick=()=>$('blImportFiles').click();
   $('blImportFiles').onchange=run(async()=>{
-    for(const file of $('blImportFiles').files){if(file.size>24*1024*1024)throw Error('报告不能超过24 MiB');const value=JSON.parse(await file.text());const row=await api('/console-api/benchlocal/import',{report:value});reports.set(row.id,row);await refresh();if(!selectedId)await choose(row.id);else if(row.id!==selectedId){$('blCompare').value=row.id;renderScores();}}
+    for(const file of $('blImportFiles').files){if(file.size>24*1024*1024)throw Error('报告不能超过24 MiB');const value=JSON.parse(await file.text());const row=await api('/console-api/benchlocal/import',{report:value});cacheReport(row.id,row);await refresh();if(!selectedId)await choose(row.id);else if(row.id!==selectedId){$('blCompare').value=row.id;renderScores();}}
     $('blImportFiles').value='';rememberView();$('blStatus').textContent='报告已导入；当前运行模型未改变';
   });
   $('blDownload').onclick=run(async()=>{

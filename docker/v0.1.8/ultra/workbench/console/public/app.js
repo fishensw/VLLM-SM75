@@ -397,11 +397,17 @@ function installWorkbenchTheme() {
         }, 30);
       };
       new win.MutationObserver(records => {
-        if (records.some(record =>
-          (record.type === "attributes" && !record.target.hasAttribute("data-sm75-font-scale")
-            && !record.target.style?.getPropertyValue("font-size").includes("--ui-fs"))
-          || (record.type === "childList" && !record.target.matches?.("style[data-sm75-font-scale],style[data-sm75-theme]")
-            && [...record.addedNodes].some(node => node.nodeType === 1 || record.target.tagName === "STYLE"))))
+        if (records.some(record => {
+          if (record.type === "attributes") {
+            if (record.target.hasAttribute("data-sm75-font-scale")) return false;
+            const fs = record.target.style?.getPropertyValue("font-size");
+            return Boolean(fs && !fs.includes("--ui-fs"));
+          }
+          return record.type === "childList" && !record.target.matches?.("style[data-sm75-font-scale],style[data-sm75-theme]")
+            && [...record.addedNodes].some(node =>
+              record.target.tagName === "STYLE" ||
+              (node.nodeType === 1 && (node.tagName === "STYLE" || node.tagName === "LINK" || node.hasAttribute?.("style") || node.querySelector?.("style,[style]"))));
+        }))
           schedule();
       }).observe(child.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style"] });
       child.addEventListener("load", event => { if (event.target.tagName === "LINK") schedule(); }, true);
@@ -425,80 +431,98 @@ function installWorkbenchTheme() {
   }
 
   const frames = new WeakSet();
+  const appliedFrames = new WeakMap();
   let lastCss = "", lastFrameCss = "";
-  function scan(root) {
-    const isFrameDoc = !!(root.defaultView && root.defaultView !== globalThis);
+  function applyStyleSheet(root, isFrameDoc) {
     const inject = !embedded || isFrameDoc;
-    let style = inject ? root.querySelector("style[data-sm75-theme]") : null;
-    if (inject) {
-      if (!style) {
-        style = doc.createElement("style");
-        style.dataset.sm75Theme = "1";
-        (root.head || root).append(style);
-      }
-      // Embedded test/monitor documents own their entire UI. The DSH boundary
-      // only applies to the shared workbench document, not these child pages.
-      const themeCss = isFrameDoc || (root.ownerDocument && root.ownerDocument !== doc)
-        ? lastFrameCss : lastCss;
-      if (style.textContent !== themeCss) style.textContent = themeCss;
+    if (!inject) return;
+    let style = root.querySelector("style[data-sm75-theme]");
+    if (!style) {
+      style = (root.ownerDocument || doc).createElement("style");
+      style.dataset.sm75Theme = "1";
+      (root.head || root).append(style);
     }
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) scan(el.shadowRoot);
-      if (
-        el.tagName === "IFRAME" &&
-        (el.id === "monitorFrame" || el.id?.startsWith("benchFrame-"))
-      ) {
-        if (!frames.has(el)) {
-          frames.add(el);
-          el.addEventListener("load", apply);
-        }
+    const themeCss = isFrameDoc || (root.ownerDocument && root.ownerDocument !== doc)
+      ? lastFrameCss : lastCss;
+    if (style.textContent !== themeCss) style.textContent = themeCss;
+  }
+  function syncManagedFrame(el, force = false) {
+    if (!frames.has(el)) {
+      frames.add(el);
+      el.addEventListener("load", () => syncFrameAppearance(el, true));
+    }
+    try {
+      syncFrameAppearance(el, force);
+      if (el.id === "benchFrame-speedtest") {
+        // Defaults are optional; denied storage must not skip appearance.
         try {
-          syncFrameAppearance(el);
-          if (el.id === "benchFrame-speedtest") {
-            // Defaults are optional; denied storage must not skip appearance.
-            try {
-              const st = el.contentWindow.localStorage;
-              if (!st.getItem("sm75-benchmark-defaults-20260913")) {
-                for (const [id, key, value] of [
-                  ["minLength", "MinLength", 512], ["maxLength", "MaxLength", 131072],
-                  ["step", "Step", 128], ["stepMultiplier", "StepMultiplier", 2], ["outputLength", "OutputLength", 512],
-                ]) {
-                  st.setItem("llmPerfTest" + key, String(value));
-                  const input = el.contentDocument.getElementById(id);
-                  if (input) input.value = value;
-                }
-                st.setItem("sm75-benchmark-defaults-20260913", "1");
-              }
-            } catch {}
+          const st = el.contentWindow.localStorage;
+          if (!st.getItem("sm75-benchmark-defaults-20260913")) {
+            for (const [id, key, value] of [
+              ["minLength", "MinLength", 512], ["maxLength", "MaxLength", 131072],
+              ["step", "Step", 128], ["stepMultiplier", "StepMultiplier", 2], ["outputLength", "OutputLength", 512],
+            ]) {
+              st.setItem("llmPerfTest" + key, String(value));
+              const input = el.contentDocument.getElementById(id);
+              if (input) input.value = value;
+            }
+            st.setItem("sm75-benchmark-defaults-20260913", "1");
           }
         } catch {}
       }
+    } catch {}
+  }
+  function scan(root, { fullShadows = false, forceFrames = false } = {}) {
+    const isFrameDoc = !!(root.defaultView && root.defaultView !== globalThis);
+    applyStyleSheet(root, isFrameDoc);
+    if (isFrameDoc) return;
+    for (const el of root.querySelectorAll('iframe#monitorFrame, iframe[id^="benchFrame-"]')) {
+      syncManagedFrame(el, forceFrames);
+    }
+    const liveSummary = root.getElementById?.("liveSummary");
+    if (liveSummary?.shadowRoot) applyStyleSheet(liveSummary.shadowRoot, false);
+    if (fullShadows) {
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) applyStyleSheet(el.shadowRoot, false);
+      }
     }
   }
-  function syncFrameAppearance(frame) {
+  function syncFrameAppearance(frame, force = false) {
     const child = frame.contentDocument, win = frame.contentWindow;
     if (!child?.documentElement || !win) return;
+    const prev = appliedFrames.get(child);
+    if (!force && prev && prev.mode === mode && prev.scale === fontScale && prev.css === lastFrameCss) {
+      return;
+    }
     if (frame.id?.startsWith("benchFrame-")) {
-      child.documentElement.setAttribute("data-sm75-benchmark", "");
-      child.body?.setAttribute("data-sm75-benchmark", "");
+      if (!child.documentElement.hasAttribute("data-sm75-benchmark"))
+        child.documentElement.setAttribute("data-sm75-benchmark", "");
+      if (child.body && !child.body.hasAttribute("data-sm75-benchmark"))
+        child.body.setAttribute("data-sm75-benchmark", "");
     }
     // Theme first: chart failures or optional stored defaults cannot leave a
     // partially styled document. This also works from the child's head script.
-    scan(child);
+    applyStyleSheet(child, true);
     syncFrameFonts(frame);
     try { syncFrameCharts(win); } catch {}
-    win.postMessage({ type: "sm75-theme", mode }, location.origin);
+    const modeChanged = !prev || prev.mode !== mode;
+    appliedFrames.set(child, { mode, scale: fontScale, css: lastFrameCss });
+    if (modeChanged) {
+      win.postMessage({ type: "sm75-theme", mode }, location.origin);
+    }
   }
   globalThis.__sm75InitializeFrameAppearance = frame => {
     if (frame?.ownerDocument !== doc || !(frame.id === "monitorFrame" || frame.id?.startsWith("benchFrame-"))) return;
     fontScale = readFontScale();
     if (!lastCss) { lastCss = css(); lastFrameCss = css(true); }
-    syncFrameAppearance(frame);
+    syncFrameAppearance(frame, true);
   };
-  let announcedMode;
-  function apply() {
+  let announcedMode, lastAppliedScale;
+  function apply(forceFull = false) {
     fontScale = readFontScale();
-    if (!lastCss || announcedMode !== mode) {
+    const themeChanged = !lastCss || announcedMode !== mode;
+    const scaleChanged = lastAppliedScale !== fontScale;
+    if (themeChanged) {
       lastCss = css();
       lastFrameCss = css(true);
     }
@@ -506,6 +530,7 @@ function installWorkbenchTheme() {
       announcedMode = mode;
       doc.dispatchEvent(new CustomEvent("sm75-theme-mode", { detail: mode }));
     }
+    lastAppliedScale = fontScale;
     const icon = mode === "dark" ? "sun" : "moon";
     if (button.dataset.icon !== icon) {
       button.dataset.icon = icon;
@@ -517,9 +542,12 @@ function installWorkbenchTheme() {
         "</svg>";
     }
     placeThemeButton();
-    button.title = mode === "dark" ? "切换日间模式" : "切换夜间模式";
-    button.setAttribute("aria-label", button.title);
-    scan(doc);
+    const nextTitle = mode === "dark" ? "切换日间模式" : "切换夜间模式";
+    if (button.title !== nextTitle) {
+      button.title = nextTitle;
+      button.setAttribute("aria-label", nextTitle);
+    }
+    scan(doc, { fullShadows: forceFull || themeChanged, forceFrames: themeChanged || scaleChanged });
   }
   button.onclick = () => {
     if (embedded) {
@@ -563,15 +591,29 @@ function installWorkbenchTheme() {
     if (readFontScale() !== fontScale) apply();
   }).observe(doc.documentElement, { attributes: true, attributeFilter: ["style"] });
   let scheduled = false;
-  new MutationObserver(() => {
+  const isRelevantMount = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "IFRAME" && (node.id === "monitorFrame" || node.id?.startsWith("benchFrame-"))) return true;
+    if (node.shadowRoot) return true;
+    return Boolean(node.querySelector?.('iframe#monitorFrame, iframe[id^="benchFrame-"]'));
+  };
+  new MutationObserver((records) => {
     if (scheduled) return;
+    let found = false;
+    for (const rec of records) {
+      for (const node of rec.addedNodes) {
+        if (isRelevantMount(node)) { found = true; break; }
+      }
+      if (found) break;
+    }
+    if (!found) return;
     scheduled = true;
     setTimeout(() => {
       scheduled = false;
       apply();
     }, 100);
   }).observe(doc.body, { childList: true, subtree: true });
-  apply();
+  apply(true);
   // The shared shell owns its theme control. Only the legacy standalone view
   // needs to follow a movable native header button.
   if (!doc.getElementById("consoleSidebar")) setInterval(placeThemeButton, 600);
@@ -1308,7 +1350,9 @@ export function mountConsole(document = globalThis.document, options = {}) {
     else globalThis.__SM75_WORKBENCH__?.selectSettings(null);
     if (id === "monitor" && active) {
       const src = route("monitor");
-      if ($("monitorFrame").getAttribute("src") !== src) $("monitorFrame").src = src;
+      const mf = $("monitorFrame");
+      if (mf.getAttribute("src") !== src) mf.src = src;
+      else mf.contentWindow?.postMessage({ type: "sm75-monitor-visible" }, location.origin);
     }
   }
   for (const button of document.querySelectorAll("[data-page]"))
@@ -1495,7 +1539,8 @@ export function mountConsole(document = globalThis.document, options = {}) {
           (type === "sql" ? "sql_benchmark.html" : "") +
           "?profile=" +
           encodeURIComponent(active);
-        if (ready && frame.getAttribute("src") !== src) frame.src = src;
+        const currentSrc = frame.getAttribute("src") || "";
+        if (ready && (type === "speedtest" ? !currentSrc.startsWith("/bench-app/speedtest/") : currentSrc !== src)) frame.src = src;
         if (!ready) frame.removeAttribute("src");
       }),
     );
@@ -1569,6 +1614,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
     page(current);
     await refresh();
   });
+  let gpuSignature = "", jobsSignature = "", previewSignature = "", actualLaunchText = "";
   async function refresh() {
     if (!active) $("state").textContent = "未选择运行配置";
     if (current === "monitor" && !$("monitorLiveView").hidden)
@@ -1580,40 +1626,51 @@ export function mountConsole(document = globalThis.document, options = {}) {
     cardsUI.runtime(runtime);
     const launch = runtime.launch;
     stopLiveSummary.engine(launch?.startedAt ?? null);
-    $('actualLaunch').textContent = launch ? [
+    const nextLaunch = launch ? [
       runtime.profile + ' · ' + runtime.phase + ' · ' + new Date(launch.startedAt).toLocaleString(),
       JSON.stringify(launch.command, null, 2), launch.capacity,
     ].filter(Boolean).join('\n') : runtime.error || '尚无运行中的引擎';
+    if (nextLaunch !== actualLaunchText) {
+      actualLaunchText = nextLaunch;
+      $('actualLaunch').textContent = nextLaunch;
+    }
     runningProfile = runtime.phase === 'ready' ? runtime.profile : null;
     $('active').disabled = !!runtime.profile;
     if (runningProfile && active !== runningProfile) {
+      if (![...$('active').options].some(o => o.value === runningProfile)) {
+        $('active').add(new Option(runtime.runningProfile?.name || runningProfile, runningProfile));
+      }
       active = runningProfile; $('active').value = active;
-      $('active').title = profiles.find(p => p.id === active)?.name || '当前运行配置';
+      $('active').title = runtime.runningProfile?.name || profiles.find(p => p.id === active)?.name || '当前运行配置';
     }
     $('saveAndStart').textContent = runningProfile ? '保存并切换' : '保存并启动';
     const sys = await api("/console-api/system");
-    $("gpu").replaceChildren(
-      ...sys.gpus.map((g) => {
-        const el = document.createElement("div");
-        el.className = "card";
-        for (const text of [
-          `GPU ${g.index} · ${g.name}`,
-          `${g.power} W`,
-          `${g.usedMiB} / ${g.totalMiB} MiB`,
-          `${g.util}% · ${g.temp}°C · ${g.pstate}`,
-        ]) {
-          const n = document.createElement(
-            el.children.length === 1 ? "b" : "p",
-          );
-          n.textContent = text;
-          el.append(n);
-        }
-        return el;
-      }),
-    );
+    const nextGpuSig = JSON.stringify(sys.gpus);
+    if (nextGpuSig !== gpuSignature) {
+      gpuSignature = nextGpuSig;
+      $("gpu").replaceChildren(
+        ...sys.gpus.map((g) => {
+          const el = document.createElement("div");
+          el.className = "card";
+          for (const text of [
+            `GPU ${g.index} · ${g.name}`,
+            `${g.power} W`,
+            `${g.usedMiB} / ${g.totalMiB} MiB`,
+            `${g.util}% · ${g.temp}°C · ${g.pstate}`,
+          ]) {
+            const n = document.createElement(
+              el.children.length === 1 ? "b" : "p",
+            );
+            n.textContent = text;
+            el.append(n);
+          }
+          return el;
+        }),
+      );
+    }
     if (active) {
       const st = await api(route("status"));
-      $("state").textContent = runtime.phase === 'starting' ? '正在加载：'+(profiles.find(p=>p.id===runtime.profile)?.name || runtime.profile) : st.running ? '模型进程运行' : '未运行';
+      let nextState = runtime.phase === 'starting' ? '正在加载：'+(profiles.find(p=>p.id===runtime.profile)?.name || runtime.profile) : st.running ? '模型进程运行' : '未运行';
       if ($("sm75P8"))
         $("sm75P8").hidden = !(
           st.running &&
@@ -1625,10 +1682,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
           const pm = profiles.find((p) => p.id === active)?.power?.mode;
           if (pw.state) {
             if (pw.state.mode === "idle")
-              $("state").textContent += " · P-State 空闲 P8（已进入）";
+              nextState += " · P-State 空闲 P8（已进入）";
             else {
               const r = Math.max(0, pw.state.idle_remaining || 0);
-              $("state").textContent +=
+              nextState +=
                 " · P-State 驱动自动（" +
                 (r < 120
                   ? r + " 秒后进入 P8"
@@ -1636,49 +1693,59 @@ export function mountConsole(document = globalThis.document, options = {}) {
                 "）";
             }
           } else if (pm === "pstate")
-            $("state").textContent += " · P-State 等待生效";
+            nextState += " · P-State 等待生效";
         } catch {}
       }
-      $("preview").textContent = JSON.stringify(
-        await api(route("preview")),
-        null,
-        2,
-      );
+      if ($("state").textContent !== nextState) $("state").textContent = nextState;
+      if (current === "profiles" && !$("profileEditor").hidden) {
+        const nextPreview = JSON.stringify(
+          await api(route("preview")),
+          null,
+          2,
+        );
+        if (nextPreview !== previewSignature) {
+          previewSignature = nextPreview;
+          $("preview").textContent = nextPreview;
+        }
+      }
     }
     const jobs = await api("/console-api/jobs");
-    $("taskCount").textContent = String(
-      jobs.filter((j) => j.state === "running").length,
-    );
-    $("jobs").replaceChildren(
-      ...jobs.map((j) => {
-        const el = document.createElement("div"),
-          label = document.createElement("div");
-        label.textContent = `${j.download?.repo || j.kind} · ${{ running: "运行中", complete: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断，可继续下载" }[j.state] || j.state}`;
-        const details = document.createElement("details"),
-          summary = document.createElement("summary"),
-          log = document.createElement("pre");
-        summary.textContent = "任务日志";
-        log.className = "job-log";
-        log.textContent = j.log.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
-        details.append(summary, log);
-        el.append(label, details);
-        if (
-          ["running", "failed", "cancelled", "interrupted"].includes(j.state)
-        ) {
-          const b = document.createElement("button");
-          b.textContent =
-            j.state === "running" ? "取消" : j.download ? "继续下载" : "重试";
-          b.onclick = run(async () => {
-            await api("/console-api/jobs", {
-              [j.state === "running" ? "cancel" : "retry"]: j.id,
+    const runningCount = String(jobs.filter((j) => j.state === "running").length);
+    if ($("taskCount").textContent !== runningCount) $("taskCount").textContent = runningCount;
+    const nextJobsSig = JSON.stringify(jobs.map(j => [j.id, j.state, j.log?.length, j.log?.slice(-120)]));
+    if (nextJobsSig !== jobsSignature) {
+      jobsSignature = nextJobsSig;
+      $("jobs").replaceChildren(
+        ...jobs.map((j) => {
+          const el = document.createElement("div"),
+            label = document.createElement("div");
+          label.textContent = `${j.download?.repo || j.kind} · ${{ running: "运行中", complete: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断，可继续下载" }[j.state] || j.state}`;
+          const details = document.createElement("details"),
+            summary = document.createElement("summary"),
+            log = document.createElement("pre");
+          summary.textContent = "任务日志";
+          log.className = "job-log";
+          log.textContent = j.log.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+          details.append(summary, log);
+          el.append(label, details);
+          if (
+            ["running", "failed", "cancelled", "interrupted"].includes(j.state)
+          ) {
+            const b = document.createElement("button");
+            b.textContent =
+              j.state === "running" ? "取消" : j.download ? "继续下载" : "重试";
+            b.onclick = run(async () => {
+              await api("/console-api/jobs", {
+                [j.state === "running" ? "cancel" : "retry"]: j.id,
+              });
+              await refresh();
             });
-            await refresh();
-          });
-          el.append(b);
-        }
-        return el;
-      }),
-    );
+            el.append(b);
+          }
+          return el;
+        }),
+      );
+    }
   }
   let logsTimer = null,
     logsPaused = false,
@@ -1972,11 +2039,29 @@ export function mountConsole(document = globalThis.document, options = {}) {
     if (chatControlKey)
       localStorage.setItem(chatControlKey, JSON.stringify(chatPreference));
   }
+  function syncChatEmptyState() {
+    const host = $("chat");
+    if (host) host.dataset.empty = String(!chat.length && !abort);
+    const title = $("chatHeroTitle");
+    if (title) title.textContent = $("model")?.value || "快速会话";
+  }
+  function resizePrompt() {
+    const el = $("prompt");
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 220) + "px";
+  }
+  function syncSendState() {
+    const hasInput = Boolean($("prompt")?.value.trim() || selectedImages.length);
+    if ($("sendChat")) $("sendChat").disabled = !chatModelReady || !hasInput;
+  }
   function paintChatControls() {
     $("chatParameterMode").value = chatPreference.mode;
+    const dot = $("chatParamDot");
+    if (dot) dot.hidden = chatPreference.mode !== "custom";
     const qwen4 = chatDefaults.thinkingParser === 'qwen4';
-    const options = [['default','模型默认'], ['off','关闭'], ['low','低'],
-      ...(qwen4 ? [['high','高'], ['xhigh','极高']] : [['medium','中'], ['high','高']])];
+    const options = [['default','思考 默认'], ['off','思考 关'], ['low','思考 低'],
+      ...(qwen4 ? [['high','思考 高'], ['xhigh','思考 极高']] : [['medium','思考 中'], ['high','思考 高']])];
     if (!options.some(([id]) => id === chatPreference.thinking)) chatPreference.thinking = 'default';
     $("chatThinking").replaceChildren(...options.map(([id, label]) => new Option(label, id)));
     $("chatThinking").value = chatPreference.thinking;
@@ -1995,6 +2080,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
       (chatDefaults.thinking
         ? qwen4 ? "Qwen4 默认为高，可选择关闭、低、高或极高。" : "低 / 中 / 高分别限制思考预算为 1024 / 4096 / 16384 tokens，实际思考可提前结束。"
         : "当前配置未启用推理解析器。");
+    syncChatEmptyState();
   }
   async function loadChatControls() {
     if (!active || chatControlsLoading) return;
@@ -2011,7 +2097,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
       if ((models.data || []).some((m) => m.id === previous))
         $("model").value = previous;
       chatModelReady = !!$("model").value;
-      $("sendChat").disabled = !chatModelReady;
+      syncSendState();
       readChatPreference();
       if (
         $("notice").textContent ===
@@ -2020,7 +2106,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
         $("notice").textContent = "";
     } catch {
       chatModelReady = false;
-      $("sendChat").disabled = true;
+      syncSendState();
       if (authState === "authenticated")
         $("notice").textContent =
           "模型服务暂不可用；请检查运行配置与日志，恢复后可重试。";
@@ -2102,6 +2188,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
     chat = saved.messages || [];
     $("messages").replaceChildren();
     for (const m of chat) message(m.role, m.content);
+    syncChatEmptyState();
   }
   async function saveChat(profileId = active, messages = chat) {
     if (profileId)
@@ -2112,41 +2199,193 @@ export function mountConsole(document = globalThis.document, options = {}) {
     chat = [];
     $("messages").replaceChildren();
     stopLiveSummary.chat(null);
-    $("chatStats").textContent = "就绪";
+    $("chatStats").textContent = "";
+    clearSelectedImages();
+    $("prompt").value = "";
+    resizePrompt();
+    syncSendState();
+    syncChatEmptyState();
     await saveChat();
   });
   $("cancel").onclick = () => abort?.abort();
+  $("prompt").addEventListener("input", () => {
+    resizePrompt();
+    syncSendState();
+  });
   $("prompt").onkeydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      $("chatForm").requestSubmit();
+      if (!$("sendChat").disabled && !abort) $("chatForm").requestSubmit();
     }
   };
-  function messageText(content) {
-    return Array.isArray(content) ? content.filter(x => x.type === "text").map(x => x.text).join("\n") + content.filter(x => x.type === "image").map(() => "[图片]").join(" ") : String(content || "");
+  document.addEventListener("pointerdown", (e) => {
+    const panel = $("chatParameters");
+    if (panel?.open && !panel.contains(e.target)) panel.open = false;
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const panel = $("chatParameters");
+      if (panel?.open) panel.open = false;
+    }
+  });
+  function openImagePreview(src, alt = "图片预览") {
+    const dlg = $("chatImagePreviewDialog"), img = $("chatImagePreviewImg");
+    if (!dlg || !img) return;
+    img.src = src;
+    img.alt = alt;
+    if (!dlg.open) dlg.showModal();
   }
-  function message(role, text) {
+  $("closeChatImagePreview")?.addEventListener("click", () => $("chatImagePreviewDialog")?.close());
+  $("chatImagePreviewDialog")?.addEventListener("click", (e) => {
+    if (e.target === $("chatImagePreviewDialog")) $("chatImagePreviewDialog").close();
+  });
+  function messageText(content) {
+    return Array.isArray(content) ? content.filter(x => x.type === "text").map(x => x.text).join("\n") : String(content || "");
+  }
+  function message(role, content) {
     const el = document.createElement("div");
     el.className = "message " + role;
-    el.textContent = messageText(text).trimStart();
+    if (Array.isArray(content)) {
+      const imgs = content.filter(x => x.type === "image" && (x.attachmentId || x.previewUrl));
+      if (imgs.length) {
+        const rail = document.createElement("div");
+        rail.className = "chat-msg-images";
+        for (const item of imgs) {
+          const src = item.previewUrl || ("/console-api/attachments/" + encodeURIComponent(item.attachmentId));
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chat-msg-thumb";
+          btn.title = "点击查看大图";
+          const im = document.createElement("img");
+          im.src = src;
+          im.alt = "消息图片";
+          im.loading = "lazy";
+          btn.onclick = () => openImagePreview(src, "消息图片");
+          btn.append(im);
+          rail.append(btn);
+        }
+        el.append(rail);
+      }
+      const txt = messageText(content).trimStart();
+      if (txt) {
+        const body = document.createElement("div");
+        body.className = "chat-msg-text";
+        body.textContent = txt;
+        el.append(body);
+      }
+    } else {
+      el.textContent = String(content || "").trimStart();
+    }
     $("messages").append(el);
     el.scrollIntoView({ block: "end" });
     return el;
   }
+  const MAX_CHAT_IMAGES = 8;
   const selectedImages = [];
+  function renderSelectedImages() {
+    const rail = $("chatImageList");
+    if (!rail) return;
+    rail.replaceChildren();
+    rail.hidden = !selectedImages.length;
+    selectedImages.forEach((item, idx) => {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-thumb-item";
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "chat-thumb-btn";
+      preview.title = item.file.name || "点击查看大图";
+      const img = document.createElement("img");
+      img.src = item.url;
+      img.alt = item.file.name || "待发送图片";
+      preview.onclick = () => openImagePreview(item.url, item.file.name || "待发送图片");
+      preview.append(img);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "chat-thumb-remove";
+      rm.setAttribute("aria-label", "移除图片 " + (item.file.name || idx + 1));
+      rm.textContent = "×";
+      rm.onclick = () => {
+        const [removed] = selectedImages.splice(idx, 1);
+        if (removed?.url) URL.revokeObjectURL(removed.url);
+        renderSelectedImages();
+        syncSendState();
+      };
+      wrap.append(preview, rm);
+      rail.append(wrap);
+    });
+  }
+  function clearSelectedImages() {
+    for (const item of selectedImages) {
+      if (item?.url) URL.revokeObjectURL(item.url);
+    }
+    selectedImages.length = 0;
+    if ($("chatImages")) $("chatImages").value = "";
+    renderSelectedImages();
+  }
+  function addChatImages(fileList) {
+    const files = [...(fileList || [])].filter(f => f && /^image\/(png|jpeg|webp|gif)$/i.test(f.type || ""));
+    if (!files.length) return;
+    let skipped = 0;
+    for (const file of files) {
+      if (selectedImages.length >= MAX_CHAT_IMAGES) { skipped++; continue; }
+      selectedImages.push({ file, url: URL.createObjectURL(file) });
+    }
+    if (skipped > 0) {
+      $("notice").textContent = `单次最多支持 ${MAX_CHAT_IMAGES} 张图片（与引擎限制一致），已忽略多余图片。`;
+    }
+    renderSelectedImages();
+    syncSendState();
+  }
   $("pickChatImages").onclick = () => $("chatImages").click();
-  $("chatImages").onchange = () => { selectedImages.splice(0,selectedImages.length,...$("chatImages").files); $("chatImageList").textContent = selectedImages.map(x=>x.name).join("、"); };
+  $("chatImages").onchange = () => {
+    addChatImages($("chatImages").files);
+    $("chatImages").value = "";
+  };
+  $("prompt").addEventListener("paste", (e) => {
+    const items = [...(e.clipboardData?.items || [])];
+    const files = items
+      .filter(i => i.kind === "file" && /^image\/(png|jpeg|webp|gif)$/i.test(i.type || ""))
+      .map(i => i.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      addChatImages(files);
+      if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    }
+  });
+  let dragDepth = 0;
+  $("chatForm").addEventListener("dragenter", (e) => {
+    if ([...(e.dataTransfer?.types || [])].includes("Files")) {
+      e.preventDefault();
+      dragDepth++;
+      $("chatForm").classList.add("is-dragging");
+    }
+  });
+  $("chatForm").addEventListener("dragover", (e) => {
+    if ([...(e.dataTransfer?.types || [])].includes("Files")) e.preventDefault();
+  });
+  $("chatForm").addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) $("chatForm").classList.remove("is-dragging");
+  });
+  $("chatForm").addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    $("chatForm").classList.remove("is-dragging");
+    if (e.dataTransfer?.files?.length) addChatImages(e.dataTransfer.files);
+  });
   $("chatForm").onsubmit = run(async (e) => {
     e.preventDefault();
     if (abort) throw Error("当前回复尚未完成");
     const text = $("prompt").value.trim();
     if (!text && !selectedImages.length) return;
     const requestProfile = active, requestUrl = route("chat"), requestChat = chat;
-    const images = [...selectedImages];
+    const images = selectedImages.map(x => x.file);
     const controller = new AbortController();
     abort = controller;
+    if ($("chatParameters")?.open) $("chatParameters").open = false;
     $("sendChat").hidden = true;
     $("cancel").hidden = false;
+    syncChatEmptyState();
     try {
     let model = $("model").value;
     if (!model) {
@@ -2162,7 +2401,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
     const content = imageIds.length ? [{type:"text",text}, ...imageIds.map(attachmentId=>({type:"image",attachmentId}))] : text;
     requestChat.push({ role: "user", content });
     message("user", content);
-    $("prompt").value = ""; selectedImages.splice(0); $("chatImages").value = ""; $("chatImageList").textContent = "";
+    $("prompt").value = "";
+    resizePrompt();
+    clearSelectedImages();
+    syncSendState();
     const out = message("assistant", "等待响应 / 休眠时正在唤醒…");
     const think = document.createElement("details");
     think.className = "thinking";
@@ -2312,6 +2554,8 @@ export function mountConsole(document = globalThis.document, options = {}) {
       if (abort === controller) abort = null;
       $("sendChat").hidden = false;
       $("cancel").hidden = true;
+      syncSendState();
+      syncChatEmptyState();
     }
   });
   $("installHarness").onclick = run(async () => {
@@ -2770,8 +3014,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
     const signature = JSON.stringify([profiles, profileState]);
     if (signature === profilesSignature) return;
     profilesSignature = signature;
+    const customProfiles = profiles.filter(p=>!cardsUI.isCard(p));
+    $("profileCards").hidden = !customProfiles.length;
     $("profileCards").replaceChildren(
-      ...profiles.filter(p=>!cardsUI.isCard(p)).map((p) => {
+      ...customProfiles.map((p) => {
         const card = document.createElement("article");
         card.className = "profile-card";
         card.dataset.profile = p.id;
@@ -3431,10 +3677,11 @@ export function mountConsole(document = globalThis.document, options = {}) {
           proxy = controls.querySelector(
             id === "status" ? "#status" : "#monitor-" + id,
           );
-        proxy.textContent = original.textContent;
-        proxy.className = original.className;
-        proxy.title = original.title;
-        if ("disabled" in original) proxy.disabled = original.disabled;
+        if (!original || !proxy) continue;
+        if (proxy.textContent !== original.textContent) proxy.textContent = original.textContent;
+        if (proxy.className !== original.className) proxy.className = original.className;
+        if (proxy.title !== original.title) proxy.title = original.title;
+        if ("disabled" in original && proxy.disabled !== original.disabled) proxy.disabled = original.disabled;
       }
     };
     monitorControlObserver = new MutationObserver(sync);

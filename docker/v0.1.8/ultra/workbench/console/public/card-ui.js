@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Four durable card identities. The editor owns a private draft; only a POST commits it.
-import {CARDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict} from './card-rules.mjs';
+// Four durable card identities + full personal template management in one clean editor.
+import {CARDS, SM75_OPTIMIZATION_SUMMARY, identify, selectionOf, resolveCard, validateCard, recommend, conflict} from './card-rules.mjs';
 import {argValue, setArg, validateContextArgs} from './context-config.js';
 import {validateLMCacheProfile} from './lmcache-config.js';
 
@@ -8,6 +8,7 @@ const copy = value => structuredClone(value);
 const eq = (a,b) => JSON.stringify(a) === JSON.stringify(b);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = n => Number(n)>0 ? Number(n).toLocaleString('en-US') : '启动后拟合';
+const shortCtx = n => !Number(n) || Number(n)<0 ? '自动最大' : Number(n)>=1048576 ? Math.round(Number(n)/1048576)+'M' : Math.round(Number(n)/1024)+'K';
 const methods = {dflash:'DFlash2',mtp:'MTP',dspark:'DSpark',none:'关闭'};
 const cacheNames = {native:'原生 CPU KV',none:'关闭',lmcache:'LMCache · 实验',custom:'自定义连接器'};
 const flags = {tp:'--tensor-parallel-size',pcp:'--prefill-context-parallel-size',
@@ -15,22 +16,35 @@ const flags = {tp:'--tensor-parallel-size',pcp:'--prefill-context-parallel-size'
   batch:'--max-num-batched-tokens',threshold:'--long-prefill-token-threshold',
   context:'--max-model-len',cpuGiB:'--kv-offloading-size'};
 const switches = {prefix:'--enable-prefix-caching',checkpoint:'--enable-mamba-shared-prefix-checkpoint',
-  leaf:'--prefix-cache-leaf-last'};
-const captions = {weight:'权重',kv:'主 KV',method:'推测解码',seqs:'并发数（seq）',context:'上下文',
-  tp:'TP',pcp:'PCP',dcp:'DCP',util:'显存比例',batch:'批预算',threshold:'长预填充阈值',
+  leaf:'--prefix-cache-leaf-last',ep:'--enable-expert-parallel'};
+const captions = {weight:'权重格式',kv:'主 KV 精度',method:'推测解码',seqs:'并发数 (seq)',context:'上下文长度',
+  tp:'并行卡数 (TP)',pcp:'PCP',dcp:'DCP',ep:'专家并行 (EP)',util:'显存比例',batch:'批预算',threshold:'长预填充阈值',
   draftTokens:'草稿数',draftModel:'草稿路径',graph:'CUDA Graph',prefix:'前缀缓存',
-  checkpoint:'共享检查点',gds:'GDS',leaf:'Leaf-Last',cpuGiB:'CPU KV (GiB)',cache:'缓存后端',
+  checkpoint:'共享检查点',gds:'GDS 淘汰',leaf:'Leaf-Last',cpuGiB:'CPU KV 卸载 (GiB)',cache:'缓存后端',
   expertsPerTok:'激活专家数 (top-k)',moeCalib:'MoE 范数校准',
   extra:'扩展参数',cpu:'LMCache 内存 (GiB)',chunk:'块大小 (tokens)',disk:'磁盘目录',
   free:'最少磁盘余量 (GiB)',rpc:'RPC 端口',http:'HTTP 端口',
   powerMode:'电源模式',powerIdle:'空闲进 P8（秒）',powerUtil:'负载阈值（%）',powerConfirm:'确认时长（秒）',
   powerLow:'P8 值',powerHigh:'高态值',powerPoll:'轮询间隔（秒）',powerGpus:'管理 GPU',sleepIdle:'空闲休眠（分钟）'};
+const expertHints = {
+  util:'显存分配上限（16G 卡推荐 0.91，留余量防多图/大批次 OOM）',
+  batch:'单步最大处理 token 数（Qwen4 按 640 页对齐；TP4 最优 5120，TP8 最优 9216/10240）',
+  threshold:'多并发单步预填充上限，0=不限（Qwen4 TP4：单路 0 / 2 路 2560 / ≥3 路 1920）',
+  dcp:'Decode 上下文并行切分（Qwen4 自动 TP4→2、TP8→4，Qwen3.8→1）',
+  pcp:'Prefill 上下文并行切分（SM75 固定 1）',
+  graph:'CUDA Graph 捕获模式（SM75 推荐 FULL_DECODE_ONLY）',
+  prefix:'跨请求复用相同提示词前缀 KV（默认开启）',
+  checkpoint:'GDN/Mamba 共享前缀检查点（默认开启）',
+  gds:'按重算代价智能淘汰前缀块（默认开启）',
+  leaf:'保护活跃会话叶子前缀 60 秒（默认开启）',
+};
 const powerFields={powerMode:'mode',powerIdle:'idleSeconds',powerUtil:'util',powerConfirm:'confirm',
   powerLow:'low',powerHigh:'high',powerPoll:'poll',powerGpus:'gpus'};
 const powerDefaults={mode:'pstate',idleSeconds:1,util:5,confirm:0,low:8,high:16,poll:5,gpus:'0,1,2,3'};
 const lmFields={cpu:'cpuGiB',chunk:'chunkSize',disk:'diskPath',free:'minFreeDiskGiB',rpc:'port',http:'httpPort'};
 const lmDefaults={cpuGiB:8,chunkSize:640,diskPath:'',minFreeDiskGiB:4,port:5555,httpPort:5556};
 const primary=['weight','method','kv','tp','seqs'];
+const advKeys=new Set(['pcp','dcp','util','batch','threshold','graph','prefix','checkpoint','gds','leaf','draftModel','extra','cpu','chunk','disk','free','rpc','http']);
 const branchKey=s=>s.weight+'-'+s.method;
 const visibleCard = p=>CARDS.find(c=>c.id===p?.id && identify(p)===c.id);
 const jsonArg=(args,key)=>JSON.parse(argValue(args,key,'{}') || '{}');
@@ -40,6 +54,19 @@ const option = (id,label,value,disabled=false) => '<option value="'+esc(id)+'"'+
 const list = (key, choices, value, attrs='')=>'<select data-field="'+key+'" aria-label="'+esc(captions[key]||key)+'" '+attrs+'>'+
   choices.map(([id,label,disabled])=>option(id,label,value,disabled)).join('')+'</select>';
 const btn=(action,title,extra='')=>'<button type="button" data-do="'+action+'" '+extra+'>'+esc(title)+'</button>';
+
+function cardForProfile(p) {
+  if (!p) return null;
+  const direct = CARDS.find(c => c.id === p.sourceCardId) || visibleCard(p);
+  if (direct) return direct;
+  const modelPath = String(p.args?.[0] || '');
+  const isQ4 = p.modelFamily === 'qwen4_exp' || /qwen4/i.test(modelPath);
+  const isQ38 = p.modelFamily === 'qwen3_5' || /qwen3[._]?[58]/i.test(modelPath);
+  if (!isQ4 && !isQ38) return null;
+  const seqs = Number(argValue(p.args || [], '--max-num-seqs', '1')) || 1;
+  const prefix = isQ4 ? 'qwen4-35b-a3b' : 'qwen38-27b';
+  return CARDS.find(c => c.id === `${prefix}-${seqs === 1 ? 'long' : 'multi'}`) || null;
+}
 
 // Keep entire unknown option groups, including repeated flags and multi-value args.
 function groups(args) {
@@ -54,7 +81,7 @@ const groupKey = a=>a[0].split('=')[0];
 const reserved=new Set([...Object.values(flags), ...Object.values(switches), '--kv-cache-dtype',
   '--max-num-seqs','--compilation-config','--speculative-config','--kv-transfer-config',
   '--kv-offloading-backend','--prefix-cache-eviction','--prefix-cache-leaf-idle-seconds',
-  '--prefill-cost-coefficients','--auto-sleep-idle-timeout','--hf-overrides','--api-key','--model','--host','--port']);
+  '--prefill-cost-coefficients','--auto-sleep-idle-timeout','--hf-overrides','--no-enable-expert-parallel','--api-key','--model','--host','--port']);
 const layoutKeys=['CUDA_VISIBLE_DEVICES','NCCL_P2P_LEVEL','NCCL_SOCKET_IFNAME','VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC','VLLM_KV_CACHE_LAYOUT','VLLM_SM75_PROFILE','VLLM_SM75_OVERRIDES','VLLM_SM75_QSA_FLASHINFER_PREFILL','SM75_FP8_WINDOWS','SM75_FOUR_WAY_PREFILL','SM75_FIT_FP8_PER_SEQ','VLLM_GPU_SYNC_CHECK'];
 function normPower(p) {
   const q=p?.power||{};
@@ -125,10 +152,7 @@ export function makeDraft(templates, card, p) {
   if(p.cardEditor?.version===1 && p.cardEditor?.id===card.id) {
     const draft=copy(p.cardEditor), stored=selectionOf(p);
     if(draft.choice && draft.choice.tp==null) draft.choice.tp=stored.tp||4;
-    // Keep the prior streaming budget when editing a saved four-lane card.
-    if(stored.kv==='nvfp4' && stored.seqs===4 && stored.batch===5376 && stored.threshold===1280 &&
-       draft.manual.batch==null && draft.manual.threshold==null) draft.streaming=true;
-    // Backfill power overrides from saved profiles created before power controls existed.
+    delete draft.streaming;
     if(!draft.powerSynced) {
       let ref;
       try {ref=baseline(templates,card.id,draft.choice,draft.manual.cache||'native');}
@@ -186,13 +210,15 @@ function number(value,key) {
 
 export function materialize(templates,card,saved,state) {
   const c=state.choice, params=current(state), cache=params.cache||'native';
-  const reason=conflict(card.id,c);
+  const epChoice = Object.hasOwn(params,'ep') ? Boolean(params.ep) : undefined;
+  const reason=conflict(card.id,{...c, ...(epChoice!==undefined?{ep:epChoice}:{})});
   if(reason) throw Error(String(reason));
   const next=resolveCard(templates,card.id,{...c,
+    ...(epChoice!==undefined?{ep:epChoice}:{}),
     cache:cache==='native'?'native':'none',
-    ...(state.streaming && c.seqs===4 && recommend(card.id,c).resolvedKV==='nvfp4' ? {batch:5376,threshold:1280} : {}),
     ...Object.fromEntries(['context','batch','threshold','cpuGiB'].filter(key=>Object.hasOwn(params,key)).map(key=>[key,number(params[key],key)]))});
-  const out={...copy(saved),...copy(next),id:card.id,name:card.name,
+  const out={...copy(saved),...copy(next),id:saved.personal?saved.id:card.id,name:saved.personal?saved.name:card.name,
+    ...(saved.personal?{personal:true,sourceCardId:card.id}:{}),
     binds:copy(saved.binds||[]),power:normPower(next),cacheRoot:saved.cacheRoot||next.cacheRoot};
   for(const [key,prop] of Object.entries(powerFields)){
     if(Object.hasOwn(params,key)) out.power[prop]=params[key];
@@ -233,7 +259,7 @@ export function materialize(templates,card,saved,state) {
     out.args=setArg(out.args,flag,value);
   }
   for(const [key,flag] of Object.entries(switches)){
-    if(!Object.hasOwn(params,key)) continue;
+    if(!Object.hasOwn(params,key) || key==='ep') continue;
     const neg=flag.replace(/^--/,'--no-');
     out.args=setArg(setArg(out.args,neg,null),flag,params[key]?true:null);
     if(!params[key] && key==='prefix') out.args=setArg(out.args,neg,true);
@@ -294,7 +320,12 @@ export function materialize(templates,card,saved,state) {
   out.cardEditor=copy(state);
   validateContextArgs(out.args);
   validateLMCacheProfile(out);
-  validateCard(out);
+  if (!out.personal) validateCard(out);
+  else {
+    const checkCopy = {...out, id: card.id, personal: false};
+    delete checkCopy.personal;
+    validateCard(checkCopy);
+  }
   return out;
 }
 
@@ -307,13 +338,17 @@ export function choose(state,key,value) {
   if(primary.includes(key)) {
     const prevTp=c.tp;
     c[key]=(key==='seqs'||key==='tp')?Number(value):value;
-    if(key==='seqs') s.explicitSeq=true;
+    if(key==='seqs') {
+      s.explicitSeq=true;
+      delete s.streaming;
+    }
     if(key==='tp' && c.tp!==prevTp) {
       delete s.manual.dcp;
+      delete s.manual.ep;
       delete s.manual.batch;
       delete s.manual.threshold;
       delete s.manual.powerGpus;
-      s.streaming=false;
+      delete s.streaming;
       if(!s.explicitSeq) {
         const rec=recommend(s.id,{weight:c.weight,method:c.method,kv:c.kv,tp:c.tp});
         c.seqs=rec.seqs;
@@ -332,8 +367,6 @@ export function choose(state,key,value) {
     if(value===undefined) delete target[key];
     else target[key]=value;
   }
-  // A manual cap belongs to its own combination. In particular, never carry
-  // the shared FP8 card's 256K limit into independent NVFP4 KV planning.
   if(contextKey()!==original) {
     if(Object.hasOwn(s.manual,'context')) (s.lengths??={})[original]=s.manual.context;
     else if(s.lengths) delete s.lengths[original];
@@ -350,43 +383,86 @@ export function nativeLimit(profile,models=[]) {
   return /(?:^|\/)Qwen4-35B-A3B-(?:NVFP4|FP8)\/?$/i.test(dir) ? 1048576 : null;
 }
 export function referenceWindow(profile,templates,models=[]) {
-  if(!profile || profile.format!=='nvfp4' || !profile.id.startsWith('qwen4-'))return '';
+  const cid = profile?.sourceCardId || profile?.id || '';
+  if(!profile || profile.format!=='nvfp4' || !cid.startsWith('qwen4-'))return '';
   const s=selectionOf(profile);
   if(s.tp!==4 || s.context!==-1||s.method!=='dflash'||nativeLimit(profile,models)!==1048576)return '';
   const tested={1:{4096:{nvfp4:1048576},5120:{nvfp4:1048576}},2:{4096:{nvfp4:942080},5120:{nvfp4:942080}},
-    4:{4096:{fp8:240640,nvfp4:436480},5120:{fp8:240640,nvfp4:436480},5376:{fp8:230400,nvfp4:418560}}};
+    4:{4096:{fp8:240640,nvfp4:436480},5120:{fp8:240640,nvfp4:436480}}};
   const tokens=tested[s.seqs]?.[s.batch]?.[s.kv];
-  if(!tokens || s.threshold!==(s.seqs===4?(s.batch===5376?1280:1920):0))return '';
-  const reference=resolveCard(templates,profile.id,{weight:s.weight,kv:s.kv,method:s.method,seqs:s.seqs,batch:s.batch,threshold:s.threshold});
+  const expectedThreshold = s.seqs === 1 ? 0 : s.seqs === 2 ? 2560 : 1920;
+  if(!tokens || s.threshold!==expectedThreshold)return '';
+  const reference=resolveCard(templates,cid,{weight:s.weight,kv:s.kv,method:s.method,ep:s.ep,seqs:s.seqs,batch:s.batch,threshold:s.threshold});
   const normalized=p=>groups(p.args).filter(g=>!['--served-model-name','--auto-sleep-idle-timeout','--host','--port'].includes(groupKey(g)));
   if(profile.args[0]!==reference.args[0]||!eq(normalized(profile),normalized(reference))||profile.lmcache?.enabled||
      !eq(Object.entries(profile.env).sort(),Object.entries(reference.env).sort()))return '';
-  return '<span class="rc-muted">4 × T10 历史参考　'+(s.seqs===1?'单路 ':'每路 ')+fmt(tokens)+' tokens</span>';
+  return '<span class="rc-muted">4 × T10 参考窗口　'+(s.seqs===1?'单路 ':'每路 ')+fmt(tokens)+' tokens</span>';
 }
+
+function badgesHtml(p, card) {
+  let s;
+  try { s = fieldValues(p); } catch { return ''; }
+  const isQ4 = card?.model === 'qwen4' || p.modelFamily === 'qwen4_exp' || /qwen4/i.test(p.args?.[0] || '');
+  const parts = [];
+  if (isQ4 && s.tp === 4) {
+    parts.push(s.ep
+      ? '<span class="rc-badge rc-badge-ok">EP4</span>'
+      : '<span class="rc-badge rc-badge-muted">纯 TP4</span>');
+  } else if (s.tp >= 8) {
+    parts.push('<span class="rc-badge rc-badge-ok">TP8</span>');
+  }
+  if (isQ4) {
+    const k = Number(s.expertsPerTok || 8);
+    if (k !== 8) {
+      parts.push('<span class="rc-badge '+(k<8?'rc-badge-info':'rc-badge-warn')+'">top-k='+k+'</span>');
+    }
+  }
+  parts.push('<span class="rc-badge rc-badge-muted">'+esc(shortCtx(s.context))+'</span>');
+  return '<span class="rc-badges">'+parts.join('')+'</span>';
+}
+
 function facts(profile, runtime=null, models=[]) {
   if(!profile) return '<span class="rc-muted">引擎未运行</span>';
   let s;
   try { s=fieldValues(profile); } catch {return esc(profile.name||profile.id);}
+  const isQ4 = profile.modelFamily === 'qwen4_exp' || /qwen4/i.test(profile.args?.[0] || '');
   const independent = s.seqs>1 && s.context===-1 &&
     (s.kv==='nvfp4' || profile.env?.SM75_FIT_FP8_PER_SEQ==='1');
   const limit = runtime ? runtime.maxModelLen : s.context;
   const native=nativeLimit(profile,models);
-  return '<b>'+esc(s.weight.toUpperCase())+' 权重 · '+esc(s.kv.toUpperCase())+' KV</b>'+
-    '<span>'+esc(methods[s.method]||s.method)+(s.draftTokens?' · '+s.draftTokens:'')+'　'+s.seqs+' 路</span>'+
-    (native?'<span>模型原生上限　'+fmt(native)+' tokens</span>':'')+
-    '<span>'+(s.seqs===1?'单路独占':independent?'每路独立':'共享池 · 单请求上限')+'　'+
-      (limit>0?fmt(limit)+' tokens':runtime?'等待引擎就绪':'按可用显存自动取最大值')+'</span>'+
-    '<span>TP '+s.tp+' / DCP '+s.dcp+'　批预算 '+s.batch+(s.threshold?' / '+s.threshold:'')+'</span>'+
+  const kVal = Number(s.expertsPerTok || 8);
+  const kLine = isQ4
+    ? (kVal === 8
+        ? '<span>激活专家　top-k = 8（训练原生）</span>'
+        : '<span class="'+(kVal>8?'rc-warn-text':'rc-ok-text')+'">激活专家　top-k = '+kVal+' · 自动 token_alpha 校准'+(kVal>8?'（2×专家，约慢 10%）':'（减半专家，提速）')+'</span>')
+    : '';
+  return '<b>'+esc(s.weight.toUpperCase())+' 权重 · '+esc(s.kv.toUpperCase())+' KV · '+esc(methods[s.method]||s.method)+(s.draftTokens?'-'+s.draftTokens:'')+'</b>'+
+    '<span>硬件并行　TP '+s.tp+(s.dcp>1?' / DCP '+s.dcp:'')+(s.ep?' / EP '+s.tp:(isQ4&&s.tp===4?' / 纯 TP4':''))+'　·　并发 '+s.seqs+' 路</span>'+
+    kLine+
+    '<span>上下文　'+(s.seqs===1?'单路独占':independent?'每路独立':'共享池')+' · '+
+      (limit>0?fmt(limit)+' tokens':runtime?'等待引擎就绪':'按可用显存自动最大')+(native?'（原生 '+shortCtx(native)+'）':'')+'</span>'+
     (runtime?.kvPoolTokens?'<span>运行中 KV 总池　'+fmt(runtime.kvPoolTokens)+' tokens</span>':'');
 }
+
 function input(key,value,type='number') {
   return '<input type="'+type+'" '+(type==='number'?'step="'+(key==='util'?'0.01':'1')+'" min="0"':'')+
     ' data-field="'+key+'" aria-label="'+esc(captions[key])+'" value="'+esc(value)+'">';
 }
-function sequenceControl(count) {
+function sequenceControl(count, tpNow=4) {
+  const presets = tpNow >= 8 ? [1,2,4,8] : [1,2,4];
   return '<div class="rc-seqs"><input type="number" inputmode="numeric" min="1" step="1" '+
     'data-field="seqs" aria-label="'+captions.seqs+'" value="'+esc(count)+'">'+
-    [1,2,4].map(n=>btn('seq',n,'data-seqs="'+n+'" aria-label="设置为 '+n+' 路" aria-pressed="'+(count===n)+'"')).join('')+
+    presets.map(n=>btn('seq',n,'data-seqs="'+n+'" aria-label="设置为 '+n+' 路" aria-pressed="'+(count===n)+'"')).join('')+
+    '</div>';
+}
+function cpuKvControl(cache, cpuVal) {
+  const numVal = cache === 'none' ? 0 : (cpuVal ?? 16);
+  if (cache === 'lmcache' || cache === 'custom') {
+    return '<div class="rc-inline-note"><span>当前使用：'+esc(cacheNames[cache])+'（可在下方专家覆写中切换）</span></div>';
+  }
+  return '<div class="rc-seqs"><input type="number" inputmode="numeric" min="0" step="1" '+
+    'data-field="cpuQuick" aria-label="CPU KV 卸载 (GiB)" value="'+esc(numVal)+'">'+
+    [0,8,16,32].map(n=>btn('cpu-preset',n===0?'关':n+'G','data-cpu="'+n+'" aria-pressed="'+(Number(numVal)===n)+'"')).join('')+
     '</div>';
 }
 function viewDiff(saved,next) {
@@ -398,47 +474,78 @@ function viewDiff(saved,next) {
   return lines;
 }
 
+function templateBrief(t) {
+  try {
+    const p = t.profile;
+    const s = fieldValues(p);
+    const modelShort = /qwen4/i.test(p.args?.[0]||'') ? 'Qwen4' : /qwen3[._]?8/i.test(p.args?.[0]||'') ? 'Qwen3.8' : (p.args?.[0]||'').split('/').at(-1);
+    return [modelShort, s.weight.toUpperCase(), s.kv.toUpperCase()+' KV',
+      (methods[s.method]||s.method)+(s.draftTokens?'-'+s.draftTokens:''),
+      'TP'+s.tp, s.seqs+' 路'].join(' · ');
+  } catch {
+    return t.profile?.format ? t.profile.format.toUpperCase() : '自定义模板';
+  }
+}
+
 export function mountCards(document,{api,reload,openPersonal,guard,notify,canRestart,share}) {
   const root=document.getElementById('scenarioCards');
-  let templates=[], personal=[], profiles=[], defaults={}, runtime={}, selected, state, saved, before, models=[];
-  let busy=false, error='', advanced=false, dirty=false, preview=false;
-  function reset(p) {
-    selected=visibleCard(p);
-    saved=copy(p);
-    before=makeDraft(templates,selected,saved);
-    state=copy(before); dirty=false; error=''; preview=false;
+  let templates=[], personal=[], profiles=[], defaults={}, runtime={}, selected, editingTemplate=null, state, saved, before, models=[];
+  let busy=false, error='', advanced=false, powerOpen=false, dirty=false, preview=false;
+  function reset(p, tpl=null) {
+    editingTemplate = tpl ? copy(tpl) : null;
+    selected = tpl ? cardForProfile(tpl.profile) : visibleCard(p);
+    saved = copy(tpl ? tpl.profile : p);
+    if (tpl) {
+      saved.personal = true;
+      if (selected) saved.sourceCardId = selected.id;
+    }
+    before = selected ? makeDraft(templates, selected, saved) : null;
+    state = before ? copy(before) : null;
+    dirty = false; error = ''; preview = false;
   }
   function discard() {
     if(busy) return false;
     if(!dirty) return true;
-    if(!confirm('这张卡有未保存的修改，放弃修改并继续？')) return false;
-    reset(saved); render(); return true;
+    if(!confirm('当前配置有未保存的修改，放弃修改并继续？')) return false;
+    reset(saved, editingTemplate); render(); return true;
   }
   function snapshot() {
-    // A plain save of an imported profile must be lossless.
-    if(!dirty) {validateCard(saved);return copy(saved);}
+    if(!dirty) {
+      if (!saved.personal) validateCard(saved);
+      return copy(saved);
+    }
     return materialize(templates,selected,saved,state);
+  }
+  function activeTargetId() {
+    return editingTemplate ? (editingTemplate.profile?.id || saved?.id) : selected?.id;
   }
   function showRuntime(){
     const node=root.querySelector('[data-live]');
+    const targetId = activeTargetId();
     if(node){
       const p=runtime.runningProfile;
-      const same=p && p.id===selected?.id && !dirty && eq(fieldValues(p),fieldValues(saved)) && p.args[0]===saved.args[0];
+      const same=p && p.id===targetId && !dirty && eq(fieldValues(p),fieldValues(saved)) && p.args[0]===saved.args[0];
       const rSel=p?selectionOf(p):null;
-      const runBrief=rSel?esc((p.format||rSel.weight).toUpperCase())+' 权重 · '+esc(rSel.kv.toUpperCase())+' KV · '+esc(methods[rSel.method]||rSel.method)+' · 并发 '+rSel.seqs+' 路':'';
-      const rolledBack=p && p.id===selected?.id && !dirty && !same;
+      const runBrief=rSel?esc((p.format||rSel.weight).toUpperCase())+' 权重 · '+esc(rSel.kv.toUpperCase())+' KV · '+esc(methods[rSel.method]||rSel.method)+' · TP'+rSel.tp+(rSel.ep?'+EP4':'')+' · '+rSel.seqs+' 路':'';
+      const rolledBack=p && p.id===targetId && !dirty && !same;
       node.innerHTML='<strong>当前运行</strong><div class="rc-facts">'+
         (p?'<span>'+esc(p.name||p.id)+' · '+(runtime.phase==='ready'?'就绪':'加载中')+'</span>'+
-          (same?facts(p,runtime,models):'<span>'+runBrief+'</span>'+(rolledBack?'<span class="rc-err">⚠ 实际运行参数与已保存配置不一致（若刚执行重启，可能启动失败已自动回滚）</span>':'<span>所选参数尚未生效，应用后重新计算容量</span>')):
+          (same?facts(p,runtime,models):'<span>'+runBrief+'</span>'+(rolledBack?'<span class="rc-err">⚠ 实际运行参数与已保存配置不一致（若刚重启，可能启动失败已自动回滚）</span>':'<span>所选参数尚未生效，应用后重新计算容量</span>')):
         runtime.profile?'<span>读取运行快照中…</span>':facts(null))+'</div>';
     }
     root.querySelectorAll('[data-card]').forEach(el=>{
       const live=el.dataset.card===runtime.profile;
-      el.querySelector('.rc-live').textContent=live?(runtime.phase==='ready'?'运行中':'加载中'):'';
+      el.querySelector('.rc-live').textContent=live?(runtime.phase==='ready'?'● 运行中':'加载中'):'';
+      el.classList.toggle('rc-running',live);
+    });
+    root.querySelectorAll('[data-tpl-card]').forEach(el=>{
+      const live=el.dataset.tplProfileId===runtime.profile;
+      const tag=el.querySelector('.rc-live');
+      if(tag) tag.textContent=live?(runtime.phase==='ready'?'● 运行中':'加载中'):'';
       el.classList.toggle('rc-running',live);
     });
     const stop=root.querySelector('[data-do="stop"]');
-    if(stop) stop.hidden=runtime.profile!==selected?.id;
+    if(stop) stop.hidden=runtime.profile!==targetId;
     const apply=root.querySelector('[data-do="apply"]');
     if(apply) apply.textContent=runtime.profile?'应用并重启':'应用并启动';
   }
@@ -448,105 +555,208 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     const rec=recommend(selected.id,c);
     const hostGpus=Number(defaults.hostGpuCount)||4;
     const tpNow=Number(c.tp||4);
-    const nvFour=tpNow===4 && rec.resolvedKV==='nvfp4' && c.seqs===4;
-    const budgets=nvFour && state.streaming?{batch:5376,threshold:1280}:{};
     const cache=manual.cache||'native';
     let next,reason='',ref;
-    try{ref=fieldValues(baseline(templates,selected.id,{...c,...budgets},'native'));}catch{ref={...rec};}
+    try{ref=fieldValues(baseline(templates,selected.id,c,'native'));}catch{ref={...rec};}
     try{
       next=snapshot();
       const limit=nativeLimit(next,models);
       if(limit && selectionOf(next).context>limit)throw Error('超出模型原生上限 '+fmt(limit));
     }catch(e){next=null;reason=e.message;}
     const val=k=>manual[k]??ref[k]??'';
-    const field=(k,control,override=Object.hasOwn(manual,k))=>
-      '<div class="rc-field"><div class="rc-label">'+esc(captions[k])+
-      (override?btn('restore','恢复推荐','data-key="'+k+'"'):'')+'</div>'+control+'</div>';
-    const num=k=>field(k,input(k,val(k)));
-    const toggle=k=>field(k,list(k,[['yes','开启'],['no','关闭']],val(k)?'yes':'no'));
+    const field=(k,control,override=Object.hasOwn(manual,k),hint='')=>
+      '<div class="rc-field"><div class="rc-label"><span>'+esc(captions[k]||k)+'</span>'+
+      (override?btn('restore','恢复默认','data-key="'+k+'"'):'')+'</div>'+control+
+      (hint?'<small class="rc-hint">'+esc(hint)+'</small>':'')+'</div>';
+    const num=k=>field(k,input(k,val(k)),Object.hasOwn(manual,k),expertHints[k]||'');
+    const toggle=k=>field(k,list(k,[['yes','开启'],['no','关闭']],val(k)?'yes':'no'),Object.hasOwn(manual,k),expertHints[k]||'');
+    const advOverrideCount = Object.keys(manual).filter(k => advKeys.has(k) || (k==='cache' && manual.cache!=='native')).length;
+
+    // 1. Top 4 scenario cards
     let ui='<div class="rc-grid">'+CARDS.map(card=>{
       const p=profiles.find(p=>p.id===card.id);
       if(!p)return '';
+      const s=selectionOf(p);
       const isDefault=defaults.autoStart&&defaults.defaultProfile===card.id;
-      return '<button type="button" data-card="'+card.id+'" aria-pressed="'+(card.id===selected.id)+'">'+
-        '<span class="rc-tag">'+(card.scene==='long'?'长上下文':'多并发')+
-        '<span class="rc-live"></span></span><strong>'+esc(card.name.split(' · ')[0])+'</strong>'+
-        '<span>已保存 · '+esc(p.format.toUpperCase())+'　TP'+selectionOf(p).tp+' · '+esc(methods[selectionOf(p).method]||'自定义')+' · '+selectionOf(p).seqs+' 路</span>'+
-        (isDefault?'<span class="rc-pin">开机默认卡</span>':'')+'</button>';
-    }).join('')+'</div><div class="rc-panel"><div class="rc-title"><h3>'+esc(selected.name)+'</h3>'+
-      '<span>'+ (dirty?'有未保存的修改':'已保存')+'</span>'+btn('reset','整卡恢复推荐')+'</div>';
-    ui+='<div class="rc-compare"><div data-live></div><div><strong>下次启动'+(dirty?' · 草稿':'')+'</strong><div class="rc-facts">'+
+      const activeCard = !editingTemplate && card.id===selected.id;
+      return '<button type="button" data-card="'+card.id+'" aria-pressed="'+activeCard+'">'+
+        '<span class="rc-tag"><span>'+(card.scene==='long'?'长上下文':'多并发')+'</span>'+
+        '<span class="rc-live"></span></span>'+
+        '<strong>'+esc(card.name.split(' · ')[0])+'</strong>'+
+        '<span class="rc-card-meta">'+esc(p.format.toUpperCase())+' · '+esc(s.kv.toUpperCase())+' KV · '+esc(methods[s.method]||'自定义')+(s.draftTokens?'-'+s.draftTokens:'')+' · TP'+s.tp+' · '+s.seqs+' 路</span>'+
+        badgesHtml(p, card)+
+        (isDefault?'<span class="rc-pin">★ 开机默认</span>':'')+'</button>';
+    }).join('')+'</div>';
+
+    // 2. Main card / template editor panel
+    ui+='<div class="rc-panel'+(editingTemplate?' rc-panel-tpl':'')+'">';
+    if (editingTemplate) {
+      ui+='<div class="rc-title"><span class="rc-tpl-pill">个人模板</span><h3>'+esc(editingTemplate.name)+'</h3>'+
+        '<span>'+(dirty?'有未保存的修改':'v'+(editingTemplate.revision||1))+'</span>'+
+        btn('tpl-rename-active','改名')+btn('tpl-close','返回场景卡')+'</div>';
+    } else {
+      ui+='<div class="rc-title"><h3>'+esc(selected.name)+'</h3>'+
+        '<span>'+(dirty?'有未保存的修改':'已保存')+'</span>'+btn('reset','整卡恢复推荐')+'</div>';
+    }
+
+    // SM75 full-stack default optimization green banner
+    ui+='<div class="rc-sm75-banner"><span class="rc-sm75-dot">✓</span><strong>SM75 全栈性能优化已默认开启</strong>'+
+      '<span class="rc-sm75-list">'+SM75_OPTIMIZATION_SUMMARY.map(x=>esc(x)).join(' · ')+'</span></div>';
+
+    // Live vs next comparison
+    ui+='<div class="rc-compare"><div data-live></div><div><strong>'+(editingTemplate?'模板参数':'下次启动')+(dirty?' · 草稿':'')+'</strong><div class="rc-facts">'+
       (next?facts(next,null,models)+referenceWindow(next,templates,models):'<span class="rc-err">'+esc(reason)+'</span>')+'</div></div></div>';
-    ui+='<div class="rc-fields rc-primary">'+field('weight',list('weight',[['fp8','FP8'],['nvfp4','NVFP4']],c.weight))+
-      field('method',list('method',Object.entries(methods).map(([id,v])=>[id,id==='dspark'&&q4?'DSpark · 暂无匹配草稿':v,(id==='dspark'&&q4)||(cache==='lmcache'&&id!=='none')]),c.method))+
-      field('kv',list('kv',[['auto','自动 · '+rec.resolvedKV.toUpperCase()],['fp8','FP8'],['nvfp4',q4?'NVFP4':'NVFP4 · 待验证',!q4||cache==='lmcache']],c.kv),c.kv!=='auto')+
+
+    // Section A: Model & Inference (4 clean columns)
+    const kNum = Number(val('expertsPerTok')||8);
+    const kHint = kNum===8 ? '原生 8 专家（默认，无需范数校准）'
+      : kNum<8 ? '自动开启 token_alpha 校准（减专家提速）'
+      : '自动开启 token_alpha (上限 2.0，双倍专家约慢 10%)';
+    const methodControl = '<div class="rc-method-row">'+
+      list('method',Object.entries(methods).map(([id,v])=>[id,id==='dspark'&&q4?'DSpark · 暂无草稿':v,(id==='dspark'&&q4)||(cache==='lmcache'&&id!=='none')]),c.method)+
+      (c.method!=='none'
+        ? '<input type="number" class="rc-draft-num" min="1" max="16" step="1" data-field="draftTokens" title="草稿 token 数" aria-label="草稿数" value="'+esc(val('draftTokens'))+'">'
+        : '')+
+      '</div>';
+
+    ui+='<div class="rc-section-title">模型与推理方式</div><div class="rc-fields rc-core4">'+
+      field('weight',list('weight',[['fp8','FP8'],['nvfp4','NVFP4']],c.weight))+
+      field('kv',list('kv',[['auto','自动 · '+rec.resolvedKV.toUpperCase()],['fp8','FP8'],['nvfp4',q4?'NVFP4':'NVFP4 · 仅 Qwen4',!q4||cache==='lmcache']],c.kv),c.kv!=='auto')+
+      field('method',methodControl,Object.hasOwn(manual,'draftTokens'),c.method!=='none'?'右侧数字为投机草稿数':'')+
+      (q4
+        ? field('expertsPerTok',list('expertsPerTok',[['8','8 · 默认（原生）'],['4','4 · 提速（减半专家）'],['6','6 · 均衡提速'],['12','12 · 轻度提质'],['16','16 · 提质（2×专家）']],String(kNum)),kNum!==8,kHint)
+        : field('expertsPerTok','<input type="text" readonly disabled value="稠密模型（固定全激活）">',false,'Qwen3.8 为 27B 稠密架构'))+
+      '</div>';
+
+    // Section B: Hardware & Usage Environment (4 clean columns)
+    const epControl = q4
+      ? (tpNow===4
+          ? field('ep',list('ep',[['yes','开启 · TP4+EP4（默认，Prefill 提速）'],['no','关闭 · 纯 TP4（Decode 最优）']],val('ep')?'yes':'no'),Object.hasOwn(manual,'ep')&&manual.ep===false)
+          : field('ep','<input type="text" readonly disabled aria-label="'+esc(captions.ep)+'" value="8 卡自动关闭（纯 TP8 最优）">',false))
+      : field('ep','<input type="text" readonly disabled aria-label="'+esc(captions.ep)+'" value="稠密模型无需 EP">',false);
+
+    ui+='<div class="rc-section-title">硬件与使用环境</div><div class="rc-fields rc-core4">'+
       field('tp',list('tp',[[4,'4 卡 · TP4'],[8,hostGpus>=8?'8 卡 · TP8（自动 DCP'+(q4?4:1)+'/大批）':'8 卡 · TP8（需 8 卡环境）']],tpNow),tpNow!==4)+
-      field('seqs',sequenceControl(c.seqs),c.seqs!==selected.defaults.seqs)+
-      field('context',list('contextMode',[['auto',nvFour?'自动最大 · 容量优先':rec.context===-1?'自动最大 · 按可用显存':'推荐 · '+fmt(rec.context)],
-        ...(nvFour?[['streaming','自动拟合 · 流式优先']]:[]),['manual','手动输入 tokens']],
-        manual.context!=null?'manual':nvFour&&state.streaming?'streaming':'auto')+
-        (manual.context!=null?input('context',manual.context):''))+'</div>';
-    ui+='<details class="rc-adv" '+(advanced?'open':'')+'><summary>高级设置 · '+Object.keys(manual).length+' 项手动值</summary>'+
-      '<div class="rc-fields">'+['pcp','dcp','util','batch','threshold'].map(num).join('')+
-      field('graph',list('graph',[['FULL_DECODE_ONLY','FULL_DECODE_ONLY'],['NONE','NONE'],['PIECEWISE','PIECEWISE']],val('graph')))+
-      (c.method!=='none'?num('draftTokens'):'')+
-      (q4?(()=>{const kNum=Number(val('expertsPerTok')||8);
-        const calibText=kNum===8?'自动关闭（原生 8 专家无需校准）':kNum>8?'自动开启 · token_alpha (上限 2.0)':'自动开启 · token_alpha';
-        return field('expertsPerTok',list('expertsPerTok',[['8','默认 · 8（训练原生）'],['4','4（提速 · 减半专家）'],['6','6（均衡提速）'],['12','12（轻度提质）'],['16','16（提质 · 2×专家）']],String(kNum)))+
-          field('moeCalib','<input type="text" readonly disabled aria-label="'+esc(captions.moeCalib)+'" value="'+esc(calibText)+'">',false);
-      })():'')+
+      epControl+
+      field('seqs',sequenceControl(c.seqs,tpNow),c.seqs!==selected.defaults.seqs)+
+      field('context',list('contextMode',[['auto','自动最大 · 按显存'],
+        ['manual','手动输入 tokens']],
+        manual.context!=null?'manual':'auto')+
+        (manual.context!=null?input('context',manual.context):''))+
+      '</div>';
+
+    // Section C: CPU KV Offload & Power (compact 2 columns, fine power details folded)
+    const pMode=val('powerMode')||'pstate';
+    const powerCompact = '<div class="rc-power-inline">'+
+      list('powerMode',[['pstate','常驻 P-State（空闲进 P8）'],['sleep','自动休眠（exit）']],pMode)+
+      (pMode==='pstate'
+        ? '<label class="rc-inline-unit"><span>空闲</span>'+input('powerIdle',val('powerIdle'))+'<span>秒进 P8</span></label>'
+        : '<label class="rc-inline-unit"><span>空闲</span>'+input('sleepIdle',val('sleepIdle'))+'<span>分钟休眠</span></label>')+
+      '</div>'+
+      (pMode==='pstate'
+        ? '<details class="rc-subfold" '+(powerOpen?'open':'')+'><summary>pstated 细节（负载 / 频率 / GPU）</summary><div class="rc-fields rc-core3">'+
+          ['powerUtil','powerConfirm','powerLow','powerHigh','powerPoll'].map(num).join('')+
+          field('powerGpus',input('powerGpus',val('powerGpus'),'text'))+'</div></details>'
+        : '');
+
+    ui+='<div class="rc-section-title">内存卸载与电源</div><div class="rc-fields rc-core2">'+
+      field('cpuGiB',cpuKvControl(cache,val('cpuGiB')),Object.hasOwn(manual,'cpuGiB')||cache!=='native','设 0 关闭原生 CPU KV 卸载')+
+      field('powerMode',powerCompact,Object.keys(powerFields).some(k=>Object.hasOwn(manual,k))||Object.hasOwn(manual,'sleepIdle'))+
+      '</div>';
+
+    // Section D: Collapsible Expert Overrides (all performance knobs live here, default closed)
+    ui+='<details class="rc-adv" '+(advanced?'open':'')+'><summary>专家覆写与底层参数'+(advOverrideCount?' · '+advOverrideCount+' 项手动值':' · 默认全自动最优')+'</summary>'+
+      '<div class="rc-fields">'+['util','batch','threshold','dcp','pcp'].map(num).join('')+
+      field('graph',list('graph',[['FULL_DECODE_ONLY','FULL_DECODE_ONLY'],['NONE','NONE'],['PIECEWISE','PIECEWISE']],val('graph')),Object.hasOwn(manual,'graph'),expertHints.graph)+
       ['prefix','checkpoint','gds','leaf'].map(toggle).join('')+
       (['dflash','dspark'].includes(c.method)?field('draftModel',input('draftModel',val('draftModel'),'text')):'')+
-      '</div><h4>缓存后端</h4><div class="rc-fields">'+field('cache',list('cache',Object.entries(cacheNames).filter(([k])=>k!=='custom'||state.custom),cache))+
-      (cache==='native'?num('cpuGiB'):cache==='lmcache'?Object.entries(lmFields).map(([k,l])=>field(k,input(k,manual[k]??state.lm?.[l]??lmDefaults[l],k==='disk'?'text':'number'))).join(''):'')+'</div>';
-    if(cache==='custom') ui+='<p>已保留原自定义连接器。如需切换，请先确认停用原配置。</p>';
-    if(cache==='lmcache') ui+='<p>LMCache · 实验性配置。磁盘留空时不落盘，应用时检查端口与容量。</p>';
-    const pMode=val('powerMode')||'pstate';
-    ui+='<h4>电源与省电（pstated）</h4><div class="rc-fields">'+
-      field('powerMode',list('powerMode',[['pstate','常驻 P-State（空闲 P8 / 负载回 16）'],['sleep','自动休眠（exit，可选）']],pMode))+
-      (pMode==='pstate'
-        ? ['powerIdle','powerUtil','powerConfirm','powerLow','powerHigh','powerPoll'].map(num).join('')+
-          field('powerGpus',input('powerGpus',val('powerGpus'),'text'))
-        : num('sleepIdle'))+'</div>';
-    ui+=field('extra','<textarea rows="3" spellcheck="false" aria-label="扩展参数" data-field="extra">'+esc(manual.extra??'[]')+'</textarea>')+
-      '<small>按 JSON 数组填写额外启动参数，例如 ["--seed","42"]。专用字段请在上方调整。</small>'+
-      '<div class="rc-row">'+list('source',[['','载入旧档参数…'],...templates.filter(t=>identify(t)===selected.id).map(t=>[t.id,t.name])],'')+btn('export','导出当前草稿')+'</div></details>';
+      '</div><h4>缓存后端覆写</h4><div class="rc-fields">'+
+      field('cache',list('cache',Object.entries(cacheNames).filter(([k])=>k!=='custom'||state.custom),cache))+
+      (cache==='native'?num('cpuGiB'):cache==='lmcache'?Object.entries(lmFields).map(([k,l])=>field(k,input(k,manual[k]??state.lm?.[l]??lmDefaults[l],k==='disk'?'text':'number'))).join(''):'')+'</div>'+
+      (cache==='custom'?'<p>已保留原自定义连接器。如需切换，请先确认停用原配置。</p>':'')+
+      (cache==='lmcache'?'<p>LMCache · 实验性配置。磁盘留空时不落盘，应用时检查端口与容量。</p>':'')+
+      field('extra','<textarea rows="2" spellcheck="false" aria-label="扩展参数" data-field="extra">'+esc(manual.extra??'[]')+'</textarea>')+
+      '<small>按 JSON 数组填写额外启动参数，例如 ["--seed","42"]。SM75 性能优化已全局默认启用，日常无需修改。</small>'+
+      '<div class="rc-row">'+list('source',[['','载入预设旧档…'],...templates.filter(t=>identify(t)===selected.id).map(t=>[t.id,t.name])],'')+btn('export','导出当前配置 JSON')+'</div></details>';
+
     const changes=next?viewDiff(saved,next):[];
     ui+='<p class="rc-err" role="alert">'+esc(error||reason)+'</p>';
     ui+='<div class="rc-preview-wrap">';
     if(next){
-      ui+='<details class="rc-preview" '+(preview?'open':'')+'><summary>启动预览'+(changes.length?' · '+changes.length+' 项变更':'')+'</summary>'+
+      ui+='<details class="rc-preview" '+(preview?'open':'')+'><summary>启动命令预览'+(changes.length?' · '+changes.length+' 项变更':'')+'</summary>'+
         changes.map(x=>'<div>'+esc(x)+'</div>').join('')+
         '<pre>'+esc(JSON.stringify(next.args,null,2))+'</pre></details>';
     }
     ui+='</div>';
+
+    // Action bar
     const off=next?'':'disabled';
-    ui+='<div class="rc-row rc-actions">'+btn('pin','设为开机默认',dirty||!next?'disabled':'')+
-      btn('template','另存为个人模板',off)+btn('stop','停止', 'hidden')+
-      btn('cancel','撤销',dirty?'':'disabled')+btn('save','保存下次启动',!dirty||!next?'disabled':'')+
-      btn('apply','应用并重启','class="primary" '+off)+'</div>'+
-      '<small>保存不会重启引擎。开机默认单独锁定，修改后需重新指定。</small></div>';
-    if(personal.length) ui+='<h3>我的模板</h3><div class="rc-row">'+personal.map((t,i)=>btn('personal',t.name+' · v'+t.revision,'data-index="'+i+'"')).join('')+'</div>';
+    if (editingTemplate) {
+      ui+='<div class="rc-row rc-actions">'+
+        btn('tpl-delete-active','删除模板','class="danger"')+
+        btn('export','导出 JSON',off)+
+        btn('template','另存为新模板',off)+
+        btn('stop','停止','hidden')+
+        btn('cancel','撤销',dirty?'':'disabled')+
+        btn('tpl-save','保存修改到模板',!dirty||!next?'disabled':'')+
+        btn('apply','应用并启动','class="primary" '+off)+'</div>'+
+        '<small>修改保存到本个人模板，不影响上方四张场景卡的已保存参数。</small></div>';
+    } else {
+      ui+='<div class="rc-row rc-actions">'+
+        btn('pin','设为开机默认',dirty||!next?'disabled':'')+
+        btn('template','另存为个人模板',off)+
+        btn('stop','停止','hidden')+
+        btn('cancel','撤销',dirty?'':'disabled')+
+        btn('save','保存下次启动',!dirty||!next?'disabled':'')+
+        btn('apply','应用并重启','class="primary" '+off)+'</div>'+
+        '<small>保存不会重启引擎；开机默认单独锁定，修改后需重新指定。</small></div>';
+    }
+
+    // 3. Personal Templates section (full CRUD cards)
+    ui+='<div class="rc-tpl-section"><div class="rc-tpl-head"><h3>我的模板</h3><span class="rc-muted">'+(personal.length?personal.length+' 个已保存模板，支持直接编辑、改名、一键启动与删除':'暂无个人模板，可在上方调整参数后点击「另存为个人模板」')+'</span></div>';
+    if(personal.length){
+      ui+='<div class="rc-tpl-grid">'+personal.map(t=>{
+        const isEditing = editingTemplate?.id === t.id;
+        const tplCard = cardForProfile(t.profile);
+        return '<article class="rc-tpl-card'+(isEditing?' rc-tpl-editing':'')+'" data-tpl-card="'+esc(t.id)+'" data-tpl-profile-id="'+esc(t.profile?.id||'')+'">'+
+          '<div class="rc-tpl-card-head"><strong>'+esc(t.name)+'</strong><span class="rc-tpl-ver">v'+esc(t.revision||1)+'</span><span class="rc-live"></span></div>'+
+          '<div class="rc-tpl-meta">'+esc(templateBrief(t))+'</div>'+
+          badgesHtml(t.profile, tplCard)+
+          '<div class="rc-tpl-actions">'+
+            btn('tpl-edit','编辑','data-tpl-id="'+esc(t.id)+'"')+
+            btn('tpl-rename','改名','data-tpl-id="'+esc(t.id)+'"')+
+            btn('tpl-apply','一键启动','class="primary" data-tpl-id="'+esc(t.id)+'"')+
+            btn('tpl-export','导出','data-tpl-id="'+esc(t.id)+'"')+
+            btn('tpl-delete','删除','class="danger" data-tpl-id="'+esc(t.id)+'"')+
+          '</div></article>';
+      }).join('')+'</div>';
+    }
+    ui+='</div>';
+
     if(editing && root.ownerDocument){
-      // Preserve the live input, its caret and IME composition while updating
-      // the preview and conflicts. Replacing it on blur drops a pending click.
       const tmp=root.ownerDocument.createElement('template');
       tmp.innerHTML=ui;
       for(const selector of ['.rc-compare','.rc-err','.rc-actions','.rc-title','.rc-preview-wrap','.rc-adv summary']){
-        root.querySelector(selector).replaceWith(tmp.content.querySelector(selector));
+        const curEl = root.querySelector(selector), nextEl = tmp.content.querySelector(selector);
+        if (curEl && nextEl) curEl.replaceWith(nextEl);
       }
       const selector='[data-field="'+editing.dataset.field+'"]';
-      editing.closest('.rc-field').querySelector('.rc-label').replaceWith(
-        tmp.content.querySelector(selector).closest('.rc-field').querySelector('.rc-label'));
+      const curLabel = editing.closest('.rc-field')?.querySelector('.rc-label');
+      const nextLabel = tmp.content.querySelector(selector)?.closest('.rc-field')?.querySelector('.rc-label');
+      if (curLabel && nextLabel) curLabel.replaceWith(nextLabel);
       if(editing.dataset.field==='seqs'){
-        // Keep focus in the number input. Context choices, auto-fit and the
-        // recommended budget can all change while the user edits the count.
         for(const key of ['contextMode','batch','threshold']){
-          const field='[data-field="'+key+'"]';
-          root.querySelector(field).closest('.rc-field').replaceWith(tmp.content.querySelector(field).closest('.rc-field'));
+          const fSel='[data-field="'+key+'"]';
+          const cField=root.querySelector(fSel)?.closest('.rc-field');
+          const nField=tmp.content.querySelector(fSel)?.closest('.rc-field');
+          if(cField && nField) cField.replaceWith(nField);
         }
         root.querySelectorAll('[data-seqs]').forEach(b=>
           b.setAttribute('aria-pressed',String(Number(b.dataset.seqs)===c.seqs)));
+      }
+      if(editing.dataset.field==='cpuQuick'){
+        root.querySelectorAll('[data-cpu]').forEach(b=>
+          b.setAttribute('aria-pressed',String(Number(b.dataset.cpu)===Number(editing.value))));
       }
     } else root.innerHTML=ui;
     root.inert=busy;
@@ -556,22 +766,30 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
   function change(target,editing=false) {
     const key=target.dataset.field;
     if(!key || busy) return;
-    advanced=root.querySelector('.rc-adv').open;
-    preview=root.querySelector('.rc-preview')?.open;
+    advanced=root.querySelector('.rc-adv')?.open ?? advanced;
+    powerOpen=root.querySelector('.rc-subfold')?.open ?? powerOpen;
+    preview=root.querySelector('.rc-preview')?.open ?? preview;
     let v=target.value;
     if(key==='source'){
       if(!v)return;
       const p=templates.find(t=>t.id===v);
       if(!p||!confirm('将用旧档参数替换当前草稿，保存前可撤销。')){target.value='';return;}
       state=makeDraft(templates,selected,p);
+    }else if(key==='cpuQuick'){
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) return;
+      if (n === 0) {
+        state = choose(state, 'cache', 'none');
+        state = choose(state, 'cpuGiB', undefined);
+      } else {
+        state = choose(state, 'cache', 'native');
+        if (state.manual.cache === 'native') delete state.manual.cache;
+        state = choose(state, 'cpuGiB', n === 16 ? undefined : n);
+      }
     }else if(key==='contextMode'){
       const preferred=recommend(selected.id,state.choice).context;
       state=choose(state,'context',v==='manual'?(preferred>0?preferred:''):undefined);
-      if(v!=='manual' && preferred===-1 && state.choice.seqs===4 && recommend(selected.id,state.choice).resolvedKV==='nvfp4'){
-        state.streaming=v==='streaming';
-        delete state.manual.batch;
-        delete state.manual.threshold;
-      }
+      delete state.streaming;
     }else{
       if(key==='cache'){
         const msg=v==='lmcache'?'启用 LMCache 将关闭推测解码、关闭原生 CPU KV，使用 FP8 主 KV。切回后可恢复上一组选择。':
@@ -587,8 +805,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     if(['INPUT','TEXTAREA'].includes(e.target.tagName)) change(e.target,true);
   });
   root.addEventListener('change',e=>{
-    if(e.target.dataset.field==='seqs'){
-      if(Number(e.target.value)!==state.choice.seqs) change(e.target,true);
+    if(e.target.dataset.field==='seqs' || e.target.dataset.field==='cpuQuick'){
+      change(e.target,true);
     }else if(!['INPUT','TEXTAREA'].includes(e.target.tagName)) change(e.target);
   });
   root.addEventListener('click',async e=>{
@@ -599,23 +817,90 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       if(button.dataset.card){
         if(!discard() || !(await guard()))return;
         reset(profiles.find(p=>p.id===button.dataset.card));
-        advanced=false;render();return;
+        advanced=false;powerOpen=false;render();return;
       }
       if(action==='seq'){
         change({dataset:{field:'seqs'},value:button.dataset.seqs});return;
       }
-      if(action==='cancel'){reset(saved);render();return;}
-      if(action==='personal'){
+      if(action==='cpu-preset'){
+        change({dataset:{field:'cpuQuick'},value:button.dataset.cpu});return;
+      }
+      if(action==='cancel'){reset(saved, editingTemplate);render();return;}
+      if(action==='tpl-close'){
         if(!discard())return;
-        const t=personal[Number(button.dataset.index)];
-        if(t?.profile) await openPersonal({...copy(t.profile),name:t.name});
+        const fallback = profiles.find(p=>p.id===selected?.id) || profiles.find(visibleCard);
+        if(fallback) reset(fallback);
+        render();return;
+      }
+      if(action==='tpl-edit' || action==='personal'){
+        if(!discard())return;
+        const t = action==='tpl-edit'
+          ? personal.find(x=>x.id===button.dataset.tplId)
+          : personal[Number(button.dataset.index)];
+        if(!t?.profile) return;
+        const matchCard = cardForProfile(t.profile);
+        if(matchCard) {
+          reset(t.profile, t);
+          advanced=false;powerOpen=false;render();
+        } else if (openPersonal) {
+          await openPersonal({...copy(t.profile), name:t.name});
+        }
         return;
       }
+      if(action==='tpl-rename' || action==='tpl-rename-active'){
+        const tplId = action==='tpl-rename-active' ? editingTemplate?.id : button.dataset.tplId;
+        const t = personal.find(x=>x.id===tplId) || editingTemplate;
+        if(!t) return;
+        const nextName = prompt('修改个人模板名称', t.name);
+        if(!nextName?.trim() || nextName.trim() === t.name) return;
+        busy=true;root.inert=true;
+        const updated = await api('/console-api/templates/'+encodeURIComponent(t.id)+'/update', {name: nextName.trim()});
+        if(editingTemplate?.id === t.id) {
+          editingTemplate = {...editingTemplate, name: updated.name, revision: updated.revision};
+          saved.name = updated.name;
+        }
+        await reload();notify('模板名称已更新为「'+updated.name+'」');return;
+      }
+      if(action==='tpl-delete' || action==='tpl-delete-active'){
+        const tplId = action==='tpl-delete-active' ? editingTemplate?.id : button.dataset.tplId;
+        const t = personal.find(x=>x.id===tplId) || editingTemplate;
+        if(!t) return;
+        if(runtime.profile && t.profile?.id === runtime.profile) throw Error('该模板正在运行中，请先停止模型再删除');
+        if(!confirm('确定删除个人模板「'+t.name+'」？\n\n此操作仅删除模板配置，不影响模型文件。')) return;
+        busy=true;root.inert=true;
+        await api('/console-api/templates/'+encodeURIComponent(t.id)+'/delete', {});
+        if(editingTemplate?.id === t.id) {
+          editingTemplate = null;
+          dirty = false;
+          const fallback = profiles.find(visibleCard);
+          if(fallback) reset(fallback);
+        }
+        await reload();notify('个人模板「'+t.name+'」已删除');return;
+      }
+      if(action==='tpl-export'){
+        const t = personal.find(x=>x.id===button.dataset.tplId);
+        if(!t?.profile) return;
+        const clean = copy(t.profile);
+        clean.name = t.name;
+        delete clean.cardEditor;
+        await share(clean);return;
+      }
+      if(action==='tpl-apply'){
+        const t = personal.find(x=>x.id===button.dataset.tplId);
+        if(!t) return;
+        if(!canRestart()) throw Error('请先结束当前快速会话。');
+        if(!confirm((runtime.profile?'将使用个人模板重启引擎，请确认。\n':'将使用个人模板启动引擎，请确认。\n')+t.name+'\n'+templateBrief(t))) return;
+        busy=true;root.inert=true;
+        notify('正在按模板启动模型，请等待引擎就绪…');
+        await api('/console-api/templates/'+encodeURIComponent(t.id)+'/apply', {});
+        await reload();notify('已提交模板启动请求');return;
+      }
       if(action==='reset'||action==='restore'){
-        advanced=root.querySelector('.rc-adv').open;
+        advanced=root.querySelector('.rc-adv')?.open ?? advanced;
+        powerOpen=root.querySelector('.rc-subfold')?.open ?? powerOpen;
         const key=button.dataset.key;
         if(action==='reset'){
-          if(!confirm('将清除本卡手动值并恢复推荐组合，保存前可撤销。'))return;
+          if(!confirm('将清除本卡手动值并恢复推荐组合（含默认 k=8 + EP4），保存前可撤销。'))return;
           state=makeDraft(templates,selected,resolveCard(templates,selected.id,selected.defaults));
           state.reset=true;
         }else if(key==='kv')state=choose(state,'kv','auto');
@@ -623,13 +908,17 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
         else if(key==='seqs'){
           state=choose(state,'seqs',selected.defaults.seqs);
           state.explicitSeq=false;
-        }else if(key==='cache'){
-          state=choose(state,'cache','native'); delete state.manual.cache;
+        }else if(key==='cache'||key==='cpuGiB'){
+          state=choose(state,'cache','native'); delete state.manual.cache; delete state.manual.cpuGiB;
+        }else if(key==='powerMode'){
+          for(const pk of [...Object.keys(powerFields),'sleepIdle']) delete state.manual[pk];
+        }else if(key==='method'){
+          delete (state.branches[branchKey(state.choice)]||{}).draftTokens;
         }else state=choose(state,key,undefined);
         dirty=!eq(before,state);error='';render();return;
       }
-      const id=selected.id;
-      const route='/console-api/profiles/'+encodeURIComponent(id);
+      const targetId = activeTargetId();
+      const route='/console-api/profiles/'+encodeURIComponent(targetId);
       if(action==='stop'){
         if(!confirm('确定停止当前运行的模型？'))return;
         busy=true;root.inert=true;
@@ -642,14 +931,29 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
         await share(clean);return;
       }
       if(action==='template'){
-        const name=prompt('个人模板名称',p.name);
+        const defaultName = editingTemplate ? editingTemplate.name + ' · 副本' : p.name;
+        const name=prompt('个人模板名称',defaultName);
         if(!name?.trim())return;
         busy=true;root.inert=true;
-        await api('/console-api/templates',{name:name.trim(),profile:p});
+        const tplProfile = copy(p);
+        tplProfile.sourceCardId = selected.id;
+        tplProfile.personal = true;
+        await api('/console-api/templates',{name:name.trim(),profile:tplProfile});
         await reload();notify('个人模板已保存');return;
       }
+      if(action==='tpl-save' && editingTemplate){
+        busy=true;root.inert=true;
+        const tplProfile = copy(p);
+        tplProfile.sourceCardId = selected.id;
+        tplProfile.personal = true;
+        const updated = await api('/console-api/templates/'+encodeURIComponent(editingTemplate.id)+'/update', {
+          name: editingTemplate.name, profile: tplProfile,
+        });
+        reset(updated.profile, updated);
+        await reload();notify('个人模板「'+updated.name+'」已更新');return;
+      }
       if(action==='pin'){
-        if(dirty||!confirm('将此卡已保存的参数设为开机默认？'))return;
+        if(dirty||editingTemplate||!confirm('将此卡已保存的参数设为开机默认？'))return;
         busy=true;root.inert=true;
         await api(route+'/default',{}); await reload();notify('已锁定开机默认参数');return;
       }
@@ -657,8 +961,24 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       const applying=action==='apply';
       if(applying&&!canRestart())throw Error('请先结束当前快速会话。');
       const changes=viewDiff(saved,p);
-      if(!confirm([applying?(runtime.profile?'将保存并重启引擎，请确认。':'将保存并启动引擎，请确认。'):'仅保存下次启动参数，当前服务保持不变。',p.name,...changes].join('\n')))return;
+      if(!confirm([applying?(runtime.profile?'将保存并重启引擎，请确认。':'将保存并启动引擎，请确认。'):'仅保存下次启动参数，当前服务保持不变。',editingTemplate?editingTemplate.name:p.name,...changes].join('\n')))return;
       busy=true;root.inert=true;
+      if(editingTemplate){
+        const tplProfile = copy(p);
+        tplProfile.sourceCardId = selected.id;
+        tplProfile.personal = true;
+        if(dirty){
+          const updated = await api('/console-api/templates/'+encodeURIComponent(editingTemplate.id)+'/update', {
+            name: editingTemplate.name, profile: tplProfile,
+          });
+          reset(updated.profile, updated);
+        }
+        if(applying){
+          notify('正在按模板切换模型，请等待引擎就绪…');
+          await api('/console-api/templates/'+encodeURIComponent(editingTemplate.id)+'/apply', {});
+        }
+        await reload();notify(applying?'已提交模板启动请求':'个人模板已保存');return;
+      }
       if(applying)await api('/console-api/profiles/validate',p);
       if(dirty){
         await api('/console-api/profiles',p);
@@ -679,6 +999,14 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       models=catalog;
       templates=await api('/console-api/card-templates');
       profiles=all;personal=items||[];defaults=settings;
+      if(editingTemplate){
+        const freshTpl = personal.find(t=>t.id===editingTemplate.id);
+        if(freshTpl) {
+          if(!dirty) reset(freshTpl.profile, freshTpl);
+          render();return;
+        }
+        editingTemplate = null;
+      }
       const p=profiles.find(x=>visibleCard(x)&&x.id===selected?.id)||
         profiles.find(x=>visibleCard(x)&&x.id===settings.defaultProfile)||profiles.find(visibleCard);
       if(!p){selected=undefined;state=undefined;dirty=false;render();return;}

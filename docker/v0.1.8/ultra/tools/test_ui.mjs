@@ -2,10 +2,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import vm from 'node:vm';
 import {pathToFileURL, fileURLToPath} from 'node:url';
-const src=path.resolve(process.argv[2],'public');
+const consoleRoot=path.resolve(process.argv[2]);
+const src=path.resolve(consoleRoot,'public');
 const {mountCards, choose, makeDraft, materialize, referenceWindow, nativeLimit}=await import(pathToFileURL(path.join(src,'card-ui.js')));
 const {CARDS,resolveCard,identify,selectionOf}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
+const {Store}=await import(pathToFileURL(path.join(consoleRoot,'store.mjs')));
+const {migrateCards, TEMPLATE_VERSION}=await import(pathToFileURL(path.join(consoleRoot,'card-store.mjs')));
 const dir=process.argv[3] ?? fileURLToPath(new URL('../profiles/',import.meta.url));
 const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
   const p=JSON.parse(fs.readFileSync(path.join(dir,f)));
@@ -97,8 +102,9 @@ assert.equal(sleepProfile.args[sleepProfile.args.indexOf('--auto-sleep-idle-time
 const h=CARDS[3],orig=base[3];
 let draft=makeDraft(templates,h,orig);
 const other=()=>selectionOf(materialize(templates,h,orig,draft));
-draft=choose(draft,'method','dspark');assert.equal(other().context,196608);assert.equal(other().draftTokens,7);
+draft=choose(draft,'method','dspark');assert.equal(other().context,-1);assert.equal(other().draftTokens,7);
 draft=choose(draft,'method','mtp');assert.equal(other().draftTokens,3);
+assert.equal(other().context,-1);
 assert.equal(JSON.parse(materialize(templates,h,orig,draft).args[materialize(templates,h,orig,draft).args.indexOf('--speculative-config')+1]).method,'qwen3_5_mtp');
 const handlers={}, live={}, calls=[];
 const root={addEventListener(event,handler){handlers[event]=handler;},querySelectorAll(){return [];},
@@ -116,7 +122,9 @@ const change=(field,value)=>handlers.change({target:{dataset:{field},value}});
 globalThis.confirm=()=>true;
 await ui.sync(base,[],settings);
 assert(!root.innerHTML.includes('data-field="moeCalib"'));
-assert(root.innerHTML.includes('自动关闭（原生 8 专家无需校准）'));
+assert(root.innerHTML.includes('SM75 全栈性能优化已默认开启'));
+assert(root.innerHTML.includes('原生 8 专家（默认，无需范数校准）'));
+assert(root.innerHTML.includes('rc-badge-ok">EP4<'));
 ui.runtime({profile:f.id,phase:'ready',runningProfile:f,maxModelLen:262144,kvPoolTokens:393000});
 assert.equal(root.innerHTML.match(/ data-card=/g).length,4);
 const old=live.innerHTML;
@@ -124,9 +132,8 @@ assert(old.includes('393,000'));
 change('weight','nvfp4');
 assert(!live.innerHTML.includes('393,000'));
 assert(root.innerHTML.includes('436,480'));
-change('contextMode','streaming');
-assert(root.innerHTML.includes('418,560'));
-assert(root.innerHTML.includes('5376'));
+assert(!root.innerHTML.includes('value="streaming"'));
+assert(root.innerHTML.includes('单步最大处理 token 数'));
 await action('save');
 assert.deepEqual(calls,['/console-api/profiles']);
 assert.equal(base[1].format,'nvfp4');assert(!live.innerHTML.includes('393,000'));
@@ -138,6 +145,11 @@ await handlers.click({target:{closest:()=>({dataset:{card:CARDS[0].id}})}});
 assert(root.innerHTML.includes('data-field="seqs"'));
 assert(root.innerHTML.includes('data-seqs="4"'));
 assert.equal(selectionOf(base[0]).seqs,1);
+await handlers.click({target:{closest:()=>({dataset:{do:'seq',seqs:'2'}})}});
+assert(root.innerHTML.includes('942,080'));
+await action('save');
+assert.equal(selectionOf(base[0]).seqs,2);
+assert.equal(selectionOf(base[0]).threshold,2560);
 await handlers.click({target:{closest:()=>({dataset:{do:'seq',seqs:'4'}})}});
 assert(root.innerHTML.includes('436,480'));
 await action('save');
@@ -151,6 +163,175 @@ assert(!base[0].env.SM75_FOUR_WAY_PREFILL);
 globalThis.confirm=()=>false;
 change('cache','lmcache');
 assert.equal(ui.dirty(),false);
+// TP4 + EP4 default ON, opt-out toggle & auto-clear when switching TP4 EP4 -> TP8
+let epState = makeDraft(templates, c, f);
+assert.equal(selectionOf(materialize(templates, c, f, epState)).ep, true);
+epState = choose(epState, 'ep', false);
+const epOffOut = materialize(templates, c, f, epState);
+assert.equal(selectionOf(epOffOut).ep, false);
+assert.ok(!epOffOut.args.includes('--enable-expert-parallel'));
+const epOffRound = makeDraft(templates, c, epOffOut);
+assert.equal(selectionOf(materialize(templates, c, epOffOut, epOffRound)).ep, false);
+let epOnState = choose(epOffRound, 'ep', true);
+const epOut = materialize(templates, c, epOffOut, epOnState);
+assert.equal(selectionOf(epOut).ep, true);
+assert.ok(epOut.args.includes('--enable-expert-parallel'));
+const epRound = makeDraft(templates, c, epOut);
+assert.equal(selectionOf(materialize(templates, c, epOut, epRound)).ep, true);
+const epToTp8 = choose(epRound, 'tp', '8');
+const epToTp8Out = materialize(templates, c, epOut, epToTp8);
+assert.equal(selectionOf(epToTp8Out).tp, 8);
+assert.equal(selectionOf(epToTp8Out).ep, false);
+assert.ok(!epToTp8Out.args.includes('--enable-expert-parallel'));
+
+// Personal template Store CRUD + UI edit / rename / apply / delete + SQLite speedtest history
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sm75-store-test-'));
+try {
+  const st = new Store(tmpRoot);
+  const savedTpl = st.saveTemplate('我的 Qwen4 极速档', {...base[0], sourceCardId: CARDS[0].id});
+  assert.equal(savedTpl.name, '我的 Qwen4 极速档');
+  assert.equal(savedTpl.revision, 1);
+  assert.equal(savedTpl.profile.personal, true);
+  assert.ok(savedTpl.profile.id.startsWith('tpl-'));
+  assert.notEqual(savedTpl.profile.id, CARDS[0].id);
+  const renamedTpl = st.updateTemplate(savedTpl.id, {name: 'Qwen4 改名后'});
+  assert.equal(renamedTpl.name, 'Qwen4 改名后');
+  assert.equal(renamedTpl.revision, 2);
+  assert.equal(st.list('template').length, 1);
+  // Test UI actions on personal template
+  let tplList = [renamedTpl];
+  const tplCalls = [];
+  const tplApi = async (url, data) => {
+    if (!data) return templates;
+    tplCalls.push([url, data]);
+    if (url.endsWith('/update')) {
+      const updated = st.updateTemplate(renamedTpl.id, data);
+      tplList = st.list('template');
+      return updated;
+    }
+    if (url.endsWith('/delete')) {
+      st.deleteTemplate(renamedTpl.id);
+      tplList = st.list('template');
+      return {ok: true};
+    }
+    return {ok: true};
+  };
+  const tplHandlers = {}, tplRoot = {addEventListener(ev, fn){tplHandlers[ev]=fn;}, querySelectorAll(){return [];}, querySelector(){return {open:false};}};
+  const tplUi = mountCards({getElementById(){return tplRoot;}}, {
+    api: tplApi, notify(){}, guard: async()=>true, canRestart: ()=>true,
+    reload: async()=>tplUi.sync(base, tplList, settings),
+  });
+  await tplUi.sync(base, tplList, settings);
+  assert(tplRoot.innerHTML.includes('data-do="tpl-edit"'));
+  assert(tplRoot.innerHTML.includes('data-do="tpl-rename"'));
+  assert(tplRoot.innerHTML.includes('data-do="tpl-apply"'));
+  assert(tplRoot.innerHTML.includes('data-do="tpl-delete"'));
+  globalThis.prompt = () => 'Qwen4-新名称';
+  globalThis.confirm = () => true;
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-rename', tplId: renamedTpl.id}})}});
+  assert(tplCalls.at(-1)[0].endsWith('/update') && tplCalls.at(-1)[1].name === 'Qwen4-新名称');
+  assert(tplRoot.innerHTML.includes('Qwen4-新名称'));
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-edit', tplId: renamedTpl.id}})}});
+  assert(tplRoot.innerHTML.includes('个人模板'));
+  assert(tplRoot.innerHTML.includes('data-do="tpl-save"'));
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-apply', tplId: renamedTpl.id}})}});
+  assert(tplCalls.at(-1)[0].endsWith('/apply'));
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-delete', tplId: renamedTpl.id}})}});
+  assert(tplCalls.at(-1)[0].endsWith('/delete'));
+  assert.equal(st.list('template').length, 0);
+
+  // Verify v0.1.8-beta -> v0.1.8-beta2 migration resets stale 5376/1280, 4096 & static 262144 while keeping user seqs & custom k
+  assert.equal(TEMPLATE_VERSION, 'v0.1.8-beta2');
+  const staleProfile = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', method: 'none', kv: 'fp8', seqs: 4, context: 262144, batch: 5376, threshold: 1280});
+  staleProfile.args.push('--hf-overrides', JSON.stringify({text_config: {num_experts_per_tok: 4}}));
+  staleProfile.env.VLLM_SM75_OVERRIDES = JSON.stringify({moe_topk_calibration: 'token_alpha'});
+  const staleMulti = resolveCard(templates, CARDS[1].id, {weight: 'fp8', seqs: 4, context: 262144, batch: 4096, threshold: 1920});
+  const migFile = path.join(tmpRoot, 'profiles.json');
+  const migRows = [staleProfile, staleMulti, base[2], base[3]];
+  fs.writeFileSync(migFile, JSON.stringify(migRows));
+  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.1.8-beta', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
+  const migrated = migrateCards({file: migFile, store: st, base: templates, rows: migRows});
+  const mLong = migrated.profiles.find(p => p.id === CARDS[0].id);
+  const mMulti = migrated.profiles.find(p => p.id === CARDS[1].id);
+  assert.deepEqual([selectionOf(mLong).method, selectionOf(mLong).seqs, selectionOf(mLong).context, selectionOf(mLong).batch, selectionOf(mLong).threshold], ['none', 4, -1, 5120, 1920]);
+  assert.equal(mLong.env.SM75_FIT_FP8_PER_SEQ, '1');
+  assert.equal(JSON.parse(mLong.args[mLong.args.indexOf('--hf-overrides') + 1]).text_config.num_experts_per_tok, 4);
+  assert.deepEqual([selectionOf(mMulti).seqs, selectionOf(mMulti).context, selectionOf(mMulti).batch, selectionOf(mMulti).threshold], [4, -1, 5120, 1920]);
+  const freshDraft = makeDraft(templates, CARDS[0], mLong);
+  assert.equal(freshDraft.manual.batch, undefined);
+  assert.equal(freshDraft.manual.threshold, undefined);
+  assert.equal(freshDraft.manual.context, undefined);
+
+  // Verify P0 regression guard: server.mjs profile(id) resolves saved profiles[] BEFORE standalone.engine.profile
+  const serverSrc = fs.readFileSync(path.join(consoleRoot, 'server.mjs'), 'utf8');
+  const profFn = serverSrc.match(/function profile\(id\)\s*\{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(profFn.includes('profiles.find'), 'profile(id) must look up saved profiles');
+  assert.ok(profFn.indexOf('profiles.find') < profFn.indexOf('standalone?.engine?.id'), 'saved profiles[] must take precedence over stale standalone.engine.profile');
+
+  // Verify quick-chat composer HTML aligns with DSH workbench structure
+  const htmlSrc = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
+  for (const marker of ['chat-composer', 'chat-attachment-rail', 'chat-circle-btn', 'chat-inline-select', 'chat-primary-btn', 'chatHero', 'chatImagePreviewDialog']) {
+    assert.ok(htmlSrc.includes(marker), 'index.html missing DSH-unified chat marker: ' + marker);
+  }
+  assert.ok(!htmlSrc.includes('class="chat-controls"'), 'legacy detached .chat-controls bar must be removed');
+  assert.ok(!htmlSrc.includes('class="composer-actions"'), 'legacy .composer-actions footer must be removed');
+
+  // Verify speedtest-history-bridge.js has ZERO infinite recursion on syncFromServer / setItem / saveTestToHistory
+  const bridgeSrc = fs.readFileSync(path.join(src, 'speedtest-history-bridge.js'), 'utf8');
+  let rawSetCalls = 0;
+  const memStore = new Map();
+  class MockStorage {
+    getItem(k) { return memStore.has(k) ? memStore.get(k) : null; }
+    setItem(k, v) { rawSetCalls++; memStore.set(k, String(v)); }
+    removeItem(k) { memStore.delete(k); }
+  }
+  const mockLocalStorage = new MockStorage();
+  const sandbox = {
+    Storage: MockStorage,
+    localStorage: mockLocalStorage,
+    document: {readyState: 'complete', getElementById: () => null, querySelector: () => null, addEventListener: () => {}},
+    fetch: async () => ({ok: true, json: async () => ({records: [{id: 1001, notes: 'ok', results: []}]})}),
+    console, setTimeout, clearTimeout,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(bridgeSrc, sandbox);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(rawSetCalls > 0 && rawSetCalls < 10, 'Expected bounded setItem calls, got ' + rawSetCalls);
+  const beforeCalls = rawSetCalls;
+  mockLocalStorage.setItem('llmPerfTestHistory', JSON.stringify([{id: 1001, notes: 'edited', results: []}]));
+  assert.equal(rawSetCalls - beforeCalls, 1, 'Intercepted setItem must invoke underlying setItem exactly once (no recursion)');
+  const savedOk = sandbox.window.saveTestToHistory({modelName: 'Qwen4'}, [], {});
+  assert.equal(savedOk, true);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(rawSetCalls < 20, 'saveTestToHistory must not recurse, total calls=' + rawSetCalls);
+
+  // Speedtest SQLite history persistence + giant text stripping + legacy import
+  const giant = 'X'.repeat(200000);
+  const rec1 = st.saveSpeedtestHistory({
+    id: 1797500000001,
+    timestamp: '2026/12/18 14:20:00',
+    notes: 'beta2 test',
+    config: {modelName: 'Qwen4-35B-A3B-NVFP4', concurrency: 1},
+    results: [{promptLength: 131072, prefillSpeed: '4400.00', outputSpeed: '112.00', promptText: giant, outputText: giant, reasoningText: giant, concurrentDetails: [{prefill_speed: 4400, prompt_text: giant, reasoning_content: giant}]}],
+    stats: {prefill: {p50: '4400.00'}, decode: {p50: '112.00'}},
+  });
+  assert.equal(rec1.results[0].promptText, undefined);
+  assert.equal(rec1.results[0].reasoningText, undefined);
+  assert.equal(rec1.results[0].concurrentDetails[0].prompt_text, undefined);
+  const imp = st.importSpeedtestHistory([{id: 1797100000000, timestamp: '2026/12/13 10:00:00', notes: 'old', config: {modelName: 'Qwen4'}, results: [], stats: {}}, {id: 1797500000001, notes: 'dup'}]);
+  assert.equal(imp.added, 1);
+  assert.equal(imp.records.length, 2);
+  assert.equal(imp.records[0].id, 1797500000001);
+  st.updateSpeedtestHistoryNotes(1797500000001, 'updated-note');
+  assert.equal(st.listSpeedtestHistory()[0].notes, 'updated-note');
+  st.deleteSpeedtestHistory([1797100000000]);
+  assert.equal(st.listSpeedtestHistory().length, 1);
+  st.close();
+} finally {
+  fs.rmSync(tmpRoot, {recursive: true, force: true});
+}
+
 // TP8 UI switch auto-adaptation (clears stale manual batch/dcp/gpus and syncs optimal TP8 defaults)
 let tpState = makeDraft(templates, c, f);
 tpState = choose(tpState, 'tp', '8');

@@ -107,6 +107,38 @@ def test_qsa_wmma_fp8_and_nvfp4() -> None:
     assert nv_out_err < 2e-2 and nv_lse_err < 2e-2, f"QSA NVFP4 WMMA mismatch: out={nv_out_err} lse={nv_lse_err}"
     print(f"[OK] QSA NVFP4 WMMA vs Triton: out={nv_out_err:.2e} lse={nv_lse_err:.2e}")
 
+    # Test Opt 4: Decode (use_prefill_config=False) + real CUDA Graph capture/replay (M=1,4,8,32)
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_sm75_paged import _fp8_lut
+
+    for is_nv in (True, False):
+        _fp8_lut(torch.device("cuda"), is_nv)
+    for m_dec in (1, 4, 8, 32):
+        idx_d = torch.randint(0, num_pages * page_size, (m_dec, topk), device="cuda", dtype=torch.int32)
+        cnt_d = torch.full((m_dec,), topk, device="cuda", dtype=torch.int32)
+        t2r_d = torch.zeros(m_dec, device="cuda", dtype=torch.int32)
+        q_nv_d = torch.randn((m_dec, heads, dim), device="cuda", dtype=torch.float16) * 0.25
+        os.environ["VLLM_SM75_QSA_ATTN_CUDA"] = "0"
+        ref_d, ref_lse_d = qsa_sparse_paged_attention(
+            q_nv_d, k_nv, v_nv, idx_d, block_table, t2r_d, False,
+            valid_counts=cnt_d, local_logical_indices=True, return_lse=True, nvfp4=True,
+        )
+        os.environ["VLLM_SM75_QSA_ATTN_CUDA"] = "1"
+        _ = qsa_sparse_paged_attention(
+            q_nv_d, k_nv, v_nv, idx_d, block_table, t2r_d, False,
+            valid_counts=cnt_d, local_logical_indices=True, return_lse=True, nvfp4=True,
+        )
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            cg_out, cg_lse = qsa_sparse_paged_attention(
+                q_nv_d, k_nv, v_nv, idx_d, block_table, t2r_d, False,
+                valid_counts=cnt_d, local_logical_indices=True, return_lse=True, nvfp4=True,
+            )
+        g.replay()
+        err_d = (cg_out - ref_d).abs().max().item()
+        lse_err_d = (cg_lse - ref_lse_d).abs().max().item()
+        assert err_d < 2e-2 and lse_err_d < 2e-2, f"QSA NVFP4 WMMA decode CG M={m_dec} mismatch: {err_d}, {lse_err_d}"
+    print("[OK] QSA NVFP4 WMMA Decode CUDA Graph capture/replay (M=1,4,8,32) parity vs Triton")
+
 
 def test_qsa_indexer_cublas() -> None:
     import time

@@ -101,7 +101,7 @@ export function makeCommand(profile, apiKey, options={}) {
     args.push('--env',k==='VLLM_API_KEY'?k:`${k}=${v}`);
   }
   const modelArgs=[...p.args];if(sharedNetwork){const i=modelArgs.indexOf('--port');if(i>=0)modelArgs[i+1]=String(p.port);else modelArgs.push('--port',String(p.port));}
-  args.push(p.image||process.env.SM75_DEFAULT_IMAGE||'vllm-sm75:v0.1.8-beta',...modelArgs);
+  args.push(p.image||process.env.SM75_DEFAULT_IMAGE||'vllm-sm75:v0.1.8-beta2',...modelArgs);
   return {name,bin:'docker',args,env};
 }
 

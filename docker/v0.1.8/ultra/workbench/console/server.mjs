@@ -1,4 +1,5 @@
 import {migrateCards,cardId,canonical,chooseDefault,editSettings,bootEnv,getPin,getRuntime,isCard,isOld} from './card-store.mjs';
+import {ensureSm75Optimizations,identify} from './public/card-rules.mjs';
 import {displayLaunchArgs,sanitizeVllm035Args} from './standalone.mjs';
 import {consumeStoppedModelGuard} from './maintenance-start.mjs';
 import { BenchLocal } from './benchlocal-native.mjs';
@@ -193,8 +194,11 @@ function logged(req) {
 function save(next=profiles) {persistProfiles(profilesPath,next);}
 function profile(id) {
   const p = isOld(id) ? cards.alias(id) : profiles.find(p=>p.id===id);
-  if (!p) throw Error("配置不存在");
-  return canonical(p);
+  if (p) return canonical(p);
+  const tpl = store.list("template").find(t => t?.profile?.id === id || t?.id === id);
+  if (tpl?.profile) return canonical(tpl.profile);
+  if (standalone?.engine?.id === id && standalone.engine.profile) return canonical(standalone.engine.profile);
+  throw Error("配置不存在");
 }
 const docker = (args) =>
   exec("docker", args, { maxBuffer: 4 * 1024 * 1024, timeout: 15000 });
@@ -310,7 +314,7 @@ async function launchDownload(repo, provider, options = {}) {
     `${modelRoot}:/downloads`,
     "--entrypoint",
     "python3",
-    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75:v0.1.8-beta",
+    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75:v0.1.8-beta2",
     "-c",
     script,
     repo,
@@ -404,9 +408,10 @@ const workbench = standalone && new HarnessLifecycle({
     ?? profiles[0] ?? {id:'offline',args:['sm75-local'],port:8000},
 });
 function unifiedProfile(input) {
-  const p = structuredClone(input);
+  let p = structuredClone(input);
   if (standalone) {
     p.port = 8000;
+    p.backend = "native";
     const args = p.args;
     for (const [flag, value] of [
       ["--host", "0.0.0.0"],
@@ -420,6 +425,7 @@ function unifiedProfile(input) {
       ? path.join(store.settings().cacheRoot, 'beta7-nvfp4kv')
       : store.settings().cacheRoot;
   }
+  p = ensureSm75Optimizations(p);
   return p;
 }
 const weightSizeCache = new Map();
@@ -553,7 +559,7 @@ async function start(p,apply=false) {
         gpus: async () => {
           try { return (await hardware(false,true)).gpus; } catch { return []; }
         },
-        required: isCard(target.id) ? 4 : 1,
+        required: Math.max(1, Number(argValue(target.args, '--tensor-parallel-size', isCard(target.id) ? '4' : '1')) || 1),
       });
       try { return await launch(p,standalone.engine); }
       catch(error) {
@@ -874,7 +880,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, { error: "来源不匹配" }, 403);
     if (u.pathname === "/api/attachments" && req.method === "POST") {
       const p = profile(u.searchParams.get("profile"));
-      if (!chatConfig(p).input.includes("image")) return json(res, {error:"当前模型未启用图片输入"},422);
+      const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
+      if (!chatConfig(activeP).input.includes("image")) return json(res, {error:"当前模型未启用图片输入"},422);
       try { return json(res, await attachments.upload(req,p.id)); }
       catch(error) { return json(res,{error:error.message},400); }
     }
@@ -886,7 +893,10 @@ const server = http.createServer(async (req, res) => {
         return res.end(data);
       } catch { return json(res,{error:"附件不存在"},404); }
     }
-    const b = req.method === "POST" ? await body(req,u.pathname==='/api/benchlocal/import'?25*1024*1024:1_000_000) : {};
+    const bodyLimit = u.pathname === '/api/benchlocal/import' ? 25 * 1024 * 1024
+      : u.pathname.startsWith('/api/speedtest/history') ? 10 * 1024 * 1024
+      : 1_000_000;
+    const b = ["POST", "PATCH", "PUT"].includes(req.method) ? await body(req, bodyLimit) : {};
     if (u.pathname === "/api/security") {
       if (req.method === "GET") return json(res, auth.securityInfo(req));
       if (req.method === "POST") {
@@ -1152,19 +1162,83 @@ const server = http.createServer(async (req, res) => {
           : {...store.settings(), runtimeEnvironment:store.get("startup", "environment"), hostGpuCount:(await gpu().catch(()=>[])).length || 4},
       );
     }
+    const prepareTemplateProfile = (rawProfile, existingTpl = null) => {
+      const src = structuredClone(rawProfile);
+      const sourceCard = src.sourceCardId || identify(src) || existingTpl?.profile?.sourceCardId || null;
+      if (sourceCard) src.sourceCardId = sourceCard;
+      src.personal = true;
+      src.id = existingTpl?.profile?.id && !isCard(existingTpl.profile.id)
+        ? existingTpl.profile.id
+        : 'tpl-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      return validateProfile(unifiedProfile(src));
+    };
     if (u.pathname === "/api/templates") {
-      if (req.method === "POST")
+      if (req.method === "POST") {
+        const old = b.id ? store.get("template", b.id) : null;
         return json(
           res,
-          store.saveTemplate(b.name, validateProfile(b.profile), b.id),
+          store.saveTemplate(b.name, prepareTemplateProfile(b.profile, old), b.id),
         );
+      }
       return json(res, {
         recommended: inferenceProfiles().map(p=>({id:p.id,name:p.name,modelProfile:true})),
-        personal: store.list("template"),
+        personal: store.list("template").sort((a, b) => (b.updated || 0) - (a.updated || 0)),
       });
     }
     if (u.pathname === "/api/templates/apply" && req.method === "POST")
       return json(res, { args: applyPreset(b.args, b.id) });
+    const tplMatch = u.pathname.match(/^\/api\/templates\/([a-zA-Z0-9-]+)(?:\/(update|delete|apply))?$/);
+    if (tplMatch) {
+      const [, tplId, action] = tplMatch;
+      if (req.method === "DELETE" || (req.method === "POST" && action === "delete")) {
+        return json(res, store.deleteTemplate(tplId));
+      }
+      if (["PATCH", "PUT"].includes(req.method) || (req.method === "POST" && action === "update")) {
+        const old = store.get("template", tplId);
+        if (!old) throw Error("模板不存在");
+        const nextProfile = b.profile !== undefined ? prepareTemplateProfile(b.profile, old) : undefined;
+        return json(res, store.updateTemplate(tplId, { name: b.name, profile: nextProfile }));
+      }
+      if (req.method === "POST" && action === "apply") {
+        const tpl = store.get("template", tplId);
+        if (!tpl?.profile) throw Error("模板不存在");
+        const launchProfile = prepareTemplateProfile(tpl.profile, tpl);
+        launchProfile.name = tpl.name;
+        return json(res, await start(launchProfile, true));
+      }
+      if (req.method === "GET" && !action) {
+        const tpl = store.get("template", tplId);
+        if (!tpl) return json(res, { error: "模板不存在" }, 404);
+        return json(res, tpl);
+      }
+      return json(res, { error: "请求方式不支持" }, 405);
+    }
+    if (u.pathname === "/api/speedtest/history") {
+      if (req.method === "GET") return json(res, { records: store.listSpeedtestHistory() });
+      if (req.method === "POST") {
+        if (Array.isArray(b.records)) return json(res, store.importSpeedtestHistory(b.records));
+        return json(res, store.saveSpeedtestHistory(b));
+      }
+      if (req.method === "DELETE") return json(res, store.deleteSpeedtestHistory("all"));
+      return json(res, { error: "请求方式不支持" }, 405);
+    }
+    if (u.pathname === "/api/speedtest/history/import" && req.method === "POST") {
+      return json(res, store.importSpeedtestHistory(b.records || []));
+    }
+    if (u.pathname === "/api/speedtest/history/clear" && req.method === "POST") {
+      return json(res, store.deleteSpeedtestHistory(Array.isArray(b.ids) ? b.ids : "all"));
+    }
+    const stHistMatch = u.pathname.match(/^\/api\/speedtest\/history\/([a-zA-Z0-9_-]+)(?:\/(notes|delete))?$/);
+    if (stHistMatch) {
+      const [, histId, histAction] = stHistMatch;
+      if (req.method === "DELETE" || (req.method === "POST" && histAction === "delete")) {
+        return json(res, store.deleteSpeedtestHistory([histId]));
+      }
+      if (req.method === "PATCH" || (req.method === "POST" && histAction === "notes")) {
+        return json(res, store.updateSpeedtestHistoryNotes(histId, b.notes));
+      }
+      return json(res, { error: "请求方式不支持" }, 405);
+    }
     if (u.pathname === "/api/sampling") {
       const data = store.get("sampling", "main") || {
         templates: [],
@@ -1317,7 +1391,7 @@ const server = http.createServer(async (req, res) => {
       const id =
         requested || standalone?.engine?.id || store.settings().defaultProfile;
       const p = id && standalone?.engine?.id===cardId(id) ? standalone.engine.profile :
-        (id ? profiles.find(p=>p.id===cardId(id)) : null);
+        (id ? (profiles.find(p=>p.id===cardId(id)) || store.list("template").find(t=>t?.profile?.id===id)?.profile || null) : null);
       if (requested && !p) return json(res, { error: "运行配置不存在" }, 404);
       const hw = await hardware().catch(() => null);
       const processStatus = p ? await status(p).catch(() => null) : { running: false };
@@ -1524,13 +1598,15 @@ const server = http.createServer(async (req, res) => {
         });
         return res.end(injectFrameAppearance(html));
       }
-      if (action === "chat" && req.method === "POST")
-        return await proxy(req, res, p, "/v1/chat/completions", {
+      if (action === "chat" && req.method === "POST") {
+        const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
+        return await proxy(req, res, activeP, "/v1/chat/completions", {
           ...b,
-          messages: attachments.expand(b.messages,p.id,chatConfig(p).input.includes("image")),
+          messages: attachments.expand(b.messages,p.id,chatConfig(activeP).input.includes("image")),
           stream: true,
           stream_options: { include_usage: true, continuous_usage_stats: true }, /* sm75-live-metrics-v2 */
         });
+      }
       if (action === "chat-config") return json(res, chatConfig(standalone?.engine?.id === p.id ? standalone.engine.profile : p));
       if (action === "models") return await proxy(req, res, p, "/v1/models");
       if (action === "spec") {
@@ -1865,7 +1941,11 @@ const collectTimer = setInterval(async () => {
   if (collecting) return;
   collecting = true;
   try {
-    for (const p of profiles) {
+    const tracked = [...profiles];
+    if (standalone?.engine?.profile && !tracked.some(p => p.id === standalone.engine.id)) {
+      tracked.push(standalone.engine.profile);
+    }
+    for (const p of tracked) {
       try {
         if (!(await status(p)).running) continue;
         const r = await fetch(endpoint(p) + "/metrics", {

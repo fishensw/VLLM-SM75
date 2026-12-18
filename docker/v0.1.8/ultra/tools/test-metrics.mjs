@@ -171,7 +171,25 @@ state.update({prefill: 9999, decode: 999});
 assert.equal(state.view(active, true).prefill, 3100);
 assert.equal(state.view(active, true).decode, 145);
 
-// 9. Source hygiene assertions.
+// 9. Tiered bucket pruning: preserves origin, 15s anchors and latest while stripping redundant intermediate buckets.
+const bigBucket = Array.from({length: 30}, (_, i) => `vllm:time_to_first_token_seconds_bucket{le="${(i + 1) * 0.1}"} ${i + 1}`).join('\n');
+const fullText = 'vllm:num_requests_running 1\nvllm:prompt_tokens_total 500\nvllm:generation_tokens_total 100\n' + bigBucket;
+const seqRows = Array.from({length: 60}, (_, i) => ({
+  t: n - (59 - i) * 1000,
+  m: metrics.compactMetrics(metrics.parsePrometheus(fullText)),
+  prefill: 1000,
+  decode: 100,
+}));
+const beforeSize = JSON.stringify(seqRows).length;
+metrics.pruneHistory(seqRows, 15000);
+const afterSize = JSON.stringify(seqRows).length;
+assert.ok(afterSize < beforeSize * 0.25, `Expected >75% shrink, got ${beforeSize} -> ${afterSize}`);
+assert.equal(metrics.hasBuckets(seqRows[0].m), true);
+assert.equal(metrics.hasBuckets(seqRows.at(-1).m), true);
+assert.equal(metrics.hasBuckets(seqRows[1].m), false);
+assert.equal(metrics.sum(seqRows[1].m, 'prompt_tokens_total'), 500);
+
+// 10. Source hygiene assertions (incl. OOM prevention guards).
 const headerSrc = readFileSync(resolve(root, 'public/live-summary.js'), 'utf8');
 assert(headerSrc.includes('sm75-native-metrics-v3'));
 assert(!headerSrc.includes('compactRate(data[key])'));
@@ -180,4 +198,10 @@ const dashSrc = readFileSync(resolve(root, '../vllm/entrypoints/serve/instrument
 assert(dashSrc.includes('sm75-native-metrics-v3'));
 assert(!dashSrc.includes('sm75_request_'));
 assert(dashSrc.includes('POLL=1000'));
-console.log('Native /metrics v3 & CPU offload diagnostics tests passed.');
+assert(dashSrc.includes('compactMetrics(parsePrometheus('));
+assert(dashSrc.includes('pruneHistory(history)'));
+assert(dashSrc.includes('lastThemeMode===event.data.mode'));
+const appSrc = readFileSync(resolve(root, 'public/app.js'), 'utf8');
+assert(appSrc.includes('appliedFrames'));
+assert(appSrc.includes('isRelevantMount'));
+console.log('Native /metrics v3, CPU offload diagnostics & OOM prevention tests passed.');

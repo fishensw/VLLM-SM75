@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual as same} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {CARDS, LEGACY_IDS, identify, resolveCard, selectionOf, validateCard} from './public/card-rules.mjs';
+import {CARDS, LEGACY_IDS, identify, resolveCard, selectionOf, validateCard, ensureSm75Optimizations} from './public/card-rules.mjs';
 import {argValue} from './public/context-config.js';
 import {persistProfiles} from './profile-delete.mjs';
 
@@ -13,18 +13,70 @@ export const cardId = id => identify(id) || id;
 const directory = fileURLToPath(new URL('../legacy-profiles/', import.meta.url));
 const copy = structuredClone;
 const key = 'cards-v1';
-export const TEMPLATE_VERSION = 'v0.1.8-beta';
+export const TEMPLATE_VERSION = 'v0.1.8-beta2';
 
-function refreshBuiltinCard(base, current, normalize) {
+const LEGACY_BATCH_DEFAULTS = new Set([4096, 5120, 5376, 8192, 9216, 10240]);
+const LEGACY_THRESHOLD_DEFAULTS = new Set([0, 1280, 1920, 2048, 2560]);
+const LEGACY_CONTEXT_DEFAULTS = new Set([131072, 196608, 262144]);
+
+function betaRank(version = '') {
+  const m = /^v(\d+)\.(\d+)\.(\d+)(?:-beta(\d*))?$/.exec(String(version || ''));
+  if (!m) return 0;
+  const [, maj, min, pat, beta] = m;
+  const suffix = beta === undefined ? 999 : (beta === '' ? 1 : Number(beta));
+  return (Number(maj) * 1e6 + Number(min) * 1e4 + Number(pat) * 100) * 1000 + suffix;
+}
+
+function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
   try {
     const sel = selectionOf(current);
+    const rank = betaRank(fromVersion);
+    const isPreBeta2 = rank < betaRank('v0.1.8-beta2');
+    if (isPreBeta2) {
+      if (current.id.startsWith('qwen4-') && sel.tp === 4) sel.ep = true;
+      if (LEGACY_BATCH_DEFAULTS.has(sel.batch)) delete sel.batch;
+      if (LEGACY_THRESHOLD_DEFAULTS.has(sel.threshold)) delete sel.threshold;
+      if (LEGACY_CONTEXT_DEFAULTS.has(sel.context)) delete sel.context;
+    }
     const rebuilt = resolveCard(base, current.id, sel);
     if (current.power) rebuilt.power = copy(current.power);
     if (current.lmcache) rebuilt.lmcache = copy(current.lmcache);
     if (current.args?.[0] && current.args[0] !== '${MODEL}') rebuilt.args[0] = current.args[0];
+    const hfOv = argValue(current.args || [], '--hf-overrides');
+    if (hfOv) {
+      const idx = rebuilt.args.indexOf('--hf-overrides');
+      if (idx >= 0) rebuilt.args[idx + 1] = hfOv;
+      else rebuilt.args.push('--hf-overrides', hfOv);
+    }
+    if (current.env?.VLLM_SM75_OVERRIDES) {
+      rebuilt.env = {...rebuilt.env, VLLM_SM75_OVERRIDES: current.env.VLLM_SM75_OVERRIDES};
+    }
     return normalize(validateCard(rebuilt));
   } catch {
     return current;
+  }
+}
+
+function upgradeStoredTemplates(store, settings) {
+  const rows = store.list('template');
+  for (const row of rows) {
+    if (!row?.id || !row?.profile) continue;
+    const p = copy(row.profile);
+    const origCardId = p.sourceCardId || identify(p);
+    if (origCardId) p.sourceCardId = origCardId;
+    p.personal = true;
+    if (!p.id || isCard(p.id) || isOld(p.id)) {
+      p.id = 'tpl-' + String(row.id).replace(/[^a-z0-9]/gi, '').slice(0, 12).toLowerCase();
+    }
+    if (process.env.SM75_SINGLE_CONTAINER === '1') {
+      p.backend = 'native';
+      p.port = 8000;
+      if (settings?.cacheRoot) p.cacheRoot = settings.cacheRoot;
+      delete p.image;
+    }
+    const upgraded = ensureSm75Optimizations(p, {upgradeDefaults: true});
+    delete upgraded.cardEditor;
+    store.put('template', row.id, {...row, profile: upgraded});
   }
 }
 
@@ -107,14 +159,16 @@ export function migrateCards({file,store,base=readTemplates(),rows,normalize=p=>
   const upgraded=[];
   for(const card of CARDS){
     const current=byId.get(card.id);
-    if(current) {upgraded.push(needsTemplateUpgrade ? refreshBuiltinCard(base, current, normalize) : current);continue;}
+    if(current) {upgraded.push(needsTemplateUpgrade ? refreshBuiltinCard(base, current, normalize, state?.templateVersion || '') : current);continue;}
     if (removed(card.id))continue;
     const preferredRow=alias(preferred);
     const selected=preferredRow && cardId(preferred)===card.id?preferredRow:null;
     const candidate=selected?canonical(selected):resolveCard(base,card.id);
     upgraded.push(normalize(validateCard(candidate)));
   }
-  const personal=rows.filter(p=>!isOld(p.id)&&!isCard(p.id));
+  const personal=rows.filter(p=>!isOld(p.id)&&!isCard(p.id)).map(p =>
+    needsTemplateUpgrade ? normalize(ensureSm75Optimizations(p, {upgradeDefaults: true})) : p
+  );
   const profiles=[...upgraded,...personal,...extras];
   const legacyIds=rows.filter(p=>isOld(p.id)).map(p=>p.id);
   if(!state||needsTemplateUpgrade||legacyIds.length||!same(profiles,rows)){
@@ -135,6 +189,7 @@ export function migrateCards({file,store,base=readTemplates(),rows,normalize=p=>
       store.put('settings','main',adjusted);
       if(!state && isOld(preferred) && alias(preferred))store.put(key,'boot',{legacy:preferred,id:cardId(preferred)});
       else if(needsTemplateUpgrade) {
+        upgradeStoredTemplates(store, adjusted);
         const pin=store.get(key,'boot');
         if(pin?.snapshot && isCard(pin.id)) {
           const fresh=profiles.find(p=>p.id===pin.id);
