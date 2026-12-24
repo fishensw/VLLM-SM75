@@ -16,13 +16,15 @@ export async function waitForEngine(profile, {key, alive, fetchImpl = fetch, sle
       if (health.ok) {
         const response = await fetchImpl(`http://127.0.0.1:${profile.port}/v1/models`,{signal:AbortSignal.timeout(3000),headers:{Authorization:'Bearer '+key}});
         if (response.ok) {
-          const matched = (await response.json()).data?.find(model => model.id === expected);
+          const list = (await response.json()).data;
+          const matched = list?.find(model => model.id === expected);
           if (matched) {
+            const len = Number(matched.max_model_len);
+            const validLen = Number.isSafeInteger(len) && len > 0 ? len : null;
             if (isAuto(profile)) {
-              const len = Number(matched.max_model_len);
-              if (Number.isSafeInteger(len) && len > 0) {
-                fitted.set(fitKey(profile),len);
-                console.log('SM75 resolved model API context',profile.id,len);
+              if (validLen) {
+                fitted.set(fitKey(profile),validLen);
+                console.log('SM75 resolved model API context',profile.id,validLen);
               } else {
                 console.warn('SM75 model API omitted context',profile.id);
               }

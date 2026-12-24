@@ -1,4 +1,4 @@
-# vLLM-SM75 v0.1.8-beta2 Standard (TP4/TP8 + EP4 Indexed + DCP2/4 + QSA WMMA Decode + BSS/LocalArgmax)
+# vLLM-SM75 v0.1.8 Standard (TP4/TP8 + EP4 Indexed + DCP2/4 + QSA WMMA Decode + BSS/LocalArgmax)
 ARG BASE_IMAGE=vllm-sm75:v0.1.7
 FROM ${BASE_IMAGE}
 USER root
@@ -64,12 +64,14 @@ RUN set -eux; \
     python3 -B /opt/sm75-release/release_v018.py standard --verify; \
     rm -rf /tmp/sm75-v018
 
-ARG VERSION_TAG=v0.1.8-beta2
+ARG VERSION_TAG=v0.1.8
 LABEL org.opencontainers.image.title="vLLM-SM75 ${VERSION_TAG} Standard" \
       org.opencontainers.image.version="${VERSION_TAG}" \
       io.vllm-sm75.upstream-version="v0.35.0" \
       io.vllm-sm75.flashinfer-version="0.7.6.post1" \
-      io.vllm-sm75.humming-version="0.1.20"
+      io.vllm-sm75.humming-version="0.1.20" \
+      io.vllm-sm75.cuda-module-loading="EAGER"
 
 ENV SM75_VERSION="${VERSION_TAG}" \
+    CUDA_MODULE_LOADING=EAGER \
     VLLM_SM75_PROFILE=auto

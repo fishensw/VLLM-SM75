@@ -1,4 +1,5 @@
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
+import https from "node:https";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -18,6 +19,48 @@ const MEMORY_DELIMITER = "\n§\n";
 
 function joinUrl(baseUrl, urlPath) {
   return new URL(urlPath.replace(/^\//, ""), baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`).toString();
+}
+
+function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const transport = u.protocol === "https:" ? https : http;
+    const payload = body == null ? null : Buffer.from(body, "utf8");
+    const reqHeaders = { ...headers };
+    if (payload && reqHeaders["content-length"] == null && reqHeaders["Content-Length"] == null) {
+      reqHeaders["content-length"] = String(payload.length);
+    }
+    const req = transport.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        headers: reqHeaders,
+        timeout: 0,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const status = res.statusCode || 0;
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusMessage || "",
+            text,
+            json: async () => JSON.parse(text),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
 }
 
 function buildHeaders(model) {
@@ -687,7 +730,7 @@ async function runRelayProbeScenario(request) {
   const headers = buildHeaders(request.model);
 
   const modelsUrl = joinUrl(request.model.inferenceBaseUrl, "models");
-  const modelsResponse = await fetch(modelsUrl, { method: "GET", headers });
+  const modelsResponse = await httpRequestJson(modelsUrl, { method: "GET", headers });
   rawLog.push(`GET ${modelsUrl} -> ${modelsResponse.status}`);
 
   if (!modelsResponse.ok) {
@@ -718,7 +761,7 @@ async function runRelayProbeScenario(request) {
 
   const nonce = randomUUID().slice(0, 8);
   const completionsUrl = joinUrl(request.model.inferenceBaseUrl, "chat/completions");
-  const completionResponse = await fetch(completionsUrl, {
+  const completionResponse = await httpRequestJson(completionsUrl, {
     method: "POST",
     headers: {
       ...headers,

@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "release": "0.1.8",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.1.8",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.1.8",
+  "source_tag": "v0.1.8",
+  "build_date": "2026-12-24",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10.",
+  "target": "linux/amd64, NVIDIA Turing SM75 (4-GPU & 8-GPU)",
+  "runtime": {
+    "vllm": "0.35.0",
+    "flashinfer": "0.7.6.post1",
+    "humming": "0.1.20",
+    "cuda": "13.2.1"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75:v0.1.8",
+      "local_image_id": "sha256:80a04beba48a58a40b6ae70f18a9b607278b050b2bdc4f12e03af3c00340d11c",
+      "size_bytes": 25860105734,
+      "base": "vllm-sm75:v0.1.7",
+      "extensions": [
+        "flash_qla_legacy_gdn.so",
+        "libgdn_chunk.so",
+        "qwen4_sm75_qsa_wmma.so",
+        "qwen4_sm75_qsa_paged.so",
+        "qwen4_sm75_dcp_direct_fp32.so",
+        "sm75_topk_softmax.so"
+      ],
+      "context_inputs": 19,
+      "context_hash": "909a9220f7bdd2b8295a68f167fe4ca2c9fe976f7d886d424371e6fce777857f"
+    },
+    "ultra": {
+      "tag": "vllm-sm75:v0.1.8-ultra",
+      "local_image_id": "sha256:2667b2c13058894a2648f061c834139c28fa299243a214cb0d43089725b5b560",
+      "size_bytes": 28589610017,
+      "base": "vllm-sm75:v0.1.8",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.1.8",
+      "cards": 4,
+      "supported_tp": [
+        4,
+        8
+      ],
+      "context_inputs": 260,
+      "context_hash": "6815e6994d51c5fe2e4df63a6061a06d31545d55ebd4f2bb125ed63cb0f08e4b"
+    }
+  }
+}

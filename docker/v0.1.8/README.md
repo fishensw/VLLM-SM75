@@ -1,14 +1,14 @@
-# v0.1.8-beta2 本地构建
+# v0.1.8 本地构建
 
-[使用说明](../../README.md#start) · [发布说明](../../docs/releases/v0.1.8-beta2.zh-CN.md) · [验收记录](../../docs/validation/v0.1.8-beta2.md)
+[使用说明](../../README.md#start) · [发布说明](../../docs/releases/v0.1.8.zh-CN.md) · [验收记录](../../docs/validation/v0.1.8.md)
 
-在仓库根目录使用 Linux x86_64、Docker BuildKit 和 Python 3.10+。`v0.1.8-beta2` 在 `vllm-sm75:v0.1.7` 基础之上从源码编译全部 6 个 `sm_75` CUDA 扩展，并独立构建两阶段可缓存的自包含 Ultra 工作台。
+在仓库根目录使用 Linux x86_64、Docker BuildKit 和 Python 3.10+。`v0.1.8` 在 `vllm-sm75:v0.1.7` 基础之上从源码编译全部 6 个 `sm_75` CUDA 扩展，并独立构建两阶段可缓存的自包含 Ultra 工作台。
 
 | 步骤 | 构建目标 | 父镜像 | 本地结果 |
 | --- | --- | --- | --- |
 | 1 | `v0.1.7` 基座 | 官方 `vllm/vllm-openai:v0.35.0` | `vllm-sm75:v0.1.7` |
-| 2 | Standard | `vllm-sm75:v0.1.7` | `vllm-sm75:v0.1.8-beta2` |
-| 3 | Ultra | `vllm-sm75:v0.1.8-beta2` | `vllm-sm75:v0.1.8-ultra-beta2` |
+| 2 | Standard | `vllm-sm75:v0.1.7` | `vllm-sm75:v0.1.8` |
+| 3 | Ultra | `vllm-sm75:v0.1.8` | `vllm-sm75:v0.1.8-ultra` |
 
 ## 1. 构建与校验
 
@@ -19,12 +19,12 @@ python3 docker/v0.1.7/build.py standard
 
 # 1. 构建并离线校验 Standard（编译 6 个 sm_75 扩展 + Opt 1-6 引擎优化）
 python3 docker/v0.1.8/build.py standard
-docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.8-beta2 \
+docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.8 \
   -B /opt/sm75-release/release_v018.py standard --verify
 
 # 2. 构建并离线校验 Ultra（两阶段缓存运行时层，内置 Node 24.24.0 / DSH 0.2.2-rc.5 / BenchLocal 运行时）
 python3 docker/v0.1.8/build.py ultra
-docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.8-ultra-beta2 \
+docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.8-ultra \
   -B /opt/sm75-release/release_v018.py ultra --verify
 ```
 
@@ -41,7 +41,7 @@ python3 docker/v0.1.8/build.py ultra \
 ## 2. 真机 GPU 核回归
 
 ```bash
-docker run --rm --gpus device=0 --entrypoint python3 vllm-sm75:v0.1.8-beta2 \
+docker run --rm --gpus device=0 --entrypoint python3 vllm-sm75:v0.1.8 \
   /opt/sm75-release/test_v018_kernels.py
 ```
 

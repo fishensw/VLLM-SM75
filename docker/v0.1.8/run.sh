@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh installs for vLLM-SM75 v0.1.8-beta2 (supports SM75_TP=4 or SM75_TP=8).
+# Fresh installs for vLLM-SM75 v0.1.8 (supports SM75_TP=4 or SM75_TP=8).
 set -euo pipefail
 umask 077
 edition=${1:-}
@@ -27,7 +27,7 @@ args=(--rm -d --gpus all --shm-size "$shm" --name "vllm-sm75-$edition"
 
 case "$edition" in
   standard)
-    image=vllm-sm75:v0.1.8-beta2
+    image=vllm-sm75:v0.1.8
     dcp=$([[ $tp == 8 ]] && echo 4 || echo 2)
     batch=${SM75_BATCH:-$([[ $tp == 8 ]] && echo 10240 || echo 5120)}
     seqs=${SM75_SEQS:-$([[ $tp == 8 ]] && echo 8 || echo 4)}
@@ -50,7 +50,7 @@ case "$edition" in
          --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}')
     ;;
   ultra)
-    image=vllm-sm75:v0.1.8-ultra-beta2
+    image=vllm-sm75:v0.1.8-ultra
     lib=${PSTATE_NVAPI_LIB:-/usr/lib64/libnvidia-api.so.1}
     [[ $lib == /* && -f $lib ]] || { echo 'Set PSTATE_NVAPI_LIB to the host driver library' >&2; exit 1; }
     args+=(-p 127.0.0.1:1615:1615 -e SM75_SINGLE_CONTAINER=1 -e SM75_CONSOLE_ROOT=/data

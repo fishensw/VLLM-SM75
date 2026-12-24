@@ -28,7 +28,7 @@ DSH 原生对话、会话列表、工具与设置通过 React portal 挂载到 S
 
 默认中文回复由部署提示和原生插件指导共同提供。`sm75-workspace-tools` 注册 `list_directory`，使用官方 `fs.resolve`、`fs.contains` 和 `fs.listDir`，要求当前会话工作区并拒绝越界目标；返回直属条目、空目录与分页信息，不调用 shell。命令沙盒不可用时仍保持拒绝执行，由智能体用中文说明并改用可用的原生文件工具；没有放宽容器权限或关闭沙盒。
 
-运行测试：`node --test console/test/*.test.mjs`。统一 UI 的本轮记录见 [工作台整合验收](../../../../../docs/validation/v0.1.6-workbench-integration.md) 与 [结构化结果](../../../../../docs/validation/v0.1.6-unified-ui-results.json)。Chat 代理单测使用模拟上游，不代表实际模型推理或工具调用验收。真实模型、休眠/P8 和零重复编译以 GPU 测试记录为准。
+运行测试：`node /opt/sm75-release/tools/test_ui.mjs`。最新 v0.1.8 正式版验收与构建说明见 [v0.1.8 验收记录](../../../../../docs/validation/v0.1.8.md) 与 [v0.1.8 构建指南](../../../README.md)。真实模型、休眠/P8 和零重复编译以 GPU 测试记录为准。
 
 
 看板提供 MTP / DFlash2 接受率（接受草稿 tokens ÷ 提出草稿 tokens）、平均接受长度（1 + 接受 tokens ÷ 验证轮次，含主模型补充 token）和各位置接受比例。趋势只绘制发生投机验证的区间，缺测与空闲留空。普通模式显示未配置投机解码。

@@ -1957,7 +1957,7 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Module 3: Unified Humming FP8 W8A16 Dense GEMM on SM75
+    # Beta6 Module 3: Unified Humming FP8 W8A16 Dense GEMM on SM75
     # Controlled by VLLM_SM75_PROFILE / VLLM_SM75_HUMMING_FP8_DENSE.
     # ------------------------------------------------------------------
     patch_file(
@@ -1982,7 +1982,7 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Module 4: MoE Top-K Norm Calibration (Watch Your Norms Eq. 4)
+    # Beta6 Module 4: MoE Top-K Norm Calibration (Watch Your Norms Eq. 4)
     # 1) Preserve original k_train before/independent of hf_overrides (supports text_config).
     # 2) Zero-sync, CUDA-graph-safe single-TopK token_alpha scaling in fused_topk_router.py.
     # ------------------------------------------------------------------
@@ -2173,7 +2173,7 @@ def apply_all(site: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Relax sm75_kv_report.check_views for DCP2/4 & none/MTP/DFlash2
+    # Beta7: Relax sm75_kv_report.check_views for DCP2/4 & none/MTP/DFlash2
     # ------------------------------------------------------------------
     patch_file(
         site / "vllm/v1/sm75_kv_report.py",

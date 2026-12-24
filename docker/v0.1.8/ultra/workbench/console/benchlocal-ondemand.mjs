@@ -7,6 +7,19 @@ const routes=new Set(['/run-scenario','/verify-answer','/verify-canonical','/ver
 const reply=(res,status,value)=>{if(!res.destroyed&&!res.writableEnded){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));}};
 const closeServer=server=>{if(!server)return Promise.resolve();server.closeAllConnections?.();return new Promise(resolve=>server.close(()=>resolve()));};
 const listen=server=>new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',()=>{server.removeListener('error',reject);resolve();});});
+const requestStream=(urlStr,{method='GET',headers={},body=null,signal=null}={})=>new Promise((resolve,reject)=>{
+ const u=new URL(urlStr);const payload=body==null?null:(Buffer.isBuffer(body)?body:Buffer.from(body));
+ const reqHeaders={...headers};if(payload&&reqHeaders['Content-Length']==null&&reqHeaders['content-length']==null)reqHeaders['Content-Length']=String(payload.length);
+ let settled=false;const onAbort=()=>{const err=signal.reason instanceof Error?signal.reason:Object.assign(Error('Aborted'),{name:'AbortError'});req.destroy(err);if(!settled){settled=true;reject(err);}};
+ const req=http.request({protocol:u.protocol,hostname:u.hostname,port:u.port,path:u.pathname+u.search,method,headers:reqHeaders,timeout:0},res=>{
+  if(settled)return;settled=true;res.on('close',()=>{if(signal)signal.removeEventListener('abort',onAbort);});
+  resolve({status:res.statusCode||0,headers:{get:k=>res.headers[String(k).toLowerCase()]??null},body:res});
+ });
+ if(signal){if(signal.aborted){onAbort();return;}signal.addEventListener('abort',onAbort,{once:true});}
+ req.on('error',err=>{if(signal)signal.removeEventListener('abort',onAbort);if(!settled){settled=true;reject(err);}});
+ if(payload)req.write(payload);
+ req.end();
+});
 export class OnDemandVerifiers {
  constructor({proxyHandler,onFailure=()=>{},socketPath=process.env.SM75_BENCH_BROKER_SOCKET||'/run/sm75-benchlocal/control.sock'}={}){
   this.proxyHandler=proxyHandler;this.onFailure=onFailure;this.socketPath=socketPath;this.key=crypto.randomBytes(32).toString('hex');this.endpoints={};this.gateways=new Map();this.pending=new Map();this.models=new Map();this.channel=null;this.connecting=null;this.activeRole=null;this.jobId=null;this.runId=null;this.proxyServer=null;this.preparing=null;this.releasing=null;this.expectedClose=false;this.probeResult=null;
@@ -48,7 +61,7 @@ export class OnDemandVerifiers {
   const abort=new AbortController();this.models.set(m.id,{abort:()=>abort.abort(),jobId:m.jobId});
   const send=value=>channel.send({...value,id:m.id,jobId:m.jobId});
   try{
-   const response=await fetch('http://127.0.0.1:'+this.proxyServer.address().port+m.path,{method:m.method,headers:{'Content-Type':'application/json',Authorization:String(m.headers?.authorization||'')},body:m.method==='POST'?Buffer.from(m.data,'base64'):undefined,signal:abort.signal});
+   const response=await requestStream('http://127.0.0.1:'+this.proxyServer.address().port+m.path,{method:m.method,headers:{'Content-Type':'application/json',Authorization:String(m.headers?.authorization||'')},body:m.method==='POST'?Buffer.from(m.data,'base64'):null,signal:abort.signal});
    await send({type:'model-head',status:response.status,headers:{'content-type':response.headers.get('content-type')||'application/json'}});
    if(response.body)for await(const part of response.body){const data=Buffer.from(part);for(let offset=0;offset<data.length;offset+=65536)await send({type:'model-data',data:data.subarray(offset,offset+65536).toString('base64')});}
    await send({type:'model-end'});

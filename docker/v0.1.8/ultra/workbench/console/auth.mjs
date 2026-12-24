@@ -147,13 +147,14 @@ export class Auth {
     if (version !== this.policyRaw || !this.principal(req)) throw Error("账户设置已变化，请重新登录");
     if (payload.action === "account") {
       const { username, password } = payload;
-      if (typeof username !== "string" || !/^[a-zA-Z0-9_.-]{3,64}$/.test(username)) throw Error("账号需为 3–64 位字母、数字、下划线、点或短横线");
-      if (typeof password !== "string" || password.length < 12 || password.length > 256) throw Error("密码长度需为 12–256 位");
+      const cleanUser = typeof username === "string" ? username.trim() : "";
+      if (!cleanUser || cleanUser.length > 64 || /[\x00-\x1f\x7f]/.test(cleanUser)) throw Error("请输入有效的管理员账号（1–64 位，不含控制字符）");
+      if (typeof password !== "string" || password.length < 1 || password.length > 256) throw Error("请输入密码（1–256 位）");
       const salt = crypto.randomBytes(16).toString("hex");
       const digest = (await derive(password, salt, 64)).toString("hex");
       this.refreshKey();
       if (version !== this.policyRaw || !this.principal(req)) throw Error("账户设置已变化，请重试");
-      this.savePolicy({ ...this.policy, account: { username, salt, digest } }, req);
+      this.savePolicy({ ...this.policy, account: { username: cleanUser, salt, digest } }, req);
     } else if (payload.action === "networks") {
       const networks = validateNetworks(payload.networks);
       if (networks.length && !networks.some(n => contains(n, req.socket.remoteAddress))) throw Error("白名单必须包含当前连接地址，避免锁定登录");

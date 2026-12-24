@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "release": "0.1.8",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.1.8",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.1.8",
+  "source_tag": "v0.1.8",
+  "build_date": "2026-12-24",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10.",
+  "target": "linux/amd64, NVIDIA Turing SM75 (4-GPU & 8-GPU)",
+  "runtime": {
+    "vllm": "0.35.0",
+    "flashinfer": "0.7.6.post1",
+    "humming": "0.1.20",
+    "cuda": "13.2.1"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75:v0.1.8",
+      "local_image_id": "sha256:80a04beba48a58a40b6ae70f18a9b607278b050b2bdc4f12e03af3c00340d11c",
+      "size_bytes": 25860105734,
+      "base": "vllm-sm75:v0.1.7",
+      "extensions": [
+        "flash_qla_legacy_gdn.so",
+        "libgdn_chunk.so",
+        "qwen4_sm75_qsa_wmma.so",
+        "qwen4_sm75_qsa_paged.so",
+        "qwen4_sm75_dcp_direct_fp32.so",
+        "sm75_topk_softmax.so"
+      ],
+      "context_inputs": 19,
+      "context_hash": "909a9220f7bdd2b8295a68f167fe4ca2c9fe976f7d886d424371e6fce777857f"
+    },
+    "ultra": {
+      "tag": "vllm-sm75:v0.1.8-ultra",
+      "local_image_id": "sha256:2667b2c13058894a2648f061c834139c28fa299243a214cb0d43089725b5b560",
+      "size_bytes": 28589610017,
+      "base": "vllm-sm75:v0.1.8",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.1.8",
+      "cards": 4,
+      "supported_tp": [
+        4,
+        8
+      ],
+      "context_inputs": 260,
+      "context_hash": "6815e6994d51c5fe2e4df63a6061a06d31545d55ebd4f2bb125ed63cb0f08e4b"
+    }
+  },
+  "acceptance": {
+    "standard": [
+      "6 sm_75-only CUDA extensions verified via cuobjdump + CUDA_MODULE_LOADING=EAGER enforced",
+      "Opt 1-6 verified across 21 end-to-end 4xT10 runs (zero host sync, greedy parity)",
+      "Qwen4-NVFP4 + DFlash2-7 (TP4+EP4+DCP2): prefill 4,209-4,605 tok/s (+37.7% to +55.4%), decode step -8% to -32.3%, cold start 106 s",
+      "Qwen4-NVFP4 non-speculative (acc=1.00): 41.8K 4-way prefill 4,598 tok/s (+37.0%), 4-way decode 209-239 tok/s (+8.4% to +8.8%)",
+      "Humming indexed EP4 default on SM75, Direct DCP2/4 enabled in speculative verification, QSA WMMA enabled in decode CUDA Graph, draft local argmax + batch-sharded sampling"
+    ],
+    "ultra": [
+      "release_v018.py ultra --verify, Go host-broker tests, test-metrics, test-rules, test_ui, 20 JS/MJS syntax checks, and 90/90 DSH client bundles all PASS",
+      "B1-B8 shared production fixes verified: zero Node 24 300s fetch timeouts (8 hot paths), relaxed admin username/password validation, loopback /console-api/healthz & HEALTHCHECK under strict LAN allowlist (live smoke PASS), hardened pstate-supervisor + findNvapiLib, async Telemetry flushAsync/prune/multi-KV + 20k logsAll cap + SSE cleanup, host-broker concurrency fixes, and explicit 0-value/subset-GPU preservation",
+      "Auto-max context (-1) & NVFP4 KV across all speculative modes; live off-spec seqs=4 FP8 KV auto-fits max_model_len=312,192 x 4.01x (1,250,455 KV tokens, 81.2% prefix hit)",
+      "4 browser OOM root causes resolved, DSH-aligned quick-chat composer, simplified 10-control cards, personal template CRUD, SQLite speedtest history, self-contained BenchLocal runtimes verified"
+    ]
+  },
+  "context_hash_method": "SHA-256 of the concatenation of UTF-8 relative path, NUL and raw SHA-256 per file in UTF-8 byte order (forward slashes)."
+}

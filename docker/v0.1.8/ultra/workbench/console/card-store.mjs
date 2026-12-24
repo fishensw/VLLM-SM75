@@ -13,7 +13,7 @@ export const cardId = id => identify(id) || id;
 const directory = fileURLToPath(new URL('../legacy-profiles/', import.meta.url));
 const copy = structuredClone;
 const key = 'cards-v1';
-export const TEMPLATE_VERSION = 'v0.1.8-beta2';
+export const TEMPLATE_VERSION = 'v0.1.8';
 
 const LEGACY_BATCH_DEFAULTS = new Set([4096, 5120, 5376, 8192, 9216, 10240]);
 const LEGACY_THRESHOLD_DEFAULTS = new Set([0, 1280, 1920, 2048, 2560]);
@@ -31,12 +31,18 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
   try {
     const sel = selectionOf(current);
     const rank = betaRank(fromVersion);
-    const isPreBeta2 = rank < betaRank('v0.1.8-beta2');
-    if (isPreBeta2) {
-      if (current.id.startsWith('qwen4-') && sel.tp === 4) sel.ep = true;
+    const isPreBeta9 = rank < betaRank('v0.1.8-beta9');
+    const isPreBeta10 = rank < betaRank('v0.1.8-beta10');
+    const isPreBeta11 = rank < betaRank('v0.1.8-beta11');
+    if (isPreBeta9 && current.id.startsWith('qwen4-') && sel.tp === 4) {
+      sel.ep = true;
+    }
+    if (isPreBeta10) {
       if (LEGACY_BATCH_DEFAULTS.has(sel.batch)) delete sel.batch;
       if (LEGACY_THRESHOLD_DEFAULTS.has(sel.threshold)) delete sel.threshold;
-      if (LEGACY_CONTEXT_DEFAULTS.has(sel.context)) delete sel.context;
+    }
+    if (isPreBeta11 && LEGACY_CONTEXT_DEFAULTS.has(sel.context)) {
+      delete sel.context;
     }
     const rebuilt = resolveCard(base, current.id, sel);
     if (current.power) rebuilt.power = copy(current.power);
@@ -50,6 +56,13 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     }
     if (current.env?.VLLM_SM75_OVERRIDES) {
       rebuilt.env = {...rebuilt.env, VLLM_SM75_OVERRIDES: current.env.VLLM_SM75_OVERRIDES};
+    }
+    if (current.env?.CUDA_VISIBLE_DEVICES) {
+      const parts = String(current.env.CUDA_VISIBLE_DEVICES).split(',').map(s => s.trim()).filter(Boolean);
+      const tpCount = Number(sel.tp) || 4;
+      if (parts.length === tpCount && parts.every(x => /^\d+$/.test(x)) && new Set(parts).size === tpCount) {
+        rebuilt.env = {...rebuilt.env, CUDA_VISIBLE_DEVICES: parts.join(',')};
+      }
     }
     return normalize(validateCard(rebuilt));
   } catch {
@@ -215,6 +228,17 @@ export function chooseDefault(store,profiles,p,environment,updates={autoStart:tr
     store.db.exec('COMMIT');
     return settings;
   } catch(e) {store.db.exec('ROLLBACK'); throw e;}
+}
+
+// Keep the default boot pin synchronized once a modified default card is
+// actually launched & ready (unsaved/unapplied drafts still never mutate boot).
+export function syncBootPin(store,p,environment=process.env,{create=false}={}){
+  if(!p?.id || environment.SM75_LAUNCH_PROFILE)return false;
+  if(store.settings().defaultProfile!==p.id)return false;
+  const existing=store.get(key,'boot');
+  if(!existing && !create)return false;
+  store.put(key,'boot',{id:p.id,snapshot:copy(p),envId:environment.SM75_DEFAULT_PROFILE || ''});
+  return true;
 }
 
 // A saved draft must not change the exact previous launch on a manager restart.

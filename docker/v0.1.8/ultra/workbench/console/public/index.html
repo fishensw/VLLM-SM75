@@ -7,7 +7,7 @@
   ><link rel="icon" href="/brand/favicon.svg" /><link
     rel="manifest"
     href="/brand/manifest.webmanifest"
-  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.1.8-beta2" />
+  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.1.8" />
   <body>
     <aside id="consoleSidebar" hidden>
       <h2 class="brand">
@@ -816,9 +816,9 @@
         <div id="securitySettings" data-settings-panel="security" hidden>
           <h2>账号与访问控制</h2>
           <p id="securityStatus"></p>
-          <label>管理员账号<input id="adminUsername" autocomplete="username" maxlength="64" placeholder="3–64 位字母、数字、下划线、点或短横线" /></label>
+          <label>管理员账号<input id="adminUsername" autocomplete="username" maxlength="64" placeholder="输入自定义账号" /></label>
           <label>当前密码<input id="adminCurrentPassword" type="password" autocomplete="current-password" placeholder="首次创建账号无需填写" /></label>
-          <label>新密码<input id="adminPassword" type="password" autocomplete="new-password" minlength="12" maxlength="256" placeholder="至少 12 位" /></label>
+          <label>新密码<input id="adminPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="输入密码" /></label>
           <label>确认新密码<input id="adminPasswordConfirm" type="password" autocomplete="new-password" maxlength="256" /></label>
           <button id="saveAdmin">创建管理员账号</button>
           <label>允许访问的 IP / 网段<textarea id="allowedNetworks" rows="3" placeholder="每行一个，例如 192.168.1.0/24"></textarea></label>
@@ -998,6 +998,6 @@
         <pre id="logs"></pre>
       </dialog>
     </main>
-    <script type="module" src="/app.js?v=sm75-v0.1.8-beta2"></script>
+    <script type="module" src="/app.js?v=sm75-v0.1.8-beta9"></script>
   </body>
 </html>

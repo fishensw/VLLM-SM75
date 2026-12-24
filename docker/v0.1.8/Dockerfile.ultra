@@ -1,9 +1,9 @@
-# Build VLLM-SM75 v0.1.8-ultra-beta2 standalone & self-contained on top of vllm-sm75:v0.1.8-beta2 (Standard).
+# Build VLLM-SM75 v0.1.8-ultra standalone & self-contained on top of vllm-sm75:v0.1.8 (Standard).
 # Zero build-time source patching: all workbench UI, native /metrics, cards, Qwen4/Qwen3.8 defaults,
 # personal template CRUD, SQLite speedtest history, and BenchLocal sandbox runtimes live in ultra/.
-ARG BASE_IMAGE=vllm-sm75:v0.1.8-beta2
+ARG BASE_IMAGE=vllm-sm75:v0.1.8
 ARG RUNTIME_IMAGE=runtime
-ARG VERSION_TAG=v0.1.8-ultra-beta2
+ARG VERSION_TAG=v0.1.8-ultra
 ARG NODE_VERSION=24.24.0
 ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 ARG NODE_BASE_URL=https://nodejs.org/dist
@@ -61,13 +61,19 @@ COPY ultra/legacy-profiles/ /opt/sm75-workbench/legacy-profiles/
 COPY ultra/tools/ /opt/sm75-release/tools/
 COPY release_v018.py /opt/sm75-release/release_v018.py
 
-# 4. Generate the four scene cards, install native DSH plugins (incl. SHA-verified third-party adapters), and run all gates.
+# 4. Rebuild & test Go host-broker, generate scene cards, install native DSH plugins, and run all gates.
 RUN set -eux; \
+    export PATH="/usr/local/go/bin:${PATH}"; \
+    TMPG=$(mktemp -d); \
+    cp /opt/sm75-workbench/benchlocal-verifiers/host-broker.go /opt/sm75-workbench/benchlocal-verifiers/host-broker_test.go "${TMPG}/"; \
+    (cd "${TMPG}" && go mod init sm75-host-broker && go test ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /opt/sm75-workbench/benchlocal-verifiers/host-broker .); \
+    rm -rf "${TMPG}"; \
     chmod 0755 /opt/vllm-sm75/runtime-entrypoint.py /opt/vllm-sm75/benchlocal-entrypoint.py \
                /opt/vllm-sm75/pstate-supervisor.sh /opt/vllm-sm75/pstate-entrypoint.sh \
                /opt/vllm-sm75/lmcache-entrypoint.sh /opt/vllm-sm75/benchlocal-host/benchlocal.sh \
                /opt/sm75-workbench/benchlocal-verifiers/host-broker \
                /opt/sm75-workbench/benchlocal-verifiers/chromium-sandbox.sh; \
+    bash -n /opt/vllm-sm75/pstate-supervisor.sh; \
     mkdir -p /opt/vllm-sm75/profiles /opt/sm75-workbench/profiles; \
     /usr/local/bin/node /opt/sm75-release/tools/generate.mjs /opt/sm75-workbench/console /opt/vllm-sm75; \
     /usr/local/bin/node /opt/sm75-workbench/console/install-native-plugins.mjs /opt/harness/node_modules /opt/sm75-workbench/console; \
@@ -78,22 +84,34 @@ RUN set -eux; \
     cd /opt/sm75-workbench/console; \
     /usr/local/bin/node --check server.mjs; \
     /usr/local/bin/node --check config.mjs; \
+    /usr/local/bin/node --check auth.mjs; \
     /usr/local/bin/node --check card-store.mjs; \
+    /usr/local/bin/node --check standalone.mjs; \
+    /usr/local/bin/node --check engine-ready.mjs; \
+    /usr/local/bin/node --check model-launch.mjs; \
+    /usr/local/bin/node --check benchlocal-proxy.mjs; \
+    /usr/local/bin/node --check benchlocal-ondemand.mjs; \
     /usr/local/bin/node --check live-summary.mjs; \
     /usr/local/bin/node --check telemetry.mjs; \
     /usr/local/bin/node --check public/live-summary.js; \
     /usr/local/bin/node --check public/speedtest-history-bridge.js; \
     /usr/local/bin/node --check public/card-ui.js; \
     /usr/local/bin/node --check public/app.js; \
+    /usr/local/bin/node --check ../benchlocal-verifiers/cli-40/openai.mjs; \
+    /usr/local/bin/node --check ../benchlocal-verifiers/gateway.mjs; \
+    /usr/local/bin/node --check ../benchlocal-verifiers/ondemand-gateway.mjs; \
+    /usr/local/bin/node --check ../benchlocal-verifiers/hermesagent-20/core.mjs; \
+    /usr/local/bin/node --check ../benchlocal-native/packs/cli-40/dist/verification/openai.mjs; \
     /usr/local/bin/node verify-client-bundles.mjs /opt/harness/node_modules; \
     python3 -m py_compile /opt/vllm-sm75/runtime-entrypoint.py /opt/vllm-sm75/benchlocal-entrypoint.py /opt/vllm-sm75/cpu-kv-check.py; \
     id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash ubuntu; \
     rm -rf /root/.triton/cache /root/.cache/vllm /root/.cache/torch_extensions /root/.cache/inductor
 
-ARG VERSION_TAG=v0.1.8-ultra-beta2
+ARG VERSION_TAG=v0.1.8-ultra
 ENV SM75_EDITION=ultra \
     SM75_VERSION="${VERSION_TAG}" \
     SM75_SINGLE_CONTAINER=1 \
+    CUDA_MODULE_LOADING=EAGER \
     VLLM_SM75_PROFILE=auto
 LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
       org.opencontainers.image.version="${VERSION_TAG}" \
@@ -104,7 +122,10 @@ LABEL org.opencontainers.image.title="VLLM-SM75 Ultra" \
       io.vllm-sm75.cards="four-v1" \
       io.vllm-sm75.metrics="native-prometheus-1s-v3" \
       io.sm75.benchlocal.execution="ondemand-v1" \
-      io.vllm-sm75.release="0.1.8-beta2"
+      io.vllm-sm75.cuda-module-loading="EAGER" \
+      io.vllm-sm75.release="0.1.8"
 WORKDIR /opt/sm75-workbench
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${SM75_CONSOLE_PORT:-1616}/console-api/healthz" >/dev/null || exit 1
 ENTRYPOINT ["python3"]
 CMD ["/opt/vllm-sm75/runtime-entrypoint.py"]

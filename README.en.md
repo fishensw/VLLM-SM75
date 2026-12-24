@@ -1,9 +1,8 @@
 <h1 align="center">vLLM-SM75</h1>
-<p align="center"><b>vLLM inference engine and local workbench for NVIDIA Turing (SM75) GPUs</b><br>Run Qwen4 and Qwen3.8 on 4-GPU and 8-GPU Tesla T10, T4, RTX 2080 Ti, and other SM75 cards.</p>
+<p align="center"><b>vLLM inference engine and local workbench for NVIDIA Turing (SM75) GPUs</b><br>Run Qwen4 and Qwen3.8 on 4-GPU and 8-GPU Tesla T10, T4, RTX 2080 Ti and other SM75 cards.</p>
 
 <p align="center">
-  <a href="https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8-beta2"><img alt="pre-release v0.1.8-beta2" src="https://img.shields.io/badge/pre--release-v0.1.8--beta2-d97706?style=flat-square"></a>
-  <a href="https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7"><img alt="stable v0.1.7" src="https://img.shields.io/badge/stable-v0.1.7-2ea44f?style=flat-square"></a>
+  <a href="https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8"><img alt="release v0.1.8" src="https://img.shields.io/badge/release-v0.1.8-2ea44f?style=flat-square"></a>
   <img alt="vLLM 0.35.0" src="https://img.shields.io/badge/vLLM-0.35.0-0969da?style=flat-square">
   <img alt="FlashInfer 0.7.6.post1" src="https://img.shields.io/badge/FlashInfer-0.7.6.post1-c26700?style=flat-square">
   <img alt="CUDA 13.2.1" src="https://img.shields.io/badge/CUDA-13.2.1-76B900?style=flat-square">
@@ -21,77 +20,71 @@
   <a href="#start"><b>Quick Start</b></a> ·
   <a href="#changes"><b>Changes</b></a> ·
   <a href="#docs"><b>Docs</b></a> ·
-  <a href="https://github.com/fishensw/VLLM-SM75/releases"><b>Releases</b></a>
+  <a href="https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8"><b>Releases</b></a>
 </p>
 
 <a id="tldr"></a>
 ## TL;DR
 
-**vLLM-SM75** builds on official `vllm/vllm-openai:v0.35.0` to bring 6 native `sm_75` CUDA extensions, adaptive TP4/EP4 and TP8/DCP4 parallelism, NVFP4 KV, unified Humming FP8 Dense+MoE acceleration, fused MoE `token_alpha` calibration, and a standalone web workbench to NVIDIA Turing (SM75).
+**vLLM-SM75** builds on official `vllm/vllm-openai:v0.35.0` to bring multi-GPU SM75 acceleration, NVFP4 KV, unrestricted speculative decoding combinations, 4/8-GPU auto-tuning, and a standalone web workbench to NVIDIA Turing GPUs.
 
-**Pre-release: [v0.1.8-beta2](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8-beta2)** (`vllm-sm75:v0.1.8-beta2` / `vllm-sm75:v0.1.8-ultra-beta2`) · **Stable: [v0.1.7](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.7)**
+**Python stable release: [v0.1.8](https://github.com/fishensw/VLLM-SM75/releases/tag/v0.1.8)** · `vllm-sm75:v0.1.8` (Standard) / `vllm-sm75:v0.1.8-ultra` (Ultra)
 
-| **4,632 tok/s** | **-13% to -36%** | **TP4+EP4 / TP8+DCP4** | **Universal Auto-Max Context** |
+| **4,632 tok/s** | **-32.3%** | **106 s** | **TP4+EP4 / TP8+DCP4** |
 | :---: | :---: | :---: | :---: |
-| Peak 4×T10 Qwen4 prefill<br>+17% to +55% over beta1 | Lower DFlash2 step latency<br>WMMA Decode + Direct DCP + BSS | Default EP4 on 4-GPU Qwen4 (106 s boot)<br>Auto pure TP8 + DCP=4 on 8-GPU | Off / MTP / DFlash2 / DSpark<br>all default to `--max-model-len -1` |
+| Peak Qwen4 prefill on 4×T10<br>+37%–+55% over previous release | 4-way DFlash2 step latency<br>+8.8% non-spec 4-way decode | 4-GPU Qwen4 cold start<br>Auto-tuned defaults out of the box | 4/8-GPU auto-adaptation<br>Auto max context in every mode |
 
-- **Engine stack & 6 deep optimizations**: vLLM `0.35.0`, FlashInfer `0.7.6.post1`, CUDA `13.2.1`; disables PCIe-congesting `symm_hc`, enables Direct DCP2/4 in speculative verification, restores Humming `w13` Stream-K, unlocks SM75 WMMA QSA in decode CUDA Graph, adds draft local argmax + batch-sharded sampling, and keeps Humming `indexed` for SM75 EP4.
-- **Models & unrestricted combinations**: **Qwen4-35B-A3B** (all FP8/NVFP4 × Off/MTP4/DFlash2 × FP8/NVFP4 KV combinations with universal `--max-model-len -1` auto-fit and dynamic `top-k` 4/6/8/12/16) and **Qwen3.8-27B** (FP8/NVFP4 with `GDN_TC` enabled by default).
-- **Workbench (Ultra)**: DeepSeek Harness `0.2.2-rc.5`, Node.js `24.24.0`; simplified 10-control cards, personal template CRUD, SQLite speedtest history, DSH-unified quick-chat composer, 4 browser OOM root causes resolved (>90% smaller tiered metrics), and self-contained BenchLocal runtimes.
+- **Faster inference**: vLLM `0.35.0`, FlashInfer `0.7.6.post1`, and CUDA `13.2.1` deliver **+37%–+55%** higher Qwen4 prefill and **2.38×** faster Qwen3.8 4K prefill on 4×T10.
+- **Unrestricted models & configs**: Free combinations of Qwen4 weights (FP8 / NVFP4) × speculation (Off / MTP4 / DFlash2) × main KV (FP8 / NVFP4) plus lossless `top-k` tuning; full FP8 / NVFP4 and DFlash2 / DSpark / MTP3 support for Qwen3.8-27B.
+- **Two editions**: Standard provides the OpenAI API; Ultra builds on Standard to add the web workbench, quick chat, DSH workspace, and BenchLocal.
+- **Production stability**: Eliminates 300-second disconnects on long requests and browser OOMs, supports loopback container health checks under strict LAN allowlists, and drops all idle GPUs to P8 (`9.5–12 W`).
 
 <a id="editions"></a>
 ## Editions
 
-**Pick [Standard](#standard) for the OpenAI-compatible API only. Pick [Ultra](#ultra) for browser model management, chat, DSH workspace, and BenchLocal.**
+**Pick [Standard](#standard) if you only need an OpenAI-compatible API. Pick [Ultra](#ultra) for browser model management, chat, and the DSH workspace.**
 
-| Feature | Standard (`vllm-sm75:v0.1.8-beta2`) | Ultra (`vllm-sm75:v0.1.8-ultra-beta2`) |
+| Feature | Standard (`vllm-sm75:v0.1.8`) | Ultra (`vllm-sm75:v0.1.8-ultra`) |
 | --- | --- | --- |
-| Inference core & speed | Same (vLLM 0.35.0 + 6 SM75 extensions + Opt 1–6) | Same (2-stage cacheable build on Standard) |
+| Inference core & speed | Same (vLLM 0.35.0 + SM75 acceleration) | Same (built directly on Standard) |
 | Default ports | `8000` (OpenAI API) | `1615` (Web Workbench) + `8000` (OpenAI API) |
-| Configuration | `VLLM_SM75_PROFILE=auto` / CLI | 4 simplified cards + personal template CRUD + auto 4/8-GPU + dynamic `top-k` |
-| Chat & agent tools | External clients | DSH-aligned quick chat (paste/drop up to 8 images) + DeepSeek Harness (`0.2.2-rc.5`) |
-| Monitoring & eval | Engine `/metrics` | Tiered `/metrics` dashboard, SQLite speedtest history, `pstated`, self-contained BenchLocal |
-| Local verified image size | 25.9 GB | 28.4 GB |
+| Configuration | CLI flags / environment variables | 4 simplified profile cards + personal templates + 4/8-GPU auto-tuning |
+| Chat & agent tools | External clients | DSH-style quick chat (8 images) + DeepSeek Harness (`0.2.2-rc.5`) |
+| Monitoring & power | Engine `/metrics` | Live throughput trends, GPU power management, SQLite speedtest history, BenchLocal |
+| Local image size | 25.86 GB | 28.59 GB |
 
 <a id="results"></a>
 ## 4× Tesla T10 Benchmarks
 
-### 1. Qwen4-35B-A3B-NVFP4 + DFlash2-7 (NVFP4 KV, TP4 + DCP=2)
+4× Tesla T10 16 GiB (125 W cap/card), TP4 / DCP2, Qwen4-35B-A3B with default EP4:
 
-| Configuration | s1 10.5K Prefill | s1 41.8K Prefill | s4 41.8K Prefill | s1 Step `ITL×acc` | s4 41.8K Step `ITL×acc` | Cold Start |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `v0.1.8-beta` Baseline | 2,709 tok/s | 3,222 tok/s | 3,345 tok/s | 24.57–25.09 ms | 68.81 ms | ~125 s |
-| `v0.1.8-beta2` (EP1) | 4,109 (+51.7%) | 4,385 (+36.1%) | 4,466 (+33.5%) | **21.68–22.60 ms** | 52.04 ms (-24.4%) | 124 s |
-| **`v0.1.8-beta2` (EP4 default)** | **4,209 (+55.4%)** | **4,523 (+40.4%)** | **4,605 (+37.7%)** | **21.81–23.06 ms** | **46.57 ms (-32.3%)** | **106 s** |
+| Workload | Prefill (tok/s) | Decode / Step Latency | Notes |
+| --- | ---: | --- | --- |
+| **Qwen4 NVFP4 + DFlash2-7 (4× 41.8K)** | **4,605** (+37.7%) | **46.57 ms** norm. step (-32.3%) | **106 s** cold start; +55.4% at 10.5K s1 |
+| **Qwen4 NVFP4 No-Spec (4× 41.8K)** | **4,598** (+37.0%) | **209–239 tok/s** total (+8.8%) | Deterministic net speedup |
+| **Qwen4 FP8 + DFlash2-7 (EP4)** | **4,632** (peak) | Up to **362.5 tok/s** total | 135 s cold start |
+| **Qwen4 No-Spec 4-way (FP8 KV auto-max)** | — | **312,192** × 4 auto-fit | 1,250,455 KV pool; idle P8 on all GPUs |
 
-### 2. Deterministic Non-Speculative & FP8 Results (4×T10 16 GiB)
-
-| Scenario | Prefill | Decode | Notes |
-| --- | --- | --- | --- |
-| **Qwen4-NVFP4 No-Spec (`acc=1.00`)** | 41.8K 4-way **`4,598 tok/s`** (+37.0%) | s1 `79.1` / 4-way **`209–239 tok/s`** (+8.8%) | Pure deterministic Opt 1–6 speedup |
-| **Qwen4-FP8 + DFlash2-7 (EP4)** | 2.7K **`4,632`** / 41.8K 4-way **`4,473 tok/s`** | 41.8K 4-way peak **`362.5 tok/s`** | Cold start `135 s` (was `165 s`) |
-| **Qwen4-NVFP4 Off-Spec + `seqs=4` + FP8 KV** | 6.11 GiB available KV / GPU | Auto-fit **`312,192`** tokens × `4.01x` | **1,250,455** GPU KV tokens, 81.2% prefix hit |
-
-<sub>Full 21-run comparison tables and 8-GPU checklist: [v0.1.8-beta2 Validation](docs/validation/v0.1.8-beta2.md).</sub>
+<sub>Full validation records: [v0.1.8 Validation](docs/validation/v0.1.8.md).</sub>
 
 <a id="profiles"></a>
 ## Models and Profile Cards
 
-Ultra exposes 10 hardware/workload controls on 4 profile cards with all SM75 optimizations enabled by default. Switching TP, concurrency, or KV automatically updates optimal batch budgets and long-prefill thresholds, while every speculative mode defaults to `--max-model-len -1` auto-fit.
+Ultra ships with 4 simplified profile cards that enable optimal SM75 defaults and automatic VRAM-based context sizing across 4-GPU and 8-GPU servers, plus personal template CRUD.
 
-| Model | Card | Default seq | 4-GPU (TP4) | 8-GPU (TP8 Auto) | Speculative &amp; KV |
+| Model | Card | Default seq | 4-GPU default | 8-GPU auto | Speculation & KV |
 | --- | --- | ---: | --- | --- | --- |
-| **Qwen4-35B-A3B** | Long context | 1 | TP4 / **EP4** / DCP2 / batch 5120 / thresh 0 | TP8 / pure TP / **DCP4** / batch 10240 / thresh 0 | Universal `-1` auto-max · NVFP4 weight auto-prefers NVFP4 KV |
-| **Qwen4-35B-A3B** | Concurrency | 4 | TP4 / **EP4** / DCP2 / batch 5120 / thresh 1920 | TP8 / pure TP / **DCP4** / batch 9216 / thresh 2560 | Universal `-1` auto-max · `top-k` 4/6/8/12/16 |
-| **Qwen3.8-27B** | Long context | 1 | TP4 / DCP1 / `GDN_TC` / batch 4096 / thresh 0 | TP8 / DCP1 / `GDN_TC` / batch 8192 / thresh 0 | FP8 KV · `-1` auto-max · DFlash2 / DSpark / MTP3 / Off |
-| **Qwen3.8-27B** | Concurrency | 2 | TP4 / DCP1 / `GDN_TC` / batch 4096 / thresh 2048 | TP8 / DCP1 / `GDN_TC` / batch 8192 / thresh 2048 | FP8 KV · `-1` auto-max · DFlash2 / DSpark / MTP3 / Off |
+| **Qwen4-35B-A3B** | Long context | 1 | TP4 / EP4 / DCP2 | TP8 / DCP4 | DFlash2-7 / MTP4 / Off; free FP8 / NVFP4 KV |
+| **Qwen4-35B-A3B** | Concurrency | 4 | TP4 / EP4 / DCP2 | TP8 / DCP4 | Same, plus `top-k` 4/6/8/12/16 tuning |
+| **Qwen3.8-27B** | Long context | 1 | TP4 / DCP1 | TP8 / DCP1 | DFlash2-7 / DSpark-7 / MTP3 / Off; FP8 KV |
+| **Qwen3.8-27B** | Concurrency | 2 | TP4 / DCP1 | TP8 / DCP1 | Same |
 
-<sub>Model cache layout and profile details: [Configuration guide](docs/configuration-v0.1.7.md#models).</sub>
+<sub>Model paths and editor steps: [Configuration guide](docs/configuration-v0.1.7.md#models).</sub>
 
 <a id="start"></a>
 ## Quick Start
 
-> **Requirements**: Linux x86_64, CUDA 13.2-compatible NVIDIA driver, Docker BuildKit, NVIDIA Container Toolkit, Python 3.10+. Upgrading an existing deployment? Check [Upgrade and rollback](docs/configuration-v0.1.7.md#upgrade).
+> **Requirements**: Linux x86_64, CUDA 13.2-compatible NVIDIA driver, Docker BuildKit, NVIDIA Container Toolkit, Python 3.10+. Upgrading? Read [Upgrade and rollback](docs/configuration-v0.1.7.md#upgrade) first.
 
 From the repository root, point `MODEL_CACHE` to the directory containing `hub/models/` and generate an API key:
 
@@ -101,29 +94,20 @@ export VLLM_API_KEY="$(openssl rand -hex 32)"
 ```
 
 <a id="ultra"></a>
-### Path A: Ultra (Web Workbench + DSH Quick Chat + Self-Contained BenchLocal)
+### Path A: Ultra (Web Workbench + Chat + DSH)
 
 ```bash
-# 1. Pull upstream base and build v0.1.7 base -> v0.1.8-beta2 Standard -> Ultra
 docker pull vllm/vllm-openai:v0.35.0
 python3 docker/v0.1.7/build.py standard
 python3 docker/v0.1.8/build.py standard
 python3 docker/v0.1.8/build.py ultra
 
-# 2. Launch Ultra (set SM75_TP=8 on 8-GPU hosts for --shm-size=64g and GPUs 0..7)
 export PSTATE_NVAPI_LIB=/usr/lib64/libnvidia-api.so.1
 bash docker/v0.1.8/run.sh ultra
 docker exec vllm-sm75-ultra node /opt/sm75-workbench/console/auth-cli.mjs show
 ```
 
-Open `http://<host-ip>:1615`, sign in with the token, pick a profile card (select `8 GPUs · TP8` on 8-GPU hosts), and click Apply & Restart.
-
-> Optional mirror acceleration for Ultra builds (all downloads are SHA-256 verified):
-> ```bash
-> python3 docker/v0.1.8/build.py ultra \
->   --build-arg NODE_BASE_URL=https://npmmirror.com/mirrors/node \
->   --build-arg NPM_REGISTRY=https://registry.npmmirror.com
-> ```
+Open `http://<host-ip>:1615`, sign in with the printed token, choose a profile card under Run Configuration, and click Apply & Restart.
 
 <a id="standard"></a>
 ### Path B: Standard (OpenAI API only)
@@ -132,50 +116,27 @@ Open `http://<host-ip>:1615`, sign in with the token, pick a profile card (selec
 docker pull vllm/vllm-openai:v0.35.0
 python3 docker/v0.1.7/build.py standard
 python3 docker/v0.1.8/build.py standard
-
-# 4-GPU launch (pass SM75_TP=8 for TP8 / DCP4 / batch 10240 / shm 64g)
 bash docker/v0.1.8/run.sh standard
 ```
 
-Verify the endpoint:
-
-```bash
-curl -fsS http://127.0.0.1:8000/health
-curl -fsS -H "Authorization: Bearer $VLLM_API_KEY" http://127.0.0.1:8000/v1/models
-```
-
-<a id="build"></a>
-### Offline Gate & GPU Kernel Regression
-
-```bash
-# Offline check (for Ultra, pass vllm-sm75:v0.1.8-ultra-beta2 and ultra)
-docker run --rm --network none --entrypoint python3 vllm-sm75:v0.1.8-beta2 \
-  -B /opt/sm75-release/release_v018.py standard --verify
-
-# Single-GPU kernel regression (GDN_TC / QSA WMMA / FP16 Indexer / sm75_topk_softmax)
-docker run --rm --gpus device=0 --entrypoint python3 vllm-sm75:v0.1.8-beta2 \
-  /opt/sm75-release/test_v018_kernels.py
-```
-
 <a id="changes"></a>
-## Changes from v0.1.8-beta to v0.1.8-beta2
+## Changes from v0.1.7 to v0.1.8
 
-| Area | Summary |
+| Area | Outcome |
 | --- | --- |
-| **Six engine optimizations** | Disable PCIe-congesting `symm_hc`, enable Direct DCP2/4 in speculative verification, restore Humming `w13` Stream-K, unlock QSA WMMA in decode CUDA Graph, add draft local argmax + batch-sharded sampling, and default SM75 EP4 to `indexed` (+17%–+55% prefill, -10%–-36% decode step) |
-| **Running-card fix & universal auto-context** | Fixed P0 `server.mjs` `profile(id)` bug returning stale running snapshot on Apply & Restart; unlocked `--max-model-len -1` auto-max context & NVFP4 KV preference across all speculative modes |
-| **Optimal defaults & workbench overhaul** | Enabled SM75 optimizations globally (including Qwen3.8 `GDN_TC`), auto-linked optimal batch/threshold matrix (removing `5376/1280`), simplified cards to 10 core controls, added personal template CRUD & SQLite speedtest history |
-| **Browser OOM fixes & DSH quick chat** | Resolved 4 browser OOM root causes (zero `setItem` recursion, zero body observer storm, >90% smaller tiered `/data/metrics` JSON), rebuilt quick-chat composer to match DSH with 8-image paste/drop & lightbox, and converted `Dockerfile.ultra` to 2-stage cacheable builds |
+| **Inference speed** | Qwen4 prefill **+37%–+55%** (up to **4,632 tok/s**), 4-way DFlash2 step **-32.3%**, non-spec 4-way decode **+8.8%**, cold start **106 s**; Qwen3.8 4K prefill **2.38×** |
+| **Flexibility & 4/8-GPU** | Free Qwen4 weight × speculation × KV combinations with auto max context in every mode; automatic 4-GPU EP4, native 8-GPU TP8 + DCP4, and lossless MoE `top-k` switching |
+| **Workbench UX** | Simplified cards with personal templates, DSH-style floating quick chat (8 images), native `/metrics` dashboard with SQLite speedtest history, and self-contained BenchLocal |
+| **Stability** | No 300-second disconnects on long requests, zero browser OOMs, strict-allowlist-safe health checks, relaxed admin account rules, and reliable idle P8 power saving |
 
 <a id="docs"></a>
 ## Documentation
 
 | Topic | Links |
 | --- | --- |
-| v0.1.8-beta2 Pre-release | [v0.1.8-beta2 release notes](docs/releases/v0.1.8-beta2.en.md) · [Build guide](docker/v0.1.8/README.md) · [Validation record](docs/validation/v0.1.8-beta2.md) · [Release manifest](docs/releases/v0.1.8-beta2-manifest.json) |
-| v0.1.8-beta Archive | [v0.1.8-beta release notes](docs/releases/v0.1.8-beta.en.md) · [v0.1.8-beta validation](docs/validation/v0.1.8-beta.md) |
-| v0.1.7 Stable | [v0.1.7 release notes](docs/releases/v0.1.7.en.md) · [Build guide](docker/v0.1.7/README.md) · [Validation record](docs/validation/v0.1.7.md) · [Raw CSV](docs/validation/v0.1.7/kv-four.csv) |
-| Configuration & memory | [Configuration guide](docs/configuration-v0.1.7.md) · [Upgrade & rollback](docs/configuration-v0.1.7.md#upgrade) · [NVFP4 & prefix reuse](docs/architecture-v0.1.7.md) |
+| Release & upgrade | [v0.1.8 release notes](docs/releases/v0.1.8.en.md) · [Release manifest](docs/releases/v0.1.8-manifest.json) · [Upgrade & rollback](docs/configuration-v0.1.7.md#upgrade) |
+| Build & validation | [v0.1.8 build guide](docker/v0.1.8/README.md) · [v0.1.8 validation](docs/validation/v0.1.8.md) · [v0.1.7 validation](docs/validation/v0.1.7.md) |
+| Configuration & memory | [Configuration guide](docs/configuration-v0.1.7.md) · [NVFP4 & prefix reuse](docs/architecture-v0.1.7.md) |
 | Base & licenses | [Inference base](docker/vllm-main-sm75/README.md) · [Third-party notices](docker/vllm-main-sm75/notices/SOURCES.md) |
 
 <a id="community"></a>

@@ -35,19 +35,36 @@ channel.on('message',message=>{
  else if(message.type==='model-end'){models.delete(message.id);entry.res.end();}
  else if(message.type==='model-error'){models.delete(message.id);if(!entry.res.headersSent)entry.res.writeHead(502);entry.res.end(JSON.stringify({error:'模型代理连接失败'}));}
 });
+const routes=new Set(['/run-scenario','/verify-answer','/verify-canonical','/verify-oneshot','/verify-multiround']);
+const localHttp=(urlStr,{method='GET',headers={},body,timeoutMs=0,signal,maxBytes=0}={})=>new Promise((resolve,reject)=>{
+ const u=new URL(urlStr);const payload=body==null?null:(Buffer.isBuffer(body)?body:Buffer.from(String(body)));
+ const reqHeaders={...headers};if(payload&&reqHeaders['Content-Length']==null&&reqHeaders['content-length']==null)reqHeaders['Content-Length']=String(payload.length);
+ let settled=false,timer;const finish=(fn,val)=>{if(settled)return;settled=true;clearTimeout(timer);if(signal)signal.removeEventListener('abort',onAbort);fn(val);};
+ const req=http.request({protocol:u.protocol,hostname:u.hostname,port:u.port,path:u.pathname+u.search,method,headers:reqHeaders,timeout:0},res=>{
+  const chunks=[];let bytes=0;
+  res.on('data',c=>{bytes+=c.length;if(maxBytes>0&&bytes>maxBytes){req.destroy(Error('Result too large'));return;}chunks.push(c);});
+  res.on('end',()=>finish(resolve,{status:res.statusCode||0,ok:(res.statusCode||0)>=200&&(res.statusCode||0)<300,text:Buffer.concat(chunks).toString('utf8')}));
+  res.on('error',err=>finish(reject,err));
+ });
+ const onAbort=()=>{const err=signal.reason instanceof Error?signal.reason:Object.assign(Error('Aborted'),{name:'AbortError'});req.destroy(err);finish(reject,err);};
+ if(signal){if(signal.aborted){onAbort();return;}signal.addEventListener('abort',onAbort,{once:true});}
+ if(timeoutMs>0)timer=setTimeout(()=>{const err=Object.assign(Error('Request timed out'),{name:'TimeoutError'});req.destroy(err);finish(reject,err);},timeoutMs);
+ req.on('error',err=>finish(reject,err));
+ if(payload)req.write(payload);
+ req.end();
+});
 async function run({id,route,body}){
  if(busy){await channel.send({type:'result',id,error:'Executor busy'});return;}busy=true;
  try{
-  const routes=new Set(['/run-scenario','/verify-answer','/verify-canonical','/verify-oneshot','/verify-multiround']);if(!routes.has(route))throw Error('Unsupported execution route');
+  if(!routes.has(route))throw Error('Unsupported execution route');
   if(body?.model){const url=new URL(body.model.inferenceBaseUrl);if(url.origin!=='http://127.0.0.1:1615'||url.pathname!=='/benchlocal-inference/v1')throw Error('Invalid scoped model endpoint');}
-  const result=await fetch('http://127.0.0.1:'+innerPort+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30*60*1000)});
-  const text=await result.text();if(Buffer.byteLength(text)>16*1024*1024)throw Error('Result too large');
-  let value;try{value=JSON.parse(text);}catch{throw Error('Invalid verifier response');}
+  const result=await localHttp('http://127.0.0.1:'+innerPort+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:30*60*1000,maxBytes:16*1024*1024});
+  let value;try{value=JSON.parse(result.text);}catch{throw Error('Invalid verifier response');}
   await channel.send({type:'result',id,value:{status:result.status,body:value}});
  }catch(error){await channel.send({type:'result',id,error:error.message||'Execution failed'}).catch(()=>{});}finally{busy=false;}
 }
 let ready=false;for(let attempt=0;attempt<80&&!stopping;attempt++){
- try{const response=await fetch('http://127.0.0.1:'+innerPort+'/health',{signal:AbortSignal.timeout(500)});if(response.ok){ready=true;break;}}catch{}
+ try{const response=await localHttp('http://127.0.0.1:'+innerPort+'/health',{timeoutMs:500});if(response.ok){ready=true;break;}}catch{}
  await new Promise(resolve=>setTimeout(resolve,100));
 }
 if(!ready){console.error('执行依赖启动失败：'+childError.slice(-500));await shutdown();}else await channel.send({type:'ready',token,role});

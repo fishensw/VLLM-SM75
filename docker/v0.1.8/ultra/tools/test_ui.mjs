@@ -10,7 +10,7 @@ const src=path.resolve(consoleRoot,'public');
 const {mountCards, choose, makeDraft, materialize, referenceWindow, nativeLimit}=await import(pathToFileURL(path.join(src,'card-ui.js')));
 const {CARDS,resolveCard,identify,selectionOf}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
 const {Store}=await import(pathToFileURL(path.join(consoleRoot,'store.mjs')));
-const {migrateCards, TEMPLATE_VERSION}=await import(pathToFileURL(path.join(consoleRoot,'card-store.mjs')));
+const {migrateCards, getRuntime, chooseDefault, syncBootPin, getPin, TEMPLATE_VERSION}=await import(pathToFileURL(path.join(consoleRoot,'card-store.mjs')));
 const dir=process.argv[3] ?? fileURLToPath(new URL('../profiles/',import.meta.url));
 const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
   const p=JSON.parse(fs.readFileSync(path.join(dir,f)));
@@ -240,8 +240,8 @@ try {
   assert(tplCalls.at(-1)[0].endsWith('/delete'));
   assert.equal(st.list('template').length, 0);
 
-  // Verify v0.1.8-beta -> v0.1.8-beta2 migration resets stale 5376/1280, 4096 & static 262144 while keeping user seqs & custom k
-  assert.equal(TEMPLATE_VERSION, 'v0.1.8-beta2');
+  // Verify beta9 -> v0.1.8 migration resets stale 5376/1280, 4096 & static 262144 while keeping user seqs & custom k
+  assert.equal(TEMPLATE_VERSION, 'v0.1.8');
   const staleProfile = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', method: 'none', kv: 'fp8', seqs: 4, context: 262144, batch: 5376, threshold: 1280});
   staleProfile.args.push('--hf-overrides', JSON.stringify({text_config: {num_experts_per_tok: 4}}));
   staleProfile.env.VLLM_SM75_OVERRIDES = JSON.stringify({moe_topk_calibration: 'token_alpha'});
@@ -249,7 +249,7 @@ try {
   const migFile = path.join(tmpRoot, 'profiles.json');
   const migRows = [staleProfile, staleMulti, base[2], base[3]];
   fs.writeFileSync(migFile, JSON.stringify(migRows));
-  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.1.8-beta', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
+  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.1.8-beta9', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
   const migrated = migrateCards({file: migFile, store: st, base: templates, rows: migRows});
   const mLong = migrated.profiles.find(p => p.id === CARDS[0].id);
   const mMulti = migrated.profiles.find(p => p.id === CARDS[1].id);
@@ -262,11 +262,59 @@ try {
   assert.equal(freshDraft.manual.threshold, undefined);
   assert.equal(freshDraft.manual.context, undefined);
 
-  // Verify P0 regression guard: server.mjs profile(id) resolves saved profiles[] BEFORE standalone.engine.profile
+  // Verify beta10 -> beta11 upgrade refreshes stale cards-v1/boot pin snapshot
+  const upgradedRow = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', kv: 'nvfp4', method: 'dflash'});
+  const staleVllmPin = resolveCard(templates, CARDS[0].id, {method: 'none', kv: 'fp8'});
+  const pinMigFile = path.join(tmpRoot, 'profiles-pin.json');
+  const pinMigRows = [upgradedRow, base[1], base[2], base[3]];
+  fs.writeFileSync(pinMigFile, JSON.stringify(pinMigRows));
+  st.saveSettings({defaultProfile: CARDS[0].id, autoStart: true}, pinMigRows);
+  st.put('cards-v1', 'boot', {id: CARDS[0].id, snapshot: staleVllmPin, envId: ''});
+  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.1.8-beta10', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
+  const pinMigrated = migrateCards({file: pinMigFile, store: st, base: templates, rows: pinMigRows});
+  const refreshedPin = getPin(st, pinMigrated.profiles, {}, pinMigrated.alias);
+  assert.equal(selectionOf(refreshedPin).method, 'dflash', 'beta10 -> beta11 upgrade must refresh stale boot pin snapshot');
+
+  // Verify syncBootPin keeps cards-v1/boot synchronized on Apply/Start while preserving unapplied-draft & fresh-env invariants
+  const pinStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm75-pin-test-'));
+  try {
+    const pinStore = new Store(pinStoreDir);
+    const baseDefault = resolveCard(templates, CARDS[0].id, {method: 'none', kv: 'fp8'});
+    const pinProfiles = [baseDefault, base[1], base[2], base[3]];
+    pinStore.saveSettings({defaultProfile: CARDS[0].id, autoStart: true}, pinProfiles);
+    // Without an existing pin and create=false (fresh Docker env startup), syncBootPin must NOT create a pin
+    assert.equal(syncBootPin(pinStore, baseDefault, {}, {create: false}), false);
+    assert.equal(getPin(pinStore, pinProfiles, {}, () => null), null);
+    // Applying default card (create=true) creates/updates pin to the applied spec config
+    const appliedDflash = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', kv: 'nvfp4', method: 'dflash'});
+    assert.equal(syncBootPin(pinStore, appliedDflash, {}, {create: true}), true);
+    const pinned1 = getPin(pinStore, [appliedDflash, base[1], base[2], base[3]], {}, () => null);
+    assert.equal(selectionOf(pinned1).method, 'dflash');
+    assert.equal(selectionOf(pinned1).kv, 'nvfp4');
+    // Applying a non-default card must NOT overwrite default card's boot pin
+    assert.equal(syncBootPin(pinStore, base[1], {}, {create: true}), false);
+    assert.equal(getPin(pinStore, [appliedDflash, base[1], base[2], base[3]], {}, () => null)?.id, CARDS[0].id);
+    // Starting an already-pinned default card with updated config (create=false) refreshes existing pin
+    const appliedMtp = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', kv: 'nvfp4', method: 'mtp'});
+    assert.equal(syncBootPin(pinStore, appliedMtp, {}, {create: false}), true);
+    assert.equal(selectionOf(getPin(pinStore, [appliedMtp, base[1], base[2], base[3]], {}, () => null)).method, 'mtp');
+    // Explicit SM75_LAUNCH_PROFILE must never mutate boot pin
+    assert.equal(syncBootPin(pinStore, baseDefault, {SM75_LAUNCH_PROFILE: '{}'}, {create: true}), false);
+    assert.equal(selectionOf(getPin(pinStore, [appliedMtp, base[1], base[2], base[3]], {}, () => null)).method, 'mtp');
+    // chooseDefault still pins cleanly
+    chooseDefault(pinStore, pinProfiles, base[1], {});
+    assert.equal(getPin(pinStore, pinProfiles, {}, () => null)?.id, base[1].id);
+    pinStore.close();
+  } finally {
+    fs.rmSync(pinStoreDir, {recursive: true, force: true});
+  }
+
+  // Verify P0 regression guards in server.mjs: profile(id) lookup order + syncBootPin on ready start
   const serverSrc = fs.readFileSync(path.join(consoleRoot, 'server.mjs'), 'utf8');
   const profFn = serverSrc.match(/function profile\(id\)\s*\{[\s\S]*?\n\}/)?.[0] || '';
   assert.ok(profFn.includes('profiles.find'), 'profile(id) must look up saved profiles');
   assert.ok(profFn.indexOf('profiles.find') < profFn.indexOf('standalone?.engine?.id'), 'saved profiles[] must take precedence over stale standalone.engine.profile');
+  assert.ok(serverSrc.includes('syncBootPin(store, target, process.env, {create: apply});'), 'server.mjs must sync boot pin after ready launch');
 
   // Verify quick-chat composer HTML aligns with DSH workbench structure
   const htmlSrc = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
@@ -311,7 +359,7 @@ try {
   const rec1 = st.saveSpeedtestHistory({
     id: 1797500000001,
     timestamp: '2026/12/18 14:20:00',
-    notes: 'beta2 test',
+    notes: 'beta9 test',
     config: {modelName: 'Qwen4-35B-A3B-NVFP4', concurrency: 1},
     results: [{promptLength: 131072, prefillSpeed: '4400.00', outputSpeed: '112.00', promptText: giant, outputText: giant, reasoningText: giant, concurrentDetails: [{prefill_speed: 4400, prompt_text: giant, reasoning_content: giant}]}],
     stats: {prefill: {p50: '4400.00'}, decode: {p50: '112.00'}},
@@ -347,4 +395,16 @@ assert.equal(selectionOf(materialize(templates, c, tp8Out, tp8Round)).tp, 8);
 tpState = choose(tpState, 'tp', '4');
 assert.equal(selectionOf(materialize(templates, c, f, tpState)).tp, 4);
 assert.equal(selectionOf(materialize(templates, c, f, tpState)).seqs, 4);
+
+// Pure-Python vLLM getRuntime snapshot check
+const rtSnap = getRuntime({
+  id: base[0].id,
+  phase: 'ready',
+  profile: base[0],
+  launch: { command: ['vllm', 'serve', ...base[0].args], capacity: 'GPU KV cache size: 524,288 tokens, Maximum concurrency for 262,144 tokens per request: 2.00x' },
+}, () => 262144);
+assert.equal(rtSnap.maxModelLen, 262144);
+assert.equal(rtSnap.kvPoolTokens, 524288);
+assert.equal(rtSnap.runningProfile.id, base[0].id);
+
 console.log('PASS 14 inputs, selection, conflict, LMCache restore, metadata, four cards, TP8 auto-adapt, runtime isolation, save/default/apply');

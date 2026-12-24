@@ -1,5 +1,66 @@
+import http from "node:http";
+import https from "node:https";
+
 function joinUrl(baseUrl, urlPath) {
   return new URL(urlPath.replace(/^\//, ""), baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`).toString();
+}
+
+function httpPostJson(urlStr, headers, bodyStr, signal) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const transport = u.protocol === "https:" ? https : http;
+    const payload = Buffer.from(bodyStr, "utf8");
+    const reqHeaders = { ...headers, "content-length": String(payload.length) };
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(val);
+    };
+    const req = transport.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        method: "POST",
+        headers: reqHeaders,
+        timeout: 0,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const status = res.statusCode || 0;
+          finish(resolve, {
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusMessage || "",
+            text: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", (err) => finish(reject, err));
+      },
+    );
+    const onAbort = () => {
+      const err = signal.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error("Request aborted"), { name: "AbortError" });
+      req.destroy(err);
+      finish(reject, err);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    req.on("error", (err) => finish(reject, err));
+    req.write(payload);
+    req.end();
+  });
 }
 
 function buildHeaders(model) {
@@ -72,28 +133,28 @@ export async function createChatCompletion(model, payload, { timeoutMs = 300_000
   }
 
   try {
-    const response = await fetch(joinUrl(model.inferenceBaseUrl, "/chat/completions"), {
-      method: "POST",
-      headers: buildHeaders(model),
-      body: JSON.stringify({
-        model: model.exposedModel,
-        messages: payload.messages,
-        tools: payload.tools,
-        tool_choice: payload.tools ? "auto" : undefined,
-        parallel_tool_calls: false,
-        temperature: payload.temperature,
-        top_p: payload.top_p,
-        stream: false
-      }),
-      signal: controller.signal
+    const bodyStr = JSON.stringify({
+      model: model.exposedModel,
+      messages: payload.messages,
+      tools: payload.tools,
+      tool_choice: payload.tools ? "auto" : undefined,
+      parallel_tool_calls: false,
+      temperature: payload.temperature,
+      top_p: payload.top_p,
+      stream: false
     });
+    const response = await httpPostJson(
+      joinUrl(model.inferenceBaseUrl, "/chat/completions"),
+      buildHeaders(model),
+      bodyStr,
+      controller.signal
+    );
 
     if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(`Inference request failed with ${response.status} ${response.statusText}: ${detail}`.trim());
+      throw new Error(`Inference request failed with ${response.status} ${response.statusText}: ${response.text}`.trim());
     }
 
-    const json = await response.json();
+    const json = JSON.parse(response.text);
     const choice = json?.choices?.[0];
 
     if (!choice?.message) {

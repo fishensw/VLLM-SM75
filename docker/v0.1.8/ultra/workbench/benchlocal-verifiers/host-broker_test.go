@@ -272,7 +272,7 @@ func TestCrashCleanupOnlyRemovesOwnedTaskDirectories(t *testing.T) {
 
 func TestLongControllerNamesFitUnixSocketLimit(t *testing.T) {
 	c := sampleConfig()
-	c.Controller = "sm75_" + strings.Repeat("model-", 15)
+	c.Controller = "SM75_" + strings.Repeat("model-", 15)
 	c.Root = runtimeRoot(c.Controller)
 	if e := validateConfig(c); e != nil {
 		t.Fatal(e)

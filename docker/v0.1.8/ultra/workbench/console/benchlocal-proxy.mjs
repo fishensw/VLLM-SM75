@@ -1,9 +1,40 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import {applyGeneration,requestSettings,redactBenchLocal} from './benchlocal-contract.mjs';
+
+function streamHttpRequest(urlStr,{method='GET',headers={},body=null,signal=null}={}) {
+  return new Promise((resolve,reject)=>{
+    const u=new URL(urlStr);
+    const transport=u.protocol==='https:'?https:http;
+    const payload=body==null?null:(Buffer.isBuffer(body)?body:Buffer.from(body,'utf8'));
+    const reqHeaders={...headers};
+    if(payload&&reqHeaders['Content-Length']==null&&reqHeaders['content-length']==null)reqHeaders['Content-Length']=String(payload.length);
+    let settled=false;
+    const onAbort=()=>{
+      const err=signal.reason instanceof Error?signal.reason:Object.assign(Error('Aborted'),{name:'AbortError'});
+      req.destroy(err);
+      if(!settled){settled=true;reject(err);}
+    };
+    const req=transport.request({
+      protocol:u.protocol,hostname:u.hostname,port:u.port||(u.protocol==='https:'?443:80),
+      path:u.pathname+u.search,method,headers:reqHeaders,timeout:0,
+    },res=>{
+      if(settled)return;
+      settled=true;
+      res.on('close',()=>{if(signal)signal.removeEventListener('abort',onAbort);});
+      resolve({status:res.statusCode||0,headers:{get:k=>res.headers[String(k).toLowerCase()]??null},body:res});
+    });
+    if(signal){if(signal.aborted){onAbort();return;}signal.addEventListener('abort',onAbort,{once:true});}
+    req.on('error',err=>{if(signal)signal.removeEventListener('abort',onAbort);if(!settled){settled=true;reject(err);}});
+    if(payload)req.write(payload);
+    req.end();
+  });
+}
 
 const PREFIX='/benchlocal-inference/v1';
 export class BenchLocalProxy {
-  constructor({fetchImpl=fetch}={}) {this.leases=new Map();this.fetch=fetchImpl;}
+  constructor({fetchImpl=null}={}) {this.leases=new Map();this.fetch=fetchImpl;}
   allocate({runId,pack,scenarioId,options,context,onAudit}) {
     const token=crypto.randomBytes(32).toString('base64url');
     this.leases.set(token,{runId,pack,scenarioId,options,context,onAudit,requests:new Set(),count:0,expires:Date.now()+6*3600000});
@@ -34,7 +65,8 @@ export class BenchLocalProxy {
       const payload=JSON.parse(Buffer.concat(parts));
       if(!Array.isArray(payload.messages))throw Error('评测请求缺少消息');
       request=applyGeneration(payload,lease.pack,lease.options);request.model=context.model;
-      const response=await this.fetch(context.url.replace(/\/$/,'')+'/v1/chat/completions',{
+      const reqImpl=this.fetch||streamHttpRequest;
+      const response=await reqImpl(context.url.replace(/\/$/,'')+'/v1/chat/completions',{
         method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+context.engineKey},
         body:JSON.stringify(request),signal:abort.signal,
       });

@@ -92,7 +92,7 @@ export function createModelDraft(model, source, {settings, cards = [], preset = 
   const profile = ensureSm75Optimizations({id:'personal-'+crypto.randomUUID().slice(0,12),personal:true,name:model.name+' · '+({'single-long':'单人长上下文','multi-user':'多人并发',coding:'Coding',custom:'自定义',default:'默认'}[preset]),
     format:model.format, backend:standalone?'native':(source?.backend || 'docker'), port:8000,
     cacheRoot:settings.cacheRoot, args, env, binds:same ? structuredClone(source?.binds || []) : [],
-    power:source?.power ? structuredClone(source.power) : {mode:'pstate',idleSeconds:1,util:5,confirm:60,low:8,high:16,poll:5,gpus:cards.map((g,i)=>String(g.index ?? i)).join(',') || '0'},
+    power:source?.power ? structuredClone(source.power) : {mode:'pstate',idleSeconds:1,util:5,confirm:0,low:8,high:16,poll:5,gpus:cards.map((g,i)=>String(g.index ?? i)).join(',') || '0'},
     ...(source?.lmcache ? {lmcache:structuredClone(source.lmcache)} : {})}, {upgradeDefaults: true});
   if (same && source?.image) profile.image = source.image;
   return {profile, notices};

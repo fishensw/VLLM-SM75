@@ -11,6 +11,16 @@ import { cacheLayout, containerCache, flashinferWorkspace } from "./config.mjs";
 
 // Only expose the spawn argv. API credentials in the process environment stay private.
 
+const NVAPI_CANDIDATES = Object.freeze([
+  "/usr/local/nvidia/lib64/libnvidia-api.so.1",
+  "/usr/local/nvidia/lib/libnvidia-api.so.1",
+  "/usr/local/lib/libnvidia-api.so.1",
+]);
+
+export function findNvapiLib() {
+  return NVAPI_CANDIDATES.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
 const LEGACY_V030_VALUE_FLAGS = new Set([
   "--auto-sleep-idle-timeout",
   "--auto-sleep-offload-target",
@@ -102,10 +112,11 @@ export class Standalone {
     this.startFinished = null;
   }
   status(p) {
+    const active = !!this.engine && this.engine.id === p.id;
     return {
-      running: !!this.engine && this.engine.id === p.id,
+      running: active,
       name: p.id,
-      phase: this.engine?.id === p.id ? this.engine.phase || 'starting' : 'stopped',
+      phase: active ? this.engine.phase || 'starting' : 'stopped',
       backend: "in-container",
     };
   }
@@ -145,9 +156,13 @@ export class Standalone {
   async launch(bin, args, env, log, identity = {}) {
     const fd = fs.openSync(log, "a");
     try {
+      const mergedEnv = { ...process.env, ...env };
+      for (const [k, v] of Object.entries(mergedEnv)) {
+        if (v === undefined) delete mergedEnv[k];
+      }
       return await new Promise((resolve, reject) => {
         const child = spawn(bin, args, {
-          env: { ...process.env, ...env },
+          env: mergedEnv,
           stdio: ["ignore", fd, fd],
           detached: true,
           ...identity,
@@ -244,14 +259,26 @@ export class Standalone {
       if (p.power?.mode === "pstate") {
         const ai = args.indexOf("--auto-sleep-idle-timeout");
         if (ai >= 0) args[ai + 1] = "0";
-        if (!fs.existsSync("/usr/local/nvidia/lib64/libnvidia-api.so.1"))
+        if (!findNvapiLib())
           throw Error(
-            "P-State 需要挂载宿主 libnvidia-api.so.1 到 /usr/local/nvidia/lib64/",
+            "P-State 需要挂载宿主 libnvidia-api.so.1 到 /usr/local/nvidia/lib64、/usr/local/nvidia/lib 或 /usr/local/lib",
           );
-        const tpCount = Number(argValue(args, "--tensor-parallel-size", "4")) || 4;
-        const defaultGpus = Array.from({length: tpCount}, (_, idx) => String(idx)).join(",");
+        const tpCount = Math.max(1, Number(argValue(args, "--tensor-parallel-size", "4")) || 4);
+        const cvdRaw = p.env?.CUDA_VISIBLE_DEVICES ?? process.env.CUDA_VISIBLE_DEVICES ?? "";
+        const cvdGpus = String(cvdRaw).replace(/\s+/g, "");
+        const cvdValid = /^[0-9]+(,[0-9]+)*$/.test(cvdGpus);
+        const defaultGpus = cvdValid
+          ? cvdGpus
+          : Array.from({length: tpCount}, (_, idx) => String(idx)).join(",");
+        let targetGpus = p.power.gpus || defaultGpus;
+        if (cvdValid) {
+          const allowed = new Set(cvdGpus.split(","));
+          const filtered = String(targetGpus).split(",").map((s) => s.trim()).filter((id) => allowed.has(id));
+          targetGpus = filtered.length ? filtered.join(",") : cvdGpus;
+        }
         const senv = {
-          PSTATE_GPUS: p.power.gpus || defaultGpus,
+          VLLM_API_KEY: undefined,
+          PSTATE_GPUS: targetGpus,
           PSTATE_IDLE_TIMEOUT: String(
             Math.max(
               1,
@@ -262,10 +289,11 @@ export class Standalone {
             ),
           ),
           PSTATE_UTIL: String(p.power.util ?? 5),
-          PSTATE_CONFIRM: String(p.power.confirm ?? 60),
+          PSTATE_CONFIRM: String(p.power.confirm ?? 0),
           PSTATE_LOW: String(p.power.low ?? 8),
           PSTATE_HIGH: String(p.power.high ?? 16),
           PSTATE_POLL: String(p.power.poll ?? 5),
+          PSTATE_METRICS_URL: `http://127.0.0.1:${p.port}/metrics`,
         };
         this.supervisor = await this.launch(
           "bash",
@@ -299,14 +327,27 @@ export class Standalone {
         "vllm",
         ["serve", ...launchArgs],
         rawEnv,
-        path.join(this.root, p.id + ".log"),
+        log,
       );
+      const launchRecord = {
+        startedAt,
+        pid: child.pid,
+        command: ["vllm", "serve", ...displayLaunchArgs(launchArgs)],
+      };
       engineChild = child;
       if (this.closing || (cacheRuntime && (cacheFailed || cacheRuntime.child.exitCode !== null || cacheRuntime.child.signalCode != null))) {
         await this.terminate(child);
         throw Error("LMCache 服务在模型启动期间退出，已停止本次模型进程");
       }
-      this.engine = { id: p.id, child, phase:'starting', apiKey, profile:structuredClone(p), logOffset, launch:{startedAt, pid:child.pid, command:['vllm', 'serve', ...displayLaunchArgs(launchArgs)]} };
+      this.engine = {
+        id: p.id,
+        child,
+        phase: "starting",
+        apiKey,
+        profile: structuredClone(p),
+        logOffset,
+        launch: launchRecord,
+      };
       this.onEngineChange();
       child.once("exit", async () => {
         if (cacheRuntime) {
@@ -331,7 +372,10 @@ export class Standalone {
           } catch {}
         }
       });
-      return { started: true, backend: "in-container" };
+      return {
+        started: true,
+        backend: "in-container",
+      };
     } catch (error) {
       if (cacheRuntime) await this.lmcache.stop(cacheRuntime.child);
       const supervisor = this.supervisor;

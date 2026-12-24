@@ -169,8 +169,10 @@ export function selectionOf(profile) {
   const transfer = arg(a, "--kv-transfer-config");
   const backend = arg(a, "--kv-offloading-backend");
   const size = arg(a, "--kv-offloading-size");
+  const explicitZeroOffload = size != null && size !== "" && Number(size) === 0 && !backend;
   const cache = profile.lmcache?.enabled === true ? "lmcache"
     : transfer || (backend && backend !== "native") ? "custom"
+    : explicitZeroOffload ? "none"
     : size != null || backend ? "native" : "none";
   const kv = arg(a, "--kv-cache-dtype", "auto");
   return {weight, method, kv: kv === "fp8_e4m3" ? "fp8" : kv,
@@ -405,8 +407,9 @@ export function validateCard(profile) {
 
   const transfer = parseObject(arg(a, "--kv-transfer-config"), "--kv-transfer-config");
   const backend = arg(a, "--kv-offloading-backend");
-  const nativeArgs = backend || s.cpuGiB != null;
-  if (transfer && nativeArgs) throw Error("自定义连接器与原生 CPU KV 不能同时使用");
+  const sizeVal = arg(a, "--kv-offloading-size");
+  const nativeArgs = backend || (sizeVal != null && Number(sizeVal) > 0);
+  if (transfer && (backend || sizeVal != null)) throw Error("自定义连接器与原生 CPU KV 不能同时使用");
   if (s.cache === "native" && !(Number.isFinite(s.cpuGiB) && s.cpuGiB > 0))
     throw Error("原生 CPU KV 容量必须大于 0");
   if (profile.lmcache?.enabled && (transfer || nativeArgs))
@@ -513,11 +516,14 @@ export function ensureSm75Optimizations(input, {upgradeDefaults = false} = {}) {
         ? (isQwen4 ? 2560 : 2048)
         : (isQwen4 ? (seqs === 2 ? 2560 : 1920) : 2048);
     const curBatch = Number(arg(a, "--max-num-batched-tokens", "0")) || 0;
-    const curThreshold = Number(arg(a, "--long-prefill-token-threshold", "0")) || 0;
+    const hasExplicitThreshold = locate(a, "--long-prefill-token-threshold") !== null;
+    const curThreshold = hasExplicitThreshold ? Number(arg(a, "--long-prefill-token-threshold", "0")) : null;
     if (!curBatch || (upgradeDefaults && [4096, 5120, 5376, 8192, 9216, 10240].includes(curBatch))) {
       put(a, "--max-num-batched-tokens", optBatch);
     }
-    if (upgradeDefaults && [0, 1280, 1920, 2048, 2560].includes(curThreshold)) {
+    if (!hasExplicitThreshold) {
+      if (upgradeDefaults && optThreshold > 0) put(a, "--long-prefill-token-threshold", optThreshold);
+    } else if (upgradeDefaults && curThreshold !== 0 && [1280, 1920, 2048, 2560].includes(curThreshold)) {
       put(a, "--long-prefill-token-threshold", optThreshold === 0 ? null : optThreshold);
     }
     if (!arg(a, "--gpu-memory-utilization")) {
@@ -550,10 +556,12 @@ export function ensureSm75Optimizations(input, {upgradeDefaults = false} = {}) {
     }
   }
 
-  // 6. Native CPU KV offloading 16 GiB default when no offloading/LMCache/opt-out is set
+  // 6. Native CPU KV offloading 16 GiB default when no offloading/LMCache/opt-out is set.
+  // Never overwrite an explicit `--kv-offloading-size 0` back to 16.
+  const hasOffloadSize = locate(a, "--kv-offloading-size") !== null;
   const hasOffload = Boolean(
     arg(a, "--kv-offloading-backend") ||
-    arg(a, "--kv-offloading-size") ||
+    hasOffloadSize ||
     arg(a, "--kv-transfer-config") ||
     profile.lmcache?.enabled
   );

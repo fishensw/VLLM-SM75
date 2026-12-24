@@ -1773,7 +1773,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
     const lines = text.split("\n");
     if (lines.length && lines[lines.length - 1] === "") lines.pop();
     lines.reverse();
-    if (lines.length) logsAll = lines.concat(logsAll);
+    if (lines.length) {
+      logsAll = lines.concat(logsAll);
+      if (logsAll.length > 20000) logsAll.length = 20000;
+    }
   }
   async function logsInit() {
     const r = await api(route("logs"));

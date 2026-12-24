@@ -1,6 +1,6 @@
-import {migrateCards,cardId,canonical,chooseDefault,editSettings,bootEnv,getPin,getRuntime,isCard,isOld} from './card-store.mjs';
+import {migrateCards,cardId,canonical,chooseDefault,syncBootPin,editSettings,bootEnv,getPin,getRuntime,isCard,isOld} from './card-store.mjs';
 import {ensureSm75Optimizations,identify} from './public/card-rules.mjs';
-import {displayLaunchArgs,sanitizeVllm035Args} from './standalone.mjs';
+import {displayLaunchArgs,sanitizeVllm035Args,findNvapiLib} from './standalone.mjs';
 import {consumeStoppedModelGuard} from './maintenance-start.mjs';
 import { BenchLocal } from './benchlocal-native.mjs';
 import {deleteRuntimeProfile,deletedBootProfile,persistProfiles} from './profile-delete.mjs';
@@ -134,10 +134,14 @@ function currentHarnessLog(owner) {
   if (!fs.existsSync(file)) return "";
   const fd = fs.openSync(file, "r");
   try {
-    const start = owner.logOffset;
-    const size = Math.max(0, fs.fstatSync(fd).size - start);
-    const buf = Buffer.alloc(Math.min(size, 1024 * 1024));
-    const bytes = fs.readSync(fd, buf, 0, buf.length, start);
+    const fileSize = fs.fstatSync(fd).size;
+    const maxBytes = 1024 * 1024;
+    const start = owner.logOffset <= fileSize ? owner.logOffset : 0;
+    const total = Math.max(0, fileSize - start);
+    const readLen = Math.min(total, maxBytes);
+    const readPos = start + (total - readLen);
+    const buf = Buffer.alloc(readLen);
+    const bytes = readLen > 0 ? fs.readSync(fd, buf, 0, readLen, readPos) : 0;
     return buf.toString("utf8", 0, bytes);
   } finally { fs.closeSync(fd); }
 }
@@ -314,7 +318,7 @@ async function launchDownload(repo, provider, options = {}) {
     `${modelRoot}:/downloads`,
     "--entrypoint",
     "python3",
-    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75:v0.1.8-beta2",
+    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75:v0.1.8",
     "-c",
     script,
     repo,
@@ -542,19 +546,25 @@ async function start(p,apply=false) {
         stop: (old) => standalone.stop(old),
         start: async (target) => {
           standalone.lastStartError = null;
+          let warning;
           try {
             await standalone.start(target);
             const engine = standalone.engine;
             await waitForEngine(target,{key:engineKey(),alive:()=>!shuttingDown && standalone.engine === engine && engine.child.exitCode === null && engine.child.signalCode == null});
             standalone.markReady(engine);
-            let warning;
-            if (standalone.harness) try {await standalone.updateHarnessModel(target);} catch {warning='模型已就绪，工作台连接更新失败；请重新打开工作台重试';}
-            return {...standalone.status(target), ...(warning ? {warning} : {})};
           } catch (error) {
             standalone.lastStartError = error.message;
-            await standalone.stop(target);
+            await standalone.stop(target).catch(() => {});
             throw error;
           }
+          syncBootPin(store, target, process.env, {create: apply});
+          if (standalone.harness) try {await standalone.updateHarnessModel(target);} catch {
+            warning = '模型已就绪，工作台连接更新失败；请重新打开工作台重试';
+          }
+          return {
+            ...standalone.status(target),
+            ...(warning ? { warning } : {}),
+          };
         },
         gpus: async () => {
           try { return (await hardware(false,true)).gpus; } catch { return []; }
@@ -678,29 +688,66 @@ async function stop(p) {
   if (c?.State.Running) await docker(["stop", "--time", "10", name]);
 }
 async function proxy(req, res, p, suffix, payload) {
-  const abort = new AbortController();
-  res.on("close", () => {
-    if (!res.writableEnded) abort.abort();
+  const u = new URL(endpoint(p) + suffix);
+  const bodyBuf = payload ? Buffer.from(JSON.stringify(payload), "utf8") : null;
+  const headers = {
+    Authorization: `Bearer ${engineKey()}`,
+    "Content-Type": "application/json",
+    ...(bodyBuf ? { "Content-Length": String(bodyBuf.length) } : {}),
+  };
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    const upstreamReq = http.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || 80,
+        path: u.pathname + u.search,
+        method: bodyBuf ? "POST" : "GET",
+        headers,
+        timeout: 0,
+      },
+      async (upstreamRes) => {
+        try {
+          const contentType = upstreamRes.headers["content-type"] || "text/plain";
+          const resHeaders = {
+            "Content-Type": contentType,
+            "Cache-Control": "no-store",
+            ...(String(contentType).includes("text/event-stream") ? { "X-Accel-Buffering": "no" } : {}),
+          };
+          if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+            res.writeHead(upstreamRes.statusCode || 502, resHeaders);
+          }
+          for await (const chunk of upstreamRes) {
+            if (res.destroyed || res.writableEnded) break;
+            res.write(chunk);
+          }
+          if (!res.destroyed && !res.writableEnded) res.end();
+          done(resolve);
+        } catch (err) {
+          if (!res.destroyed && !res.writableEnded && res.headersSent) res.destroy();
+          done(reject, err);
+        }
+      },
+    );
+    const onClose = () => {
+      if (!res.writableEnded) upstreamReq.destroy();
+    };
+    res.once("close", onClose);
+    upstreamReq.on("error", (err) => {
+      res.removeListener("close", onClose);
+      if (res.destroyed || res.writableEnded) done(resolve);
+      else done(reject, err);
+    });
+    upstreamReq.on("close", () => res.removeListener("close", onClose));
+    if (bodyBuf) upstreamReq.write(bodyBuf);
+    upstreamReq.end();
   });
-  const upstream = await fetch(endpoint(p) + suffix, {
-    method: payload ? "POST" : "GET",
-    headers: {
-      Authorization: `Bearer ${engineKey()}`,
-      "Content-Type": "application/json",
-    },
-    body: payload ? JSON.stringify(payload) : undefined,
-    signal: abort.signal,
-  });
-  res.writeHead(upstream.status, {
-    "Content-Type": upstream.headers.get("content-type") || "text/plain",
-    "Cache-Control": "no-store",
-  });
-  if (upstream.body)
-    for await (const chunk of upstream.body) {
-      if (res.destroyed) break;
-      res.write(chunk);
-    }
-  res.end();
 }
 async function benchModelContext(requireReady=false) {
   const engine=standalone?.engine;
@@ -729,8 +776,16 @@ async function benchModelContext(requireReady=false) {
 const server = http.createServer(async (req, res) => {
   try {
     if(await benchLocal.proxy.handle(req,res))return;
+    const preUrl = new URL(req.url || "/", "http://local");
+    if (req.method === "GET" && preUrl.pathname === "/console-api/healthz") {
+      const ra = String(req.socket?.remoteAddress || "");
+      if (ra === "127.0.0.1" || ra === "::1" || ra === "::ffff:127.0.0.1") {
+        return json(res, { ok: true }, 200);
+      }
+      return json(res, { error: "仅允许本机健康检查" }, 403);
+    }
     if (!auth.networkAllowed(req)) return json(res, { error: "当前地址不在允许网段内" }, 403);
-    const u = new URL(req.url, "http://local");
+    const u = preUrl;
     if (u.pathname.startsWith("/brand/")) {
       const name = u.pathname.slice(7);
       if (!/^[a-z0-9.-]+$/i.test(name))
@@ -818,15 +873,22 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
       });
       res.write('data: {"authenticated":true}\n\n');
       auth.track(req, res);
       const heartbeat = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(heartbeat);
+          return;
+        }
         try {
-          if (!auth.principal(req))
+          if (!auth.principal(req)) {
+            clearInterval(heartbeat);
             res.end('data: {"authenticated":false}\n\n');
-          else res.write(": keepalive\n\n");
+          } else res.write(": keepalive\n\n");
         } catch {
+          clearInterval(heartbeat);
           res.destroy();
         }
       }, 15000);
@@ -1155,12 +1217,19 @@ const server = http.createServer(async (req, res) => {
       return json(res,details);
     }
     if (u.pathname === "/api/settings") {
-      return json(
-        res,
-        req.method === "POST"
-          ? editSettings(store,profiles,b,process.env,profile)
-          : {...store.settings(), runtimeEnvironment:store.get("startup", "environment"), hostGpuCount:(await gpu().catch(()=>[])).length || 4},
-      );
+      if (req.method === "POST") return json(res, editSettings(store,profiles,b,process.env,profile));
+      const hwGpus = await gpu().catch(()=>[]);
+      const hostGpuCount = hwGpus.length;
+      const miBs = hwGpus.map(g=>Number(g.totalMiB)).filter(n=>Number.isFinite(n)&&n>0);
+      const hostGpuTotalMiB = miBs.length ? Math.min(...miBs) : null;
+      return json(res, {
+        ...store.settings(),
+        runtimeEnvironment: store.get("startup", "environment"),
+        hostGpuCount,
+        hostGpuTotalMiB,
+        hostGpus: hwGpus.map(g=>({index:g.index,totalMiB:g.totalMiB,name:g.name})),
+        ...(hostGpuCount === 0 ? {hostGpuWarning: "无法读取 GPU（nvidia-smi 不可用），请检查驱动或容器 GPU 挂载"} : {}),
+      });
     }
     const prepareTemplateProfile = (rawProfile, existingTpl = null) => {
       const src = structuredClone(rawProfile);
@@ -1368,7 +1437,7 @@ const server = http.createServer(async (req, res) => {
       if (!prof || prof.power?.mode !== "pstate") pst = null;
       return json(res, {
         state: pst,
-        nvapi: fs.existsSync("/usr/local/nvidia/lib64/libnvidia-api.so.1"),
+        nvapi: Boolean(findNvapiLib()),
       });
     }
     if (u.pathname === "/api/profiles") {
@@ -1526,11 +1595,12 @@ const server = http.createServer(async (req, res) => {
         };
         const result=await deleteRuntimeProfile({id:p.id,profiles,profilesPath,store,status:checkedStatus,locks});
         profiles=result.profiles;
+        telemetry.prune(new Set([...profiles.map(x=>x.id),...(standalone?.engine?.id?[standalone.engine.id]:[])]));
         return json(res,{ok:true,deleted:result.deleted});
       }
       if (action === "history")
-        return json(res, { points: telemetry.read(match[1]) });
-      if (action === "preview" && standalone)
+        return json(res, { points: telemetry.read(p.id) });
+      if (action === "preview" && standalone) {
         return json(res, {
           bin: "vllm",
           args: ["serve", ...displayLaunchArgs(sanitizeVllm035Args(lmcachePlan(p)?.engineArgs || p.args))],
@@ -1538,6 +1608,7 @@ const server = http.createServer(async (req, res) => {
           cache: cacheLayout(p.cacheRoot, p.format),
           backend: "in-container",
         });
+      }
       if (action === "preview") {
         const c = makeCommand(p, "<managed>", {
           vllmBin: process.env.SM75_VLLM_BIN,
@@ -1612,6 +1683,12 @@ const server = http.createServer(async (req, res) => {
       if (action === "spec") {
         if (req.method === "GET") {
           const r = await fetch(endpoint(p) + "/monitor/spec_decode", {
+            headers: {
+              "x-api-key-hash": crypto
+                .createHash("sha256")
+                .update(engineKey())
+                .digest("hex"),
+            },
             signal: AbortSignal.timeout(8000),
           });
           const d = await r.json();
@@ -1945,6 +2022,7 @@ const collectTimer = setInterval(async () => {
     if (standalone?.engine?.profile && !tracked.some(p => p.id === standalone.engine.id)) {
       tracked.push(standalone.engine.profile);
     }
+    telemetry.prune(new Set(tracked.map(p => p.id)));
     for (const p of tracked) {
       try {
         if (!(await status(p)).running) continue;
@@ -1973,8 +2051,10 @@ process.on("SIGTERM", async () => {
   if (standalone) standalone.closing = true;
   for (const [id, cache] of nativeCaches) if (!native.has(id)) await cache.stop();
   await Promise.all([...pendingStarts]);
+  const activeEngineId = standalone?.engine?.id || null;
   if (standalone) await standalone.close();
-  for (const p of profiles) telemetry.flush(p.id);
+  const flushIds = new Set([...profiles.map(p => p.id), ...(activeEngineId ? [activeEngineId] : [])]);
+  for (const id of flushIds) telemetry.flush(id);
   for (const [id, c] of native) {
     const cache = nativeCaches.get(id);
     if (cache) { await terminateLMCacheProcess(c); await cache.stop(); }

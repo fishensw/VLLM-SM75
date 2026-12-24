@@ -578,6 +578,7 @@ func (b *Broker) start(owner *Wire, run, role string) (any, error) {
 	return map[string]any{"jobId": j.ID, "role": j.Role, "mode": "ondemand"}, nil
 }
 func (b *Broker) acceptWorker(j *Job) {
+	defer j.readyOnce.Do(func() { close(j.ready) })
 	c, e := j.listener.Accept()
 	if e != nil {
 		return
@@ -722,10 +723,6 @@ func (b *Broker) command(w *Wire, f Frame) error {
 			if b.active != nil && b.active.stopping {
 				e = errors.New("previous task cleanup is pending")
 			}
-			b.mu.Unlock()
-		}
-		if typ == "hello" {
-			b.mu.Lock()
 			b.probeOK = e == nil
 			b.mu.Unlock()
 		}

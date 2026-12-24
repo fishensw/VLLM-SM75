@@ -14,8 +14,8 @@ HERE = Path(__file__).resolve().parent
 ULTRA = HERE / "ultra"
 BINARY_SUFFIXES = {".png", ".ico"}
 
-DEFAULT_BASE = {"standard": "vllm-sm75:v0.1.7", "ultra": "vllm-sm75:v0.1.8-beta2"}
-DEFAULT_TAG = {"standard": "vllm-sm75:v0.1.8-beta2", "ultra": "vllm-sm75:v0.1.8-ultra-beta2"}
+DEFAULT_BASE = {"standard": "vllm-sm75:v0.1.7", "ultra": "vllm-sm75:v0.1.8"}
+DEFAULT_TAG = {"standard": "vllm-sm75:v0.1.8", "ultra": "vllm-sm75:v0.1.8-ultra"}
 
 
 def stage(folder: Path, edition: str) -> str:

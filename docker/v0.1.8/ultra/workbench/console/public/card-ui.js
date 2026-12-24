@@ -82,7 +82,7 @@ const reserved=new Set([...Object.values(flags), ...Object.values(switches), '--
   '--max-num-seqs','--compilation-config','--speculative-config','--kv-transfer-config',
   '--kv-offloading-backend','--prefix-cache-eviction','--prefix-cache-leaf-idle-seconds',
   '--prefill-cost-coefficients','--auto-sleep-idle-timeout','--hf-overrides','--no-enable-expert-parallel','--api-key','--model','--host','--port']);
-const layoutKeys=['CUDA_VISIBLE_DEVICES','NCCL_P2P_LEVEL','NCCL_SOCKET_IFNAME','VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC','VLLM_KV_CACHE_LAYOUT','VLLM_SM75_PROFILE','VLLM_SM75_OVERRIDES','VLLM_SM75_QSA_FLASHINFER_PREFILL','SM75_FP8_WINDOWS','SM75_FOUR_WAY_PREFILL','SM75_FIT_FP8_PER_SEQ','VLLM_GPU_SYNC_CHECK'];
+const layoutKeys=['VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC','VLLM_KV_CACHE_LAYOUT','VLLM_SM75_PROFILE','VLLM_SM75_OVERRIDES','VLLM_SM75_QSA_FLASHINFER_PREFILL','SM75_FP8_WINDOWS','SM75_FOUR_WAY_PREFILL','SM75_FIT_FP8_PER_SEQ','VLLM_GPU_SYNC_CHECK'];
 function normPower(p) {
   const q=p?.power||{};
   const idle=q.idleSeconds??(q.idleMinutes!=null?q.idleMinutes*60:powerDefaults.idleSeconds);
@@ -211,7 +211,7 @@ function number(value,key) {
 export function materialize(templates,card,saved,state) {
   const c=state.choice, params=current(state), cache=params.cache||'native';
   const epChoice = Object.hasOwn(params,'ep') ? Boolean(params.ep) : undefined;
-  const reason=conflict(card.id,{...c, ...(epChoice!==undefined?{ep:epChoice}:{})});
+  const reason=conflict(card.id,{...c, cache, ...(epChoice!==undefined?{ep:epChoice}:{})});
   if(reason) throw Error(String(reason));
   const next=resolveCard(templates,card.id,{...c,
     ...(epChoice!==undefined?{ep:epChoice}:{}),
@@ -249,9 +249,14 @@ export function materialize(templates,card,saved,state) {
     out.args=setArg(out.args,'--auto-sleep-idle-timeout',0);
   }
   if(!next.defaultDraftModel) delete out.defaultDraftModel;
+  const savedGpuParts=String(saved.env?.CUDA_VISIBLE_DEVICES||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const tpCount=Number(c.tp||4);
+  const keepSavedGpus=savedGpuParts.length===tpCount && savedGpuParts.every(g=>/^\d+$/.test(g)) && new Set(savedGpuParts).size===tpCount;
   const extraEnv={...saved.env};
   for(const key of layoutKeys) delete extraEnv[key];
   out.env={...next.env,...extraEnv};
+  if(keepSavedGpus) out.env.CUDA_VISIBLE_DEVICES=savedGpuParts.join(',');
+  else out.env.CUDA_VISIBLE_DEVICES=next.env.CUDA_VISIBLE_DEVICES;
   if(state.modelOverride?.weight===c.weight) out.args[0]=out.defaultModel=state.modelOverride.path;
   for(const [key,flag] of Object.entries(flags)){
     if(!Object.hasOwn(params,key) || ['tp','context','batch','threshold','cpuGiB'].includes(key)) continue;
@@ -666,7 +671,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
 
     // Section D: Collapsible Expert Overrides (all performance knobs live here, default closed)
     ui+='<details class="rc-adv" '+(advanced?'open':'')+'><summary>专家覆写与底层参数'+(advOverrideCount?' · '+advOverrideCount+' 项手动值':' · 默认全自动最优')+'</summary>'+
-      '<div class="rc-fields">'+['util','batch','threshold','dcp','pcp'].map(num).join('')+
+      '<div class="rc-fields">'+
+      ['util','batch','threshold','dcp','pcp'].map(num).join('')+
       field('graph',list('graph',[['FULL_DECODE_ONLY','FULL_DECODE_ONLY'],['NONE','NONE'],['PIECEWISE','PIECEWISE']],val('graph')),Object.hasOwn(manual,'graph'),expertHints.graph)+
       ['prefix','checkpoint','gds','leaf'].map(toggle).join('')+
       (['dflash','dspark'].includes(c.method)?field('draftModel',input('draftModel',val('draftModel'),'text')):'')+
