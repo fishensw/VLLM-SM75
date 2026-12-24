@@ -1,0 +1,104 @@
+pub mod config;
+pub mod error;
+pub mod kv;
+pub mod metrics;
+pub mod step;
+pub mod traits;
+
+pub use config::{
+    parse_lm_head_certify_env, parse_vision_env, DenseQuantMode, KvCacheDType, LmHeadQuantMode,
+    ModelArch, ModelGeometry, ParallelTopology, QuantScheme, Sm75Config, SpecMode, VisionGeometry,
+    DEFAULT_INT8_SQNR_MIN_DB, DEFAULT_LM_HEAD_CERTIFY_QPN4, DEFAULT_PREFILL_STALL_BUDGET_MS,
+    DEFAULT_PURE_PHASE_INTERLEAVE, DEFAULT_VISION_ENABLED,
+};
+pub use error::{Result, Sm75Error};
+pub use kv::{KvPoolKind, KvPoolStats};
+pub use metrics::{EngineMetrics, L2StateMetrics, PackCacheStatus, SpecAccounting, SpecDecodeSnapshot};
+pub use step::{
+    DecodedImage, DraftProposal, GrammarMaskHook, KvBlockDmaOp, KvDmaDirection, Pool3OpKind,
+    RequestId, SamplingParams, SeqId, SeqSpecMeta, SequenceStep, StepPlan, TokenDelta,
+    TokenLogprobEntry, VerifyResult, VisionBatch, DEFAULT_PLE_PAD_TOKEN_ID,
+};
+pub use traits::{EngineHandle, ForwardOutput, ModelForward, SpecDrafter, VisionEncoder};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_your_norms_strong_coupling() {
+        let mut cfg = Sm75Config::default();
+        cfg.moe_top_k = Some(4);
+        cfg.moe_norm_calibration = false;
+        cfg.normalize_and_validate().unwrap();
+        assert!(cfg.moe_norm_calibration, "k=4 != k_train=8 must force token_alpha");
+
+        cfg.moe_top_k = Some(8);
+        cfg.moe_norm_calibration = true;
+        cfg.normalize_and_validate().unwrap();
+        assert!(!cfg.moe_norm_calibration, "k=8 == k_train=8 must disable token_alpha");
+    }
+
+    #[test]
+    fn free_kv_spec_quant_matrix() {
+        for quant in [QuantScheme::Fp8, QuantScheme::Nvfp4Mixed] {
+            for kv in [KvCacheDType::Fp16, KvCacheDType::Fp8, KvCacheDType::Nvfp4] {
+                for spec in [
+                    SpecMode::Off,
+                    SpecMode::Mtp { num_spec_tokens: 4 },
+                    SpecMode::DFlash2 {
+                        draft_model_path: "/tmp/dflash2".into(),
+                        num_spec_tokens: 7,
+                        block_size: 8,
+                    },
+                    SpecMode::DSpark {
+                        draft_model_path: "/tmp/dspark".into(),
+                        num_spec_tokens: 7,
+                        block_size: 7,
+                        confidence_alpha: 1.0,
+                        markov_rank: 256,
+                    },
+                ] {
+                    let mut cfg = Sm75Config {
+                        quant,
+                        kv_dtype: kv,
+                        spec_mode: spec,
+                        max_model_len: -1,
+                        ..Default::default()
+                    };
+                    cfg.normalize_and_validate().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prometheus_renders_ultra_contract() {
+        let m = EngineMetrics::default();
+        m.active_spec_k.store(7, std::sync::atomic::Ordering::Relaxed);
+        m.record_spec_step(7, 4);
+        let text = m.render_prometheus("Qwen4-35B-A3B-NVFP4");
+        assert!(text.contains("vllm:num_requests_running"));
+        assert!(text.contains("vllm:kv_cache_usage_perc"));
+        assert!(text.contains("vllm:spec_decode_num_accepted_tokens_per_pos_total"));
+        assert!(text.contains("vllm:cpu_kv_offload_restored_bytes_total"));
+    }
+
+    #[test]
+    fn sequence_step_and_forward_output_defaults_are_well_formed() {
+        let step = SequenceStep::default();
+        assert!(step.is_final_prefill_chunk);
+        assert_eq!(step.prev_accepted_slot_idx, 0);
+        assert_eq!(step.ple_prev2_tokens, [DEFAULT_PLE_PAD_TOKEN_ID; 2]);
+        assert!(step.draft_tokens.is_empty());
+        assert!(!step.sampling.logprobs);
+        assert_eq!(step.sampling.top_logprobs, 0);
+
+        let out = ForwardOutput::default();
+        assert!(out.emitted_tokens.is_empty());
+        assert!(out.accepted_drafts.is_empty());
+        assert!(out.committed_slot_idx.is_empty());
+        assert!(out.next_drafts.is_empty());
+        assert!(out.emitted_logprobs.is_empty());
+    }
+}

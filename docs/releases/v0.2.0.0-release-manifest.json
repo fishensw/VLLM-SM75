@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "release": "0.2.0.0",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.2.0.0",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.2.0.0",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.2.0.0",
+  "source_tag": "v0.2.0.0",
+  "build_date": "2026-12-24",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 (plus 8-GPU offline certification).",
+  "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
+  "runtime": {
+    "engine": "sm75-rt (Pure Rust + AOT SM75 CUDA)",
+    "sm75_rt": "0.2.0.0",
+    "cuda": "13.2.1",
+    "python_ml_stack": "none (zero PyTorch / vLLM / FlashInfer in rt images)",
+    "legacy_python_track": "docker/v0.1.8/ synchronized with v0.1.8 stable"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75-rt:v0.2.0.0-standard",
+      "local_image_id": "sha256:f86b9786b1600c9f373d4a11914ed5af49beb7368513523b0663faea94baf549",
+      "size_bytes": 1027437204,
+      "aot_kernels": 673,
+      "humming_kernels": 629,
+      "max_smem_bytes": 47360,
+      "lmem_bytes": 0,
+      "stack_bytes": 0,
+      "context_inputs": 147,
+      "context_hash": "8e6494e7e42564f681be48b411390f6a6819776aeb8b2df63d2a145323de1c79"
+    },
+    "ultra": {
+      "tag": "vllm-sm75-rt:v0.2.0.0-ultra",
+      "local_image_id": "sha256:030eaacb3920c1032cba744c5d3a50b6303c879b1b3b9e14fc4271e24ca088b8",
+      "size_bytes": 4004265106,
+      "base": "vllm-sm75-rt:v0.2.0.0-standard",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.2.0.0",
+      "cards": 4,
+      "supported_tp": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "supported_dp": [
+        1,
+        2,
+        4
+      ],
+      "context_inputs": 237,
+      "context_hash": "a906357b83fe3b25f8124d81311e8ebffaa61bb4be87ce4fc9e5104ceb465442"
+    }
+  },
+  "acceptance": {
+    "standard": [
+      "sm75-rt 0.2.0.0 verified: libvllm_sm75_aot.so 673/673 sm_75-only kernels strictly 0 B LMEM + 0 B STACK (MAX_SMEM=47,360 B); libhumming_sm75_aot.so 629 kernels 0 B LMEM, STACK<=96 B",
+      "357/357 cargo test --workspace across 12 crates, tier0_gate --strict 8/8 PASS, audit-ptx --strict PASS, GPU 0 Top-K parity 257/257 bit-exact",
+      "Qwen4-NVFP4 (TP4+EP4+DCP2): off-spec NVFP4 KV C=1 112.47/102.45 & C=4 292.5-304.6 tok/s (3.72M KV); FP8 KV C=1 108.4-112.0->103.24 & C=4 299-314 tok/s; DFlash2-7 @131K 20.07-21.38 ms/round; Native MTP4 62.5%; Needle 8K->131K 12/12; .sm75pack v2 warm boot 18.13 s (4.0x)",
+      "Multi-TP & DP linear scaling on 4x Tesla T10: TP=2 Qwen4-NVFP4 EP=2 187.04 tok/s (C=4, 403K KV); subset TP=2 (GPU 2,3) Qwen3.8-NVFP4 DCP=2+DSpark-7 15.19 GiB/GPU (GPU 0,1=0 MiB); DP=2 x TP=2 376.62 tok/s (C=8, 2.01x scaling, 1x shared PLE 30.9 GiB, running_flaps=0, kv_flaps=0)",
+      "BenchLocal 9 suites (165 scenarios, default INT8+W8A16 + FP8 KV): toolcall-15=100 cli-40=76 hermesagent-20=82 promptauthority-15=73 bugfind-15=94 dataextract-15=93 instructfollow-15=92 reasonmath-15=78 structoutput-15=96 (MALFORMED_TC=LEN_4096=UNEXP_TC=0)",
+      "FP8 + int8-group128 A/B (TP=4 DCP=2 spec=off): Qwen3.8-27B-FP8 default 16K prefill +43.3% (1,160.6 tok/s, TTFT 16.21s->11.31s), 4K +8.7%, Decode M=1 +4.4% / M=4 +3.1%, opt-in SM75_INT8_CUBLASLT_PREFILL=1 16K +63.5% (1,323.7 tok/s) & 4K +24.0%; Qwen4-35B-A3B-FP8 C=1 decode +3.9% (107.13 tok/s), 4K +1.4%-+5.8%, 16K +0.8%-+2.5%; exact_match=True",
+      "Resilience, Soak, 502K & 8-GPU: DFlash2-7 C=4 in CUDA Graph; NCCL_P2P_DISABLE=1 + MTP4 PASS; SM75_PIX_GROUP_SIZE=2 dual-RC PASS; 26K cancel 5-6 ms; Vision C=2 PASS; 10-min C=4 Soak 218+24 0 errors (p99 -41.98%); 502K context 3,736.7 / 180.57 tok/s; P8 idle 9.42-11.96 W; 112-combo 8-GPU plan matrix 75 fit / 37 clean_nofit (0 errors)"
+    ],
+    "ultra": [
+      "4.00 GB pure-RT image verified ZERO_ML_INFERENCE_STACK_OK (zero PyTorch/vLLM/FlashInfer/Triton)",
+      "Go host-broker tests, 90/90 DSH client bundles, test-rules, test-metrics, test_ui, and all JS/MJS syntax checks PASS",
+      "Supports TP in {1,2,4,8}, DP in {1,2,4}, VRAM-tier (11g/16g/24g) auto-fit, loopback /console-api/healthz healthy under strict LAN allowlist, and zero Node 24 300s fetch timeouts",
+      "docker/v0.1.8/ synchronized cleanly with v0.1.8 stable"
+    ]
+  },
+  "context_hash_method": "SHA-256 of the concatenation of UTF-8 relative path, NUL and raw SHA-256 per file in UTF-8 byte order (forward slashes)."
+}

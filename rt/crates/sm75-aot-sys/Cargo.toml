@@ -1,0 +1,10 @@
+[package]
+name = "sm75-aot-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+libloading = { workspace = true }
+sm75-core = { workspace = true }

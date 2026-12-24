@@ -1,0 +1,79 @@
+# syntax=docker/dockerfile:1.7
+# VLLM-SM75-RT Minimal Release Artifact Stage (`rt/` build context).
+#
+# Builds & Tier-0 verifies:
+#   - /usr/local/bin/sm75-rt
+#   - /usr/local/lib/libvllm_sm75_aot.so
+#   - /usr/local/lib/libhumming_sm75_aot.so
+#   - /opt/sm75-release/tier0_gate.py (+ JSON audit manifests)
+#
+# Usage (from repo root, context = rt/):
+#   docker build -f rt/docker/Dockerfile.rt-artifacts -t vllm-sm75:rt-artifacts rt/
+#
+# Full Qwen4 + Qwen3.8 NVFP4/FP8 Humming matrix:
+#   docker build -f rt/docker/Dockerfile.rt-artifacts \
+#     --build-arg HUMMING_PROFILES=all \
+#     -t vllm-sm75:rt-artifacts rt/
+
+ARG RT_BUILDER_IMAGE=sm75-rt-dev:latest
+ARG HUMMING_PROFILES=qwen4_nvfp4
+ARG MAX_JOBS=8
+ARG CARGO_FLAGS=
+
+# =============================================================================
+# Stage 1: Offline AOT CUDA SM75 + Pure-Rust Builder & Tier 0 Gate Verifier
+# =============================================================================
+FROM ${RT_BUILDER_IMAGE} AS builder
+USER root
+ARG HUMMING_PROFILES
+ARG MAX_JOBS
+ARG CARGO_FLAGS
+
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /build/rt
+COPY Cargo.toml Cargo.loc[k] /build/rt/
+COPY crates/ /build/rt/crates/
+COPY csrc/ /build/rt/csrc/
+COPY tests/tier0_gate.py /build/rt/tests/tier0_gate.py
+
+RUN set -eux; \
+    mkdir -p /out/usr/local/bin /out/usr/local/lib /out/opt/sm75-release /tmp/humming-aot; \
+    # 1. Compile all hand-written SM75 AOT CUDA kernels (strict sm_75-only, LOCAL == 0 B)
+    python3 -B csrc/build_aot.py \
+      --out /out/usr/local/lib/libvllm_sm75_aot.so \
+      --jobs "${MAX_JOBS}" \
+      --json-report /out/opt/sm75-release/vllm_sm75_aot_report.json; \
+    # 2. Offline CPU-only Humming SM75 AOT codegen + bare-nvcc compile & link
+    python3 -B csrc/codegen_humming_aot.py \
+      --out-dir /tmp/humming-aot \
+      --profiles "${HUMMING_PROFILES}" \
+      --compile \
+      --out-so /out/usr/local/lib/libhumming_sm75_aot.so \
+      --jobs "${MAX_JOBS}"; \
+    install -m 0644 /tmp/humming-aot/humming_aot_manifest.json \
+      /out/opt/sm75-release/humming_aot_manifest.json; \
+    # 3. Compile pure-Rust sm75-rt release binary
+    cargo build --release ${CARGO_FLAGS} --bin sm75-rt; \
+    install -m 0755 target/release/sm75-rt /out/usr/local/bin/sm75-rt; \
+    install -m 0755 tests/tier0_gate.py /out/opt/sm75-release/tier0_gate.py; \
+    # 4. Run full Tier 0 gate (ELF sm_75, LMEM spill, ldd zero-Python/Torch, 18-profile matrix)
+    python3 -B tests/tier0_gate.py \
+      --aot-so /out/usr/local/lib/libvllm_sm75_aot.so \
+      --humming-so /out/usr/local/lib/libhumming_sm75_aot.so \
+      --sm75-rt-bin /out/usr/local/bin/sm75-rt \
+      --skip-hygiene \
+      --json-report /out/opt/sm75-release/tier0_final_gate.json; \
+    rm -rf /tmp/humming-aot
+
+# =============================================================================
+# Stage 2: Minimal Zero-Bloat Scratch Artifact Image (for COPY --from=rt_artifacts)
+# =============================================================================
+FROM scratch AS artifacts
+COPY --from=builder /out/usr/local/bin/sm75-rt /usr/local/bin/sm75-rt
+COPY --from=builder /out/usr/local/lib/libvllm_sm75_aot.so /usr/local/lib/libvllm_sm75_aot.so
+COPY --from=builder /out/usr/local/lib/libhumming_sm75_aot.so /usr/local/lib/libhumming_sm75_aot.so
+COPY --from=builder /out/opt/sm75-release/tier0_gate.py /opt/sm75-release/tier0_gate.py
+COPY --from=builder /out/opt/sm75-release/tier0_final_gate.json /opt/sm75-release/tier0_final_gate.json
+COPY --from=builder /out/opt/sm75-release/vllm_sm75_aot_report.json /opt/sm75-release/vllm_sm75_aot_report.json
+COPY --from=builder /out/opt/sm75-release/humming_aot_manifest.json /opt/sm75-release/humming_aot_manifest.json

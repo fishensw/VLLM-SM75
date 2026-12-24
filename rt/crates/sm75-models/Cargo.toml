@@ -1,0 +1,19 @@
+[package]
+name = "sm75-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sm75-aot-sys = { workspace = true }
+sm75-core = { workspace = true }
+sm75-cuda = { workspace = true }
+sm75-kvcache = { workspace = true }
+sm75-loader = { workspace = true }
+sm75-tokenizer = { workspace = true }
+sm75-vision = { workspace = true }
+tracing = { workspace = true }

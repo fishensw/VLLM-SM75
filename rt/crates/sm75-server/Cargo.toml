@@ -1,0 +1,22 @@
+[package]
+name = "sm75-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+llguidance = "1.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sm75-core = { workspace = true }
+sm75-engine = { workspace = true }
+sm75-tokenizer = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "sm75-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+libloading = { workspace = true }
+parking_lot = { workspace = true }
+sm75-aot-sys = { workspace = true }
+sm75-core = { workspace = true }
+tracing = { workspace = true }

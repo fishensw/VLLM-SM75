@@ -1,0 +1,7 @@
+target/
+**/__pycache__/
+*.pyc
+*.pyo
+.git/
+build-aot/
+build-humming/

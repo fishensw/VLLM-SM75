@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "release": "0.2.0.0",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.2.0.0",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.2.0.0",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.2.0.0",
+  "source_tag": "v0.2.0.0",
+  "build_date": "2026-12-24",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 (plus 8-GPU offline certification).",
+  "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
+  "runtime": {
+    "engine": "sm75-rt (Pure Rust + AOT SM75 CUDA)",
+    "sm75_rt": "0.2.0.0",
+    "cuda": "13.2.1",
+    "python_ml_stack": "none (zero PyTorch / vLLM / FlashInfer in rt images)",
+    "legacy_python_track": "docker/v0.1.8/ synchronized with v0.1.8 stable"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75-rt:v0.2.0.0-standard",
+      "local_image_id": "sha256:f86b9786b1600c9f373d4a11914ed5af49beb7368513523b0663faea94baf549",
+      "size_bytes": 1027437204,
+      "aot_kernels": 673,
+      "humming_kernels": 629,
+      "max_smem_bytes": 47360,
+      "lmem_bytes": 0,
+      "stack_bytes": 0,
+      "context_inputs": 147,
+      "context_hash": "8e6494e7e42564f681be48b411390f6a6819776aeb8b2df63d2a145323de1c79"
+    },
+    "ultra": {
+      "tag": "vllm-sm75-rt:v0.2.0.0-ultra",
+      "local_image_id": "sha256:030eaacb3920c1032cba744c5d3a50b6303c879b1b3b9e14fc4271e24ca088b8",
+      "size_bytes": 4004265106,
+      "base": "vllm-sm75-rt:v0.2.0.0-standard",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.2.0.0",
+      "cards": 4,
+      "supported_tp": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "supported_dp": [
+        1,
+        2,
+        4
+      ],
+      "context_inputs": 237,
+      "context_hash": "a906357b83fe3b25f8124d81311e8ebffaa61bb4be87ce4fc9e5104ceb465442"
+    }
+  }
+}

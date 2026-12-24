@@ -1,0 +1,10 @@
+[package]
+name = "sm75-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sm75-core = { workspace = true }
+sm75-kvcache = { workspace = true }
+tracing = { workspace = true }

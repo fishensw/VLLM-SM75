@@ -1,0 +1,866 @@
+//! Exact 4-pool GPU KV memory layout and `-1` auto-max capacity calculator
+//! supporting ALL `SpecMode`s (`Off`, `Mtp`, `DFlash2`, `DSpark`) uniformly.
+
+use sm75_core::{
+    config::{DenseQuantMode, LmHeadQuantMode},
+    KvCacheDType, KvPoolStats, ModelArch, ModelGeometry, QuantScheme, Result, Sm75Config,
+    Sm75Error, SpecMode,
+};
+
+pub const DEFAULT_PAGE_SIZE: u32 = 16;
+
+/// Real Qwen4 QSA Indexer compression ratio (`indexer_compress_ratio = 4`, mean-pool 4 raw K).
+pub const QSA_INDEXER_COMPRESS_RATIO: u64 = 4;
+
+/// Real DFlash2/DSpark draft SWA KV ring window length in tokens.
+pub const DFLASH2_SLIDING_WINDOW_TOKENS: u64 = 2048;
+
+/// Measured FP16 ViT/Vision encoder VRAM footprint per GPU when `vision_enabled == true`.
+pub const VIT_FOOTPRINT_GIB: f64 = 0.96;
+
+/// Minimum fraction of `available_kv_bytes_per_rank` preserved for paged KV (Pools 1 & 2)
+/// when sizing Pool 3 L1 GPU checkpoint slots dynamically.
+pub const POOL3_MIN_KV_HEADROOM_FRACTION: f64 = 0.75;
+
+/// Default PLE dilated conv1d dilation (`QWEN4_PLE_CONV_DILATION = 3` in `qwen4_full.rs`).
+pub const DEFAULT_PLE_CONV_DILATION: u64 = 3;
+
+/// Default Pool 3 GPU checkpoint slot caps aligned with current `qwen35.rs` (`8`) and
+/// `qwen4_full.rs` (`16`) GPU banks.
+pub const DEFAULT_QWEN38_POOL3_SAFE_CAP: u32 = 8;
+pub const DEFAULT_QWEN4_POOL3_SAFE_CAP: u32 = 16;
+
+/// Unlocked dynamic Pool 3 L1 GPU checkpoint ceilings (for Wave W3 GPU bank expansion via
+/// `resolve_pool3_ckpt_slots_for_budget`, preserving `>= 75%` KV headroom).
+pub const DEFAULT_QWEN38_POOL3_DYNAMIC_CAP: u32 = 24;
+pub const DEFAULT_QWEN4_POOL3_DYNAMIC_CAP: u32 = 64;
+
+/// Under vLLM's uniform-block allocator, QSA MQA Indexer K pages (`16 KiB/page`) are padded
+/// to `36 KiB/page` (NVFP4/FP8) or `72 KiB/page` (FP16) to align with uniform hybrid blocks.
+pub const VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8: u64 = 36 * 1024;
+pub const VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16: u64 = 72 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct KvPoolLayout {
+    pub page_size: u32,
+    pub kv_heads_per_rank: u32,
+    pub num_attn_layers: u32,
+    pub has_qsa_indexer: bool,
+    pub main_layer_page_bytes: u64,
+    pub main_all_layers_page_bytes: u64,
+    pub indexer_layer_page_bytes: u64,
+    pub indexer_all_layers_page_bytes: u64,
+    pub decoupled_page_bytes: u64,
+    pub vllm_uniform_page_bytes: u64,
+    pub num_gdn_layers: u32,
+    pub gdn_ssm_layer_bytes_per_rank: u64,
+    pub gdn_conv_layer_bytes_per_rank: u64,
+    pub gdn_slot_bytes_per_rank: u64,
+    pub num_ple_layers: u32,
+    pub ple_conv_layer_bytes_per_rank: u64,
+    pub ple_slot_bytes_per_rank: u64,
+    pub gdn_layer_indices: Vec<u32>,
+    pub ple_layer_indices: Vec<u32>,
+}
+
+impl KvPoolLayout {
+    pub fn compute(config: &Sm75Config, page_size: u32) -> Self {
+        let g = config.geometry();
+        let tp = config.topology.tp.max(1);
+        let dcp = config.topology.dcp.max(1);
+        let head_tp = (tp / dcp).max(1);
+        let kv_heads_per_rank = (g.num_key_value_heads / head_tp).max(1);
+
+        // Pool 1 (MainAttention): K + V for `page_size` tokens per rank-shard.
+        let bytes_per_head_tok = config.kv_dtype.bytes_per_kv_head_token(g.head_dim) as u64;
+        let main_layer_page_bytes =
+            2u64 * (page_size as u64) * (kv_heads_per_rank as u64) * bytes_per_head_tok;
+        let main_all_layers_page_bytes = main_layer_page_bytes * (g.num_attn_layers as u64);
+
+        // Pool 2 (QsaIndexer): lossless FP16 1-head MQA compressed-4 K cache
+        // `comp_page_size = (page_size * dcp) / 4`, bytes/layer = `comp_page_size * qsa_indexer_dim * 2`
+        // (e.g. `8 * 128 * 2 = 2,048 B/layer` @ DCP2 on Qwen4, matching `qwen4_full.rs`).
+        let has_qsa_indexer = g.qsa_indexer_heads > 0 && g.qsa_indexer_dim > 0;
+        let indexer_layer_page_bytes = if has_qsa_indexer {
+            let comp_page_size =
+                ((page_size as u64) * (dcp as u64) / QSA_INDEXER_COMPRESS_RATIO).max(1);
+            comp_page_size * (g.qsa_indexer_dim as u64) * 2
+        } else {
+            0
+        };
+        let indexer_all_layers_page_bytes = indexer_layer_page_bytes * (g.num_attn_layers as u64);
+
+        let decoupled_page_bytes = main_all_layers_page_bytes + indexer_all_layers_page_bytes;
+
+        // Compare against vLLM's uniform-block KV cache allocator:
+        let vllm_uniform_page_bytes = if has_qsa_indexer {
+            let vllm_idx_layer = match config.kv_dtype {
+                KvCacheDType::Fp16 => VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16,
+                KvCacheDType::Fp8 | KvCacheDType::Nvfp4 => VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
+            };
+            (main_layer_page_bytes + vllm_idx_layer) * (g.num_attn_layers as u64)
+        } else {
+            // Hybrid GDN + Full Attention (Qwen3.8): vLLM uniform alignment rounds attention pages
+            // up to 32 KiB-aligned hybrid page multiples when mixing 48 GDN + 16 Full layers.
+            if g.num_gdn_layers > 0 && main_layer_page_bytes < 32 * 1024 {
+                (main_layer_page_bytes + 4096) * (g.num_attn_layers as u64)
+            } else {
+                decoupled_page_bytes
+            }
+        };
+
+        // Pool 3 (GdnRecurrent): per-slot FP16 conv state + FP32 SSM state across all GDN layers.
+        let (gdn_conv_layer_bytes_per_rank, gdn_ssm_layer_bytes_per_rank, gdn_slot_bytes_per_rank) =
+            compute_gdn_slot_breakdown(&g, tp);
+        let gdn_layer_indices: Vec<u32> = if g.num_gdn_layers > 0 {
+            (0..g.num_hidden_layers)
+                .filter(|&l| !g.is_attention_layer(l))
+                .take(g.num_gdn_layers as usize)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pool 4 (AuxStateAndDraft): PLE dilated conv1d state per slot.
+        // HF `ple_layer_ids` are 1-based (e.g. `[2]` -> 0-based layer `1`).
+        let ple_layer_indices: Vec<u32> = if g.ple_conv_kernel_size > 1 {
+            g.ple_layer_ids
+                .iter()
+                .map(|&id| id.saturating_sub(1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let num_ple_layers = ple_layer_indices.len() as u32;
+        let ple_conv_layer_bytes_per_rank = if num_ple_layers > 0 {
+            let hc_count = g.hc_count.max(1) as u64;
+            let ple_state_len = ((g.ple_conv_kernel_size - 1) as u64) * DEFAULT_PLE_CONV_DILATION;
+            // Matches `qwen4_full.rs`: `QWEN4_PLE_STATE_LEN (9) * QWEN4_HC_HIDDEN (2048 * 4) * 2 = 147,456 B`.
+            ple_state_len * (g.ple_embed_dim as u64) * hc_count * 2
+        } else {
+            0
+        };
+        let ple_slot_bytes_per_rank = (num_ple_layers as u64) * ple_conv_layer_bytes_per_rank;
+
+        Self {
+            page_size,
+            kv_heads_per_rank,
+            num_attn_layers: g.num_attn_layers,
+            has_qsa_indexer,
+            main_layer_page_bytes,
+            main_all_layers_page_bytes,
+            indexer_layer_page_bytes,
+            indexer_all_layers_page_bytes,
+            decoupled_page_bytes,
+            vllm_uniform_page_bytes,
+            num_gdn_layers: g.num_gdn_layers,
+            gdn_ssm_layer_bytes_per_rank,
+            gdn_conv_layer_bytes_per_rank,
+            gdn_slot_bytes_per_rank,
+            num_ple_layers,
+            ple_conv_layer_bytes_per_rank,
+            ple_slot_bytes_per_rank,
+            gdn_layer_indices,
+            ple_layer_indices,
+        }
+    }
+}
+
+fn compute_gdn_slot_breakdown(g: &ModelGeometry, tp: u32) -> (u64, u64, u64) {
+    if g.num_gdn_layers == 0 {
+        return (0, 0, 0);
+    }
+    let hk = (g.linear_num_key_heads / tp).max(1) as u64;
+    let hv = (g.linear_num_value_heads / tp).max(1) as u64;
+    let dk = g.linear_key_head_dim as u64;
+    let dv = g.linear_value_head_dim as u64;
+    let conv_channels = 2 * hk * dk + hv * dv;
+    let conv_hist = g.linear_conv_kernel_dim.saturating_sub(1) as u64;
+    let conv_bytes = conv_channels * conv_hist * 2; // FP16
+    let ssm_bytes = hv * dk * dv * 4; // FP32
+    let total = (g.num_gdn_layers as u64) * (conv_bytes + ssm_bytes);
+    (conv_bytes, ssm_bytes, total)
+}
+
+fn dflash_kv_ring_bytes_per_rank(config: &Sm75Config, g: &ModelGeometry) -> u64 {
+    let seqs = config.max_num_seqs.max(1) as u64;
+    let tp = config.topology.tp.max(1);
+    let draft_kv_heads_local = (g.num_key_value_heads.clamp(1, 4) / tp).max(1) as u64;
+    // 5-layer DFlash2/DSpark SWA KV ring:
+    // 5L * seqs * 2048 window * 2(K+V) * kv_heads_local * 128 dim * 2 B (FP16)
+    // (= 20 MiB/rank for Qwen4 seqs=4 @ TP4).
+    5u64 * seqs * DFLASH2_SLIDING_WINDOW_TOKENS * 2 * draft_kv_heads_local * 128 * 2
+}
+
+fn compute_spec_draft_ring_bytes(config: &Sm75Config, g: &ModelGeometry) -> u64 {
+    let seqs = config.max_num_seqs.max(1) as u64;
+    match &config.spec_mode {
+        SpecMode::Off => 0,
+        SpecMode::Mtp { num_spec_tokens } => {
+            // MTP auxiliary hidden + logit staging ring per active sequence.
+            let k = (*num_spec_tokens).max(1) as u64;
+            let mtp_layers = g.mtp_num_hidden_layers.max(1) as u64;
+            seqs * mtp_layers * (k + 1) * (g.hidden_size as u64) * 2 * 4
+        }
+        SpecMode::DFlash2 { .. } => dflash_kv_ring_bytes_per_rank(config, g),
+        SpecMode::DSpark { markov_rank, .. } => {
+            // DSpark draft KV ring + low-rank Markov transition state buffer.
+            let kv_ring = dflash_kv_ring_bytes_per_rank(config, g);
+            let markov_buf =
+                seqs * ((*markov_rank).max(64) as u64) * (g.hidden_size as u64) * 2;
+            kv_ring + markov_buf
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KvCapacityPlan {
+    pub page_size: u32,
+    pub dcp_size: u32,
+    pub layout: KvPoolLayout,
+    pub pool1_blocks: u64,
+    pub pool1_bytes_per_rank: u64,
+    pub pool2_blocks: u64,
+    pub pool2_bytes_per_rank: u64,
+    pub pool3_seq_slots: u32,
+    pub pool3_ckpt_slots: u32,
+    pub pool3_bytes_per_rank: u64,
+    pub pool4_ple_slots: u32,
+    pub pool4_draft_ring_bytes: u64,
+    pub pool4_bytes_per_rank: u64,
+    pub vllm_uniform_blocks: u64,
+    pub stats: KvPoolStats,
+}
+
+/// Estimate available per-rank GPU KV budget on a GPU of `total_gpu_mem_bytes`
+/// (e.g. `16 GiB` on Tesla T10) accounting for exact model weights & runtime workspace.
+/// Note: Qwen4's `19.1 GiB` PLE/Engram table lives in host-pinned RAM (`0 B` GPU VRAM).
+pub fn estimate_available_kv_bytes_per_rank(config: &Sm75Config, total_gpu_mem_bytes: u64) -> u64 {
+    let usable = ((total_gpu_mem_bytes as f64) * (config.gpu_memory_utilization as f64)) as u64;
+    let tp = config.topology.tp.max(1) as u64;
+    let gib = 1024.0 * 1024.0 * 1024.0;
+
+    let vit_gib = if config.vision_enabled {
+        VIT_FOOTPRINT_GIB
+    } else {
+        0.0
+    };
+
+    let weights_bytes_per_rank: u64 = match (config.arch, config.quant) {
+        // Qwen4-35B-A3B: ~32.2B routed MoE experts are sharded by EP (`ep`) across experts AND
+        // by TP (`tp / ep`) along `moe_intermediate_size`, so per-rank MoE weight footprint is
+        // `total_moe / (ep * (tp / ep)) = total_moe / tp`; ~3.1B shared/GDN/QSA/embed sharded
+        // by TP; ~0.96 GiB ViT FP16 when `vision_enabled`; 19.1 GiB PLE/Engram in host-pinned RAM (0 GPU bytes).
+        (ModelArch::Qwen4Moe35BA3B, QuantScheme::Nvfp4Mixed) => {
+            let moe_gib = 18.1 / (tp as f64);
+            let dense_gib = 4.2 / (tp as f64);
+            ((moe_gib + dense_gib + vit_gib) * gib) as u64
+        }
+        (ModelArch::Qwen4Moe35BA3B, QuantScheme::Fp8) => {
+            let moe_gib = 31.2 / (tp as f64);
+            let dense_gib = 5.4 / (tp as f64);
+            ((moe_gib + dense_gib + vit_gib) * gib) as u64
+        }
+        // Qwen3.8-27B Dense: ~27B params sharded by TP.
+        (ModelArch::Qwen38Dense27B, QuantScheme::Nvfp4Mixed) => {
+            let dense_gib = 16.4 / (tp as f64);
+            ((dense_gib + vit_gib) * gib) as u64
+        }
+        (ModelArch::Qwen38Dense27B, QuantScheme::Fp8) => {
+            let dense_gib = 27.6 / (tp as f64);
+            ((dense_gib + vit_gib) * gib) as u64
+        }
+    };
+
+    // Account for incremental weight delta over default (`int8-group128`, `w8a16`, `spec=off`).
+    let g = config.geometry();
+    let dense_quant_delta_gib = match (config.arch, config.dense_quant) {
+        (_, DenseQuantMode::Int8Group128 | DenseQuantMode::W8A16) => 0.0,
+        (ModelArch::Qwen4Moe35BA3B, DenseQuantMode::Fp16) => 1.8 / (tp as f64),
+        (ModelArch::Qwen38Dense27B, DenseQuantMode::Fp16) => 22.8 / (tp as f64),
+    };
+    let lm_head_delta_gib = match config.lm_head_quant {
+        LmHeadQuantMode::W8A16 | LmHeadQuantMode::Int8Group128 => 0.0,
+        LmHeadQuantMode::Fp16 => {
+            ((g.vocab_size as f64) * (g.hidden_size as f64)) / gib / (tp as f64)
+        }
+    };
+    let draft_weights_gib = match &config.spec_mode {
+        SpecMode::Off => 0.0,
+        SpecMode::Mtp { .. } => 0.5 / (tp as f64),
+        SpecMode::DFlash2 { .. } => 1.2 / (tp as f64),
+        SpecMode::DSpark { .. } => 1.5 / (tp as f64),
+    };
+    let extra_weights_bytes =
+        ((dense_quant_delta_gib + lm_head_delta_gib + draft_weights_gib) * gib) as u64;
+
+    // CUDA context + StaticArena + CUDA graph capture overhead (~1.15 GiB/GPU on T10).
+    let runtime_overhead = (1.15 * gib) as u64;
+    usable.saturating_sub(
+        weights_bytes_per_rank
+            .saturating_add(extra_weights_bytes)
+            .saturating_add(runtime_overhead),
+    )
+}
+
+/// Active per-sequence Pool 3 GDN bytes accounting for `SpecMode` `(K + 1)` SSM state banks
+/// (e.g. DFlash2-7 allocates 8x SSM slots per active sequence while conv state stays 1x).
+fn compute_active_pool3_bytes_per_rank(
+    config: &Sm75Config,
+    layout: &KvPoolLayout,
+    pool3_seq_slots: u32,
+) -> u64 {
+    let gdn_layers = layout.num_gdn_layers as u64;
+    if gdn_layers == 0 {
+        return 0;
+    }
+    let active_spec_slots = (config.spec_mode.num_draft_tokens() as u64).saturating_add(1);
+    let conv_slot_bytes = gdn_layers.saturating_mul(layout.gdn_conv_layer_bytes_per_rank);
+    let ssm_slot_bytes = gdn_layers.saturating_mul(layout.gdn_ssm_layer_bytes_per_rank);
+    let active_slot_bytes = conv_slot_bytes.saturating_add(ssm_slot_bytes.saturating_mul(active_spec_slots));
+    (pool3_seq_slots as u64).saturating_mul(active_slot_bytes)
+}
+
+fn cap_pool3_ckpt_slots_by_vram(
+    target: u32,
+    pool3_seq_slots: u32,
+    active_pool3_bytes: u64,
+    available_kv_bytes_per_rank: u64,
+    layout: &KvPoolLayout,
+    pool4_draft_ring_bytes: u64,
+) -> u32 {
+    if target == 0 {
+        return 0;
+    }
+    let per_ckpt_slot_bytes = layout
+        .gdn_slot_bytes_per_rank
+        .saturating_add(layout.ple_slot_bytes_per_rank);
+    if per_ckpt_slot_bytes == 0 {
+        return target;
+    }
+    let max_fixed_bytes =
+        ((available_kv_bytes_per_rank as f64) * (1.0 - POOL3_MIN_KV_HEADROOM_FRACTION)) as u64;
+    let active_ple_bytes = (pool3_seq_slots as u64).saturating_mul(layout.ple_slot_bytes_per_rank);
+    let base_fixed_bytes = active_pool3_bytes
+        .saturating_add(active_ple_bytes)
+        .saturating_add(pool4_draft_ring_bytes);
+    let ckpt_budget = max_fixed_bytes.saturating_sub(base_fixed_bytes);
+    let max_by_vram = (ckpt_budget / per_ckpt_slot_bytes).min(u32::MAX as u64) as u32;
+    target.min(max_by_vram)
+}
+
+/// Default per-architecture GPU Pool 3 checkpoint slot ceiling matching live GPU banks
+/// (`qwen35.rs` = `8`, `qwen4_full.rs` = `16`), overridable via `SM75_POOL3_MAX_SLOTS` (`1..=64`).
+pub fn resolve_pool3_max_slots_for_arch(arch: ModelArch, env_override: Option<&str>) -> u32 {
+    let default_cap = match arch {
+        ModelArch::Qwen38Dense27B => DEFAULT_QWEN38_POOL3_SAFE_CAP,
+        ModelArch::Qwen4Moe35BA3B => DEFAULT_QWEN4_POOL3_SAFE_CAP,
+    };
+    env_override
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 64))
+        .unwrap_or(default_cap)
+}
+
+/// Compute Pool 3 GPU checkpoint slot count bounded strictly by `resolve_pool3_max_slots_for_arch`
+/// so `ckpt_slot` NEVER exceeds live `Pool3GpuCheckpointBank.max_slots` (`8` / `16` until Wave W3).
+pub fn resolve_pool3_ckpt_slots(config: &Sm75Config, pool3_seq_slots: u32) -> u32 {
+    let g = config.geometry();
+    if g.num_gdn_layers == 0 {
+        return 0;
+    }
+    let env_val = std::env::var("SM75_POOL3_MAX_SLOTS").ok();
+    let arch_max = resolve_pool3_max_slots_for_arch(config.arch, env_val.as_deref());
+    let desired = pool3_seq_slots.saturating_mul(4);
+    let min_slots = 8u32.min(arch_max);
+    desired.clamp(min_slots, arch_max)
+}
+
+/// Dynamic Pool 3 L1 GPU checkpoint budget (`24` on Qwen3.8, `64` on Qwen4, overridable via
+/// `SM75_POOL3_MAX_SLOTS` clamped to `1..=64`) reserving `>= 75%` of `available_kv_bytes_per_rank`
+/// for paged KV (Pools 1 & 2). Intended for Wave W3 once GPU checkpoint banks expand accordingly.
+pub fn resolve_pool3_ckpt_slots_for_budget(
+    config: &Sm75Config,
+    pool3_seq_slots: u32,
+    available_kv_bytes_per_rank: u64,
+    layout: &KvPoolLayout,
+    pool4_draft_ring_bytes: u64,
+) -> u32 {
+    let g = config.geometry();
+    if g.num_gdn_layers == 0 {
+        return 0;
+    }
+    let env_val = std::env::var("SM75_POOL3_MAX_SLOTS").ok();
+    let dynamic_default = match config.arch {
+        ModelArch::Qwen38Dense27B => DEFAULT_QWEN38_POOL3_DYNAMIC_CAP,
+        ModelArch::Qwen4Moe35BA3B => DEFAULT_QWEN4_POOL3_DYNAMIC_CAP,
+    };
+    let arch_max = env_val
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 64))
+        .unwrap_or(dynamic_default);
+    let desired = pool3_seq_slots.saturating_mul(4);
+    let min_slots = 8u32.min(arch_max);
+    let target = desired.clamp(min_slots, arch_max);
+    let active_pool3_bytes = compute_active_pool3_bytes_per_rank(config, layout, pool3_seq_slots);
+    cap_pool3_ckpt_slots_by_vram(
+        target,
+        pool3_seq_slots,
+        active_pool3_bytes,
+        available_kv_bytes_per_rank,
+        layout,
+        pool4_draft_ring_bytes,
+    )
+}
+
+/// Exact `-1` auto-max capacity calculator working uniformly across
+/// `SpecMode::Off`, `Mtp`, `DFlash2`, and `DSpark`.
+pub fn compute_auto_capacity(
+    config: &Sm75Config,
+    available_kv_bytes_per_rank: u64,
+    page_size: u32,
+) -> Result<KvCapacityPlan> {
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "KV page_size={page_size} must be a non-zero power of two"
+        )));
+    }
+    let g = config.geometry();
+    let layout = KvPoolLayout::compute(config, page_size);
+    let dcp = config.topology.dcp.max(1);
+
+    // Pool 4: PLE dilated conv slots + speculative draft KV ring.
+    let pool4_draft_ring_bytes = compute_spec_draft_ring_bytes(config, &g);
+
+    // Pool 3: active sequences (with SpecMode `(K+1)` SSM multiplier) + safe GPU checkpoint slots
+    // matching live GPU bank caps (`8` / `16`), capped so >= 75% stays for paged KV Pools 1 & 2.
+    let pool3_seq_slots = config.max_num_seqs.max(1);
+    let active_pool3_bytes = compute_active_pool3_bytes_per_rank(config, &layout, pool3_seq_slots);
+    let safe_ckpt_target = resolve_pool3_ckpt_slots(config, pool3_seq_slots);
+    let mut pool3_ckpt_slots = cap_pool3_ckpt_slots_by_vram(
+        safe_ckpt_target,
+        pool3_seq_slots,
+        active_pool3_bytes,
+        available_kv_bytes_per_rank,
+        &layout,
+        pool4_draft_ring_bytes,
+    );
+
+    // Gracefully scale down checkpoint slots if running inside a tiny synthetic test budget.
+    let mut pool3_bytes_per_rank =
+        active_pool3_bytes.saturating_add((pool3_ckpt_slots as u64) * layout.gdn_slot_bytes_per_rank);
+    let mut pool4_ple_slots = if layout.ple_slot_bytes_per_rank > 0 {
+        pool3_seq_slots + pool3_ckpt_slots
+    } else {
+        0
+    };
+    let mut pool4_bytes_per_rank =
+        (pool4_ple_slots as u64) * layout.ple_slot_bytes_per_rank + pool4_draft_ring_bytes;
+
+    while pool3_ckpt_slots > 0
+        && pool3_bytes_per_rank + pool4_bytes_per_rank + layout.decoupled_page_bytes * 4
+            > available_kv_bytes_per_rank
+    {
+        pool3_ckpt_slots /= 2;
+        pool3_bytes_per_rank = active_pool3_bytes
+            .saturating_add((pool3_ckpt_slots as u64) * layout.gdn_slot_bytes_per_rank);
+        pool4_ple_slots = if layout.ple_slot_bytes_per_rank > 0 {
+            pool3_seq_slots + pool3_ckpt_slots
+        } else {
+            0
+        };
+        pool4_bytes_per_rank =
+            (pool4_ple_slots as u64) * layout.ple_slot_bytes_per_rank + pool4_draft_ring_bytes;
+    }
+
+    let fixed_bytes = pool3_bytes_per_rank.saturating_add(pool4_bytes_per_rank);
+    if available_kv_bytes_per_rank <= fixed_bytes + layout.decoupled_page_bytes {
+        return Err(Sm75Error::OutOfKvBlocks(format!(
+            "available_kv_bytes_per_rank ({available_kv_bytes_per_rank} B) insufficient for fixed pools ({fixed_bytes} B) + 1 page ({} B)",
+            layout.decoupled_page_bytes
+        )));
+    }
+
+    let paged_budget = available_kv_bytes_per_rank - fixed_bytes;
+    let total_blocks = paged_budget / layout.decoupled_page_bytes;
+    let pool1_blocks = total_blocks;
+    let pool1_bytes_per_rank = pool1_blocks * layout.main_all_layers_page_bytes;
+    let pool2_blocks = if layout.has_qsa_indexer {
+        total_blocks
+    } else {
+        0
+    };
+    let pool2_bytes_per_rank = pool2_blocks * layout.indexer_all_layers_page_bytes;
+
+    // Reclaimed padding calculation vs vLLM uniform-block KV cache on the exact same paged budget!
+    let vllm_uniform_blocks = if layout.vllm_uniform_page_bytes > 0 {
+        paged_budget / layout.vllm_uniform_page_bytes
+    } else {
+        total_blocks
+    };
+    let extra_blocks = total_blocks.saturating_sub(vllm_uniform_blocks);
+    let padding_reclaimed_bytes_per_rank = extra_blocks * layout.decoupled_page_bytes;
+
+    let logical_page_size = page_size.saturating_mul(dcp.max(1));
+    let tokens_per_logical_block = logical_page_size as u64;
+    let total_gpu_kv_tokens = total_blocks * tokens_per_logical_block;
+
+    // Exact `-1` auto-max model length across ALL SpecModes (Off / MTP / DFlash2 / DSpark)!
+    let effective_max_model_len = if config.max_model_len <= 0 {
+        let cap = (total_gpu_kv_tokens.min(g.max_position_embeddings as u64)) as u32;
+        let align = logical_page_size.max(1);
+        let aligned = (cap / align) * align;
+        aligned.max(logical_page_size)
+    } else {
+        (config.max_model_len as u32).min(g.max_position_embeddings)
+    };
+
+    let max_concurrency_ratio = if effective_max_model_len > 0 {
+        (total_gpu_kv_tokens as f64) / (effective_max_model_len as f64)
+    } else {
+        0.0
+    };
+
+    let gpu_kv_bytes_per_rank =
+        pool1_bytes_per_rank + pool2_bytes_per_rank + pool3_bytes_per_rank + pool4_bytes_per_rank;
+    let cpu_kv_bytes = if config.cpu_kv_offload_gib > 0.0 {
+        let dp = config.topology.dp.max(1) as f64;
+        ((config.cpu_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64
+    } else {
+        0
+    };
+    let stats = KvPoolStats {
+        total_blocks,
+        used_blocks: 0,
+        page_size: logical_page_size,
+        gpu_kv_bytes_per_rank,
+        cpu_kv_bytes,
+        effective_max_model_len,
+        total_gpu_kv_tokens,
+        max_concurrency_ratio,
+        padding_reclaimed_bytes_per_rank,
+        prefix_hit_tokens: 0,
+        prefix_query_tokens: 0,
+        cpu_to_gpu_bytes: 0,
+        gpu_to_cpu_bytes: 0,
+        preemptions: 0,
+    };
+
+    Ok(KvCapacityPlan {
+        page_size,
+        dcp_size: dcp,
+        layout,
+        pool1_blocks,
+        pool1_bytes_per_rank,
+        pool2_blocks,
+        pool2_bytes_per_rank,
+        pool3_seq_slots,
+        pool3_ckpt_slots,
+        pool3_bytes_per_rank,
+        pool4_ple_slots,
+        pool4_draft_ring_bytes,
+        pool4_bytes_per_rank,
+        vllm_uniform_blocks,
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sm75_core::ParallelTopology;
+
+    #[test]
+    fn qwen4_moe_weight_sharding_scales_by_tp_for_both_pure_tp_and_ep() {
+        let t10_mem = 16u64 * 1024 * 1024 * 1024;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+
+        for (quant, kv_dtype, min_expected_gib) in [
+            (QuantScheme::Nvfp4Mixed, KvCacheDType::Nvfp4, 9.5),
+            (QuantScheme::Fp8, KvCacheDType::Fp8, 7.7),
+        ] {
+            let mut cfg_tp8_ep1 = Sm75Config {
+                arch: ModelArch::Qwen4Moe35BA3B,
+                quant,
+                kv_dtype,
+                max_model_len: -1,
+                topology: ParallelTopology {
+                    tp: 8,
+                    ep: 1,
+                    dcp: 4,
+                    dp: 1,
+                },
+                ..Default::default()
+            };
+            cfg_tp8_ep1.normalize_and_validate().unwrap();
+
+            let mut cfg_tp8_ep8 = cfg_tp8_ep1.clone();
+            cfg_tp8_ep8.topology.ep = 8;
+            cfg_tp8_ep8.normalize_and_validate().unwrap();
+
+            let avail_ep1 = estimate_available_kv_bytes_per_rank(&cfg_tp8_ep1, t10_mem);
+            let avail_ep8 = estimate_available_kv_bytes_per_rank(&cfg_tp8_ep8, t10_mem);
+            assert_eq!(
+                avail_ep1, avail_ep8,
+                "Qwen4 ({quant:?}) tp=8/ep=1 must match tp=8/ep=8 per-rank KV budget"
+            );
+            let avail_gib = (avail_ep1 as f64) / gib;
+            assert!(
+                avail_gib >= min_expected_gib,
+                "Qwen4 ({quant:?}) tp=8/ep=1 expected >= {min_expected_gib} GiB KV, got {avail_gib:.3} GiB"
+            );
+
+            let plan = compute_auto_capacity(&cfg_tp8_ep1, avail_ep1, DEFAULT_PAGE_SIZE).unwrap();
+            assert!(plan.pool1_blocks > 10_000);
+        }
+
+        // Qwen4-NVFP4 pure TP2/EP1 fits cleanly on 16 GiB Tesla T10 with > 1 GiB/rank KV budget.
+        let mut cfg_tp2_ep1 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Nvfp4,
+            max_model_len: -1,
+            topology: ParallelTopology {
+                tp: 2,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        cfg_tp2_ep1.normalize_and_validate().unwrap();
+        let avail_tp2 = estimate_available_kv_bytes_per_rank(&cfg_tp2_ep1, t10_mem);
+        let avail_tp2_gib = (avail_tp2 as f64) / gib;
+        assert!(
+            avail_tp2_gib > 1.0,
+            "Qwen4-NVFP4 tp=2/ep=1 must have > 1.0 GiB KV on 16 GiB T10, got {avail_tp2_gib:.3} GiB"
+        );
+        let plan_tp2 = compute_auto_capacity(&cfg_tp2_ep1, avail_tp2, DEFAULT_PAGE_SIZE).unwrap();
+        assert!(plan_tp2.pool1_blocks > 1_000);
+    }
+
+    #[test]
+    fn pool3_ckpt_slots_keeps_safe_arch_caps_and_exposes_dynamic_75pct_budget() {
+        assert_eq!(
+            resolve_pool3_max_slots_for_arch(ModelArch::Qwen38Dense27B, None),
+            8
+        );
+        assert_eq!(
+            resolve_pool3_max_slots_for_arch(ModelArch::Qwen4Moe35BA3B, None),
+            16
+        );
+        assert_eq!(
+            resolve_pool3_max_slots_for_arch(ModelArch::Qwen38Dense27B, Some("0")),
+            1
+        );
+        assert_eq!(
+            resolve_pool3_max_slots_for_arch(ModelArch::Qwen4Moe35BA3B, Some("128")),
+            64
+        );
+        assert_eq!(
+            resolve_pool3_max_slots_for_arch(ModelArch::Qwen38Dense27B, Some("12")),
+            12
+        );
+
+        let t10_mem = 16u64 * 1024 * 1024 * 1024;
+        let mut q38 = Sm75Config {
+            arch: ModelArch::Qwen38Dense27B,
+            quant: QuantScheme::Fp8,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 8,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        q38.normalize_and_validate().unwrap();
+        assert_eq!(resolve_pool3_ckpt_slots(&q38, 8), 8);
+        let q38_avail = estimate_available_kv_bytes_per_rank(&q38, t10_mem);
+        let q38_layout = KvPoolLayout::compute(&q38, DEFAULT_PAGE_SIZE);
+        let q38_plan = compute_auto_capacity(&q38, q38_avail, DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(q38_plan.pool3_ckpt_slots, 8);
+        assert_eq!(
+            resolve_pool3_ckpt_slots_for_budget(&q38, 8, q38_avail, &q38_layout, 0),
+            24
+        );
+        assert!(
+            (q38_plan.pool1_bytes_per_rank + q38_plan.pool2_bytes_per_rank) as f64
+                >= (q38_avail as f64) * 0.74
+        );
+
+        let mut q4 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 8,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        q4.normalize_and_validate().unwrap();
+        assert_eq!(resolve_pool3_ckpt_slots(&q4, 8), 16);
+        assert_eq!(resolve_pool3_ckpt_slots(&q4, 4), 16);
+        let q4_avail = estimate_available_kv_bytes_per_rank(&q4, t10_mem);
+        let q4_layout = KvPoolLayout::compute(&q4, DEFAULT_PAGE_SIZE);
+        assert_eq!(
+            resolve_pool3_ckpt_slots_for_budget(&q4, 8, q4_avail, &q4_layout, 0),
+            32
+        );
+        assert_eq!(
+            resolve_pool3_ckpt_slots_for_budget(&q4, 16, q4_avail, &q4_layout, 0),
+            64
+        );
+
+        // Tight TP2 NVFP4 budget caps Pool 3 ckpt slots so >= 75% stays for paged KV.
+        let mut q4_tp2 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Nvfp4,
+            max_num_seqs: 4,
+            topology: ParallelTopology {
+                tp: 2,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        q4_tp2.normalize_and_validate().unwrap();
+        let avail_tp2 = estimate_available_kv_bytes_per_rank(&q4_tp2, t10_mem);
+        let plan_tp2 = compute_auto_capacity(&q4_tp2, avail_tp2, DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(plan_tp2.pool3_ckpt_slots, 5);
+        assert!(
+            (plan_tp2.pool3_bytes_per_rank + plan_tp2.pool4_bytes_per_rank)
+                <= (avail_tp2 / 4)
+        );
+    }
+
+    #[test]
+    fn qsa_indexer_compressed4_vit_footprint_dflash2_ring_ple_and_spec_ssm_are_exact() {
+        let t10_mem = 16u64 * 1024 * 1024 * 1024;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+
+        for (dcp, expected_layer_bytes) in [(1u32, 1024u64), (2u32, 2048u64), (4u32, 4096u64)] {
+            let cfg = Sm75Config {
+                arch: ModelArch::Qwen4Moe35BA3B,
+                topology: ParallelTopology {
+                    tp: 8,
+                    ep: 1,
+                    dcp,
+                    dp: 1,
+                },
+                ..Default::default()
+            };
+            let layout = KvPoolLayout::compute(&cfg, DEFAULT_PAGE_SIZE);
+            assert_eq!(layout.indexer_layer_page_bytes, expected_layer_bytes);
+            assert_eq!(layout.indexer_all_layers_page_bytes, expected_layer_bytes * 10);
+            // Pool 4 PLE conv state matches `qwen4_full.rs`: 9 * (2048 * 4) * 2 = 147,456 B.
+            assert_eq!(layout.ple_slot_bytes_per_rank, 147_456);
+        }
+
+        // ViT footprint is 0.96 GiB when vision_enabled=true and 0.0 GiB when false.
+        let cfg_on = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            vision_enabled: true,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        let mut cfg_off = cfg_on.clone();
+        cfg_off.vision_enabled = false;
+        let avail_on = estimate_available_kv_bytes_per_rank(&cfg_on, t10_mem);
+        let avail_off = estimate_available_kv_bytes_per_rank(&cfg_off, t10_mem);
+        let diff_gib = (avail_off.saturating_sub(avail_on) as f64) / gib;
+        assert!((diff_gib - 0.96).abs() < 1e-4, "expected +0.96 GiB, got {diff_gib:.6}");
+
+        // DFlash2 ring matches 5L * seqs * 2048 * 2(K+V) * kv_heads_local * 128 * 2 B.
+        for (tp, expected_bytes) in [(1u32, 40 * 1024 * 1024u64), (4u32, 20 * 1024 * 1024u64)] {
+            let cfg_df = Sm75Config {
+                arch: ModelArch::Qwen4Moe35BA3B,
+                max_num_seqs: 4,
+                spec_mode: SpecMode::DFlash2 {
+                    draft_model_path: "/models/dflash2".to_string(),
+                    num_spec_tokens: 7,
+                    block_size: 8,
+                },
+                topology: ParallelTopology {
+                    tp,
+                    ep: 1,
+                    dcp: 1,
+                    dp: 1,
+                },
+                ..Default::default()
+            };
+            let g = cfg_df.geometry();
+            assert_eq!(compute_spec_draft_ring_bytes(&cfg_df, &g), expected_bytes);
+        }
+
+        // SpecMode active Pool 3 SSM scales by (K+1) (DFlash2-7 = 8x), checkpoints stay 1x.
+        let cfg_spec = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            max_num_seqs: 4,
+            spec_mode: SpecMode::DFlash2 {
+                draft_model_path: "/models/dflash2".to_string(),
+                num_spec_tokens: 7,
+                block_size: 8,
+            },
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        let layout_spec = KvPoolLayout::compute(&cfg_spec, DEFAULT_PAGE_SIZE);
+        let active_off = compute_active_pool3_bytes_per_rank(&cfg_on, &layout_spec, 4);
+        let active_df7 = compute_active_pool3_bytes_per_rank(&cfg_spec, &layout_spec, 4);
+        let ssm_all = (layout_spec.num_gdn_layers as u64) * layout_spec.gdn_ssm_layer_bytes_per_rank;
+        assert_eq!(active_df7 - active_off, 4 * 7 * ssm_all);
+    }
+
+    #[test]
+    fn budget_factors_dense_quant_lm_head_draft_weights_and_dp_cpu_kv() {
+        let t10_mem = 16u64 * 1024 * 1024 * 1024;
+        let base = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            cpu_kv_offload_gib: 16.0,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 2,
+            },
+            ..Default::default()
+        };
+        let mut fp16_dense = base.clone();
+        fp16_dense.dense_quant = DenseQuantMode::Fp16;
+        let mut fp16_lm = base.clone();
+        fp16_lm.lm_head_quant = LmHeadQuantMode::Fp16;
+        let mut dflash = base.clone();
+        dflash.spec_mode = SpecMode::DFlash2 {
+            draft_model_path: "/models/dflash2".to_string(),
+            num_spec_tokens: 7,
+            block_size: 8,
+        };
+
+        let avail_base = estimate_available_kv_bytes_per_rank(&base, t10_mem);
+        let avail_dense = estimate_available_kv_bytes_per_rank(&fp16_dense, t10_mem);
+        let avail_lm = estimate_available_kv_bytes_per_rank(&fp16_lm, t10_mem);
+        let avail_draft = estimate_available_kv_bytes_per_rank(&dflash, t10_mem);
+        assert!(avail_dense < avail_base);
+        assert!(avail_lm < avail_base);
+        assert!(avail_draft < avail_base);
+
+        // cpu_kv_bytes is divided cleanly by dp=2 so Sm75Engine::kv_stats() sums back to 16 GiB.
+        let plan = compute_auto_capacity(&base, avail_base, DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(plan.stats.cpu_kv_bytes, 8u64 * 1024 * 1024 * 1024);
+
+        // Tiny synthetic budget with max_model_len=-1 floors at logical_page_size (32 for DCP=2).
+        let layout = KvPoolLayout::compute(&base, DEFAULT_PAGE_SIZE);
+        let fixed_plus_one = layout.gdn_slot_bytes_per_rank * (base.max_num_seqs as u64)
+            + layout.ple_slot_bytes_per_rank * (base.max_num_seqs as u64)
+            + layout.decoupled_page_bytes * 2;
+        let tiny_plan = compute_auto_capacity(&base, fixed_plus_one, DEFAULT_PAGE_SIZE).unwrap();
+        assert!(tiny_plan.stats.effective_max_model_len >= DEFAULT_PAGE_SIZE * 2);
+    }
+}

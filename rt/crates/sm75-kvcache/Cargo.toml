@@ -1,0 +1,12 @@
+[package]
+name = "sm75-kvcache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash = { workspace = true }
+parking_lot = { workspace = true }
+sm75-core = { workspace = true }
+sm75-cuda = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,387 @@
+# syntax=docker/dockerfile:1.7
+# VLLM-SM75-RT v0.2.0.0 Pure-RT Ultra Workbench Image (Target ~4.0 GB <= 4.2 GB)
+# 100% self-contained under rt/ultra/ — zero legacy tree build coupling,
+# zero PyTorch / vLLM / FlashInfer / Triton / Humming inference stack!
+#
+# Standalone online build (context = repository root):
+#   docker build -f rt/docker/Dockerfile.rt-ultra -t vllm-sm75-rt:v0.2.0.0-ultra .
+#
+# Fast offline-cache build reusing pinned JS/browser/Go/Rust/hermes-venv assets ONLY:
+#   docker build -f rt/docker/Dockerfile.rt-ultra \
+#     --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.0.0-standard \
+#     --build-arg GO_BUILDER_IMAGE=vllm-sm75:v0.1.8-ultra \
+#     --build-arg ULTRA_ASSET_IMAGE=vllm-sm75:v0.1.8-ultra \
+#     -t vllm-sm75-rt:v0.2.0.0-ultra .
+#
+# Optional persistent .sm75pack v2 warm-start cache volume at runtime:
+#   -v /host/sm75-pack:/var/cache/sm75-pack
+
+ARG BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.0.0-standard
+ARG GO_BUILDER_IMAGE=ubuntu:24.04
+ARG ULTRA_ASSET_IMAGE=scratch
+ARG VERSION_TAG=v0.2.0.0-ultra
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
+ARG NODE_VERSION=24.24.0
+ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+ARG NODE_BASE_URL=https://nodejs.org/dist
+ARG DSH_VERSION=0.2.2-rc.5
+ARG PNPM_VERSION=11.7.0
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG GO_VERSION=1.21.13
+ARG GO_URL=https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz
+ARG GO_SHA256=502fc16d5910562461e6a6631fb6377de2322aad7304bf2bcd23500ba9dab4a7
+ARG RUST_VERSION=1.78.0
+ARG RUST_URL=https://static.rust-lang.org/dist/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz
+ARG RUST_SHA256=ea144a052c0980dfbc6c84b3eda21e9f61b02b7b171787c7de80d7a8ad344ab3
+ARG CHROME_VERSION=155.0.8059.39
+ARG CHROME_URL=https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip
+ARG CHROME_SHA256=55672d1f392fd3e7b7a08621b6e804e6bcb39d40cf155504abb74b3a021ea8ea
+ARG AGENT_BROWSER_VERSION=0.27.0
+ARG AGENT_BROWSER_URL=https://registry.npmjs.org/agent-browser/-/agent-browser-${AGENT_BROWSER_VERSION}.tgz
+ARG AGENT_BROWSER_SHA256=62ef3bc80c75fc68cd70a45ec4ce981a67a4a95737580b67e8a4709afc28d875
+ARG HERMES_COMMIT=ea74f61d983ebdfd6a863c45761d1b38081f1d08
+ARG HERMES_REPO=https://github.com/nousresearch/hermes-agent.git
+ARG INSTALL_BENCHLOCAL_BROWSER=1
+
+# Optional prebuilt asset source (defaults to empty scratch = full online download).
+FROM ${ULTRA_ASSET_IMAGE} AS prebuilt-assets
+
+# =============================================================================
+# Stage 1: Build & Test Static Go `host-broker` Binary from rt/ultra/host-broker/
+# =============================================================================
+FROM ${GO_BUILDER_IMAGE} AS broker-builder
+USER root
+ARG APT_MIRROR
+WORKDIR /src
+COPY rt/ultra/host-broker/ /src/
+RUN set -eux; \
+    export PATH="/usr/local/go/bin:${PATH}"; \
+    if ! command -v go >/dev/null 2>&1; then \
+      export DEBIAN_FRONTEND=noninteractive; \
+      if [ -n "${APT_MIRROR}" ]; then \
+        MIRROR_HOST="${APT_MIRROR#http://}"; MIRROR_HOST="${MIRROR_HOST#https://}"; MIRROR_HOST="${MIRROR_HOST%%/*}"; \
+        for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+          if [ -f "$f" ]; then sed -i -E "s#(archive|security)\.ubuntu\.com#${MIRROR_HOST}#g" "$f"; fi; \
+        done; \
+      fi; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends golang-go ca-certificates; \
+      apt-get clean; \
+      rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    go version; \
+    if [ ! -f /src/go.mod ]; then \
+      go mod init sm75-host-broker; \
+    fi; \
+    go test ./...; \
+    mkdir -p /out; \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+      go build -trimpath -ldflags="-s -w" -o /out/host-broker .; \
+    chmod 0755 /out/host-broker
+
+# =============================================================================
+# Stage 2: Final Pure-RT Ultra Workbench Image (<= 4.2 GB, ZERO ML Python Stack)
+# =============================================================================
+FROM ${BASE_STANDARD_IMAGE} AS final
+USER root
+ARG VERSION_TAG
+ARG APT_MIRROR
+ARG PIP_INDEX_URL
+ARG NODE_VERSION
+ARG NODE_SHA256
+ARG NODE_BASE_URL
+ARG DSH_VERSION
+ARG PNPM_VERSION
+ARG NPM_REGISTRY
+ARG GO_URL
+ARG GO_SHA256
+ARG RUST_URL
+ARG RUST_SHA256
+ARG CHROME_URL
+ARG CHROME_SHA256
+ARG AGENT_BROWSER_URL
+ARG AGENT_BROWSER_SHA256
+ARG HERMES_COMMIT
+ARG HERMES_REPO
+ARG INSTALL_BENCHLOCAL_BROWSER
+
+# 1. Install Node.js 24, DSH 0.2.2-rc.5 + pnpm, BenchLocal runtimes (gcc/libc6-dev/make,
+#    python3-pytest, Go, Rust, Chrome + agent-browser, hermes-venv), and tiny non-ML
+#    sm75-tools-venv (httpx/uvicorn/fastapi/websockets/slowapi/huggingface_hub/modelscope).
+RUN --mount=type=bind,from=prebuilt-assets,source=/,target=/mnt/assets \
+    --mount=type=bind,source=rt/ultra/workbench/benchlocal-verifiers/hermes-requirements.lock,target=/tmp/hermes-requirements.lock \
+    set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    if [ -n "${APT_MIRROR}" ]; then \
+      MIRROR_HOST="${APT_MIRROR#http://}"; MIRROR_HOST="${MIRROR_HOST#https://}"; MIRROR_HOST="${MIRROR_HOST%%/*}"; \
+      for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i -E "s#(archive|security)\.ubuntu\.com#${MIRROR_HOST}#g" "$f"; fi; \
+      done; \
+    fi; \
+    PIP_ARGS=""; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+      PIP_ARGS="-i ${PIP_INDEX_URL}"; \
+    fi; \
+    CHROME_LIBS=""; \
+    if [ "${INSTALL_BENCHLOCAL_BROWSER}" = "1" ]; then \
+      CHROME_LIBS="libnss3 libnspr4 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 \
+        libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+        libgbm1 libasound2t64 libgtk-3-0t64 libxshmfence1 libx11-xcb1 \
+        fonts-liberation fonts-noto-color-emoji"; \
+    fi; \
+    TMPD="$(mktemp -d)"; \
+    if [ -x /mnt/assets/usr/local/bin/node ]; then \
+      echo "[ULTRA] Reusing non-ML runtime assets from ULTRA_ASSET_IMAGE"; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl git gawk jq vim-common gcc libc6-dev make \
+        python3-minimal python3 python3-venv python3-pytest \
+        ${CHROME_LIBS}; \
+      cp -a /mnt/assets/usr/local/bin/node /usr/local/bin/node; \
+      rm -rf /usr/local/lib/node_modules; \
+      cp -a /mnt/assets/usr/local/lib/node_modules /usr/local/lib/node_modules; \
+      ln -sfn /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+      ln -sfn /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+      if [ -d /mnt/assets/opt/harness ]; then \
+        rm -rf /opt/harness; \
+        cp -a /mnt/assets/opt/harness /opt/harness; \
+        if [ -f /opt/harness/node_modules/pnpm/bin/pnpm.mjs ]; then \
+          ln -sfn /opt/harness/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm; \
+        fi; \
+      fi; \
+      if [ -d /mnt/assets/usr/local/go ]; then \
+        rm -rf /usr/local/go; \
+        cp -a /mnt/assets/usr/local/go /usr/local/go; \
+      else \
+        curl -fsSL --retry 5 --retry-delay 3 "${GO_URL}" -o "${TMPD}/go.tar.gz"; \
+        echo "${GO_SHA256}  ${TMPD}/go.tar.gz" | sha256sum -c -; \
+        tar -xzf "${TMPD}/go.tar.gz" -C /usr/local; \
+      fi; \
+      if [ -d /mnt/assets/opt/sm75-bench ]; then \
+        rm -rf /opt/sm75-bench; \
+        cp -a /mnt/assets/opt/sm75-bench /opt/sm75-bench; \
+        if [ -f /opt/sm75-bench/agent-browser/package/bin/agent-browser-linux-x64 ]; then \
+          chmod 0755 /opt/sm75-bench/agent-browser/package/bin/agent-browser-linux-x64; \
+          ln -sfn /opt/sm75-bench/agent-browser/package/bin/agent-browser-linux-x64 /usr/local/bin/agent-browser; \
+        fi; \
+      fi; \
+      if [ -d /mnt/assets/opt/hermes-venv ]; then \
+        rm -rf /opt/hermes-venv; \
+        cp -a /mnt/assets/opt/hermes-venv /opt/hermes-venv; \
+      fi; \
+      if [ -d /mnt/assets/opt/hermes-agent ]; then \
+        rm -rf /opt/hermes-agent; \
+        cp -a /mnt/assets/opt/hermes-agent /opt/hermes-agent; \
+      fi; \
+      if [ -d /mnt/assets/opt/sm75-tools-venv ]; then \
+        rm -rf /opt/sm75-tools-venv; \
+        cp -a /mnt/assets/opt/sm75-tools-venv /opt/sm75-tools-venv; \
+      fi; \
+    else \
+      echo "[ULTRA] Standalone online build: fetching Node, DSH, Go, Rust, browser, and hermes-venv"; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl git gawk jq vim-common xz-utils unzip gcc libc6-dev make \
+        python3-minimal python3 python3-venv python3-pytest \
+        ${CHROME_LIBS}; \
+      curl -fsSL --retry 5 --retry-delay 3 "${NODE_BASE_URL}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o "${TMPD}/node.tar.xz"; \
+      echo "${NODE_SHA256}  ${TMPD}/node.tar.xz" | sha256sum -c -; \
+      tar -xJf "${TMPD}/node.tar.xz" -C "${TMPD}"; \
+      install -m 0755 "${TMPD}/node-v${NODE_VERSION}-linux-x64/bin/node" /usr/local/bin/node; \
+      rm -rf /usr/local/lib/node_modules; \
+      cp -a "${TMPD}/node-v${NODE_VERSION}-linux-x64/lib/node_modules" /usr/local/lib/node_modules; \
+      ln -sfn /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+      ln -sfn /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+      mkdir -p /opt/harness; \
+      npm --prefix /opt/harness install --no-audit --no-fund --registry="${NPM_REGISTRY}" \
+        "@deepseek-ai/dsh@${DSH_VERSION}" "pnpm@${PNPM_VERSION}"; \
+      ln -sfn /opt/harness/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm; \
+      /usr/local/bin/node /opt/harness/node_modules/@deepseek-ai/dsh-subprocess-local/scripts/ensure-spawn-helper.mjs; \
+      curl -fsSL --retry 5 --retry-delay 3 "${GO_URL}" -o "${TMPD}/go.tar.gz"; \
+      echo "${GO_SHA256}  ${TMPD}/go.tar.gz" | sha256sum -c -; \
+      tar -xzf "${TMPD}/go.tar.gz" -C /usr/local; \
+      mkdir -p /opt/sm75-bench/rust "${TMPD}/rust-extract"; \
+      curl -fsSL --retry 5 --retry-delay 3 "${RUST_URL}" -o "${TMPD}/rust.tar.xz"; \
+      echo "${RUST_SHA256}  ${TMPD}/rust.tar.xz" | sha256sum -c -; \
+      tar -xJf "${TMPD}/rust.tar.xz" -C "${TMPD}/rust-extract"; \
+      bash "${TMPD}/rust-extract"/rust-*/install.sh \
+        --prefix=/opt/sm75-bench/rust \
+        --disable-ldconfig \
+        --components=rustc,rust-std-x86_64-unknown-linux-gnu,cargo; \
+      if [ "${INSTALL_BENCHLOCAL_BROWSER}" = "1" ]; then \
+        mkdir -p /opt/sm75-bench/chrome /opt/sm75-bench/agent-browser; \
+        curl -fsSL --retry 5 --retry-delay 3 "${CHROME_URL}" -o "${TMPD}/chrome.zip"; \
+        echo "${CHROME_SHA256}  ${TMPD}/chrome.zip" | sha256sum -c -; \
+        unzip -q "${TMPD}/chrome.zip" -d /opt/sm75-bench/chrome; \
+        curl -fsSL --retry 5 --retry-delay 3 "${AGENT_BROWSER_URL}" -o "${TMPD}/agent-browser.tgz"; \
+        echo "${AGENT_BROWSER_SHA256}  ${TMPD}/agent-browser.tgz" | sha256sum -c -; \
+        tar -xzf "${TMPD}/agent-browser.tgz" -C /opt/sm75-bench/agent-browser; \
+        find /opt/sm75-bench/agent-browser/package/bin -maxdepth 1 -name 'agent-browser-*' ! -name 'agent-browser-linux-x64' -delete; \
+        chmod 0755 /opt/sm75-bench/agent-browser/package/bin/agent-browser-linux-x64; \
+        ln -sfn /opt/sm75-bench/agent-browser/package/bin/agent-browser-linux-x64 /usr/local/bin/agent-browser; \
+      fi; \
+      mkdir -p /opt/hermes-agent; \
+      git init /opt/hermes-agent; \
+      git -C /opt/hermes-agent remote add origin "${HERMES_REPO}"; \
+      git -C /opt/hermes-agent fetch --depth=1 origin "${HERMES_COMMIT}"; \
+      git -C /opt/hermes-agent checkout --detach FETCH_HEAD; \
+      test "$(git -C /opt/hermes-agent rev-parse HEAD)" = "${HERMES_COMMIT}"; \
+      python3 -m venv /opt/hermes-venv; \
+      /opt/hermes-venv/bin/python -m pip install --no-cache-dir ${PIP_ARGS} -r /tmp/hermes-requirements.lock; \
+      /opt/hermes-venv/bin/python -m pip install --no-cache-dir ${PIP_ARGS} --no-deps --no-build-isolation -e /opt/hermes-agent; \
+      /opt/hermes-venv/bin/python -m pip check; \
+    fi; \
+    # Unconditional Hermes safe.directory & world-readable perms for UID 10001 (verifier)
+    git config --system --add safe.directory /opt/hermes-agent; \
+    if [ -d /opt/hermes-agent ]; then chmod -R a+rX /opt/hermes-agent; fi; \
+    if [ -d /opt/hermes-venv ]; then chmod -R a+rX /opt/hermes-venv; fi; \
+    # Ensure Go/Rust BenchLocal runtimes are on PATH and readable by UID 10001
+    if [ -x /usr/local/go/bin/go ]; then \
+      ln -sfn /usr/local/go/bin/go /usr/local/bin/go; \
+      chmod -R a+rX /usr/local/go; \
+    fi; \
+    if [ -d /opt/sm75-bench ]; then \
+      chmod -R a+rX /opt/sm75-bench; \
+    fi; \
+    # Lightweight non-ML tools venv for model downloads & original speedtest/SQL UI
+    if [ ! -x /opt/sm75-tools-venv/bin/python ]; then \
+      python3 -m venv /opt/sm75-tools-venv; \
+      /opt/sm75-tools-venv/bin/python -m pip install --no-cache-dir ${PIP_ARGS} \
+        httpx uvicorn fastapi websockets slowapi huggingface_hub modelscope; \
+      /opt/sm75-tools-venv/bin/python -m pip check; \
+    fi; \
+    chmod -R a+rX /opt/sm75-tools-venv; \
+    # Trim non-runtime maps, TS decls, icons, locales, docs & bytecode caches to stay <= 4.0 GB
+    if [ -d /opt/harness/node_modules ]; then \
+      find /opt/harness/node_modules -type f \( -name '*.map' -o -name '*.d.ts' \) -delete; \
+    fi; \
+    find /opt/sm75-tools-venv /opt/hermes-venv -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true; \
+    rm -rf "${TMPD}" /root/.npm /root/.cache \
+      /usr/share/icons/Adwaita /usr/share/icons/Humanity /usr/share/icons/ubuntu-mono \
+      /usr/share/locale/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
+      /usr/local/go/test /usr/local/go/doc \
+      /opt/sm75-bench/rust/share/doc /opt/sm75-bench/rust/share/man \
+      /opt/sm75-bench/rust/lib/rustlib/src; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+# 2. Copy ALL Ultra workbench assets exclusively from rt/ultra/ (ZERO external coupling)
+COPY rt/ultra/workbench/console/ /opt/sm75-workbench/console/
+COPY rt/ultra/workbench/benchlocal-native/ /opt/sm75-workbench/benchlocal-native/
+COPY rt/ultra/workbench/benchlocal-verifiers/ /opt/sm75-workbench/benchlocal-verifiers/
+COPY rt/ultra/workbench/dashboard/dashboard.html /opt/sm75-workbench/dashboard/dashboard.html
+COPY rt/ultra/legacy-profiles/ /opt/vllm-sm75/legacy-profiles/
+COPY rt/ultra/legacy-profiles/ /opt/sm75-workbench/legacy-profiles/
+COPY rt/ultra/tools/ /opt/sm75-release/tools/
+COPY rt/ultra/runtime/pstate-supervisor.sh /opt/vllm-sm75/pstate-supervisor.sh
+COPY --from=broker-builder /out/host-broker /opt/sm75-workbench/benchlocal-verifiers/host-broker
+COPY rt/ultra/dual_engine_adapter.mjs /opt/sm75-rt/ultra/dual_engine_adapter.mjs
+COPY rt/ultra/dual_engine_contract.md /opt/sm75-rt/ultra/dual_engine_contract.md
+
+# 3. Wire sandbox users/permissions, generate cards, install DSH plugins, and run build gates
+RUN set -eux; \
+    find /opt/sm75-workbench /opt/sm75-release -type d -name '__pycache__' -exec rm -rf {} +; \
+    chmod 0755 /opt/sm75-workbench/benchlocal-verifiers/host-broker \
+               /opt/sm75-workbench/benchlocal-verifiers/chromium-sandbox.sh \
+               /opt/vllm-sm75/pstate-supervisor.sh; \
+    bash -n /opt/vllm-sm75/pstate-supervisor.sh; \
+    ln -sfn /opt/sm75-workbench/benchlocal-verifiers/chromium-sandbox.sh /usr/bin/chromium; \
+    mkdir -p /opt/vllm-sm75/profiles /opt/sm75-workbench/profiles /data /workspace; \
+    id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash ubuntu; \
+    id -u 10001 >/dev/null 2>&1 || useradd -u 10001 -m -s /bin/bash verifier; \
+    chown 10001:10001 /workspace /home/verifier; \
+    chmod 0700 /workspace /home/verifier; \
+    # Pure Node.js card generation & DSH plugin install
+    /usr/local/bin/node /opt/sm75-release/tools/generate.mjs /opt/sm75-workbench/console /opt/vllm-sm75; \
+    /usr/local/bin/node /opt/sm75-workbench/console/install-native-plugins.mjs /opt/harness/node_modules /opt/sm75-workbench/console; \
+    # Verify BenchLocal & tools runtimes (BugFind-15, CLI-40, HermesAgent-20, downloads/UI)
+    gcc --version; \
+    make --version; \
+    pytest --version; \
+    go version; \
+    if [ -x /opt/sm75-bench/rust/bin/rustc ]; then /opt/sm75-bench/rust/bin/rustc --version; fi; \
+    /opt/sm75-tools-venv/bin/python -c "import httpx, uvicorn, fastapi, websockets, slowapi, huggingface_hub, modelscope"; \
+    if [ -d /opt/hermes-agent ]; then su -l -s /bin/bash verifier -c "git -C /opt/hermes-agent rev-parse HEAD"; fi; \
+    if [ -x /opt/hermes-venv/bin/hermes ]; then su -l -s /bin/bash verifier -c "/opt/hermes-venv/bin/hermes --help >/dev/null"; fi; \
+    # Syntax checks & DSH client bundle verification
+    cd /opt/sm75-workbench/console; \
+    /usr/local/bin/node --check server.mjs; \
+    /usr/local/bin/node --check config.mjs; \
+    /usr/local/bin/node --check card-store.mjs; \
+    /usr/local/bin/node --check standalone.mjs; \
+    /usr/local/bin/node --check engine-ready.mjs; \
+    /usr/local/bin/node --check telemetry.mjs; \
+    /usr/local/bin/node --check live-summary.mjs; \
+    /usr/local/bin/node --check dual_engine_adapter.mjs; \
+    /usr/local/bin/node --check hardware.mjs; \
+    /usr/local/bin/node --check benchmark-runner.mjs; \
+    /usr/local/bin/node --check attachments.mjs; \
+    /usr/local/bin/node --check original-tests.mjs; \
+    /usr/local/bin/node --check sql-benchmark-runner.mjs; \
+    /usr/local/bin/node --check ../benchlocal-verifiers/hermesagent-20/core.mjs; \
+    /usr/local/bin/node --check ../benchlocal-native/packs/cli-40/dist/verification/openai.mjs; \
+    /usr/local/bin/node verify-client-bundles.mjs /opt/harness/node_modules; \
+    # Pure-RT rules, /metrics v3, and UI regression gates
+    /usr/local/bin/node /opt/sm75-release/tools/test-rules.mjs /opt/sm75-workbench/legacy-profiles /opt/sm75-workbench/console; \
+    /usr/local/bin/node /opt/sm75-release/tools/test-metrics.mjs /opt/sm75-workbench/console; \
+    ln -sfn /opt/sm75-rt/ultra/dual_engine_adapter.mjs /opt/dual_engine_adapter.mjs; \
+    /usr/local/bin/node /opt/sm75-release/tools/test_ui.mjs /opt/sm75-workbench/console /opt/sm75-workbench/legacy-profiles; \
+    rm -f /opt/dual_engine_adapter.mjs; \
+    # Hard Pure-RT invariants: zero Python ML libraries or compiled ML extensions anywhere
+    ! find /usr /opt -maxdepth 5 \( -name 'libtorch*' -o -name 'libc10*' -o -name 'libaten*' \) | grep -q .; \
+    ! find /usr /opt -maxdepth 6 -type d \( -name 'site-packages' -o -name 'dist-packages' \) \
+      -exec find {} -maxdepth 1 -type d \( -name 'torch' -o -name 'vllm' -o -name 'flashinfer' -o -name 'triton' -o -name 'humming' \) \; | grep -q .; \
+    ! ldd /usr/local/bin/sm75-rt | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
+    test -x /usr/local/bin/sm75-rt; \
+    test -x /usr/local/bin/nvidia-pstated; \
+    test -x /opt/sm75-workbench/benchlocal-verifiers/host-broker; \
+    test "${CUDA_MODULE_LOADING:-}" = "EAGER"; \
+    test "${SM75_PACK_CACHE_DIR:-}" = "/var/cache/sm75-pack"; \
+    test -d /var/cache/sm75-pack; \
+    echo "[VERIFY] ZERO_ML_INFERENCE_STACK_OK"; \
+    /usr/local/bin/sm75-rt --arch qwen4 --quant nvfp4 --dense-quant int8-group128 --lm-head-quant w8a16 \
+      --kv-cache-dtype nvfp4 --tp 4 --ep 4 --dcp 2 --max-model-len -1 --check-config >/dev/null
+
+ENV PATH="/opt/sm75-bench/rust/bin:/usr/local/go/bin:${PATH}" \
+    SM75_EDITION=rt-ultra \
+    SM75_VERSION="${VERSION_TAG}" \
+    SM75_SINGLE_CONTAINER=1 \
+    SM75_CONSOLE_ROOT=/data \
+    SM75_CONSOLE_PORT=1616 \
+    SM75_ENGINE_RUNTIME=sm75-rt \
+    SM75_RT_BIN=/usr/local/bin/sm75-rt \
+    SM75_TOOLS_PYTHON=/opt/sm75-tools-venv/bin/python \
+    SM75_AOT_LIB_PATH=/usr/local/lib/libvllm_sm75_aot.so \
+    SM75_HUMMING_AOT_LIB_PATH=/usr/local/lib/libhumming_sm75_aot.so \
+    CUDA_MODULE_LOADING=EAGER \
+    SM75_PACK_CACHE_DIR=/var/cache/sm75-pack \
+    VLLM_SM75_PROFILE=auto \
+    POWER_MODE=pstate \
+    RUST_LOG=info
+
+LABEL org.opencontainers.image.title="VLLM-SM75-RT Ultra" \
+      org.opencontainers.image.version="${VERSION_TAG}" \
+      org.opencontainers.image.description="Self-contained Pure-Rust sm75-rt + AOT SM75 CUDA + Ultra Console + BenchLocal + DSH 0.2.2-rc.5 + nvidia-pstated (zero Python ML inference stack)" \
+      org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
+      io.vllm-sm75.release="${VERSION_TAG}" \
+      io.vllm-sm75.engine="sm75-rt" \
+      io.vllm-sm75.default-engine="sm75-rt" \
+      io.vllm-sm75.cuda-arch="sm_75" \
+      io.vllm-sm75.cuda-module-loading="EAGER" \
+      io.vllm-sm75.pack-cache-dir="/var/cache/sm75-pack" \
+      io.vllm-sm75.python-vllm-free="true" \
+      io.vllm-sm75.self-contained="true" \
+      io.sm75.harness.version="0.2.2-rc.5" \
+      io.sm75.node.version="24.24.0" \
+      io.sm75.benchlocal.execution="ondemand-v1"
+
+VOLUME ["/data"]
+EXPOSE 1616 8000
+WORKDIR /opt/sm75-workbench
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${SM75_CONSOLE_PORT:-1616}/console-api/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/node"]
+CMD ["/opt/sm75-workbench/console/server.mjs"]

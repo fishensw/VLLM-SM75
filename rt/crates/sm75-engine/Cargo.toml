@@ -1,0 +1,17 @@
+[package]
+name = "sm75-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+parking_lot = { workspace = true }
+sm75-core = { workspace = true }
+sm75-cuda = { workspace = true }
+sm75-kvcache = { workspace = true }
+sm75-loader = { workspace = true }
+sm75-models = { workspace = true }
+sm75-scheduler = { workspace = true }
+sm75-vision = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

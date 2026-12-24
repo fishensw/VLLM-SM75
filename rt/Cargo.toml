@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sm75-core",
+    "crates/sm75-aot-sys",
+    "crates/sm75-cuda",
+    "crates/sm75-loader",
+    "crates/sm75-kvcache",
+    "crates/sm75-scheduler",
+    "crates/sm75-vision",
+    "crates/sm75-models",
+    "crates/sm75-engine",
+    "crates/sm75-tokenizer",
+    "crates/sm75-server",
+    "crates/sm75-rt",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+sm75-core = { path = "crates/sm75-core" }
+sm75-aot-sys = { path = "crates/sm75-aot-sys" }
+sm75-cuda = { path = "crates/sm75-cuda" }
+sm75-loader = { path = "crates/sm75-loader" }
+sm75-kvcache = { path = "crates/sm75-kvcache" }
+sm75-scheduler = { path = "crates/sm75-scheduler" }
+sm75-vision = { path = "crates/sm75-vision" }
+sm75-models = { path = "crates/sm75-models" }
+sm75-engine = { path = "crates/sm75-engine" }
+sm75-tokenizer = { path = "crates/sm75-tokenizer" }
+sm75-server = { path = "crates/sm75-server" }
+
+ahash = "0.8"
+axum = "0.8"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2"
+libloading = "0.8"
+memmap2 = "0.9"
+minijinja = { version = "2.7", features = ["builtins", "json", "loop_controls"] }
+parking_lot = "0.12"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.12", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,23 @@
+[package]
+name = "sm75-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sm75-rt"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde_json = { workspace = true }
+sm75-core = { workspace = true }
+sm75-cuda = { workspace = true }
+sm75-engine = { workspace = true }
+sm75-models = { workspace = true }
+sm75-server = { workspace = true }
+sm75-tokenizer = { workspace = true }
+sm75-vision = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
