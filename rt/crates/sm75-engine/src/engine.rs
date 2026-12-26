@@ -490,7 +490,7 @@ impl Sm75Engine {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(2000);
+            .unwrap_or(4000);
         let p2p_kv_migrate_enabled: bool = std::env::var("SM75_P2P_KV_MIGRATE")
             .ok()
             .map(|v| v.trim() != "0")
@@ -879,8 +879,12 @@ impl Sm75Engine {
                                                     .as_ref()?
                                                     .try_enqueue_commit_p2p_blocks(entries)
                                             });
+                                        // Always give the in-memory Radix commit a generous floor so
+                                        // a completed 600+ MiB P2P copy is never discarded at 0ms remaining.
+                                        let commit_timeout = remaining()
+                                            .max(std::time::Duration::from_millis(500));
                                         let committed = commit_rx
-                                            .and_then(|rx| rx.recv_timeout(remaining()).ok())
+                                            .and_then(|rx| rx.recv_timeout(commit_timeout).ok())
                                             .is_some();
                                         if committed {
                                             if dst_bids.len() > n {
