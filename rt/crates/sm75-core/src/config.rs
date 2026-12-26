@@ -537,6 +537,12 @@ pub struct Sm75Config {
     pub long_prefill_token_threshold: u32,
     pub gpu_memory_utilization: f32,
     pub cpu_kv_offload_gib: f32,
+    /// Optional Tier-3 disk KV offload directory (`--disk-kv-offload-dir` / `SM75_DISK_KV_DIR`).
+    #[serde(default)]
+    pub disk_kv_offload_dir: Option<String>,
+    /// Fixed quota for Tier-3 disk KV offload arena in GiB (`0.0` disables disk offload).
+    #[serde(default)]
+    pub disk_kv_offload_gib: f32,
     pub moe_top_k: Option<u32>,
     pub moe_norm_calibration: bool,
     pub moe_alpha_max: f32,
@@ -583,6 +589,8 @@ impl Default for Sm75Config {
             long_prefill_token_threshold: 1920,
             gpu_memory_utilization: 0.90,
             cpu_kv_offload_gib: 16.0,
+            disk_kv_offload_dir: None,
+            disk_kv_offload_gib: 0.0,
             moe_top_k: Some(8),
             moe_norm_calibration: false,
             moe_alpha_max: 2.0,
@@ -669,6 +677,12 @@ impl Sm75Config {
             return Err(Sm75Error::InvalidConfig(format!(
                 "cpu_kv_offload_gib={} must be finite and >= 0.0",
                 self.cpu_kv_offload_gib
+            )));
+        }
+        if !self.disk_kv_offload_gib.is_finite() || self.disk_kv_offload_gib < 0.0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "disk_kv_offload_gib={} must be finite and >= 0.0",
+                self.disk_kv_offload_gib
             )));
         }
         if self.topology.tp == 0 || !self.topology.tp.is_power_of_two() || self.topology.tp > 8 {

@@ -2,6 +2,7 @@
 //! with O(log N) LRU block eviction and a 3-stream staggered async H2D/D2H QoS transfer queue
 //! tracking exact `cpu_to_gpu_bytes` and `gpu_to_cpu_bytes`.
 
+use crate::disk_offload::DiskKvOffloadStore;
 use crate::radix::BlockHash;
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
@@ -202,6 +203,8 @@ struct BatchDmaChannel {
 
 struct OffloadState {
     pinned_slab: PinnedBuffer,
+    slot_bytes: usize,
+    disk_tier: Option<Arc<DiskKvOffloadStore>>,
     entries: AHashMap<BlockHash, SlotRecord>,
     lru_order: BTreeSet<(u64, BlockHash)>,
     free_slots: VecDeque<usize>,
@@ -264,6 +267,16 @@ impl OffloadState {
         let removed = self.entries.remove(&lru_hash).ok_or_else(|| {
             Sm75Error::Internal("CpuKvOffloadStore LRU index desynchronized".to_string())
         })?;
+        if removed.data_ready && removed.payload_len > 0 {
+            if let Some(ref disk) = self.disk_tier {
+                let off = removed.slot_idx * self.slot_bytes;
+                let end = off + removed.payload_len;
+                let slab = self.pinned_slab.as_slice();
+                if end <= slab.len() {
+                    let _ = disk.enqueue_save(lru_hash, slab[off..end].to_vec());
+                }
+            }
+        }
         evicted_blocks_total.fetch_add(1, Ordering::Relaxed);
         self.entries.insert(
             hash,
@@ -383,6 +396,8 @@ impl CpuKvOffloadStore {
             replica_group: None,
             state: Mutex::new(OffloadState {
                 pinned_slab,
+                slot_bytes,
+                disk_tier: None,
                 entries: AHashMap::with_capacity(max_slots),
                 lru_order: BTreeSet::new(),
                 free_slots: (0..max_slots).collect(),
@@ -402,6 +417,22 @@ impl CpuKvOffloadStore {
     pub fn with_replica_group(mut self, group: KvReplicaGroup) -> Self {
         self.replica_group = Some(group);
         self
+    }
+
+    /// Attach a Tier-3 `DiskKvOffloadStore` to spill LRU-evicted CPU blocks onto disk.
+    pub fn with_disk_tier(self, disk: Arc<DiskKvOffloadStore>) -> Self {
+        self.set_disk_tier(disk);
+        self
+    }
+
+    /// Set or replace the Tier-3 `DiskKvOffloadStore` at runtime.
+    pub fn set_disk_tier(&self, disk: Arc<DiskKvOffloadStore>) {
+        self.state.lock().disk_tier = Some(disk);
+    }
+
+    /// Return the attached Tier-3 `DiskKvOffloadStore`, if enabled.
+    pub fn disk_tier(&self) -> Option<Arc<DiskKvOffloadStore>> {
+        self.state.lock().disk_tier.as_ref().map(Arc::clone)
     }
 
     pub fn set_replica_group(&mut self, group: KvReplicaGroup) {
@@ -471,17 +502,27 @@ impl CpuKvOffloadStore {
     }
 
     pub fn contains(&self, hash: BlockHash) -> bool {
-        self.state.lock().entries.contains_key(&hash)
+        let inner = self.state.lock();
+        if inner.entries.contains_key(&hash) {
+            return true;
+        }
+        inner
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains(hash))
     }
 
-    /// Return `true` iff `hash` is stored in the CPU offload slab AND real payload bytes
-    /// have been written or committed via `commit_saved_slot`.
+    /// Return `true` iff `hash` is stored in the CPU offload slab (with committed bytes)
+    /// or spilled into the attached Tier-3 disk arena.
     pub fn is_committed(&self, hash: BlockHash) -> bool {
-        self.state
-            .lock()
-            .entries
-            .get(&hash)
-            .is_some_and(|r| r.data_ready)
+        let inner = self.state.lock();
+        if inner.entries.get(&hash).is_some_and(|r| r.data_ready) {
+            return true;
+        }
+        inner
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains(hash))
     }
 
     /// Promote `hash` to MRU in O(log N) so concurrent GPU eviction does not evict it before restore.
@@ -1023,7 +1064,20 @@ impl CpuKvOffloadStore {
 
         let mut inner = self.state.lock();
         let Some((slot_idx, payload_len, data_ready)) = inner.touch_existing(hash) else {
-            return Ok(None);
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return Ok(None);
+            };
+            drop(inner);
+            let Some(disk_len) = disk.read_block_into(hash, dst)? else {
+                return Ok(None);
+            };
+            return Ok(Some(CpuOffloadSlotRef {
+                block_hash: hash,
+                cpu_slot_idx: usize::MAX,
+                host_ptr_addr: 0,
+                byte_len: disk_len,
+                stream_idx,
+            }));
         };
         if !data_ready {
             return Ok(None);
@@ -1118,8 +1172,30 @@ impl CpuKvOffloadStore {
 
         let (slot_idx, off, total_copied, first_err) = {
             let mut inner = self.state.lock();
-            let Some((slot_idx, payload_len, data_ready)) = inner.touch_existing(hash) else {
-                return Ok(None);
+            let (slot_idx, payload_len, data_ready) = match inner.touch_existing(hash) {
+                Some(hit) => hit,
+                None => {
+                    let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                        return Ok(None);
+                    };
+                    if !disk.contains(hash) {
+                        return Ok(None);
+                    }
+                    let mut tmp = vec![0u8; self.slot_bytes];
+                    let Some(disk_len) = disk.read_block_into(hash, &mut tmp)? else {
+                        return Ok(None);
+                    };
+                    let (promoted_slot, _evicted) = inner.alloc_or_reuse_slot(
+                        hash,
+                        disk_len,
+                        true,
+                        &self.evicted_blocks_total,
+                    )?;
+                    let off = promoted_slot * self.slot_bytes;
+                    inner.pinned_slab.as_mut_slice()[off..off + disk_len]
+                        .copy_from_slice(&tmp[..disk_len]);
+                    (promoted_slot, disk_len, true)
+                }
             };
             if !data_ready {
                 return Ok(None);

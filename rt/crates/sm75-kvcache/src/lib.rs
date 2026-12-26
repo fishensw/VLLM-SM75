@@ -3,6 +3,7 @@
 //! and `/dev/shm`-free 16 GiB pinned CPU KV offload store.
 
 pub mod capacity;
+pub mod disk_offload;
 pub mod manager;
 pub mod offload;
 pub mod pools;
@@ -14,6 +15,7 @@ pub use capacity::{
     DEFAULT_PAGE_SIZE, VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16,
     VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
 };
+pub use disk_offload::{DiskKvOffloadStore, DiskOffloadStats};
 pub use manager::{KvCacheManager, PrefixRestoreResult};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,

@@ -16,7 +16,8 @@ use sm75_core::{
 use sm75_cuda::{CudaBackend, CudaRuntime};
 use sm75_kvcache::{
     build_replica_group_offload_stores, compute_auto_capacity,
-    estimate_available_kv_bytes_per_rank, CpuKvOffloadStore, KvBlockTransferOp, KvCacheManager,
+    estimate_available_kv_bytes_per_rank, CpuKvOffloadStore, DiskKvOffloadStore,
+    KvBlockTransferOp, KvCacheManager,
     KvCapacityPlan, KvOffloadBatchItem, KvPoolLayout, KvReplicaGroup, KvRestoreBatchItem,
     KvTransferDirection, Pool3CheckpointOp, DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PAGE_SIZE,
     PLE_RAM_RESERVE_BYTES,
@@ -340,12 +341,24 @@ fn init_cpu_kv_offload_store(
     runtime: &Arc<CudaRuntime>,
     page_bytes: usize,
 ) -> Option<CpuKvOffloadStore> {
-    if config.cpu_kv_offload_gib <= 0.0 || page_bytes == 0 {
+    let disk_enabled = config
+        .disk_kv_offload_dir
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+        && config.disk_kv_offload_gib > 0.0
+        && config.disk_kv_offload_gib.is_finite();
+    if (config.cpu_kv_offload_gib <= 0.0 && !disk_enabled) || page_bytes == 0 {
         return None;
     }
     let dp = config.topology.dp.max(1) as f64;
-    let per_island_bytes =
-        ((config.cpu_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as usize;
+    let effective_cpu_gib = if config.cpu_kv_offload_gib > 0.0 {
+        config.cpu_kv_offload_gib as f64
+    } else {
+        // When only Tier-3 disk KV offload is requested (`--cpu-kv-offload-gib 0`),
+        // keep a compact 256 MiB pinned staging tier so eviction/restore DMA stays unified.
+        0.25
+    };
+    let per_island_bytes = (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0 / dp) as usize;
     let alloc_bytes = if runtime.backend() == CudaBackend::RealCuda {
         per_island_bytes.max(page_bytes)
     } else {
@@ -354,8 +367,8 @@ fn init_cpu_kv_offload_store(
             .min(4 * 1024 * 1024)
             .max(page_bytes.saturating_mul(2))
     };
-    match CpuKvOffloadStore::new(runtime, alloc_bytes, page_bytes) {
-        Ok(store) => Some(store),
+    let store = match CpuKvOffloadStore::new(runtime, alloc_bytes, page_bytes) {
+        Ok(store) => store,
         Err(err) => {
             tracing::warn!(
                 island_id,
@@ -363,9 +376,30 @@ fn init_cpu_kv_offload_store(
                 error = %err,
                 "CpuKvOffloadStore unavailable; continuing with GPU-only KV cache"
             );
-            None
+            return None;
+        }
+    };
+    if disk_enabled {
+        let base_dir = config.disk_kv_offload_dir.as_deref().unwrap_or_default().trim();
+        let disk_dir = std::path::PathBuf::from(base_dir).join(format!("island-{island_id}"));
+        let disk_bytes =
+            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64;
+        match DiskKvOffloadStore::new(&disk_dir, disk_bytes, page_bytes) {
+            Ok(disk) => {
+                store.set_disk_tier(Arc::new(disk));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    island_id,
+                    dir = %disk_dir.display(),
+                    disk_mib = disk_bytes / (1024 * 1024),
+                    error = %err,
+                    "DiskKvOffloadStore unavailable; continuing with CPU-only KV offload"
+                );
+            }
         }
     }
+    Some(store)
 }
 
 /// Initialize deduplicated replica-group pinned offload stores when `DCP == 1 && kv_heads < tp`

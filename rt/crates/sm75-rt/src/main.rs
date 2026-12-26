@@ -455,6 +455,14 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 16.0)]
     cpu_kv_offload_gib: f32,
 
+    /// Directory for Tier-3 disk KV prefix offload arena (`SM75_DISK_KV_DIR`).
+    #[arg(long, env = "SM75_DISK_KV_DIR", global = true)]
+    disk_kv_offload_dir: Option<String>,
+
+    /// Fixed quota for Tier-3 disk KV prefix offload arena in GiB (`0` disables).
+    #[arg(long, env = "SM75_DISK_KV_GIB", global = true, default_value_t = 0.0)]
+    disk_kv_offload_gib: f32,
+
     /// Active MoE experts per token (Qwen4 `k_train=8`; setting != 8 enables Watch Your Norms calibration).
     #[arg(long, global = true)]
     moe_top_k: Option<u32>,
@@ -836,6 +844,8 @@ fn build_config_with_detection(
         long_prefill_token_threshold: cli.long_prefill_token_threshold,
         gpu_memory_utilization: cli.gpu_memory_utilization,
         cpu_kv_offload_gib: cli.cpu_kv_offload_gib,
+        disk_kv_offload_dir: cli.disk_kv_offload_dir.clone(),
+        disk_kv_offload_gib: cli.disk_kv_offload_gib,
         moe_top_k: cli.moe_top_k.or(match arch {
             ModelArch::Qwen4Moe35BA3B => Some(8),
             ModelArch::Qwen38Dense27B => None,
