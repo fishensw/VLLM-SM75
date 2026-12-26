@@ -900,7 +900,7 @@ impl Sm75Engine {
         self.kv_stats().vllm_compat_startup_lines()
     }
 
-    /// True when all DP islands loaded real Safetensors weights onto GPU (`Qwen4FullGpuRunner`).
+    /// True when any running DP island loaded real Safetensors weights onto GPU (`Qwen4FullGpuRunner`).
     pub fn uses_real_weights(&self) -> bool {
         !self.islands.is_empty()
             && self
@@ -977,11 +977,6 @@ impl Sm75Engine {
             return Ok(false);
         };
         let _lifecycle_guard = lifecycle_lock.lock();
-        let remaining_healthy = {
-            let mut router = self.router.lock();
-            router.set_island_healthy(island_id, false);
-            router.snapshot().healthy_islands
-        };
         let stopped = {
             let mut guard = lock.write();
             guard.take()
@@ -989,12 +984,17 @@ impl Sm75Engine {
         let Some(island) = stopped else {
             return Ok(false);
         };
-        let devs = island.device_ids().to_vec();
-        island.shutdown();
-        drop(island);
+        let remaining_healthy = {
+            let mut router = self.router.lock();
+            router.set_island_healthy(island_id, false);
+            router.snapshot().healthy_islands
+        };
         if remaining_healthy == 0 {
             self.ready.store(false, Ordering::Release);
         }
+        let devs = island.device_ids().to_vec();
+        island.shutdown();
+        drop(island);
         tracing::info!(
             island_id,
             devices = ?devs,
@@ -1006,8 +1006,11 @@ impl Sm75Engine {
 
     /// Restart a previously stopped DP island in-place, reusing the shared PLE table and
     /// shared Tier-3 `DiskKvOffloadStore`, then mark it healthy in the router.
-    /// Returns `Ok(true)` if started, `Ok(false)` if already running or out of range.
+    /// Returns `Ok(true)` if started, `Ok(false)` if already running, shut down, or out of range.
     pub fn start_island(&self, island_id: usize) -> Result<bool> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let (Some(lifecycle_lock), Some(lock), Some(plan)) = (
             self.island_lifecycle_locks.get(island_id),
             self.islands.get(island_id),
@@ -1016,7 +1019,7 @@ impl Sm75Engine {
             return Ok(false);
         };
         let _lifecycle_guard = lifecycle_lock.lock();
-        if lock.read().is_some() {
+        if self.shut_down.load(Ordering::Acquire) || lock.read().is_some() {
             return Ok(false);
         }
         let island = EngineIsland::start(
@@ -1032,6 +1035,10 @@ impl Sm75Engine {
             Some(self.router_hooks.clone()),
             Some(Arc::clone(&self.shared_disk)),
         )?;
+        if self.shut_down.load(Ordering::Acquire) {
+            island.shutdown();
+            return Ok(false);
+        }
         {
             let mut guard = lock.write();
             *guard = Some(island);

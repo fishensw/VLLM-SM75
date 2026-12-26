@@ -537,20 +537,28 @@ impl CpuKvOffloadStore {
     /// Promote `hash` to MRU in O(log N) so concurrent GPU eviction does not evict it before restore.
     /// If `hash` was spilled to Tier-3 disk, read it back into a CPU pinned slot.
     pub fn touch(&self, hash: BlockHash) -> bool {
-        let mut inner = self.state.lock();
-        if inner.touch_existing(hash).is_some() {
-            return true;
-        }
-        let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
-            return false;
+        let disk = {
+            let mut inner = self.state.lock();
+            if inner.touch_existing(hash).is_some() {
+                return true;
+            }
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return false;
+            };
+            if !disk.contains(hash) {
+                return false;
+            }
+            disk
         };
-        if !disk.contains(hash) {
-            return false;
-        }
+        // Perform blocking disk read outside `self.state.lock()`.
         let mut tmp = vec![0u8; self.slot_bytes];
         let Ok(Some(disk_len)) = disk.read_block_into(hash, &mut tmp) else {
             return false;
         };
+        let mut inner = self.state.lock();
+        if inner.touch_existing(hash).is_some() {
+            return true;
+        }
         let Ok((promoted_slot, _evicted)) =
             inner.alloc_or_reuse_slot(hash, disk_len, true, &self.evicted_blocks_total)
         else {
@@ -564,16 +572,31 @@ impl CpuKvOffloadStore {
     /// Lookup the pinned host slot descriptor for `hash` without mutating byte counters.
     /// If `hash` is only in Tier-3 disk, promotes it into a CPU pinned slot first.
     pub fn slot_ref(&self, hash: BlockHash) -> Option<CpuOffloadSlotRef> {
+        let disk = {
+            let inner = self.state.lock();
+            if let Some(rec) = inner.entries.get(&hash) {
+                let stream_idx = rec.slot_idx % OFFLOAD_QOS_STREAMS;
+                return Some(CpuOffloadSlotRef {
+                    block_hash: hash,
+                    cpu_slot_idx: rec.slot_idx,
+                    host_ptr_addr: self.pinned_base_addr + rec.slot_idx * self.slot_bytes,
+                    byte_len: rec.payload_len,
+                    stream_idx,
+                });
+            }
+            let disk = inner.disk_tier.as_ref().map(Arc::clone)?;
+            if !disk.contains(hash) {
+                return None;
+            }
+            disk
+        };
+        // Perform blocking disk read outside `self.state.lock()`.
+        let mut tmp = vec![0u8; self.slot_bytes];
+        let disk_len = disk.read_block_into(hash, &mut tmp).ok()??;
         let mut inner = self.state.lock();
         let (slot_idx, payload_len) = match inner.entries.get(&hash) {
             Some(rec) => (rec.slot_idx, rec.payload_len),
             None => {
-                let disk = inner.disk_tier.as_ref().map(Arc::clone)?;
-                if !disk.contains(hash) {
-                    return None;
-                }
-                let mut tmp = vec![0u8; self.slot_bytes];
-                let disk_len = disk.read_block_into(hash, &mut tmp).ok()??;
                 let (promoted_slot, _evicted) = inner
                     .alloc_or_reuse_slot(hash, disk_len, true, &self.evicted_blocks_total)
                     .ok()?;

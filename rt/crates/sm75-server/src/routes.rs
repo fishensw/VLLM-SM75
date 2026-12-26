@@ -895,20 +895,27 @@ async fn admin_stop_island_handler(
     State(state): State<Arc<ServerState>>,
     axum::extract::Path(id): axum::extract::Path<usize>,
 ) -> Response {
-    match state.executor.stop_island(id) {
-        Ok(true) => (
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.stop_island(id)).await;
+    match res {
+        Ok(Ok(true)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "stopped", "island_id": id })),
         )
             .into_response(),
-        Ok(false) => (
+        Ok(Ok(false)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
         )
             .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("stop_island task failed: {join_err}") })),
         )
             .into_response(),
     }
@@ -918,20 +925,27 @@ async fn admin_start_island_handler(
     State(state): State<Arc<ServerState>>,
     axum::extract::Path(id): axum::extract::Path<usize>,
 ) -> Response {
-    match state.executor.start_island(id) {
-        Ok(true) => (
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.start_island(id)).await;
+    match res {
+        Ok(Ok(true)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "started", "island_id": id })),
         )
             .into_response(),
-        Ok(false) => (
+        Ok(Ok(false)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("island {id} already running, not found, or unsupported") })),
         )
             .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("start_island task failed: {join_err}") })),
         )
             .into_response(),
     }

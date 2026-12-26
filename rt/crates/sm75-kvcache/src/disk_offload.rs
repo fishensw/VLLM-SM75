@@ -112,7 +112,7 @@ struct DiskSlotRecord {
 
 struct DiskIndexState {
     entries: AHashMap<BlockHash, DiskSlotRecord>,
-    pending: AHashMap<BlockHash, Arc<Vec<u8>>>,
+    pending: AHashMap<BlockHash, (u64, Arc<Vec<u8>>)>,
     lru_order: BTreeSet<(u64, BlockHash)>,
     free_slots: VecDeque<usize>,
     tick: u64,
@@ -311,8 +311,8 @@ impl DiskIndexState {
 
 struct WriteJob {
     hash: BlockHash,
+    generation: u64,
     payload: Arc<Vec<u8>>,
-    crc32: u32,
 }
 
 struct DiskCounters {
@@ -368,6 +368,8 @@ pub struct DiskKvOffloadStore {
     namespace_hash: u64,
     recovered_blocks_on_open: usize,
     index_dirty: Arc<AtomicBool>,
+    next_gen: AtomicU64,
+    flush_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     state: Arc<Mutex<DiskIndexState>>,
     counters: Arc<DiskCounters>,
     writer_tx: Mutex<Option<SyncSender<WriteJob>>>,
@@ -502,6 +504,7 @@ impl DiskKvOffloadStore {
         let state = Arc::new(Mutex::new(initial_state));
         let counters = Arc::new(DiskCounters::new());
         let index_dirty = Arc::new(AtomicBool::new(false));
+        let flush_notify = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
 
         let (tx, rx) = mpsc::sync_channel::<WriteJob>(DEFAULT_WRITER_QUEUE_CAP);
         let worker_file = Arc::clone(&arena_file);
@@ -510,23 +513,32 @@ impl DiskKvOffloadStore {
         let worker_index_path = index_path.clone();
         let worker_index_tmp_path = index_tmp_path.clone();
         let worker_dirty = Arc::clone(&index_dirty);
+        let worker_flush_notify = Arc::clone(&flush_notify);
         let handle = thread::Builder::new()
             .name("sm75-disk-kv".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let payload_len = job.payload.len();
+                    // Compute CRC32 on the background writer thread, outside any mutex.
+                    let crc32 = crc32_ieee(job.payload.as_slice());
                     let slot_idx = {
                         let mut st = worker_state.lock();
                         match st.alloc_or_reuse_slot(
                             job.hash,
                             payload_len,
-                            job.crc32,
+                            crc32,
                             &worker_counters.evicted_blocks_total,
                         ) {
                             Ok(idx) => idx,
                             Err(err) => {
                                 tracing::warn!(hash = job.hash, error = %err, "disk KV slot alloc failed");
-                                st.pending.remove(&job.hash);
+                                if st.pending.get(&job.hash).is_some_and(|(g, _)| *g == job.generation) {
+                                    st.pending.remove(&job.hash);
+                                }
+                                if st.pending.is_empty() {
+                                    let _g = worker_flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    worker_flush_notify.1.notify_all();
+                                }
                                 continue;
                             }
                         }
@@ -584,7 +596,24 @@ impl DiskKvOffloadStore {
                             }
                         }
                     }
-                    worker_state.lock().pending.remove(&job.hash);
+                    let notify_empty = {
+                        let mut st = worker_state.lock();
+                        if st
+                            .pending
+                            .get(&job.hash)
+                            .is_some_and(|(g, _)| *g == job.generation)
+                        {
+                            st.pending.remove(&job.hash);
+                        }
+                        st.pending.is_empty()
+                    };
+                    if notify_empty {
+                        let _g = worker_flush_notify
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        worker_flush_notify.1.notify_all();
+                    }
                 }
             })
             .map_err(|e| {
@@ -621,6 +650,8 @@ impl DiskKvOffloadStore {
             namespace_hash,
             recovered_blocks_on_open,
             index_dirty,
+            next_gen: AtomicU64::new(1),
+            flush_notify,
             state,
             counters,
             writer_tx: Mutex::new(Some(tx)),
@@ -659,25 +690,45 @@ impl DiskKvOffloadStore {
         if bytes.is_empty() || bytes.len() > self.slot_bytes {
             return false;
         }
-        let crc32 = crc32_ieee(&bytes);
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let payload = Arc::new(bytes);
         {
             let mut st = self.state.lock();
-            st.pending.insert(hash, Arc::clone(&payload));
+            st.pending.insert(hash, (generation, Arc::clone(&payload)));
         }
         let tx_guard = self.writer_tx.lock();
         let Some(ref tx) = *tx_guard else {
-            self.state.lock().pending.remove(&hash);
+            let notify_empty = {
+                let mut st = self.state.lock();
+                if st.pending.get(&hash).is_some_and(|(g, _)| *g == generation) {
+                    st.pending.remove(&hash);
+                }
+                st.pending.is_empty()
+            };
+            if notify_empty {
+                let _g = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                self.flush_notify.1.notify_all();
+            }
             return false;
         };
         match tx.try_send(WriteJob {
             hash,
+            generation,
             payload,
-            crc32,
         }) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.state.lock().pending.remove(&hash);
+                let notify_empty = {
+                    let mut st = self.state.lock();
+                    if st.pending.get(&hash).is_some_and(|(g, _)| *g == generation) {
+                        st.pending.remove(&hash);
+                    }
+                    st.pending.is_empty()
+                };
+                if notify_empty {
+                    let _g = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                    self.flush_notify.1.notify_all();
+                }
                 self.counters
                     .dropped_blocks_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -691,7 +742,7 @@ impl DiskKvOffloadStore {
     pub fn read_block_into(&self, hash: BlockHash, dst: &mut [u8]) -> Result<Option<usize>> {
         let (pending_hit, disk_hit) = {
             let mut st = self.state.lock();
-            if let Some(buf) = st.pending.get(&hash) {
+            if let Some((_, buf)) = st.pending.get(&hash) {
                 (Some(Arc::clone(buf)), None)
             } else {
                 (None, st.touch_existing(hash))
@@ -849,9 +900,15 @@ impl DiskKvOffloadStore {
 
     /// Block until all currently queued background writes have finished, then persist index.
     pub fn flush(&self) {
+        let mut guard = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
         while !self.state.lock().pending.is_empty() {
-            thread::yield_now();
+            guard = self
+                .flush_notify
+                .1
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
         }
+        drop(guard);
         if self.persistent && self.index_dirty.load(Ordering::Acquire) {
             if let Err(err) = self.persist_index() {
                 tracing::warn!(error = %err, "DiskKvOffloadStore index flush failed");

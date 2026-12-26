@@ -398,7 +398,16 @@ fn init_cpu_kv_offload_store(
         if let Some(slot) = shared_disk {
             let mut guard = slot.lock();
             if let Some(ref existing) = *guard {
-                store.set_disk_tier(Arc::clone(existing));
+                if existing.slot_bytes() == page_bytes {
+                    store.set_disk_tier(Arc::clone(existing));
+                } else {
+                    tracing::warn!(
+                        island_id,
+                        existing_slot_bytes = existing.slot_bytes(),
+                        requested_slot_bytes = page_bytes,
+                        "shared DiskKvOffloadStore slot_bytes mismatch; skipping reuse"
+                    );
+                }
                 return Some(store);
             }
             let ns_key = format!(

@@ -1663,21 +1663,17 @@ struct Pool3GpuCheckpointBank {
     max_host_spill_slots: usize,
     /// Optional Tier-3 persistent directory for per-rank Pool 3 GDN/PLE checkpoints.
     disk_dir: Option<std::path::PathBuf>,
+    disk_writer_tx: Option<std::sync::mpsc::SyncSender<(u64, i32, Vec<u8>)>>,
+    disk_writer_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 const POOL3_DISK_MAGIC: &[u8; 8] = b"SM75P3V2";
 const POOL3_DISK_HEADER_BYTES: usize = 24;
+const POOL3_WRITER_QUEUE_CAP: usize = 16;
 
+#[inline]
 fn pool3_crc32(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    sm75_kvcache::disk_offload::crc32_ieee(bytes)
 }
 
 fn pool3_namespace_hash(
@@ -1743,6 +1739,7 @@ fn save_pool3_snapshot_file(
     bytes: &[u8],
     max_dir_bytes: u64,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{key:016x}.p3"));
     let tmp = dir.join(format!("{key:016x}.p3.tmp"));
@@ -1754,7 +1751,11 @@ fn save_pool3_snapshot_file(
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(bytes);
-    std::fs::write(&tmp, &out)?;
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&out)?;
+        f.sync_data()?;
+    }
     std::fs::rename(&tmp, &path)?;
     prune_pool3_disk_dir(dir, max_dir_bytes);
     Ok(())
@@ -1829,11 +1830,56 @@ impl Pool3GpuCheckpointBank {
             host_spill_lru: VecDeque::new(),
             max_host_spill_slots,
             disk_dir: None,
+            disk_writer_tx: None,
+            disk_writer_handle: None,
         }
     }
 
     fn set_disk_dir(&mut self, dir: Option<std::path::PathBuf>) {
-        self.disk_dir = dir;
+        // Stop any previous writer thread cleanly before switching directories.
+        drop(self.disk_writer_tx.take());
+        if let Some(handle) = self.disk_writer_handle.take() {
+            let _ = handle.join();
+        }
+        self.disk_dir = dir.clone();
+        if let Some(target_dir) = dir {
+            let max_p3_bytes = std::env::var("SM75_POOL3_DISK_GIB")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
+                .unwrap_or(2 * 1024 * 1024 * 1024);
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<(u64, i32, Vec<u8>)>(POOL3_WRITER_QUEUE_CAP);
+            match std::thread::Builder::new()
+                .name("sm75-p3-writer".to_string())
+                .spawn(move || {
+                    while let Ok((key, tok_off, payload)) = rx.recv() {
+                        if let Err(err) = save_pool3_snapshot_file(
+                            &target_dir,
+                            key,
+                            tok_off,
+                            &payload,
+                            max_p3_bytes,
+                        ) {
+                            tracing::warn!(
+                                key,
+                                dir = %target_dir.display(),
+                                error = %err,
+                                "Pool3 async disk checkpoint save failed"
+                            );
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    self.disk_writer_tx = Some(tx);
+                    self.disk_writer_handle = Some(handle);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to spawn Pool3 writer thread");
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2124,38 +2170,15 @@ impl Pool3GpuCheckpointBank {
                 }
                 let ev = runtime.create_event()?;
                 ev.record(stream)?;
-                if let Some(ref disk_dir) = self.disk_dir {
+                if let Some(ref tx) = self.disk_writer_tx {
                     let _ = ev.synchronize();
                     let total_b = self.host_slab_slot_bytes();
-                    let payload = unsafe {
-                        std::slice::from_raw_parts(base_addr as *const u8, total_b)
+                    let payload =
+                        unsafe { std::slice::from_raw_parts(base_addr as *const u8, total_b) }
+                            .to_vec();
+                    if tx.try_send((spill_key, token_offset, payload)).is_err() {
+                        tracing::debug!(key = spill_key, "Pool3 disk writer queue full; dropping checkpoint spill");
                     }
-                    .to_vec();
-                    let max_p3_bytes = std::env::var("SM75_POOL3_DISK_GIB")
-                        .ok()
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
-                        .unwrap_or(2 * 1024 * 1024 * 1024);
-                    let dir_clone = disk_dir.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("sm75-p3-save".to_string())
-                        .spawn(move || {
-                            if let Err(err) = save_pool3_snapshot_file(
-                                &dir_clone,
-                                spill_key,
-                                token_offset,
-                                &payload,
-                                max_p3_bytes,
-                            ) {
-                                tracing::warn!(
-                                    key = spill_key,
-                                    dir = %dir_clone.display(),
-                                    error = %err,
-                                    "Pool3 async disk checkpoint save failed"
-                                );
-                            }
-                        });
                 }
                 self.host_spill.insert(
                     spill_key,
@@ -2276,6 +2299,15 @@ impl Pool3GpuCheckpointBank {
         self.mark_committed_with_hash(ckpt_slot, token_offset, Some(key));
         self.touch_host_lru(key);
         Ok(true)
+    }
+}
+
+impl Drop for Pool3GpuCheckpointBank {
+    fn drop(&mut self) {
+        drop(self.disk_writer_tx.take());
+        if let Some(handle) = self.disk_writer_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
