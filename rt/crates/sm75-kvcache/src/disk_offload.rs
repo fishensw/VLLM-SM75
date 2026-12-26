@@ -36,7 +36,15 @@ const INDEX_ENTRY_BYTES: usize = 8 + 8 + 8 + 8 + 4;
 const CHECKPOINT_DIR_NAME: &str = "checkpoints";
 const CKPT_MAGIC: &[u8; 8] = b"SM75CKP1";
 const CKPT_HEADER_BYTES: usize = 8 + 8 + 4 + 4;
-const AUTO_INDEX_FLUSH_INTERVAL: u64 = 128;
+const DEFAULT_AUTO_INDEX_FLUSH_INTERVAL: u64 = 512;
+
+fn auto_index_flush_interval() -> u64 {
+    std::env::var("SM75_DISK_INDEX_FLUSH_INTERVAL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(DEFAULT_AUTO_INDEX_FLUSH_INTERVAL)
+}
 
 /// Precomputed slice-by-8 tables for standard IEEE 802.3 CRC32 (`0xEDB88320`).
 const fn make_crc32_tables() -> [[u32; 256]; 8] {
@@ -609,6 +617,7 @@ impl DiskKvOffloadStore {
         let flush_notify = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
         let index_flush_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let index_persist_lock = Arc::new(Mutex::new(()));
+        let index_flush_interval = auto_index_flush_interval();
 
         let index_flusher_handle = if persistent {
             let flusher_state = Arc::clone(&state);
@@ -627,7 +636,7 @@ impl DiskKvOffloadStore {
                             && flusher_counters
                                 .dirty_since_index_save
                                 .load(Ordering::Relaxed)
-                                < AUTO_INDEX_FLUSH_INTERVAL
+                                < index_flush_interval
                         {
                             shutdown = flusher_signal
                                 .1
@@ -701,7 +710,10 @@ impl DiskKvOffloadStore {
                         match st.reserve_write_slot(&worker_counters.evicted_blocks_total) {
                             Ok(idx) => idx,
                             Err(err) => {
-                                tracing::warn!(hash = job.hash, error = %err, "disk KV slot alloc failed");
+                                worker_counters
+                                    .write_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::error!(hash = job.hash, error = %err, "disk KV slot alloc failed");
                                 if st
                                     .pending
                                     .get(&job.hash)
@@ -748,7 +760,7 @@ impl DiskKvOffloadStore {
                                             .dirty_since_index_save
                                             .fetch_add(1, Ordering::Relaxed)
                                             + 1;
-                                        if dirty_count >= AUTO_INDEX_FLUSH_INTERVAL {
+                                        if dirty_count >= index_flush_interval {
                                             should_notify_index = true;
                                         }
                                     }
@@ -1639,6 +1651,60 @@ mod tests {
         );
 
         let _ = fs::remove_dir(&disk.index_tmp_path);
+        drop(cpu);
+        drop(disk);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_evicting_disk_promoted_block_skips_redundant_disk_write() {
+        let dir = unique_temp_dir("dedup-re-evict");
+        let slot_bytes = 1024usize;
+        let disk = Arc::new(DiskKvOffloadStore::new(&dir, 32768, slot_bytes).unwrap());
+        let cpu = CpuKvOffloadStore::new_mock_cpu(slot_bytes * 2, slot_bytes)
+            .unwrap()
+            .with_disk_tier(Arc::clone(&disk));
+
+        let b1 = vec![0x11u8; slot_bytes];
+        let b2 = vec![0x22u8; slot_bytes];
+        let b3 = vec![0x33u8; slot_bytes];
+
+        cpu.save_block_bytes(1, &b1).unwrap();
+        cpu.save_block_bytes(2, &b2).unwrap();
+        // Evict block 1 -> spills to disk once.
+        assert_eq!(cpu.save_block_bytes(3, &b3).unwrap(), Some(1));
+        disk.flush().unwrap();
+        let saved_after_first_spill = disk.stats().saved_blocks_total;
+        let bytes_after_first_spill = disk.stats().written_bytes;
+        assert_eq!(saved_after_first_spill, 1);
+
+        // Promote block 1 back from disk into RAM (evicts block 2 -> spills block 2 to disk).
+        let (hit, evicted) = cpu.touch_with_evicted(1);
+        assert!(hit);
+        assert_eq!(evicted, Some(2));
+        disk.flush().unwrap();
+        let saved_before_re_evict = disk.stats().saved_blocks_total;
+        let bytes_before_re_evict = disk.stats().written_bytes;
+        assert_eq!(saved_before_re_evict, 2);
+
+        // Promote block 2 back (evicts block 3 -> spills block 3), then touch block 3 (evicts block 1).
+        // Block 1 is already present on disk, so re-evicting it must not rewrite to disk.
+        let (hit2, _) = cpu.touch_with_evicted(2);
+        assert!(hit2);
+        disk.flush().unwrap();
+        let saved_after_3 = disk.stats().saved_blocks_total;
+        let bytes_after_3 = disk.stats().written_bytes;
+        assert_eq!(saved_after_3, 3);
+
+        // Now RAM holds {2, 3} with 2 older than 3; both are already on disk.
+        let b4 = vec![0x44u8; slot_bytes];
+        cpu.save_block_bytes(4, &b4).unwrap();
+        disk.flush().unwrap();
+        // Only block 4 should NOT be written yet; block 2 was already on disk so NO new write!
+        assert_eq!(disk.stats().saved_blocks_total, saved_after_3);
+        assert_eq!(disk.stats().written_bytes, bytes_after_3);
+        let _ = (bytes_after_first_spill, bytes_before_re_evict);
+
         drop(cpu);
         drop(disk);
         let _ = fs::remove_dir_all(&dir);

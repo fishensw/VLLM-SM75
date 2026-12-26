@@ -2024,10 +2024,19 @@ impl WorkerPool {
         }
         let err = guard.first_error.take();
         let completed = guard.pool3_completed.take();
+        let aborted = guard.shutdown
+            || guard.poisoned
+            || self.shared.poisoned.load(Ordering::Acquire)
+            || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
         guard.command = None;
         drop(guard);
         if let Some(msg) = err {
             return Err(Sm75Error::Internal(msg));
+        }
+        if aborted {
+            return Err(Sm75Error::Internal(
+                "WorkerPool aborted during drain_pool3_checkpoints".to_string(),
+            ));
         }
         Ok(completed.unwrap_or(0))
     }

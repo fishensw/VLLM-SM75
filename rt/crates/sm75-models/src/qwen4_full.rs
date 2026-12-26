@@ -1638,6 +1638,17 @@ struct HostPool3Snapshot {
 /// Exact worst-case VRAM (`bytes_for_slots(max_slots)`) is pre-deducted from `kv_budget_bytes`
 /// BEFORE KV pool allocation, and `ensure_slot` allocates the fixed `max_slots` bank ONCE with
 /// strict `ckpt_slot < max_slots` enforcement (ZERO runtime reallocation / double-buffering OOM).
+/// Message sent to the background Pool 3 checkpoint disk writer thread.
+enum Pool3DiskMsg {
+    Save {
+        key: u64,
+        token_offset: i32,
+        payload: Arc<[u8]>,
+    },
+    /// Drain all queued writes and reply with the number of disk write errors since the last flush.
+    Flush(std::sync::mpsc::Sender<u64>),
+}
+
 struct Pool3GpuCheckpointBank {
     num_gdn_layers: usize,
     gdn_v_heads: usize,
@@ -1663,7 +1674,7 @@ struct Pool3GpuCheckpointBank {
     max_host_spill_slots: usize,
     /// Optional Tier-3 persistent directory for per-rank Pool 3 GDN/PLE checkpoints.
     disk_dir: Option<std::path::PathBuf>,
-    disk_writer_tx: Option<std::sync::mpsc::SyncSender<(u64, i32, Arc<[u8]>)>>,
+    disk_writer_tx: Option<std::sync::mpsc::SyncSender<Pool3DiskMsg>>,
     disk_writer_handle: Option<std::thread::JoinHandle<()>>,
     shared_cache_key: Option<(u64, usize)>,
     shared_cache_max_bytes: u64,
@@ -1867,6 +1878,13 @@ fn save_pool3_snapshot_file(
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{key:016x}.p3"));
+    let expected_total_len = (POOL3_DISK_HEADER_BYTES + bytes.len()) as u64;
+    // Content-addressed checkpoints are immutable; skip rewriting & fsyncing if already present.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() == expected_total_len {
+            return Ok(());
+        }
+    }
     let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
         "{key:016x}.p3.tmp.{}.{tmp_id}",
@@ -1878,13 +1896,20 @@ fn save_pool3_snapshot_file(
     header[8..12].copy_from_slice(&token_offset.to_le_bytes());
     header[12..16].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
     header[16..20].copy_from_slice(&crc.to_le_bytes());
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&header)?;
-        f.write_all(bytes)?;
-        f.sync_data()?;
+    let write_res: std::io::Result<()> = (|| {
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&header)?;
+            f.write_all(bytes)?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, &path)?;
     prune_pool3_disk_dir(dir, max_dir_bytes);
     Ok(())
 }
@@ -1997,24 +2022,39 @@ impl Pool3GpuCheckpointBank {
                 .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
                 .unwrap_or(2 * 1024 * 1024 * 1024);
             let (tx, rx) =
-                std::sync::mpsc::sync_channel::<(u64, i32, Arc<[u8]>)>(POOL3_WRITER_QUEUE_CAP);
+                std::sync::mpsc::sync_channel::<Pool3DiskMsg>(POOL3_WRITER_QUEUE_CAP);
             match std::thread::Builder::new()
                 .name("sm75-p3-writer".to_string())
                 .spawn(move || {
-                    while let Ok((key, tok_off, payload)) = rx.recv() {
-                        if let Err(err) = save_pool3_snapshot_file(
-                            &target_dir,
-                            key,
-                            tok_off,
-                            &payload,
-                            max_p3_bytes,
-                        ) {
-                            tracing::warn!(
+                    let mut write_errors_since_flush: u64 = 0;
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            Pool3DiskMsg::Save {
                                 key,
-                                dir = %target_dir.display(),
-                                error = %err,
-                                "Pool3 async disk checkpoint save failed"
-                            );
+                                token_offset: tok_off,
+                                payload,
+                            } => {
+                                if let Err(err) = save_pool3_snapshot_file(
+                                    &target_dir,
+                                    key,
+                                    tok_off,
+                                    &payload,
+                                    max_p3_bytes,
+                                ) {
+                                    write_errors_since_flush =
+                                        write_errors_since_flush.saturating_add(1);
+                                    tracing::error!(
+                                        key,
+                                        dir = %target_dir.display(),
+                                        error = %err,
+                                        "Pool3 async disk checkpoint save failed"
+                                    );
+                                }
+                            }
+                            Pool3DiskMsg::Flush(ack) => {
+                                let _ = ack.send(write_errors_since_flush);
+                                write_errors_since_flush = 0;
+                            }
                         }
                     }
                 }) {
@@ -2354,11 +2394,22 @@ impl Pool3GpuCheckpointBank {
                         }
                     }
                     if let Some(ref tx) = self.disk_writer_tx {
+                        let msg = Pool3DiskMsg::Save {
+                            key: spill_key,
+                            token_offset,
+                            payload,
+                        };
                         if blocking_disk {
-                            if tx.send((spill_key, token_offset, payload)).is_err() {
-                                tracing::warn!(key = spill_key, "Pool3 disk writer channel closed during drain");
+                            if tx.send(msg).is_err() {
+                                tracing::error!(key = spill_key, "Pool3 disk writer channel closed during drain");
+                                if let Some(ref mut slab) = self.host_slab {
+                                    slab.free_slot(slab_slot);
+                                }
+                                return Err(Sm75Error::Internal(format!(
+                                    "Pool3 disk writer channel closed during drain for key {spill_key}"
+                                )));
                             }
-                        } else if tx.try_send((spill_key, token_offset, payload)).is_err() {
+                        } else if tx.try_send(msg).is_err() {
                             tracing::debug!(key = spill_key, "Pool3 disk writer queue full; dropping checkpoint spill");
                         }
                     }
@@ -2379,14 +2430,16 @@ impl Pool3GpuCheckpointBank {
     }
 
     /// Spill all active GPU-resident checkpoint slots that carry a real (non-zero,
-    /// non-fallback) `block_hash` to host RAM, shared cache, and async disk writer.
-    /// Returns the number of checkpoint slots spilled.
+    /// non-fallback) `block_hash` to host RAM, shared cache, and async disk writer,
+    /// then flush the Pool 3 disk writer thread and propagate any errors.
     fn drain_all_active_slots(
         &mut self,
         runtime: &Arc<CudaRuntime>,
         stream: &CudaStream,
-    ) -> usize {
+    ) -> Result<usize> {
         let mut spilled = 0usize;
+        let mut failed_slots = 0usize;
+        let mut first_error: Option<String> = None;
         let active: Vec<(usize, u64)> = self
             .committed_offset
             .iter()
@@ -2405,7 +2458,11 @@ impl Pool3GpuCheckpointBank {
                 Ok(true) => spilled += 1,
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::warn!(
+                    failed_slots += 1;
+                    if first_error.is_none() {
+                        first_error = Some(format!("slot {slot} (hash {hash}): {err}"));
+                    }
+                    tracing::error!(
                         slot,
                         block_hash = hash,
                         error = %err,
@@ -2414,7 +2471,42 @@ impl Pool3GpuCheckpointBank {
                 }
             }
         }
-        spilled
+        let mut disk_flush_error: Option<String> = None;
+        if let Some(ref tx) = self.disk_writer_tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if tx.send(Pool3DiskMsg::Flush(ack_tx)).is_err() {
+                disk_flush_error = Some("Pool3 disk writer channel closed during flush".to_string());
+            } else {
+                match ack_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(0) => {}
+                    Ok(errs) => {
+                        disk_flush_error = Some(format!(
+                            "Pool3 disk writer reported {errs} write error(s) during drain"
+                        ));
+                    }
+                    Err(err) => {
+                        disk_flush_error = Some(format!("Pool3 disk flush timed out: {err}"));
+                    }
+                }
+            }
+        }
+        if failed_slots > 0 || disk_flush_error.is_some() {
+            let mut parts = Vec::new();
+            if failed_slots > 0 {
+                parts.push(format!(
+                    "{failed_slots} slot(s) failed (first: {})",
+                    first_error.as_deref().unwrap_or("unknown")
+                ));
+            }
+            if let Some(derr) = disk_flush_error {
+                parts.push(derr);
+            }
+            return Err(Sm75Error::Internal(format!(
+                "Pool3 drain incomplete: {}",
+                parts.join("; ")
+            )));
+        }
+        Ok(spilled)
     }
 
     /// Restore a lazy-pinned `HostStateSlab` checkpoint (`block_hash` or slot fallback key) into
@@ -15876,9 +15968,8 @@ impl ModelForward for Qwen4FullGpuRunner {
     }
 
     fn drain_pool3_gpu_checkpoints(&mut self) -> Result<usize> {
-        Ok(self
-            .pool3_bank
-            .drain_all_active_slots(&self.runtime, &self.stream))
+        self.pool3_bank
+            .drain_all_active_slots(&self.runtime, &self.stream)
     }
 
     fn set_grammar_mask_hook(&mut self, hook: Option<&GrammarMaskHook>) -> Result<()> {
@@ -18329,7 +18420,7 @@ mod tests {
             bank.mark_committed(2, 3072);
             // Slot 3 is empty: must be skipped.
 
-            let spilled = bank.drain_all_active_slots(&rt, &stream);
+            let spilled = bank.drain_all_active_slots(&rt, &stream).unwrap();
             assert_eq!(spilled, 2);
             assert!(!bank.has_committed(0, -1));
             assert!(!bank.has_committed(1, -1));

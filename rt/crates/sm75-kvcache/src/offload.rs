@@ -283,23 +283,28 @@ impl OffloadState {
         })?;
         let pending_spill = if removed.data_ready && removed.payload_len > 0 {
             if let Some(ref disk) = self.disk_tier {
-                let off = removed.slot_idx * self.slot_bytes;
-                let end = off + removed.payload_len;
-                let slab = self.pinned_slab.as_slice();
-                if end <= slab.len() {
-                    let mut buf = self
-                        .spill_buf_pool
-                        .pop()
-                        .unwrap_or_else(|| Vec::with_capacity(removed.payload_len));
-                    buf.clear();
-                    buf.extend_from_slice(&slab[off..end]);
-                    Some(PendingDiskSpill {
-                        disk: Arc::clone(disk),
-                        hash: lru_hash,
-                        payload: buf,
-                    })
-                } else {
+                // Skip redundant memcpy/CRC/pwrite when an immutable block is already persisted on disk.
+                if disk.contains(lru_hash) {
                     None
+                } else {
+                    let off = removed.slot_idx * self.slot_bytes;
+                    let end = off + removed.payload_len;
+                    let slab = self.pinned_slab.as_slice();
+                    if end <= slab.len() {
+                        let mut buf = self
+                            .spill_buf_pool
+                            .pop()
+                            .unwrap_or_else(|| Vec::with_capacity(removed.payload_len));
+                        buf.clear();
+                        buf.extend_from_slice(&slab[off..end]);
+                        Some(PendingDiskSpill {
+                            disk: Arc::clone(disk),
+                            hash: lru_hash,
+                            payload: buf,
+                        })
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
