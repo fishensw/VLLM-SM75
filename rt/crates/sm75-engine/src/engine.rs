@@ -347,6 +347,42 @@ impl InflightP2pState {
     }
 }
 
+/// Summary returned by [`Sm75Engine::sleep_all_islands`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepSummary {
+    pub stopped_islands: usize,
+    pub total_islands: usize,
+    pub flushed_to_disk_blocks: usize,
+    pub disk_flush_requested: bool,
+}
+
+/// Summary returned by [`Sm75Engine::wake_all_islands`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeSummary {
+    pub started_islands: usize,
+    pub total_islands: usize,
+    pub healthy_islands: usize,
+}
+
+/// Return whether shutdown/sleep should drain hot GPU KV blocks and Pool 3 checkpoints
+/// to shared CPU/disk offload before tearing down islands.
+///
+/// Defaults to `true` when `disk_kv_offload_dir` is non-empty or `cpu_kv_offload_gib > 0.0`.
+/// Setting `SM75_DRAIN_KV_ON_SHUTDOWN` to `0`, `false`, `off`, or `no` disables draining.
+pub fn drain_kv_on_shutdown_enabled(config: &Sm75Config) -> bool {
+    if let Ok(raw) = std::env::var("SM75_DRAIN_KV_ON_SHUTDOWN") {
+        return !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        );
+    }
+    let has_disk_dir = config
+        .disk_kv_offload_dir
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    has_disk_dir || config.cpu_kv_offload_gib > 0.0
+}
+
 pub struct Sm75Engine {
     config: Sm75Config,
     topology_plan: EngineTopologyPlan,
@@ -1470,6 +1506,16 @@ impl Sm75Engine {
             return Ok(false);
         };
         let devs = island.device_ids().to_vec();
+        if drain_kv_on_shutdown_enabled(&self.config) {
+            let (kv_blocks, pool3_ckpts) =
+                island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15));
+            tracing::info!(
+                island_id,
+                kv_blocks_exported = kv_blocks,
+                pool3_ckpts_spilled = pool3_ckpts,
+                "drained hot KV and Pool 3 checkpoints before island shutdown"
+            );
+        }
         island.shutdown();
         drop(island);
         // Clear both tracked prefixes and stale load metrics after teardown finishes.
@@ -1540,6 +1586,62 @@ impl Sm75Engine {
         Ok(true)
     }
 
+    /// Stop all running DP islands (draining hot KV + Pool 3 into shared RAM) while keeping
+    /// the process alive with PLE table, shared CPU KV, and shared Pool 3 RAM intact.
+    /// When `flush_to_disk` is `true`, also flushes shared CPU KV to Tier-3 disk.
+    pub fn sleep_all_islands(&self, flush_to_disk: bool) -> Result<SleepSummary> {
+        let total_islands = self.islands.len();
+        let mut stopped_islands = 0usize;
+        for id in 0..total_islands {
+            if self.stop_island(id)? {
+                stopped_islands += 1;
+            }
+        }
+        let flushed_to_disk_blocks = if flush_to_disk {
+            let shared_cpu = self.shared_cpu.lock().clone();
+            shared_cpu.map(|cpu| cpu.flush_all_to_disk()).unwrap_or(0)
+        } else {
+            0
+        };
+        tracing::info!(
+            stopped_islands,
+            total_islands,
+            flush_to_disk,
+            flushed_to_disk_blocks,
+            "Sm75Engine entered sleep mode"
+        );
+        Ok(SleepSummary {
+            stopped_islands,
+            total_islands,
+            flushed_to_disk_blocks,
+            disk_flush_requested: flush_to_disk,
+        })
+    }
+
+    /// Start all stopped DP islands in order, reusing shared PLE/CPU/disk stores and restoring
+    /// router health.
+    pub fn wake_all_islands(&self) -> Result<WakeSummary> {
+        let total_islands = self.islands.len();
+        let mut started_islands = 0usize;
+        for id in 0..total_islands {
+            if self.start_island(id)? {
+                started_islands += 1;
+            }
+        }
+        let healthy_islands = self.router.lock().snapshot().healthy_islands;
+        tracing::info!(
+            started_islands,
+            total_islands,
+            healthy_islands,
+            "Sm75Engine woke from sleep mode"
+        );
+        Ok(WakeSummary {
+            started_islands,
+            total_islands,
+            healthy_islands,
+        })
+    }
+
     /// Cleanly shut down all DP islands and join every GPU worker thread.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
@@ -1552,14 +1654,35 @@ impl Sm75Engine {
                 router.set_island_healthy(id, false);
             }
         }
+        let drain_enabled = drain_kv_on_shutdown_enabled(&self.config);
         for i in 0..self.islands.len() {
             // Serialize against concurrent `start_island`/`stop_island` so an island cannot be
             // resurrected after `shutdown()` marks `shut_down = true`.
             let _lifecycle_guard = self.island_lifecycle_locks[i].lock();
             if let Some(island) = self.islands[i].write().take() {
+                if drain_enabled {
+                    let (kv_blocks, pool3_ckpts) =
+                        island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15));
+                    tracing::info!(
+                        island_id = i,
+                        kv_blocks_exported = kv_blocks,
+                        pool3_ckpts_spilled = pool3_ckpts,
+                        "drained hot KV and Pool 3 checkpoints before engine shutdown"
+                    );
+                }
                 island.shutdown();
             }
             self.router.lock().reset_island_prefixes(i);
+        }
+        if drain_enabled {
+            let shared_cpu = self.shared_cpu.lock().clone();
+            if let Some(cpu) = shared_cpu {
+                let flushed = cpu.flush_all_to_disk();
+                tracing::info!(
+                    flushed_blocks = flushed,
+                    "flushed shared CPU KV offload to Tier-3 disk on shutdown"
+                );
+            }
         }
         tracing::info!(
             model = %self.config.served_model_name,
@@ -1691,5 +1814,62 @@ mod lifecycle_tests {
             assert!(lock.read().is_none());
         }
         assert!(!engine.is_ready());
+    }
+
+    #[test]
+    fn sleep_and_wake_all_islands_preserve_shared_offload_and_restore_health() {
+        let engine = mock_dp2_engine();
+        // Verify drain helper respects default config (cpu_kv_offload_gib > 0.0).
+        assert!(drain_kv_on_shutdown_enabled(&engine.config));
+
+        // Ensure shared CPU offload store is initialized and populated with a hot KV block.
+        let shared_cpu = {
+            let guard = engine.shared_cpu.lock();
+            guard.clone()
+        };
+        if let Some(cpu) = shared_cpu.as_ref() {
+            let payload = vec![0xA5u8; 64];
+            let _ = cpu.save_block_bytes(4242, &payload);
+        }
+
+        let sleep = engine
+            .sleep_all_islands(false)
+            .expect("sleep_all_islands should succeed");
+        assert_eq!(sleep.stopped_islands, 2);
+        assert_eq!(sleep.total_islands, 2);
+        assert!(!sleep.disk_flush_requested);
+        assert!(!engine.is_ready());
+        let snap_sleeping = engine.router.lock().snapshot();
+        assert_eq!(snap_sleeping.healthy_islands, 0);
+        for lock in &engine.islands {
+            assert!(lock.read().is_none());
+        }
+        if let Some(cpu) = shared_cpu.as_ref() {
+            assert!(
+                cpu.is_committed(4242),
+                "hot KV block must survive sleep_all_islands in shared CPU offload"
+            );
+        }
+
+        let wake = engine
+            .wake_all_islands()
+            .expect("wake_all_islands should succeed");
+        assert_eq!(wake.started_islands, 2);
+        assert_eq!(wake.total_islands, 2);
+        assert_eq!(wake.healthy_islands, 2);
+        assert!(engine.is_ready());
+        let snap_awake = engine.router.lock().snapshot();
+        assert_eq!(snap_awake.healthy_islands, 2);
+        for lock in &engine.islands {
+            assert!(lock.read().is_some());
+        }
+        if let Some(cpu) = shared_cpu.as_ref() {
+            assert!(
+                cpu.is_committed(4242),
+                "hot KV block must remain committed after wake_all_islands"
+            );
+        }
+
+        engine.shutdown();
     }
 }

@@ -142,6 +142,11 @@ enum IslandCommand {
         hashes: Vec<sm75_kvcache::BlockHash>,
         pool3_slot: Option<i32>,
     },
+    DrainHotKvToOffload {
+        max_blocks: usize,
+        deadline: Instant,
+        done: std_mpsc::Sender<(usize, usize)>,
+    },
 }
 
 struct InboxState {
@@ -1183,6 +1188,27 @@ impl EngineIsland {
             .push(IslandCommand::ReleaseP2pSrcPins { hashes, pool3_slot });
     }
 
+    /// Export hot GPU-resident KV blocks and active Pool 3 checkpoints into shared CPU/disk offload
+    /// before tearing down this island. Returns `(kv_blocks_exported, pool3_ckpts_spilled)`.
+    pub fn drain_hot_kv_to_offload(&self, max_blocks: usize, timeout: Duration) -> (usize, usize) {
+        if self.shut_down.load(Ordering::Acquire) {
+            return (0, 0);
+        }
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .inbox
+            .push(IslandCommand::DrainHotKvToOffload {
+                max_blocks,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .is_err()
+        {
+            return (0, 0);
+        }
+        rx.recv_timeout(timeout).unwrap_or((0, 0))
+    }
+
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
@@ -1914,6 +1940,58 @@ fn island_coordinator_main(
                         }
                     };
                     let _ = done.send(exported);
+                }
+                IslandCommand::DrainHotKvToOffload {
+                    max_blocks,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send((0, 0));
+                        continue;
+                    }
+                    let kv_exported = match kv.export_all_gpu_blocks_to_offload(max_blocks) {
+                        Ok(ops) if !ops.is_empty() => {
+                            let pre_copied = ops.iter().filter(|op| op.data_copied).count();
+                            let res =
+                                execute_worker_kv_dma(&workers, &mut kv, &metrics, &ops, island_id);
+                            kv.sync_l2_metrics();
+                            metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
+                            match res {
+                                Ok(dma_committed) => dma_committed + pre_copied,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        island_id,
+                                        ops = ops.len(),
+                                        error = %err,
+                                        "drain hot KV export DMA failed"
+                                    );
+                                    0
+                                }
+                            }
+                        }
+                        Ok(_) => 0,
+                        Err(err) => {
+                            tracing::warn!(
+                                island_id,
+                                error = %err,
+                                "drain hot KV export planning failed"
+                            );
+                            0
+                        }
+                    };
+                    let pool3_spilled = match workers.drain_pool3_checkpoints() {
+                        Ok(spilled) => spilled,
+                        Err(err) => {
+                            tracing::warn!(
+                                island_id,
+                                error = %err,
+                                "drain Pool 3 checkpoints failed"
+                            );
+                            0
+                        }
+                    };
+                    let _ = done.send((kv_exported, pool3_spilled));
                 }
                 IslandCommand::CollectGpuPrefixBlocks {
                     block_hashes,

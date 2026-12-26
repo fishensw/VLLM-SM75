@@ -223,6 +223,29 @@ impl RequestExecutor for EngineServerAdapter {
     fn start_island(&self, island_id: usize) -> sm75_core::Result<bool> {
         self.engine.start_island(island_id)
     }
+
+    fn sleep_all(&self, flush_to_disk: bool) -> sm75_core::Result<serde_json::Value> {
+        let summary = self.engine.sleep_all_islands(flush_to_disk)?;
+        Ok(serde_json::json!({
+            "stopped_islands": summary.stopped_islands,
+            "total_islands": summary.total_islands,
+            "flushed_to_disk_blocks": summary.flushed_to_disk_blocks,
+            "disk_flush_requested": summary.disk_flush_requested,
+        }))
+    }
+
+    fn wake_all(&self) -> sm75_core::Result<serde_json::Value> {
+        let summary = self.engine.wake_all_islands()?;
+        Ok(serde_json::json!({
+            "started_islands": summary.started_islands,
+            "total_islands": summary.total_islands,
+            "healthy_islands": summary.healthy_islands,
+        }))
+    }
+
+    fn shutdown(&self) {
+        self.engine.shutdown();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2053,10 +2076,14 @@ async fn async_main(applied_nccl_defaults: Vec<(&'static str, &'static str)>) ->
     };
     let bind_addr = SocketAddr::new(ip, cfg.port);
 
-    if let Err(e) = serve(state, bind_addr).await {
+    let exec_for_shutdown = Arc::clone(&state.executor);
+    let serve_res = serve(state, bind_addr).await;
+    if let Err(e) = serve_res {
         tracing::error!(error = %e, "sm75-rt server exited with error");
+        exec_for_shutdown.shutdown();
         return ExitCode::FAILURE;
     }
+    exec_for_shutdown.shutdown();
 
     ExitCode::SUCCESS
 }

@@ -190,6 +190,19 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     fn start_island(&self, _island_id: usize) -> Result<bool> {
         Ok(false)
     }
+
+    /// Stop all running DP islands while keeping the process and shared KV/PLE stores alive.
+    fn sleep_all(&self, _flush_to_disk: bool) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({ "supported": false }))
+    }
+
+    /// Restart all stopped DP islands in order, reusing shared KV/PLE stores.
+    fn wake_all(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({ "supported": false }))
+    }
+
+    /// Gracefully drain and shut down the underlying engine on server exit.
+    fn shutdown(&self) {}
 }
 
 /// RAII guard that calls `executor.cancel(&request_id)` on drop unless `.disarm()`ed

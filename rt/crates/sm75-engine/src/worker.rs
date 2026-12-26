@@ -495,6 +495,7 @@ enum WorkerCommand {
         block_hash: u64,
         token_offset: i32,
     },
+    DrainPool3Checkpoints,
 }
 
 struct BroadcastPayload {
@@ -1992,6 +1993,45 @@ impl WorkerPool {
         Ok(())
     }
 
+    /// Spill all active GPU-resident Pool 3 checkpoints across all TP ranks to shared RAM/disk.
+    pub fn drain_pool3_checkpoints(&self) -> Result<usize> {
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for drain_pool3_checkpoints".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during drain_pool3_checkpoints".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::DrainPool3Checkpoints);
+        guard.completed_ranks = 0;
+        guard.pool3_completed = None;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let completed = guard.pool3_completed.take();
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(completed.unwrap_or(0))
+    }
+
     /// Wait until every GPU worker thread has parked on the idle condvar (0% spin -> P8 idle).
     pub fn wait_until_all_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -2594,6 +2634,31 @@ fn worker_thread_inner(
             } => {
                 model.commit_pool3_p2p_slot(ckpt_slot, block_hash, token_offset);
                 let mut guard = shared.mu.lock();
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::DrainPool3Checkpoints => {
+                let res = model.drain_pool3_gpu_checkpoints();
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(done) => {
+                        guard.pool3_completed = Some(match guard.pool3_completed {
+                            Some(prev) => prev.max(done),
+                            None => done,
+                        });
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
                 guard.completed_ranks += 1;
                 if guard.completed_ranks == shared.world_size {
                     shared.done_cv.notify_one();
