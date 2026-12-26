@@ -7,7 +7,7 @@
 
 use ahash::{AHashMap, RandomState};
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::time::Instant;
 
@@ -659,6 +659,35 @@ impl RadixPrefixCache {
 
     pub fn cpu_offloaded_count(&self) -> usize {
         self.cpu_offloaded_count
+    }
+
+    /// Collect all committed GPU-resident block hashes that are not yet marked CPU-offloaded,
+    /// ordered parent-before-child via BFS from the radix roots so prefix chains stay intact
+    /// when truncated by `max_blocks`.
+    pub fn collect_gpu_resident_hashes(&self) -> Vec<BlockHash> {
+        let mut roots: Vec<(u64, BlockHash)> = self
+            .nodes
+            .values()
+            .filter(|n| n.parent.is_none_or(|p| !self.nodes.contains_key(&p)))
+            .map(|n| (n.last_access_tick, n.hash))
+            .collect();
+        // Visit hotter prefix trees first while preserving parent-before-child order.
+        roots.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut queue: VecDeque<BlockHash> = roots.into_iter().map(|(_, h)| h).collect();
+        let mut out = Vec::with_capacity(self.gpu_resident_count);
+        while let Some(hash) = queue.pop_front() {
+            let Some(node) = self.nodes.get(&hash) else {
+                continue;
+            };
+            if node.block_id.is_some_and(|id| id >= 0) && !node.in_cpu_offload {
+                out.push(hash);
+            }
+            for &child in &node.children {
+                queue.push_back(child);
+            }
+        }
+        out
     }
 
     pub fn gds_clock(&self) -> f64 {

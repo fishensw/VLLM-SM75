@@ -19,7 +19,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SendError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -419,9 +419,14 @@ fn write_index_atomic(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     let mut f = File::create(tmp_path)?;
-    f.write_all(bytes)?;
-    f.sync_data()?;
-    fs::rename(tmp_path, index_path)?;
+    if let Err(err) = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_data())
+        .and_then(|()| fs::rename(tmp_path, index_path))
+    {
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -443,6 +448,7 @@ pub struct DiskKvOffloadStore {
     next_gen: AtomicU64,
     flush_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     index_flush_signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    index_persist_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<DiskIndexState>>,
     counters: Arc<DiskCounters>,
     writer_tx: Mutex<Option<SyncSender<WriteJob>>>,
@@ -600,12 +606,14 @@ impl DiskKvOffloadStore {
         let index_dirty = Arc::new(AtomicBool::new(false));
         let flush_notify = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
         let index_flush_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let index_persist_lock = Arc::new(Mutex::new(()));
 
         let index_flusher_handle = if persistent {
             let flusher_state = Arc::clone(&state);
             let flusher_counters = Arc::clone(&counters);
             let flusher_dirty = Arc::clone(&index_dirty);
             let flusher_signal = Arc::clone(&index_flush_signal);
+            let flusher_persist_lock = Arc::clone(&index_persist_lock);
             let flusher_index_path = index_path.clone();
             let flusher_index_tmp_path = index_tmp_path.clone();
             let handle = thread::Builder::new()
@@ -628,9 +636,13 @@ impl DiskKvOffloadStore {
                             break;
                         }
                     }
-                    flusher_counters
+                    let _persist_guard = flusher_persist_lock.lock();
+                    let observed_dirty = flusher_counters
                         .dirty_since_index_save
-                        .store(0, Ordering::Relaxed);
+                        .swap(0, Ordering::AcqRel);
+                    if observed_dirty == 0 && !flusher_dirty.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let bytes = flusher_state.lock().serialize_index(
                         namespace_hash,
                         slot_bytes,
@@ -639,6 +651,10 @@ impl DiskKvOffloadStore {
                     );
                     if write_index_atomic(&flusher_index_path, &flusher_index_tmp_path, &bytes)
                         .is_ok()
+                        && flusher_counters
+                            .dirty_since_index_save
+                            .load(Ordering::Acquire)
+                            == 0
                     {
                         flusher_dirty.store(false, Ordering::Release);
                     }
@@ -834,6 +850,7 @@ impl DiskKvOffloadStore {
             next_gen: AtomicU64::new(1),
             flush_notify,
             index_flush_signal,
+            index_persist_lock,
             state,
             counters,
             writer_tx: Mutex::new(Some(tx)),
@@ -918,6 +935,60 @@ impl DiskKvOffloadStore {
         }) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                let notify_empty = {
+                    let mut st = self.state.lock();
+                    if st.pending.get(&hash).is_some_and(|(g, _)| *g == generation) {
+                        st.pending.remove(&hash);
+                    }
+                    st.pending.is_empty()
+                };
+                if notify_empty {
+                    let _g = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                    self.flush_notify.1.notify_all();
+                }
+                self.counters
+                    .dropped_blocks_total
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Blocking variant of `enqueue_save` for graceful shutdown/sleep drain so hot KV blocks
+    /// are not dropped due to writer queue saturation. Returns `false` only when the payload
+    /// is invalid or the background writer channel is closed.
+    pub fn enqueue_save_blocking(&self, hash: BlockHash, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() || bytes.len() > self.slot_bytes {
+            return false;
+        }
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let payload = Arc::new(bytes);
+        {
+            let mut st = self.state.lock();
+            st.pending.insert(hash, (generation, Arc::clone(&payload)));
+        }
+        let tx = self.writer_tx.lock().clone();
+        let Some(tx) = tx else {
+            let notify_empty = {
+                let mut st = self.state.lock();
+                if st.pending.get(&hash).is_some_and(|(g, _)| *g == generation) {
+                    st.pending.remove(&hash);
+                }
+                st.pending.is_empty()
+            };
+            if notify_empty {
+                let _g = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                self.flush_notify.1.notify_all();
+            }
+            return false;
+        };
+        match tx.send(WriteJob {
+            hash,
+            generation,
+            payload,
+        }) {
+            Ok(()) => true,
+            Err(SendError(_)) => {
                 let notify_empty = {
                     let mut st = self.state.lock();
                     if st.pending.get(&hash).is_some_and(|(g, _)| *g == generation) {
@@ -1056,6 +1127,23 @@ impl DiskKvOffloadStore {
         Ok(())
     }
 
+    /// Record a mid-prefix fork checkpoint marker in Tier-3 disk without overwriting an
+    /// existing payload checkpoint. Used during shutdown/sleep export so restart recovery
+    /// recognizes GPU-resident Pool 3 checkpoints.
+    pub fn record_checkpoint(&self, hash: BlockHash) {
+        if !self.persistent || self.contains_checkpoint(hash) {
+            return;
+        }
+        if let Err(err) = self.save_checkpoint(hash, &[]) {
+            tracing::warn!(hash, error = %err, "DiskKvOffloadStore record_checkpoint failed");
+        }
+    }
+
+    /// Synchronously persist `kv_tier3_index.bin` atomically when persistent mode is enabled.
+    pub fn save_index_now(&self) -> Result<()> {
+        self.persist_index()
+    }
+
     /// Check whether a persisted mid-prefix fork checkpoint exists for `hash`.
     pub fn contains_checkpoint(&self, hash: BlockHash) -> bool {
         self.persistent && self.checkpoint_path(hash).is_file()
@@ -1098,6 +1186,10 @@ impl DiskKvOffloadStore {
         if !self.persistent {
             return Ok(());
         }
+        let _persist_guard = self.index_persist_lock.lock();
+        self.counters
+            .dirty_since_index_save
+            .store(0, Ordering::Release);
         let bytes = self.state.lock().serialize_index(
             self.namespace_hash,
             self.slot_bytes,
@@ -1106,10 +1198,14 @@ impl DiskKvOffloadStore {
         );
         write_index_atomic(&self.index_path, &self.index_tmp_path, &bytes)
             .map_err(Sm75Error::Io)?;
-        self.index_dirty.store(false, Ordering::Release);
-        self.counters
+        if self
+            .counters
             .dirty_since_index_save
-            .store(0, Ordering::Relaxed);
+            .load(Ordering::Acquire)
+            == 0
+        {
+            self.index_dirty.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1124,7 +1220,7 @@ impl DiskKvOffloadStore {
                 .unwrap_or_else(|e| e.into_inner());
         }
         drop(guard);
-        if self.persistent && self.index_dirty.load(Ordering::Acquire) {
+        if self.persistent {
             if let Err(err) = self.persist_index() {
                 tracing::warn!(error = %err, "DiskKvOffloadStore index flush failed");
             }
@@ -1451,6 +1547,61 @@ mod tests {
 
         drop(cpu);
         drop(disk);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_all_to_disk_drains_ram_blocks_and_persists_index() {
+        let dir = unique_temp_dir("flush-all-to-disk");
+        let slot_bytes = 1024usize;
+        let capacity = 64 * 1024u64;
+        let ns = 0x55AA_1234u64;
+
+        let payloads: Vec<(BlockHash, Vec<u8>)> = (1..=6u64)
+            .map(|i| (1000 + i, vec![(i as u8) * 0x11; slot_bytes]))
+            .collect();
+
+        {
+            let disk =
+                Arc::new(DiskKvOffloadStore::open_persistent(&dir, capacity, slot_bytes, ns).unwrap());
+            let cpu = CpuKvOffloadStore::new_mock_cpu(slot_bytes * 8, slot_bytes)
+                .unwrap()
+                .with_disk_tier(Arc::clone(&disk));
+
+            for (hash, data) in &payloads {
+                assert_eq!(cpu.save_block_bytes(*hash, data).unwrap(), None);
+            }
+            // No block has spilled yet because CPU RAM fits all 6 blocks.
+            assert_eq!(disk.stats().stored_blocks, 0);
+
+            let flushed = cpu.flush_all_to_disk();
+            assert_eq!(flushed, payloads.len());
+            assert_eq!(disk.stats().stored_blocks, payloads.len());
+            assert_eq!(disk.stats().pending_blocks, 0);
+            assert_eq!(disk.stats().dropped_blocks_total, 0);
+
+            // Second flush is a no-op since all blocks are already in Tier-3 disk.
+            assert_eq!(cpu.flush_all_to_disk(), 0);
+
+            // Record a checkpoint marker and ensure it survives reopen too.
+            cpu.record_disk_checkpoint(1003);
+            assert!(disk.contains_checkpoint(1003));
+        }
+
+        // Reopen persistent store and verify 100% recovery of all blocks and checkpoint marker.
+        let reopened = DiskKvOffloadStore::open_persistent(&dir, capacity, slot_bytes, ns).unwrap();
+        assert_eq!(reopened.recovered_blocks_on_open(), payloads.len());
+        assert!(reopened.contains_checkpoint(1003));
+
+        let mut buf = vec![0u8; slot_bytes];
+        for (hash, expected) in &payloads {
+            assert!(reopened.contains(*hash));
+            let n = reopened.read_block_into(*hash, &mut buf).unwrap();
+            assert_eq!(n, Some(slot_bytes));
+            assert_eq!(&buf, expected);
+        }
+
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

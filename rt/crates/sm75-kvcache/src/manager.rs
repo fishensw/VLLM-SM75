@@ -1159,6 +1159,72 @@ impl KvCacheManager {
         Ok(ops)
     }
 
+    /// Record a mid-prefix fork checkpoint marker in Tier-3 disk offload if configured.
+    pub fn record_disk_checkpoint(&self, hash: BlockHash) {
+        if let Some(ref offload) = self.offload {
+            offload.record_disk_checkpoint(hash);
+        }
+    }
+
+    /// Export all unspilled committed GPU-resident KV blocks (up to `max_blocks` when non-zero)
+    /// into Tier-2 CPU offload without evicting them from GPU, and record active GPU-resident
+    /// Pool 3 checkpoint hashes in Tier-3 disk so restart recovery recognizes them.
+    pub fn export_all_gpu_blocks_to_offload(
+        &mut self,
+        max_blocks: usize,
+    ) -> Result<Vec<KvBlockTransferOp>> {
+        let Some(ref offload) = self.offload else {
+            return Ok(Vec::new());
+        };
+        let ckpt_hashes = self.pool3.gpu_resident_block_hashes();
+        for hash in ckpt_hashes {
+            offload.record_disk_checkpoint(hash);
+        }
+
+        let mut hashes = self.radix.collect_gpu_resident_hashes();
+        if max_blocks > 0 && hashes.len() > max_blocks {
+            hashes.truncate(max_blocks);
+        }
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ops = Vec::new();
+        for hash in hashes {
+            let Some(gpu_block_id) = self.radix.get(hash).and_then(|n| n.block_id) else {
+                continue;
+            };
+            if gpu_block_id < 0 {
+                continue;
+            }
+            let already_committed = self
+                .offload
+                .as_ref()
+                .is_some_and(|o| o.is_committed(hash));
+            if already_committed {
+                continue;
+            }
+            match self.save_gpu_block_to_offload(hash, gpu_block_id) {
+                Ok(Some(evicted)) => self.handle_cpu_lru_evicted(evicted),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        hash,
+                        gpu_block_id,
+                        error = %err,
+                        "export_all_gpu_blocks_to_offload failed to save block; skipping"
+                    );
+                    continue;
+                }
+            }
+            self.radix.mark_cpu_offloaded(hash, true);
+            if let Some(op) = self.pending_kv_transfers.pop() {
+                ops.push(op);
+            }
+        }
+        Ok(ops)
+    }
+
     fn save_gpu_block_to_offload(
         &mut self,
         hash: BlockHash,
@@ -2562,5 +2628,81 @@ mod tests {
             Some(h1)
         );
         mgr.offload = Some(offload);
+    }
+
+    #[test]
+    fn export_all_gpu_blocks_to_offload_exports_branching_tree_and_records_pool3_ckpt() {
+        let mut mgr = make_test_manager(8, 2);
+        let ps = mgr.logical_page_size();
+        let page_bytes = mgr.allocator().decoupled_page_bytes();
+        let dir = std::env::temp_dir().join(format!(
+            "sm75-export-all-gpu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let aligned_slot = ((page_bytes + 4095) / 4096) * 4096;
+        let disk = Arc::new(
+            crate::disk_offload::DiskKvOffloadStore::open_persistent(
+                &dir,
+                (aligned_slot * 8) as u64,
+                page_bytes,
+                0xCAFE,
+            )
+            .unwrap(),
+        );
+        let offload = Arc::new(
+            CpuKvOffloadStore::new_mock_cpu(page_bytes * 8, page_bytes)
+                .unwrap()
+                .with_disk_tier(Arc::clone(&disk)),
+        );
+        mgr.offload = Some(Arc::clone(&offload));
+
+        // Build a branching radix tree: h_root -> {h_a, h_b}.
+        let h_root = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h_a = compute_block_hashes(&(100..100 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h_b = compute_block_hashes(&(200..200 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let bid_root = mgr.allocator_mut().alloc_kv_block().unwrap();
+        let bid_a = mgr.allocator_mut().alloc_kv_block().unwrap();
+        let bid_b = mgr.allocator_mut().alloc_kv_block().unwrap();
+        mgr.radix_mut()
+            .insert_or_touch(None, h_root, bid_root, 1.0, None);
+        mgr.radix_mut()
+            .insert_or_touch(Some(h_root), h_a, bid_a, 1.0, None);
+        mgr.radix_mut()
+            .insert_or_touch(Some(h_root), h_b, bid_b, 1.0, None);
+
+        // Attach a GPU-resident Pool 3 checkpoint on h_a.
+        let ckpt_slot = mgr.reserve_pool3_ckpt_slot().unwrap();
+        mgr.commit_planned_pool3_checkpoint(h_a, ckpt_slot, ps * 2, 1);
+
+        // Collect order must keep h_root before both children.
+        let collected = mgr.radix().collect_gpu_resident_hashes();
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0], h_root);
+        assert!(collected[1..].contains(&h_a));
+        assert!(collected[1..].contains(&h_b));
+
+        let ops = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
+        assert_eq!(ops.len(), 3);
+        for h in [h_root, h_a, h_b] {
+            let node = mgr.radix().get(h).unwrap();
+            assert!(node.in_cpu_offload, "block {h} must be marked cpu-offloaded");
+            assert!(offload.is_committed(h), "block {h} must be committed in offload");
+        }
+        assert!(disk.contains_checkpoint(h_a));
+        assert!(!disk.contains_checkpoint(h_b));
+
+        // Second export with all blocks already offloaded is a no-op.
+        let ops_again = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
+        assert!(ops_again.is_empty());
+
+        drop(mgr);
+        drop(offload);
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

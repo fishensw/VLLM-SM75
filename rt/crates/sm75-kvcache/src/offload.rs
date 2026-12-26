@@ -634,6 +634,63 @@ impl CpuKvOffloadStore {
             .is_some_and(|disk| disk.contains_checkpoint(hash))
     }
 
+    /// Record a mid-prefix fork checkpoint marker in Tier-3 disk when persistent offload is active.
+    pub fn record_disk_checkpoint(&self, hash: BlockHash) {
+        if let Some(disk) = self.disk_tier() {
+            disk.record_checkpoint(hash);
+        }
+    }
+
+    /// Drain all RAM-resident committed KV blocks not yet present in Tier-3 disk via blocking
+    /// sends, wait for all background writes to complete, and atomically persist the Tier-3 index.
+    /// Returns the number of blocks enqueued for Tier-3 persistence.
+    pub fn flush_all_to_disk(&self) -> usize {
+        let Some(disk) = self.disk_tier() else {
+            return 0;
+        };
+        let hashes: Vec<BlockHash> = {
+            let mut inner = self.state.lock();
+            let candidates: Vec<BlockHash> = inner
+                .entries
+                .iter()
+                .filter_map(|(&h, rec)| {
+                    if rec.data_ready && rec.payload_len > 0 && !disk.contains(h) {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for &h in &candidates {
+                inner.add_in_flight(h);
+            }
+            candidates
+        };
+
+        let mut flushed = 0usize;
+        for hash in hashes {
+            let payload = {
+                let inner = self.state.lock();
+                inner.entries.get(&hash).and_then(|rec| {
+                    if !rec.data_ready || rec.payload_len == 0 {
+                        return None;
+                    }
+                    let offset = rec.slot_idx * inner.slot_bytes;
+                    let slice = &inner.pinned_slab.as_slice()[offset..offset + rec.payload_len];
+                    Some(slice.to_vec())
+                })
+            };
+            if let Some(bytes) = payload {
+                if disk.enqueue_save_blocking(hash, bytes) {
+                    flushed += 1;
+                }
+            }
+            self.state.lock().clear_in_flight(hash);
+        }
+        disk.flush();
+        flushed
+    }
+
     /// Count how many contiguous hashes from the start of `hashes` are committed in RAM or Tier-3 disk.
     /// Uses at most one lock acquisition on `self.state` and one on `disk`.
     pub fn count_committed_prefix(&self, hashes: &[BlockHash]) -> usize {
