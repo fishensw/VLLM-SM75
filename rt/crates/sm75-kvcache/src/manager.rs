@@ -777,6 +777,16 @@ impl KvCacheManager {
     }
 
     fn handle_cpu_lru_evicted(&mut self, old_cpu_hash: BlockHash) {
+        let spilled_to_disk = self
+            .offload
+            .as_ref()
+            .is_some_and(|o| o.is_in_disk_tier(old_cpu_hash));
+        if spilled_to_disk {
+            // Keep Radix node marked offloaded so future revisits can promote it back from Tier-3 disk.
+            self.radix.mark_cpu_offloaded(old_cpu_hash, true);
+            self.remove_state_tier_entry_and_sync(old_cpu_hash);
+            return;
+        }
         self.radix.mark_cpu_offloaded(old_cpu_hash, false);
         // Always release any L2 slab slot bound to `old_cpu_hash` and keep `state_count == L1 + L2`.
         self.remove_state_tier_entry_and_sync(old_cpu_hash);
