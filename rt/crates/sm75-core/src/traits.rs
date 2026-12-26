@@ -153,6 +153,12 @@ pub trait ModelForward: Send + Sync {
     /// Update destination rank's Pool 3 GPU bank metadata after a P2P slot copy commits.
     fn commit_pool3_p2p_slot(&mut self, _ckpt_slot: i32, _block_hash: u64, _token_offset: i32) {}
 
+    /// Spill all active GPU-resident Pool 3 checkpoint slots to shared RAM/disk.
+    /// Returns the number of checkpoint slots spilled.
+    fn drain_pool3_gpu_checkpoints(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Optional per-step compact vocabulary grammar bitmask hook applied prior to sampling.
     fn set_grammar_mask_hook(&mut self, _hook: Option<&GrammarMaskHook>) -> Result<()> {
         Ok(())

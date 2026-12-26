@@ -2255,6 +2255,17 @@ impl Pool3GpuCheckpointBank {
         block_hash: Option<u64>,
         ckpt_slot: usize,
     ) -> Result<bool> {
+        self.spill_slot_to_host_inner(runtime, stream, block_hash, ckpt_slot, false)
+    }
+
+    fn spill_slot_to_host_inner(
+        &mut self,
+        runtime: &Arc<CudaRuntime>,
+        stream: &CudaStream,
+        block_hash: Option<u64>,
+        ckpt_slot: usize,
+        blocking_disk: bool,
+    ) -> Result<bool> {
         let Some(token_offset) = self.committed_offset.get(ckpt_slot).copied().flatten() else {
             self.evict(ckpt_slot);
             return Ok(false);
@@ -2343,7 +2354,11 @@ impl Pool3GpuCheckpointBank {
                         }
                     }
                     if let Some(ref tx) = self.disk_writer_tx {
-                        if tx.try_send((spill_key, token_offset, payload)).is_err() {
+                        if blocking_disk {
+                            if tx.send((spill_key, token_offset, payload)).is_err() {
+                                tracing::warn!(key = spill_key, "Pool3 disk writer channel closed during drain");
+                            }
+                        } else if tx.try_send((spill_key, token_offset, payload)).is_err() {
                             tracing::debug!(key = spill_key, "Pool3 disk writer queue full; dropping checkpoint spill");
                         }
                     }
@@ -2361,6 +2376,45 @@ impl Pool3GpuCheckpointBank {
         }
         self.evict(ckpt_slot);
         Ok(true)
+    }
+
+    /// Spill all active GPU-resident checkpoint slots that carry a real (non-zero,
+    /// non-fallback) `block_hash` to host RAM, shared cache, and async disk writer.
+    /// Returns the number of checkpoint slots spilled.
+    fn drain_all_active_slots(
+        &mut self,
+        runtime: &Arc<CudaRuntime>,
+        stream: &CudaStream,
+    ) -> usize {
+        let mut spilled = 0usize;
+        let active: Vec<(usize, u64)> = self
+            .committed_offset
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, off)| {
+                (*off)?;
+                let hash = self.gpu_slot_hashes.get(slot).copied().flatten()?;
+                if hash == 0 || hash == Self::fallback_slot_key(slot) {
+                    return None;
+                }
+                Some((slot, hash))
+            })
+            .collect();
+        for (slot, hash) in active {
+            match self.spill_slot_to_host_inner(runtime, stream, Some(hash), slot, true) {
+                Ok(true) => spilled += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        slot,
+                        block_hash = hash,
+                        error = %err,
+                        "Pool3 checkpoint drain failed for GPU slot"
+                    );
+                }
+            }
+        }
+        spilled
     }
 
     /// Restore a lazy-pinned `HostStateSlab` checkpoint (`block_hash` or slot fallback key) into
@@ -15821,6 +15875,12 @@ impl ModelForward for Qwen4FullGpuRunner {
         }
     }
 
+    fn drain_pool3_gpu_checkpoints(&mut self) -> Result<usize> {
+        Ok(self
+            .pool3_bank
+            .drain_all_active_slots(&self.runtime, &self.stream))
+    }
+
     fn set_grammar_mask_hook(&mut self, hook: Option<&GrammarMaskHook>) -> Result<()> {
         self.grammar_mask_hook = hook.filter(|h| h.has_any_mask()).cloned();
         Ok(())
@@ -18189,6 +18249,133 @@ mod tests {
         assert!(!spill_bank.host_spill.contains_key(&0xBB01));
         assert!(spill_bank.host_spill.contains_key(&0xBB02));
         assert!(spill_bank.host_spill.contains_key(&0xBB03));
+    }
+
+    #[test]
+    fn pool3_drain_all_active_slots_publishes_to_shared_ram_and_flushes_disk_on_drop() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let stream = rt.create_stream().unwrap();
+        let unique_ns = 0x504F_4F4C_3344_524Eu64
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sm75_pool3_drain_test_{}_{}",
+            std::process::id(),
+            unique_ns
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (ssm_b, conv_b, ple_b, expected_total);
+        let pat0_ssm: Vec<u8>;
+        let pat0_conv: Vec<u8>;
+        let pat0_ple: Vec<u8>;
+        let pat1_ssm: Vec<u8>;
+        let pat1_conv: Vec<u8>;
+        let pat1_ple: Vec<u8>;
+
+        // Hold an extra ref on the shared cache so Drop of `bank` does not evict it before we verify.
+        retain_shared_pool3_cache_ref((unique_ns, 0), 1024 * 1024);
+
+        {
+            let mut bank = Pool3GpuCheckpointBank::with_host_spill_cap(2, 1, 16, true, 4, 4);
+            bank.set_shared_cache_key(unique_ns, 0, 1024 * 1024);
+            bank.set_disk_dir(Some(tmp_dir.clone()));
+
+            bank.ensure_slot(&rt, &stream, 0).unwrap();
+            bank.ensure_slot(&rt, &stream, 1).unwrap();
+            bank.ensure_slot(&rt, &stream, 2).unwrap();
+
+            ssm_b = bank.gdn_ssm_slot_bytes();
+            conv_b = bank.gdn_conv_slot_bytes();
+            ple_b = bank.ple_conv_slot_bytes();
+            expected_total = bank.host_slab_slot_bytes();
+
+            pat0_ssm = (0..ssm_b).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+            pat0_conv = (0..conv_b).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+            pat0_ple = (0..ple_b).map(|i| ((i * 17 + 1) & 0xFF) as u8).collect();
+
+            pat1_ssm = (0..ssm_b).map(|i| ((i * 19 + 11) & 0xFF) as u8).collect();
+            pat1_conv = (0..conv_b).map(|i| ((i * 23 + 9) & 0xFF) as u8).collect();
+            pat1_ple = (0..ple_b).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+
+            unsafe {
+                // Slot 0
+                rt.memcpy_h2d_async(bank.gdn_ssm[0].raw_mut_ptr(), &pat0_ssm, &stream)
+                    .unwrap();
+                rt.memcpy_h2d_async(bank.gdn_conv[0].raw_mut_ptr(), &pat0_conv, &stream)
+                    .unwrap();
+                rt.memcpy_h2d_async(
+                    bank.ple_conv.as_ref().unwrap().raw_mut_ptr(),
+                    &pat0_ple,
+                    &stream,
+                )
+                .unwrap();
+
+                // Slot 1
+                let s1_ssm = (bank.gdn_ssm[0].raw_mut_ptr() as *mut u8).add(ssm_b) as *mut c_void;
+                let s1_conv = (bank.gdn_conv[0].raw_mut_ptr() as *mut u8).add(conv_b) as *mut c_void;
+                let s1_ple = (bank.ple_conv.as_ref().unwrap().raw_mut_ptr() as *mut u8).add(ple_b)
+                    as *mut c_void;
+                rt.memcpy_h2d_async(s1_ssm, &pat1_ssm, &stream).unwrap();
+                rt.memcpy_h2d_async(s1_conv, &pat1_conv, &stream).unwrap();
+                rt.memcpy_h2d_async(s1_ple, &pat1_ple, &stream).unwrap();
+            }
+
+            bank.mark_committed_with_hash(0, 1024, Some(0xAA01));
+            bank.mark_committed_with_hash(1, 2048, Some(0xAA02));
+            // Slot 2 only has a synthetic fallback slot key (no real block_hash): must be skipped.
+            bank.mark_committed(2, 3072);
+            // Slot 3 is empty: must be skipped.
+
+            let spilled = bank.drain_all_active_slots(&rt, &stream);
+            assert_eq!(spilled, 2);
+            assert!(!bank.has_committed(0, -1));
+            assert!(!bank.has_committed(1, -1));
+            assert!(bank.has_committed(2, 3072));
+            // `bank` drops here, closing `disk_writer_tx` and joining `disk_writer_handle`.
+        }
+
+        // Verify shared RAM registry contains both spilled checkpoints.
+        {
+            let mut reg = shared_pool3_registry().lock().unwrap();
+            let cache = reg
+                .get_mut(&(unique_ns, 0))
+                .expect("shared cache entry must exist");
+            let (off1, bytes1) = cache.get(0xAA01, expected_total).expect("hash 0xAA01 in RAM");
+            assert_eq!(off1, 1024);
+            assert_eq!(&bytes1[..ssm_b], pat0_ssm.as_slice());
+            assert_eq!(&bytes1[ssm_b..ssm_b + conv_b], pat0_conv.as_slice());
+            let ple_off = 2 * (ssm_b + conv_b);
+            assert_eq!(&bytes1[ple_off..ple_off + ple_b], pat0_ple.as_slice());
+
+            let (off2, bytes2) = cache.get(0xAA02, expected_total).expect("hash 0xAA02 in RAM");
+            assert_eq!(off2, 2048);
+            assert_eq!(&bytes2[..ssm_b], pat1_ssm.as_slice());
+            assert_eq!(&bytes2[ssm_b..ssm_b + conv_b], pat1_conv.as_slice());
+            assert_eq!(&bytes2[ple_off..ple_off + ple_b], pat1_ple.as_slice());
+            assert!(cache.get(0x0, expected_total).is_none());
+        }
+        release_shared_pool3_cache_ref((unique_ns, 0));
+
+        // Verify async disk writer flushed both snapshots cleanly on Drop.
+        let (d_off1, d_bytes1) = load_pool3_snapshot_file(&tmp_dir, 0xAA01, expected_total)
+            .expect("hash 0xAA01 flushed to disk");
+        assert_eq!(d_off1, 1024);
+        assert_eq!(&d_bytes1[..ssm_b], pat0_ssm.as_slice());
+        assert_eq!(&d_bytes1[ssm_b..ssm_b + conv_b], pat0_conv.as_slice());
+        let ple_off = 2 * (ssm_b + conv_b);
+        assert_eq!(&d_bytes1[ple_off..ple_off + ple_b], pat0_ple.as_slice());
+
+        let (d_off2, d_bytes2) = load_pool3_snapshot_file(&tmp_dir, 0xAA02, expected_total)
+            .expect("hash 0xAA02 flushed to disk");
+        assert_eq!(d_off2, 2048);
+        assert_eq!(&d_bytes2[..ssm_b], pat1_ssm.as_slice());
+        assert_eq!(&d_bytes2[ssm_b..ssm_b + conv_b], pat1_conv.as_slice());
+        assert_eq!(&d_bytes2[ple_off..ple_off + ple_b], pat1_ple.as_slice());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
