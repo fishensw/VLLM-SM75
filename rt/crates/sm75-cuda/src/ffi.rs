@@ -164,7 +164,7 @@ pub struct CudartApi {
     pub graph_launch: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     pub graph_exec_destroy: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     pub graph_destroy: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    _lib: Library,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CudartApi {}
@@ -216,7 +216,7 @@ impl CudartApi {
             graph_launch: get_sym(&lib, b"cudaGraphLaunch\0"),
             graph_exec_destroy: get_sym(&lib, b"cudaGraphExecDestroy\0"),
             graph_destroy: get_sym(&lib, b"cudaGraphDestroy\0"),
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 
@@ -234,7 +234,7 @@ pub struct CudaDriverApi {
     pub cu_init: unsafe extern "C" fn(c_uint) -> c_int,
     pub cu_driver_get_version: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     pub cu_device_get_name: Option<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int>,
-    _lib: Library,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CudaDriverApi {}
@@ -247,7 +247,7 @@ impl CudaDriverApi {
             cu_init: get_sym(&lib, b"cuInit\0")?,
             cu_driver_get_version: get_sym(&lib, b"cuDriverGetVersion\0"),
             cu_device_get_name: get_sym(&lib, b"cuDeviceGetName\0"),
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 }
@@ -280,7 +280,7 @@ pub struct CublasApi {
             c_int,
         ) -> c_int,
     >,
-    _lib: Library,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CublasApi {}
@@ -301,7 +301,7 @@ impl CublasApi {
             set_stream: get_sym(&lib, b"cublasSetStream_v2\0")?,
             set_math_mode: get_sym(&lib, b"cublasSetMathMode\0"),
             gemm_ex: get_sym(&lib, b"cublasGemmEx\0"),
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 }
@@ -349,7 +349,7 @@ pub struct CublasLtApi {
         usize,
         *mut c_void,
     ) -> c_int,
-    _lib: Library,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CublasLtApi {}
@@ -382,7 +382,7 @@ impl CublasLtApi {
             )?,
             matmul_algo_get_heuristic: get_sym(&lib, b"cublasLtMatmulAlgoGetHeuristic\0")?,
             matmul: get_sym(&lib, b"cublasLtMatmul\0")?,
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 }
@@ -419,7 +419,7 @@ pub struct NcclApi {
     ) -> c_int,
     pub group_start: Option<unsafe extern "C" fn() -> c_int>,
     pub group_end: Option<unsafe extern "C" fn() -> c_int>,
-    _lib: Library,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 unsafe impl Send for NcclApi {}
@@ -446,7 +446,7 @@ impl NcclApi {
             reduce_scatter: get_sym(&lib, b"ncclReduceScatter\0")?,
             group_start: get_sym(&lib, b"ncclGroupStart\0"),
             group_end: get_sym(&lib, b"ncclGroupEnd\0"),
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 }
