@@ -729,12 +729,50 @@ fn compute_prefill_block_hash_at(
 }
 
 /// Continuous batching scheduler managing Waiting, Running, and Swapped queues.
+/// Parse `SM75_SPEC_CONCURRENCY_THROTTLE` (default enabled; disabled on `0|off|false|disabled|none`).
+pub fn parse_spec_concurrency_throttle_env_value(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        s.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "disabled" | "none"
+    )
+}
+
+fn parse_spec_concurrency_throttle_env() -> bool {
+    parse_spec_concurrency_throttle_env_value(
+        std::env::var("SM75_SPEC_CONCURRENCY_THROTTLE")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Concurrency-aware dynamic `spec_k` throttling for `PureSpecDecode` to prevent
+/// TP2 `c>=6` speculative degradation.
+pub fn effective_spec_k_for_concurrency(
+    cfg_spec_k: u32,
+    decode_concurrency: usize,
+    throttle_enabled: bool,
+) -> u32 {
+    if !throttle_enabled || cfg_spec_k == 0 {
+        return cfg_spec_k;
+    }
+    match decode_concurrency {
+        0..=4 => cfg_spec_k,
+        5 => cfg_spec_k.min(2),
+        6..=7 => cfg_spec_k.min(1),
+        _ => 0,
+    }
+}
+
 pub struct ContinuousBatchScheduler {
     config: Sm75Config,
     prefix_caching_enabled: bool,
     require_pool3_checkpoint: bool,
     external_pool3_ready: bool,
     spec_enabled: bool,
+    spec_concurrency_throttle: bool,
     policy: PhaseSchedulerPolicy,
     next_seq_id: SeqId,
     step_counter: u64,
@@ -773,6 +811,7 @@ impl ContinuousBatchScheduler {
             require_pool3_checkpoint: false,
             external_pool3_ready: false,
             spec_enabled,
+            spec_concurrency_throttle: parse_spec_concurrency_throttle_env(),
             policy,
             next_seq_id: 1,
             step_counter: 0,
@@ -801,6 +840,17 @@ impl ContinuousBatchScheduler {
     pub fn with_require_pool3_checkpoint(mut self, require: bool) -> Self {
         self.require_pool3_checkpoint = require;
         self
+    }
+
+    /// Enable or disable concurrency-aware dynamic `spec_k` throttling for `PureSpecDecode`.
+    pub fn with_spec_concurrency_throttle(mut self, enabled: bool) -> Self {
+        self.spec_concurrency_throttle = enabled;
+        self
+    }
+
+    /// Mutably toggle concurrency-aware dynamic `spec_k` throttling for `PureSpecDecode`.
+    pub fn set_spec_concurrency_throttle(&mut self, enabled: bool) {
+        self.spec_concurrency_throttle = enabled;
     }
 
     pub fn set_require_pool3_checkpoint(&mut self, require: bool) {
@@ -1044,12 +1094,18 @@ impl ContinuousBatchScheduler {
 
         // 1. Ensure active decode sequences have GPU KV blocks (preempt LIFO if GPU KV exhausted).
         //    Only reserve `spec_extra` blocks when spec decode is enabled AND expected on this step.
-        let pre_has_decode = self.running.iter().any(|s| !s.is_prefill());
+        let pre_decode_count = self.running.iter().filter(|s| !s.is_prefill()).count();
+        let pre_has_decode = pre_decode_count > 0;
         let pre_has_prefill = self.running.iter().any(|s| s.is_prefill());
+        let pre_effective_spec_k = effective_spec_k_for_concurrency(
+            cfg_spec_k,
+            pre_decode_count,
+            self.spec_concurrency_throttle,
+        );
         let predicted_phase = self.policy.select_phase(pre_has_decode, pre_has_prefill);
         let decode_reserve_spec_extra =
             if allow_spec && predicted_phase == StepPhase::PureSpecDecode {
-                cfg_spec_k as usize
+                pre_effective_spec_k as usize
             } else {
                 0
             };
@@ -1508,6 +1564,11 @@ impl ContinuousBatchScheduler {
 
         let has_decode = !decode_indices.is_empty();
         let has_prefill = !prefill_indices.is_empty();
+        let effective_cfg_spec_k = effective_spec_k_for_concurrency(
+            cfg_spec_k,
+            decode_indices.len(),
+            self.spec_concurrency_throttle,
+        );
         let mut phase = self.policy.select_phase(has_decode, has_prefill);
         let mut token_allocs = vec![0usize; self.running.len()];
         let (is_pure_decode, spec_k) = match phase {
@@ -1518,7 +1579,7 @@ impl ContinuousBatchScheduler {
                 page_size,
                 max_batched,
                 allow_spec,
-                cfg_spec_k,
+                effective_cfg_spec_k,
                 &mut token_allocs,
                 &mut self.decode_rr_cursor,
             ),
@@ -1600,7 +1661,7 @@ impl ContinuousBatchScheduler {
                         page_size,
                         max_batched,
                         allow_spec,
-                        cfg_spec_k,
+                        effective_cfg_spec_k,
                         &mut token_allocs,
                         &mut self.decode_rr_cursor,
                     )
@@ -1618,7 +1679,7 @@ impl ContinuousBatchScheduler {
                         page_size,
                         max_batched,
                         allow_spec,
-                        cfg_spec_k,
+                        effective_cfg_spec_k,
                         &mut token_allocs,
                         &mut self.decode_rr_cursor,
                     )
@@ -1799,7 +1860,14 @@ impl ContinuousBatchScheduler {
                 .count();
             let chunk_covers_vision = total_vis_pos == 0 || vis_in_chunk > 0;
             let all_vision_covered = total_vis_pos == 0 || (vis_before + vis_in_chunk >= total_vis_pos);
-            if has_pending_vision && chunk_covers_vision {
+            if has_pending_vision
+                && total_vis_pos > 0
+                && vis_before >= total_vis_pos
+                && vis_in_chunk == 0
+            {
+                // All vision tokens were already satisfied by cached prefix blocks.
+                seq.vision_dispatched = true;
+            } else if has_pending_vision && chunk_covers_vision {
                 if let Some(vb) = seq.vision.as_ref() {
                     let sliced_vb = if total_vis_pos > 0
                         && (vis_before > 0 || vis_in_chunk < total_vis_pos)
@@ -1808,9 +1876,15 @@ impl ContinuousBatchScheduler {
                         let hidden = vb.patch_embeds_f16.len() / total_vis_pos;
                         let lo = vis_before * hidden;
                         let hi = (vis_before + vis_in_chunk) * hidden;
-                        let mut partial = vb.clone();
-                        partial.patch_embeds_f16 = vb.patch_embeds_f16[lo..hi].to_vec();
-                        partial
+                        VisionBatch {
+                            num_images: vb.num_images,
+                            tokens_per_image: vb.tokens_per_image.clone(),
+                            grid_thw: vb.grid_thw.clone(),
+                            patch_embeds_f16: vb.patch_embeds_f16[lo..hi].to_vec(),
+                            deepstack_embeds: vb.deepstack_embeds.clone(),
+                            mrope_pos_ids: vb.mrope_pos_ids.clone(),
+                            mm_block_hashes: vb.mm_block_hashes.clone(),
+                        }
                     } else {
                         vb.clone()
                     };
@@ -1823,7 +1897,11 @@ impl ContinuousBatchScheduler {
 
             total_tokens += token_ids.len() as u32;
             let context_len = (start_pos + token_ids.len()) as u32;
-            let draft_tokens = draft_token_ids.clone();
+            let draft_tokens = if draft_token_ids.is_empty() {
+                Vec::new()
+            } else {
+                draft_token_ids.clone()
+            };
 
             // Cancel any leftover unconsumed export reservation before planning this step.
             if let Some(stale) = seq.pending_export_ckpt.take() {
@@ -3130,5 +3208,85 @@ mod tests {
         for s in &out.plan.sequences {
             assert_eq!(s.block_table.len(), 1);
         }
+    }
+
+    #[test]
+    fn vision_all_cached_marks_vision_dispatched_true() {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Nvfp4,
+            max_model_len: 1024,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            spec_mode: SpecMode::Off,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut kv = KvCacheManager::new(plan, None);
+        let mut sched = ContinuousBatchScheduler::new(cfg);
+
+        // Prompt of 48 tokens with vision tokens at positions [1, 2] (inside first 32-token cached prefix @ dcp=2).
+        let logical_page_size = DEFAULT_PAGE_SIZE * 2;
+        let prompt: Vec<u32> = (100..148).collect();
+        let vb = VisionBatch {
+            num_images: 1,
+            tokens_per_image: vec![2],
+            grid_thw: vec![[1, 2, 2]],
+            patch_embeds_f16: vec![1u16; 2 * 4],
+            deepstack_embeds: Vec::new(),
+            mrope_pos_ids: [vec![0; 48], vec![0; 48], vec![0; 48]],
+            mm_block_hashes: vec![[0x11; 32]],
+        };
+        let mm_salts =
+            sm75_kvcache::build_mm_block_salts(&[1, 2], &[2], &[[0x11; 32]], logical_page_size);
+        let prefix_hashes = sm75_kvcache::compute_block_hashes_with_mm_salts(
+            &prompt[..32],
+            logical_page_size,
+            &mm_salts,
+        );
+        let b0 = kv.allocate_block_with_eviction().unwrap();
+        kv.radix_mut()
+            .insert_or_touch(None, prefix_hashes[0], b0, 0.0, None);
+
+        sched
+            .add_request(IncomingRequest {
+                request_id: "vis-cached".to_string(),
+                prompt_token_ids: prompt,
+                sampling: SamplingParams::default(),
+                mm_block_hashes: vec![[0x11; 32]],
+                vision: Some(vb),
+                vision_token_positions: vec![1, 2],
+            })
+            .unwrap();
+        let out = sched.schedule(&mut kv).unwrap();
+        assert_eq!(out.plan.sequences.len(), 1);
+        assert!(out.plan.vision.is_none());
+        assert!(sched.running[0].vision_dispatched);
+    }
+
+    #[test]
+    fn dynamic_spec_k_throttles_at_high_decode_concurrency() {
+        assert!(parse_spec_concurrency_throttle_env_value(None));
+        assert!(parse_spec_concurrency_throttle_env_value(Some("1")));
+        assert!(!parse_spec_concurrency_throttle_env_value(Some("0")));
+        assert!(!parse_spec_concurrency_throttle_env_value(Some("off")));
+        assert!(!parse_spec_concurrency_throttle_env_value(Some("false")));
+        assert!(!parse_spec_concurrency_throttle_env_value(Some("disabled")));
+
+        assert_eq!(effective_spec_k_for_concurrency(4, 1, true), 4);
+        assert_eq!(effective_spec_k_for_concurrency(4, 4, true), 4);
+        assert_eq!(effective_spec_k_for_concurrency(4, 5, true), 2);
+        assert_eq!(effective_spec_k_for_concurrency(4, 6, true), 1);
+        assert_eq!(effective_spec_k_for_concurrency(4, 7, true), 1);
+        assert_eq!(effective_spec_k_for_concurrency(4, 8, true), 0);
+        assert_eq!(effective_spec_k_for_concurrency(4, 12, false), 4);
     }
 }

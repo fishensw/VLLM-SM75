@@ -47,6 +47,82 @@ pub fn parse_max_queued_token_imbalance_env() -> Option<u64> {
     )
 }
 
+/// P2P interconnect link class between GPUs / DP islands used to parameterize
+/// migration bandwidth and block-count thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum P2pLinkClass {
+    /// Same PCIe switch (`PIX`) or host bridge (`PHB`) — high P2P bandwidth.
+    PixPhb,
+    /// Cross-socket (`SYS` / `QPI` / `UPI`) or non-direct host-staged link.
+    #[default]
+    SysQpi,
+}
+
+impl P2pLinkClass {
+    /// Default P2P migration bandwidth (GB/s, TP-sum) for this link class.
+    pub fn default_bandwidth_gbps(self) -> f64 {
+        match self {
+            Self::PixPhb => 24.0,
+            Self::SysQpi => 8.0,
+        }
+    }
+
+    /// Default minimum matched prefix blocks to attempt hot P2P migration.
+    pub fn default_hot_migrate_min_blocks(self) -> usize {
+        match self {
+            Self::PixPhb => 1024,
+            Self::SysQpi => 2048,
+        }
+    }
+
+    /// Default maximum prefix blocks to migrate over hot P2P in one request.
+    pub fn default_hot_migrate_max_blocks(self) -> usize {
+        match self {
+            Self::PixPhb => 4096,
+            Self::SysQpi => 2048,
+        }
+    }
+}
+
+/// Parameters for the smooth TTFT cost model used by `DpIslandRouter`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostModelParams {
+    /// Estimated prefill throughput per island (tokens / ms).
+    pub prefill_tokens_per_ms: f64,
+    /// Estimated queue-wait penalty per active request (ms).
+    pub active_req_queue_penalty_ms: f64,
+    /// Quadratic KV-pressure latency penalty at 100% KV occupancy (ms).
+    pub kv_pressure_penalty_ms: f64,
+    /// Approximate TP-sum KV + Pool3 bytes per cached token.
+    pub bytes_per_token: f64,
+    /// P2P migration bandwidth for `P2pLinkClass::PixPhb` (GB/s).
+    pub pix_bandwidth_gbps: f64,
+    /// P2P migration bandwidth for `P2pLinkClass::SysQpi` (GB/s).
+    pub sys_bandwidth_gbps: f64,
+}
+
+impl Default for CostModelParams {
+    fn default() -> Self {
+        Self {
+            prefill_tokens_per_ms: 20.0,
+            active_req_queue_penalty_ms: 5.0,
+            kv_pressure_penalty_ms: 40.0,
+            bytes_per_token: 16_384.0,
+            pix_bandwidth_gbps: P2pLinkClass::PixPhb.default_bandwidth_gbps(),
+            sys_bandwidth_gbps: P2pLinkClass::SysQpi.default_bandwidth_gbps(),
+        }
+    }
+}
+
+impl CostModelParams {
+    fn bandwidth_gbps_for(self, link_class: P2pLinkClass) -> f64 {
+        match link_class {
+            P2pLinkClass::PixPhb => self.pix_bandwidth_gbps.max(0.1),
+            P2pLinkClass::SysQpi => self.sys_bandwidth_gbps.max(0.1),
+        }
+    }
+}
+
 /// Classification explaining why `DpIslandRouter` picked a particular island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
@@ -173,7 +249,9 @@ pub struct DpRouterSnapshot {
 pub struct RouteDecision {
     pub island_id: usize,
     pub matched_prefix_blocks: usize,
+    pub shared_prefix_blocks: usize,
     pub score: f64,
+    pub estimated_ttft_ms: f64,
     pub load_balanced_override: bool,
     pub reason: RouteReason,
     pub prefix_affinity_hit: bool,
@@ -195,19 +273,20 @@ struct CandidateEval {
     active_overloaded: bool,
     kv_overloaded: bool,
     queued_overloaded: bool,
-    overloaded: bool,
     load_pen: f64,
+    estimated_ttft_ms: f64,
     score: f64,
 }
 
 impl CandidateEval {
-    /// Strict priority tier: `0` = healthy & non-overloaded, `1` = healthy & overloaded,
-    /// `2` = unhealthy. Guarantees prefix affinity can NEVER override health or overload breakers.
+    /// Safety priority tier: `0` = healthy & non-KV-saturated, `1` = healthy & KV-saturated
+    /// (OOM guardrail), `2` = unhealthy. Active/queued load trade-offs are handled smoothly by
+    /// the TTFT cost model inside tier `0` rather than a hard cliff.
     #[inline]
     fn tier(&self) -> u8 {
         if !self.healthy {
             2
-        } else if self.overloaded {
+        } else if self.kv_overloaded {
             1
         } else {
             0
@@ -226,6 +305,10 @@ pub struct DpIslandRouter {
     max_queued_token_imbalance: Option<u64>,
     kv_saturation_threshold: f64,
     max_tracked_blocks_per_island: usize,
+    link_class: P2pLinkClass,
+    cost_model: CostModelParams,
+    shared_prefixes: HashMap<BlockHash, u64>,
+    shared_prefix_lru: BTreeSet<(u64, BlockHash)>,
     tick: u64,
     total_routed_requests: u64,
     total_prefix_hits: u64,
@@ -248,6 +331,10 @@ impl DpIslandRouter {
             max_queued_token_imbalance: parse_max_queued_token_imbalance_env(),
             kv_saturation_threshold: 0.92,
             max_tracked_blocks_per_island: 65_536,
+            link_class: P2pLinkClass::default(),
+            cost_model: CostModelParams::default(),
+            shared_prefixes: HashMap::new(),
+            shared_prefix_lru: BTreeSet::new(),
             tick: 0,
             total_routed_requests: 0,
             total_prefix_hits: 0,
@@ -323,6 +410,79 @@ impl DpIslandRouter {
         self
     }
 
+    /// Configure the P2P interconnect link class used by the TTFT cost model.
+    pub fn with_link_class(mut self, link_class: P2pLinkClass) -> Self {
+        self.link_class = link_class;
+        self
+    }
+
+    /// Mutably update the P2P interconnect link class.
+    pub fn set_link_class(&mut self, link_class: P2pLinkClass) {
+        self.link_class = link_class;
+    }
+
+    /// Return the configured P2P interconnect link class.
+    pub fn link_class(&self) -> P2pLinkClass {
+        self.link_class
+    }
+
+    /// Recommended minimum hot prefix blocks for migration given the link class.
+    pub fn hot_migrate_min_blocks(&self) -> usize {
+        self.link_class.default_hot_migrate_min_blocks()
+    }
+
+    /// Recommended maximum hot prefix blocks for migration given the link class.
+    pub fn hot_migrate_max_blocks(&self) -> usize {
+        self.link_class.default_hot_migrate_max_blocks()
+    }
+
+    /// Configure the smooth TTFT cost model parameters.
+    pub fn with_cost_model(mut self, params: CostModelParams) -> Self {
+        self.cost_model = params;
+        self
+    }
+
+    /// Record location-neutral shared Tier-2/3 prefix hashes (CPU/Disk offload pool).
+    pub fn record_shared_prefix_hashes(&mut self, prefix_hashes: &[BlockHash]) {
+        if self.islands.len() == 1 || prefix_hashes.is_empty() {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let now = self.tick;
+        let cap = self.max_tracked_blocks_per_island;
+        for &h in prefix_hashes {
+            if let Some(old_tick) = self.shared_prefixes.insert(h, now) {
+                if old_tick != now {
+                    self.shared_prefix_lru.remove(&(old_tick, h));
+                    self.shared_prefix_lru.insert((now, h));
+                }
+            } else {
+                self.shared_prefix_lru.insert((now, h));
+            }
+        }
+        while self.shared_prefixes.len() > cap {
+            let Some((oldest_tick, oldest_hash)) = self.shared_prefix_lru.pop_first() else {
+                break;
+            };
+            if self.shared_prefixes.get(&oldest_hash) == Some(&oldest_tick) {
+                self.shared_prefixes.remove(&oldest_hash);
+            }
+        }
+    }
+
+    /// Commit prefix hashes into an island's GPU-hot prefix index after a migration succeeds.
+    pub fn record_committed_prefixes(&mut self, island_id: usize, prefix_hashes: &[BlockHash]) {
+        if self.islands.len() == 1 || prefix_hashes.is_empty() {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let now = self.tick;
+        let cap = self.max_tracked_blocks_per_island;
+        if let Some(isl) = self.islands.get_mut(island_id) {
+            insert_island_prefixes(isl, prefix_hashes, now, cap);
+        }
+    }
+
     pub fn num_islands(&self) -> usize {
         self.islands.len()
     }
@@ -364,6 +524,22 @@ impl DpIslandRouter {
             .collect()
     }
 
+    /// Position-aware variant of `probe_prefix_hits` matching `dispatch_request_with_mm_salts`.
+    pub fn probe_prefix_hits_with_mm_salts(
+        &self,
+        token_ids: &[u32],
+        mm_block_salts: &[(usize, [u8; 32])],
+    ) -> Vec<usize> {
+        if self.islands.len() == 1 {
+            return vec![0];
+        }
+        let hashes = compute_block_hashes_with_mm_salts(token_ids, self.page_size, mm_block_salts);
+        self.islands
+            .iter()
+            .map(|isl| count_contiguous_prefix_blocks(isl, &hashes))
+            .collect()
+    }
+
     /// Probe contiguous matched Radix prefix blocks on a single DP island (read-only).
     pub fn probe_island_prefix_hit(
         &self,
@@ -381,7 +557,8 @@ impl DpIslandRouter {
         count_contiguous_prefix_blocks(isl, &hashes)
     }
 
-    /// Clear tracked prefix hashes for an island (e.g. after a restart or KV cache flush).
+    /// Clear tracked prefix hashes and stale load metrics for an island
+    /// (e.g. after a restart or stop).
     pub fn reset_island_prefixes(&mut self, island_id: usize) {
         if let Some(isl) = self.islands.get_mut(island_id) {
             let cleared = isl.tracked_prefixes.len() as u64;
@@ -389,6 +566,10 @@ impl DpIslandRouter {
             isl.prefix_lru.clear();
             isl.evicted_prefix_blocks_total =
                 isl.evicted_prefix_blocks_total.saturating_add(cleared);
+            isl.active_requests = 0;
+            isl.queued_tokens = 0;
+            isl.kv_usage_ratio = 0.0;
+            isl.last_telemetry_tick = 0;
         }
     }
 
@@ -432,7 +613,9 @@ impl DpIslandRouter {
         RouteDecision {
             island_id: 0,
             matched_prefix_blocks: 0,
+            shared_prefix_blocks: 0,
             score: 0.0,
+            estimated_ttft_ms: 0.0,
             load_balanced_override: false,
             reason: RouteReason::SingleIslandDirect,
             prefix_affinity_hit: false,
@@ -486,23 +669,83 @@ impl DpIslandRouter {
         let active_gap = self.max_active_imbalance.max(1);
         let tie_seed = hashes.first().copied().unwrap_or(token_count as u64);
         let preferred = (tie_seed as usize) % self.islands.len();
+        let shared_prefix_blocks = count_contiguous_shared_prefix_blocks(&self.shared_prefixes, hashes);
+
+        // First pass: gather GPU-hot prefix hits to identify the best source island for migration cost.
+        let gpu_hits: Vec<usize> = self
+            .islands
+            .iter()
+            .map(|isl| count_contiguous_prefix_blocks(isl, hashes))
+            .collect();
+        let mut best_src_idx: Option<usize> = None;
+        let mut best_src_blocks = 0usize;
+        for (i, &matched) in gpu_hits.iter().enumerate() {
+            if matched > best_src_blocks {
+                best_src_blocks = matched;
+                best_src_idx = Some(i);
+            }
+        }
+
+        let prefill_rate = self.cost_model.prefill_tokens_per_ms.max(0.1);
+        let bw_bytes_per_ms = self.cost_model.bandwidth_gbps_for(self.link_class) * 1e6;
+        let mig_min = self.hot_migrate_min_blocks();
+        let mig_max = self.hot_migrate_max_blocks();
+        let page_sz = self.page_size as u64;
 
         let mut evals = Vec::with_capacity(self.islands.len());
-        let mut best_prefix: Option<&CandidateEval> = None;
-        let mut all_healthy_overloaded = healthy_candidates > 0;
+        let mut best_prefix_idx: Option<usize> = None;
+        let mut all_healthy_kv_overloaded = healthy_candidates > 0;
 
-        for isl in &self.islands {
-            let matched = count_contiguous_prefix_blocks(isl, hashes);
+        for (i, isl) in self.islands.iter().enumerate() {
+            let matched = gpu_hits[i];
             let active_overloaded =
                 isl.active_requests >= min_active_base.saturating_add(active_gap);
             let kv_overloaded = isl.kv_usage_ratio >= self.kv_saturation_threshold;
             let queued_overloaded = self
                 .max_queued_token_imbalance
                 .is_some_and(|limit| isl.queued_tokens >= min_queued_base.saturating_add(limit));
-            let overloaded = active_overloaded || kv_overloaded || queued_overloaded;
-            if isl.healthy && !overloaded {
-                all_healthy_overloaded = false;
+            if isl.healthy && !kv_overloaded {
+                all_healthy_kv_overloaded = false;
             }
+
+            // Smooth TTFT cost model:
+            //   E[TTFT(i)] = queue_wait(i) + prefill_cost(prompt - gpu_hit(i)) + migrate_cost(src -> i)
+            // Small single-request / sub-chunk load is absorbed by continuous batching headroom.
+            let queued_wait_tokens = if self.max_queued_token_imbalance.is_some()
+                && isl.queued_tokens >= min_queued_base.saturating_add(self.max_queued_token_imbalance.unwrap_or(0))
+            {
+                isl.queued_tokens.saturating_sub(min_queued_base)
+            } else {
+                0
+            };
+            let active_wait_count = if isl.active_requests >= self.max_active_imbalance {
+                isl.active_requests
+            } else {
+                0
+            };
+            let queue_wait_ms = (queued_wait_tokens as f64) / prefill_rate
+                + (active_wait_count as f64) * self.cost_model.active_req_queue_penalty_ms
+                + (isl.kv_usage_ratio * isl.kv_usage_ratio) * self.cost_model.kv_pressure_penalty_ms;
+            let gpu_hit_tokens = (matched as u64).saturating_mul(page_sz).min(token_count as u64);
+            let recompute_tokens = (token_count as u64).saturating_sub(gpu_hit_tokens);
+            let pure_prefill_ms = (recompute_tokens as f64) / prefill_rate;
+
+            let effective_prefill_ms = if best_src_idx.is_some_and(|src| src != i)
+                && best_src_blocks >= mig_min
+                && best_src_blocks > matched
+            {
+                let migratable_blocks = best_src_blocks.min(mig_max).saturating_sub(matched);
+                let migrated_tokens =
+                    (migratable_blocks as u64).saturating_mul(page_sz).min(recompute_tokens);
+                let residual_tokens = recompute_tokens.saturating_sub(migrated_tokens);
+                let migrate_ms =
+                    (migrated_tokens as f64 * self.cost_model.bytes_per_token) / bw_bytes_per_ms;
+                let with_migrate_ms = migrate_ms + (residual_tokens as f64) / prefill_rate;
+                pure_prefill_ms.min(with_migrate_ms)
+            } else {
+                pure_prefill_ms
+            };
+            let estimated_ttft_ms = queue_wait_ms + effective_prefill_ms;
 
             let affinity = (matched as f64) * self.prefix_weight;
             let load_pen = (isl.active_requests as f64) * self.load_weight
@@ -518,8 +761,8 @@ impl DpIslandRouter {
                 active_overloaded,
                 kv_overloaded,
                 queued_overloaded,
-                overloaded,
                 load_pen,
+                estimated_ttft_ms,
                 score: affinity - load_pen,
             });
         }
@@ -527,34 +770,35 @@ impl DpIslandRouter {
         let mut best_idx = 0usize;
         for (idx, cand) in evals.iter().enumerate() {
             if cand.matched > 0 {
-                let better_prefix = match best_prefix {
+                let better_prefix = match best_prefix_idx {
                     None => true,
-                    Some(cur_p) => {
+                    Some(cur_idx) => {
+                        let cur_p = &evals[cur_idx];
                         cand.matched > cur_p.matched
                             || (cand.matched == cur_p.matched && cand.tier() < cur_p.tier())
                             || (cand.matched == cur_p.matched
                                 && cand.tier() == cur_p.tier()
-                                && cand.score > cur_p.score)
+                                && cand.estimated_ttft_ms < cur_p.estimated_ttft_ms)
                     }
                 };
                 if better_prefix {
-                    best_prefix = Some(cand);
+                    best_prefix_idx = Some(idx);
                 }
             }
 
             if idx > 0 {
                 let cur = &evals[best_idx];
-                // Strict tiered selection:
-                //   1) (healthy, !overloaded) tier strictly dominates regardless of prefix length
-                //   2) Within overloaded / unhealthy fallback tiers, pick lightest load first
-                //   3) Within same tier (and equal load on fallback), compare prefix-affinity score
+                // Tiered selection:
+                //   1) (healthy, !kv_overloaded) tier strictly dominates (hard OOM/health guardrails)
+                //   2) Within KV-saturated / unhealthy fallback tiers, pick lightest load first
+                //   3) Within tier 0, pick lowest smooth E[TTFT(i)]
                 //   4) Deterministic prefix-hash tie-break
                 let replace = if cand.tier() != cur.tier() {
                     cand.tier() < cur.tier()
                 } else if cand.tier() >= 1 && (cand.load_pen - cur.load_pen).abs() > 1e-9 {
                     cand.load_pen < cur.load_pen
-                } else if (cand.score - cur.score).abs() > 1e-9 {
-                    cand.score > cur.score
+                } else if (cand.estimated_ttft_ms - cur.estimated_ttft_ms).abs() > 1e-6 {
+                    cand.estimated_ttft_ms < cur.estimated_ttft_ms
                 } else {
                     cand.island_id == preferred
                 };
@@ -565,6 +809,7 @@ impl DpIslandRouter {
         }
 
         let chosen = &evals[best_idx];
+        let best_prefix = best_prefix_idx.map(|i| &evals[i]);
         let best_prefix_island_id = best_prefix.map(|p| p.island_id);
         let best_prefix_blocks = best_prefix.map_or(0, |p| p.matched);
 
@@ -576,7 +821,7 @@ impl DpIslandRouter {
                     chosen.kv_overloaded,
                     false,
                 )
-            } else if all_healthy_overloaded {
+            } else if all_healthy_kv_overloaded {
                 (
                     RouteReason::AllOverloadedFallback,
                     true,
@@ -589,12 +834,22 @@ impl DpIslandRouter {
                         (RouteReason::UnhealthyFailover, true, false, false)
                     } else if prefix_isl.kv_overloaded {
                         (RouteReason::KvWatermarkOverflow, true, true, false)
-                    } else if prefix_isl.active_overloaded {
-                        (RouteReason::ActiveLoadOverflow, true, false, false)
-                    } else if prefix_isl.queued_overloaded {
-                        (RouteReason::QueuedTokensOverflow, true, false, false)
+                    } else if chosen.estimated_ttft_ms < prefix_isl.estimated_ttft_ms {
+                        if prefix_isl.active_overloaded {
+                            (RouteReason::ActiveLoadOverflow, true, false, false)
+                        } else if prefix_isl.queued_overloaded {
+                            (RouteReason::QueuedTokensOverflow, true, false, false)
+                        } else {
+                            (RouteReason::LoadBalanced, true, false, false)
+                        }
                     } else {
-                        (RouteReason::LoadBalanced, true, false, false)
+                        // Cost tie resolved to a non-prefix island; do not claim prefix affinity.
+                        (
+                            RouteReason::LoadBalanced,
+                            false,
+                            false,
+                            chosen.matched > 0 && Some(chosen.island_id) == best_prefix_island_id,
+                        )
                     }
                 } else {
                     let skipped_unhealthy_prefix = evals.iter().any(|c| {
@@ -616,7 +871,9 @@ impl DpIslandRouter {
         RouteDecision {
             island_id: chosen.island_id,
             matched_prefix_blocks: chosen.matched,
+            shared_prefix_blocks,
             score: chosen.score,
+            estimated_ttft_ms: chosen.estimated_ttft_ms,
             load_balanced_override,
             reason,
             prefix_affinity_hit,
@@ -661,9 +918,34 @@ impl DpIslandRouter {
         self.dispatch_with_hashes(token_ids.len(), &hashes)
     }
 
+    /// Route and dispatch using precomputed block hashes (avoids hashing under router mutex).
+    pub fn dispatch_request_with_hashes(
+        &mut self,
+        token_len: usize,
+        hashes: &[BlockHash],
+    ) -> RouteDecision {
+        if self.islands.len() == 1 {
+            let decision = self.single_island_decision();
+            self.on_request_dispatched(0, token_len as u64, &[]);
+            return decision;
+        }
+        self.dispatch_with_hashes(token_len, hashes)
+    }
+
     fn dispatch_with_hashes(&mut self, token_len: usize, hashes: &[BlockHash]) -> RouteDecision {
         let decision = self.route_with_hashes(hashes, token_len);
-        self.on_request_dispatched(decision.island_id, token_len as u64, hashes);
+        // Avoid optimistically polluting `dst`'s GPU-hot `tracked_prefixes` when an overload
+        // override occurred; the engine calls `record_committed_prefixes` only if migration lands.
+        let hashes_to_track = if decision.load_balanced_override {
+            &[]
+        } else {
+            hashes
+        };
+        let matched_tokens = (decision.matched_prefix_blocks as u64)
+            .saturating_mul(self.page_size as u64)
+            .min(token_len as u64);
+        let net_tokens = (token_len as u64).saturating_sub(matched_tokens);
+        self.record_dispatch_net(decision.island_id, net_tokens, hashes_to_track);
         if decision.prefix_affinity_hit {
             self.total_prefix_hits = self.total_prefix_hits.saturating_add(1);
             if let Some(isl) = self.islands.get_mut(decision.island_id) {
@@ -690,37 +972,40 @@ impl DpIslandRouter {
         prompt_tokens: u64,
         prefix_hashes: &[BlockHash],
     ) {
+        let single_island = self.islands.len() == 1;
+        let page_sz = self.page_size as u64;
+        let matched_prefix_tokens = if !single_island && !prefix_hashes.is_empty() {
+            self.islands
+                .get(island_id)
+                .map_or(0, |isl| {
+                    (count_contiguous_prefix_blocks(isl, prefix_hashes) as u64)
+                        .saturating_mul(page_sz)
+                })
+        } else {
+            0
+        };
+        let net_unmatched_tokens = prompt_tokens.saturating_sub(matched_prefix_tokens);
+        self.record_dispatch_net(island_id, net_unmatched_tokens, prefix_hashes);
+    }
+
+    fn record_dispatch_net(
+        &mut self,
+        island_id: usize,
+        net_unmatched_tokens: u64,
+        prefix_hashes: &[BlockHash],
+    ) {
         self.tick = self.tick.saturating_add(1);
         let now = self.tick;
         let single_island = self.islands.len() == 1;
         let cap = self.max_tracked_blocks_per_island;
         if let Some(isl) = self.islands.get_mut(island_id) {
             isl.active_requests = isl.active_requests.saturating_add(1);
-            isl.queued_tokens = isl.queued_tokens.saturating_add(prompt_tokens);
+            isl.queued_tokens = isl.queued_tokens.saturating_add(net_unmatched_tokens);
             isl.routed_requests_total = isl.routed_requests_total.saturating_add(1);
             self.total_routed_requests = self.total_routed_requests.saturating_add(1);
 
             if !single_island && !prefix_hashes.is_empty() {
-                for &h in prefix_hashes {
-                    if let Some(old_tick) = isl.tracked_prefixes.insert(h, now) {
-                        if old_tick != now {
-                            isl.prefix_lru.remove(&(old_tick, h));
-                            isl.prefix_lru.insert((now, h));
-                        }
-                    } else {
-                        isl.prefix_lru.insert((now, h));
-                    }
-                }
-                while isl.tracked_prefixes.len() > cap {
-                    let Some((oldest_tick, oldest_hash)) = isl.prefix_lru.pop_first() else {
-                        break;
-                    };
-                    if isl.tracked_prefixes.get(&oldest_hash) == Some(&oldest_tick) {
-                        isl.tracked_prefixes.remove(&oldest_hash);
-                        isl.evicted_prefix_blocks_total =
-                            isl.evicted_prefix_blocks_total.saturating_add(1);
-                    }
-                }
+                insert_island_prefixes(isl, prefix_hashes, now, cap);
             }
         }
     }
@@ -775,6 +1060,44 @@ fn count_contiguous_prefix_blocks(isl: &IslandState, hashes: &[BlockHash]) -> us
         }
     }
     matched
+}
+
+#[inline]
+fn count_contiguous_shared_prefix_blocks(
+    shared: &HashMap<BlockHash, u64>,
+    hashes: &[BlockHash],
+) -> usize {
+    let mut matched = 0usize;
+    for &h in hashes {
+        if shared.contains_key(&h) {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched
+}
+
+fn insert_island_prefixes(isl: &mut IslandState, prefix_hashes: &[BlockHash], now: u64, cap: usize) {
+    for &h in prefix_hashes {
+        if let Some(old_tick) = isl.tracked_prefixes.insert(h, now) {
+            if old_tick != now {
+                isl.prefix_lru.remove(&(old_tick, h));
+                isl.prefix_lru.insert((now, h));
+            }
+        } else {
+            isl.prefix_lru.insert((now, h));
+        }
+    }
+    while isl.tracked_prefixes.len() > cap {
+        let Some((oldest_tick, oldest_hash)) = isl.prefix_lru.pop_first() else {
+            break;
+        };
+        if isl.tracked_prefixes.get(&oldest_hash) == Some(&oldest_tick) {
+            isl.tracked_prefixes.remove(&oldest_hash);
+            isl.evicted_prefix_blocks_total = isl.evicted_prefix_blocks_total.saturating_add(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -942,8 +1265,17 @@ mod tests {
         assert_eq!(d_kv.best_prefix_island_id, Some(home));
         assert_eq!(d_kv.best_prefix_blocks, 2048);
 
-        // 2. Active-load imbalance MUST strictly overflow away from home despite 2048-block affinity.
+        // 2. Under the smooth TTFT cost model, a modest active-load gap (3 vs 1) is far cheaper
+        //    than recomputing/migrating a 64K hot prefix -> stays on `home`.
         router.update_island_telemetry(home, 3, 65_536, 0.20);
+        router.update_island_telemetry(peer, 1, 65_536, 0.20);
+        let d_stay = router.route_request(&prompt_64k, &[]);
+        assert_eq!(d_stay.island_id, home);
+        assert_eq!(d_stay.reason, RouteReason::PrefixAffinity);
+        assert!(!d_stay.load_balanced_override);
+
+        //    Heavy active-load overload (where queue wait exceeds migrate + prefill cost) overflows.
+        router.update_island_telemetry(home, 40, 65_536, 0.20);
         router.update_island_telemetry(peer, 1, 65_536, 0.20);
         let d_load = router.route_request(&prompt_64k, &[]);
         assert_eq!(d_load.island_id, peer);
@@ -1089,5 +1421,141 @@ mod tests {
         router.update_island_telemetry(0, 1, 128, 0.20);
         let d_fail = router.route_with_hashes(&longer, 192);
         assert_eq!(d_fail.reason, RouteReason::UnhealthyFailover);
+    }
+
+    #[test]
+    fn net_unmatched_token_accounting_subtracts_matched_prefix() {
+        let mut router = DpIslandRouter::dp2_default();
+        // 160 tokens = 5 full 32-token blocks.
+        let p1: Vec<u32> = (1..=160).collect();
+        let d1 = router.dispatch_request(&p1, &[]);
+        let home = d1.island_id;
+        assert_eq!(router.island(home).unwrap().queued_tokens, 160);
+
+        // Second request shares first 4 blocks (128 tokens) + 32 new tokens.
+        let mut p2: Vec<u32> = (1..=128).collect();
+        p2.extend(9000..9032);
+        let d2 = router.dispatch_request(&p2, &[]);
+        assert_eq!(d2.island_id, home);
+        assert_eq!(d2.matched_prefix_blocks, 4);
+        // Net unmatched tokens added = 160 - 128 = 32 -> total queued = 192 (NOT 320).
+        assert_eq!(router.island(home).unwrap().queued_tokens, 192);
+
+        // Direct on_request_dispatched also subtracts matched prefix tokens.
+        let h_shared: Vec<BlockHash> = (500..504).collect();
+        router.on_request_dispatched(1 - home, 256, &h_shared);
+        assert_eq!(router.island(1 - home).unwrap().queued_tokens, 256);
+        let mut h_next = h_shared.clone();
+        h_next.push(504);
+        router.on_request_dispatched(1 - home, 256, &h_next);
+        // 4 matched blocks * 32 = 128 matched -> adds 128 net unmatched.
+        assert_eq!(router.island(1 - home).unwrap().queued_tokens, 384);
+    }
+
+    #[test]
+    fn cost_model_keeps_long_hot_prefix_on_src_and_redirects_short_or_heavily_overloaded() {
+        let mut router = DpIslandRouter::dp2_default().with_link_class(P2pLinkClass::PixPhb);
+        // Long hot prefix: 64K tokens (2048 blocks @ DCP=2).
+        let long_prompt: Vec<u32> = (1..=65_536).collect();
+        let d1 = router.dispatch_request(&long_prompt, &[]);
+        let home = d1.island_id;
+        let peer = 1 - home;
+
+        // Moderate active gap (2 vs 0 = 160ms queue wait) is MUCH smaller than recompute/migrate cost
+        // for 64K tokens -> cost model keeps the request on `home`.
+        router.update_island_telemetry(home, 2, 0, 0.30);
+        router.update_island_telemetry(peer, 0, 0, 0.10);
+        let d_stay = router.route_request(&long_prompt, &[]);
+        assert_eq!(d_stay.island_id, home);
+        assert_eq!(d_stay.reason, RouteReason::PrefixAffinity);
+        assert!(!d_stay.load_balanced_override);
+
+        // Heavy overload on `home` (huge queue wait exceeding migrate + prefill cost) -> redirects to `peer`.
+        router.update_island_telemetry(home, 20, 200_000, 0.40);
+        router.update_island_telemetry(peer, 0, 0, 0.10);
+        let d_redir = router.route_request(&long_prompt, &[]);
+        assert_eq!(d_redir.island_id, peer);
+        assert!(d_redir.load_balanced_override);
+        assert_eq!(d_redir.best_prefix_island_id, Some(home));
+        assert!(d_redir.estimated_ttft_ms > 0.0);
+
+        // Short prefix (4 blocks = 128 tokens) with active gap 2 redirects smoothly.
+        let mut short_router = DpIslandRouter::dp2_default();
+        let short_prompt: Vec<u32> = (1..=128).collect();
+        let ds1 = short_router.dispatch_request(&short_prompt, &[]);
+        let s_home = ds1.island_id;
+        let s_peer = 1 - s_home;
+        short_router.update_island_telemetry(s_home, 2, 0, 0.20);
+        short_router.update_island_telemetry(s_peer, 0, 0, 0.10);
+        let ds2 = short_router.route_request(&short_prompt, &[]);
+        assert_eq!(ds2.island_id, s_peer);
+        assert_eq!(ds2.reason, RouteReason::ActiveLoadOverflow);
+        assert!(ds2.load_balanced_override);
+    }
+
+    #[test]
+    fn probe_prefix_hits_with_mm_salts_matches_dispatch() {
+        let mut router = DpIslandRouter::dp2_default();
+        let tokens: Vec<u32> = (1..=128).collect();
+        let salt_a = (1usize, [0xAA; 32]);
+        let salt_b = (1usize, [0xBB; 32]);
+        let d = router.dispatch_request_with_mm_salts(&tokens, &[salt_a]);
+        let home = d.island_id;
+
+        let hits_same = router.probe_prefix_hits_with_mm_salts(&tokens, &[salt_a]);
+        let hits_diff = router.probe_prefix_hits_with_mm_salts(&tokens, &[salt_b]);
+        assert_eq!(hits_same[home], 4);
+        assert_eq!(hits_same[1 - home], 0);
+        // Block 0 matches, block 1 differs due to mm salt -> only 1 contiguous hit.
+        assert_eq!(hits_diff[home], 1);
+    }
+
+    #[test]
+    fn link_class_parameterizes_thresholds_and_override_does_not_pollute_dst() {
+        let mut router = DpIslandRouter::dp2_default().with_link_class(P2pLinkClass::PixPhb);
+        assert_eq!(
+            router.hot_migrate_min_blocks(),
+            P2pLinkClass::PixPhb.default_hot_migrate_min_blocks()
+        );
+        router.set_link_class(P2pLinkClass::SysQpi);
+        assert_eq!(
+            router.hot_migrate_min_blocks(),
+            P2pLinkClass::SysQpi.default_hot_migrate_min_blocks()
+        );
+
+        let prompt: Vec<u32> = (1..=128).collect();
+        let d1 = router.dispatch_request(&prompt, &[]);
+        let home = d1.island_id;
+        let peer = 1 - home;
+        router.record_shared_prefix_hashes(&[10, 20, 30]);
+
+        // Force KV overflow redirect to `peer`; `dst` tracked_prefixes must NOT be optimistically polluted.
+        router.update_island_telemetry(home, 0, 0, 0.95);
+        router.update_island_telemetry(peer, 0, 0, 0.10);
+        let d2 = router.dispatch_request(&prompt, &[]);
+        assert_eq!(d2.island_id, peer);
+        assert!(d2.load_balanced_override);
+        assert_eq!(router.island(peer).unwrap().tracked_prefix_count(), 0);
+
+        // Once migration actually commits, `record_committed_prefixes` populates `dst`.
+        let hashes = compute_block_hashes(&prompt, router.page_size(), &[]);
+        router.record_committed_prefixes(peer, &hashes);
+        assert_eq!(router.island(peer).unwrap().tracked_prefix_count(), hashes.len());
+    }
+
+    #[test]
+    fn reset_island_prefixes_clears_stale_load_metrics() {
+        let mut router = DpIslandRouter::dp2_default();
+        let prompt: Vec<u32> = (1..=128).collect();
+        let d1 = router.dispatch_request(&prompt, &[]);
+        let home = d1.island_id;
+        router.update_island_telemetry(home, 5, 4096, 0.88);
+        router.reset_island_prefixes(home);
+        let isl = router.island(home).unwrap();
+        assert_eq!(isl.tracked_prefix_count(), 0);
+        assert_eq!(isl.active_requests, 0);
+        assert_eq!(isl.queued_tokens, 0);
+        assert_eq!(isl.kv_usage_ratio, 0.0);
+        assert_eq!(isl.last_telemetry_tick, 0);
     }
 }

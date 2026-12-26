@@ -27,7 +27,7 @@ use sm75_loader::PinnedEngramTable;
 use sm75_models::{
     is_real_safetensors_dir, try_load_aot_library, RealPleDiskTable, Sm75AotLibrary,
 };
-use sm75_scheduler::dp_router::DpRouterSnapshot;
+use sm75_scheduler::dp_router::{DpRouterSnapshot, P2pLinkClass};
 use sm75_scheduler::{DpIslandRouter, IncomingRequest, RouteDecision};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -308,6 +308,45 @@ pub struct IslandStatus {
 }
 
 /// Top-level VLLM-SM75-RT multi-GPU inference engine.
+/// Outcome recorded for a completed hot KV P2P migration so deduplicated followers
+/// know whether the prefix landed in destination GPU VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum P2pMigrationOutcome {
+    Succeeded,
+    FallbackCpu,
+    Failed,
+}
+
+#[derive(Default)]
+struct InflightP2pState {
+    inflight: HashSet<(usize, usize, u64)>,
+    outcomes: HashMap<(usize, usize, u64), (P2pMigrationOutcome, std::time::Instant)>,
+}
+
+impl InflightP2pState {
+    const OUTCOME_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX_OUTCOMES: usize = 1024;
+
+    fn record_outcome(&mut self, key: (usize, usize, u64), outcome: P2pMigrationOutcome) {
+        let now = std::time::Instant::now();
+        if self.outcomes.len() >= Self::MAX_OUTCOMES {
+            self.outcomes
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Self::OUTCOME_TTL);
+            if self.outcomes.len() >= Self::MAX_OUTCOMES {
+                self.outcomes.clear();
+            }
+        }
+        self.outcomes.insert(key, (outcome, now));
+    }
+
+    fn recent_outcome(&self, key: &(usize, usize, u64)) -> Option<P2pMigrationOutcome> {
+        self.outcomes.get(key).and_then(|(outcome, ts)| {
+            (std::time::Instant::now().saturating_duration_since(*ts) < Self::OUTCOME_TTL)
+                .then_some(*outcome)
+        })
+    }
+}
+
 pub struct Sm75Engine {
     config: Sm75Config,
     topology_plan: EngineTopologyPlan,
@@ -327,7 +366,7 @@ pub struct Sm75Engine {
     hot_migrate_max_blocks: usize,
     hot_migrate_timeout_ms: u64,
     p2p_kv_migrate_enabled: bool,
-    inflight_p2p: Arc<(std::sync::Mutex<HashSet<(usize, usize, u64)>>, std::sync::Condvar)>,
+    inflight_p2p: Arc<(std::sync::Mutex<InflightP2pState>, std::sync::Condvar)>,
     router_hooks: IslandRouterHooks,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
@@ -476,16 +515,27 @@ impl Sm75Engine {
             island_topologies.push(domain);
         }
 
+        let link_class = if !island_topologies.is_empty()
+            && island_topologies
+                .iter()
+                .all(|t| t.all_pairs_connected && !t.dual_root_complex)
+        {
+            P2pLinkClass::PixPhb
+        } else {
+            P2pLinkClass::SysQpi
+        };
+        router.lock().set_link_class(link_class);
+
         let island_lifecycle_locks: Vec<Mutex<()>> =
             (0..dp).map(|_| Mutex::new(())).collect();
         let hot_migrate_min_blocks: usize = std::env::var("SM75_HOT_MIGRATE_MIN_BLOCKS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2048);
+            .unwrap_or_else(|| link_class.default_hot_migrate_min_blocks());
         let hot_migrate_max_blocks: usize = std::env::var("SM75_HOT_MIGRATE_MAX_BLOCKS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4096);
+            .unwrap_or_else(|| link_class.default_hot_migrate_max_blocks());
         let hot_migrate_timeout_ms: u64 = std::env::var("SM75_HOT_MIGRATE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -515,7 +565,10 @@ impl Sm75Engine {
             hot_migrate_max_blocks,
             hot_migrate_timeout_ms,
             p2p_kv_migrate_enabled,
-            inflight_p2p: Arc::new((std::sync::Mutex::new(HashSet::new()), std::sync::Condvar::new())),
+            inflight_p2p: Arc::new((
+                std::sync::Mutex::new(InflightP2pState::default()),
+                std::sync::Condvar::new(),
+            )),
             router_hooks,
             router,
             request_routing,
@@ -717,9 +770,28 @@ impl Sm75Engine {
             .map(|v| v.tokens_per_image.as_slice())
             .unwrap_or(&[]);
 
+        // Precompute block hashes once BEFORE acquiring `request_routing` and `router` mutexes
+        // so routing and optional hot P2P migration share the same hash vector with zero lock-held hashing.
+        let page_size = DEFAULT_PAGE_SIZE.saturating_mul(self.config.topology.dcp.max(1));
+        let precomputed_hashes = if self.islands.len() > 1 {
+            let mm_block_salts = sm75_kvcache::build_mm_block_salts(
+                &vision_token_positions,
+                tokens_per_image,
+                &mm_block_hashes,
+                page_size,
+            );
+            sm75_kvcache::compute_block_hashes_with_mm_salts(
+                &prompt_tokens,
+                page_size,
+                &mm_block_salts,
+            )
+        } else {
+            Vec::new()
+        };
+
         // Fixed lock order: always acquire `request_routing` BEFORE `router` so `dispatch_request`
         // and `request_routing.insert()` execute atomically without deadlock against `island.rs`.
-        let (island_idx, decision, mm_block_salts, page_size) = {
+        let (island_idx, decision) = {
             let mut routing = self.request_routing.lock();
             let mut router = self.router.lock();
             if router.healthy_island_count() == 0 {
@@ -727,21 +799,19 @@ impl Sm75Engine {
                     "all DP islands are currently unhealthy".to_string(),
                 ));
             }
-            let page_size = router.page_size();
-            let mm_block_salts = sm75_kvcache::build_mm_block_salts(
-                &vision_token_positions,
-                tokens_per_image,
-                &mm_block_hashes,
-                page_size,
-            );
-            let decision = router.dispatch_request_with_mm_salts(&prompt_tokens, &mm_block_salts);
+            let decision =
+                router.dispatch_request_with_hashes(prompt_tokens.len(), &precomputed_hashes);
             let island_idx = decision.island_id.min(self.islands.len().saturating_sub(1));
-            routing.insert(req_id.clone(), (island_idx, prompt_tokens.len() as u64));
-            (island_idx, decision, mm_block_salts, page_size)
+            let matched_tokens = (decision.matched_prefix_blocks as u64)
+                .saturating_mul(page_size as u64)
+                .min(prompt_tokens.len() as u64);
+            let net_unmatched = (prompt_tokens.len() as u64).saturating_sub(matched_tokens);
+            routing.insert(req_id.clone(), (island_idx, net_unmatched));
+            (island_idx, decision)
         };
         // On-demand hot KV migration when overload redirects a long prefix:
         // 1. Prefer direct intra-node GPU-to-GPU P2P copy (`cudaMemcpyPeerAsync`, bypassing host PCIe 3.0 x4 uplink).
-        // 2. Deduplicate concurrent migrations of the same `(src, dst, prefix_tail_hash)`.
+        // 2. Deduplicate concurrent migrations of the same `(src, dst, prefix_tail_hash)` and propagate outcome.
         // 3. Fall back seamlessly to the shared Tier-2 CPU offload pool on any failure or insufficient free VRAM.
         if decision.load_balanced_override && self.hot_migrate_min_blocks > 0 {
             let best_src = decision.best_prefix_island_id;
@@ -759,22 +829,18 @@ impl Sm75Engine {
                 let total_deadline = std::time::Instant::now()
                     + std::time::Duration::from_millis(self.hot_migrate_timeout_ms);
                 let remaining = || total_deadline.saturating_duration_since(std::time::Instant::now());
-                let mut hashes = sm75_kvcache::compute_block_hashes_with_mm_salts(
-                    &prompt_tokens,
-                    page_size,
-                    &mm_block_salts,
-                );
+                let mut hashes = precomputed_hashes;
                 if self.hot_migrate_max_blocks > 0 && hashes.len() > self.hot_migrate_max_blocks {
                     hashes.truncate(self.hot_migrate_max_blocks);
                 }
                 let dedup_key = (src_id, island_idx, hashes.last().copied().unwrap_or(0));
                 let is_leader = {
-                    let mut set = self
+                    let mut st = self
                         .inflight_p2p
                         .0
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    set.insert(dedup_key)
+                    st.inflight.insert(dedup_key)
                 };
                 if !is_leader {
                     tracing::info!(
@@ -785,32 +851,45 @@ impl Sm75Engine {
                         "joining in-flight hot KV migration for identical prefix"
                     );
                     let (mu, cv) = &*self.inflight_p2p;
-                    let mut set = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    while set.contains(&dedup_key) {
+                    let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.inflight.contains(&dedup_key) {
                         let wait = remaining();
                         if wait.is_zero() {
                             break;
                         }
                         let (next, _) = cv
-                            .wait_timeout(set, wait)
+                            .wait_timeout(st, wait)
                             .unwrap_or_else(|e| e.into_inner());
-                        set = next;
+                        st = next;
                     }
+                    let follower_outcome = st
+                        .recent_outcome(&dedup_key)
+                        .unwrap_or(P2pMigrationOutcome::Failed);
+                    tracing::info!(
+                        req_id = %req_id,
+                        src_island = src_id,
+                        dst_island = island_idx,
+                        outcome = ?follower_outcome,
+                        "in-flight hot KV migration finished for follower"
+                    );
                 } else {
                     struct DedupGuard<'a> {
-                        state: &'a (std::sync::Mutex<HashSet<(usize, usize, u64)>>, std::sync::Condvar),
+                        state: &'a (std::sync::Mutex<InflightP2pState>, std::sync::Condvar),
                         key: (usize, usize, u64),
+                        outcome: P2pMigrationOutcome,
                     }
                     impl Drop for DedupGuard<'_> {
                         fn drop(&mut self) {
-                            let mut set = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-                            set.remove(&self.key);
+                            let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                            st.inflight.remove(&self.key);
+                            st.record_outcome(self.key, self.outcome);
                             self.state.1.notify_all();
                         }
                     }
-                    let _dedup_guard = DedupGuard {
+                    let mut dedup_guard = DedupGuard {
                         state: &self.inflight_p2p,
                         key: dedup_key,
+                        outcome: P2pMigrationOutcome::Failed,
                     };
                     let mut p2p_migrated = 0usize;
                     let mut skip_reason: Option<&'static str> = None;
@@ -847,27 +926,16 @@ impl Sm75Engine {
                                 let src_pin_hashes: Vec<sm75_kvcache::BlockHash> =
                                     src_blocks.iter().map(|&(h, _)| h).collect();
                                 let dst_rx = self.islands.get(island_idx).and_then(|l| {
-                                    l.read()
-                                        .as_ref()?
-                                        .try_enqueue_reserve_p2p_blocks(src_blocks.len(), remaining())
+                                    l.read().as_ref()?.try_enqueue_reserve_p2p_resources(
+                                        src_blocks.len(),
+                                        src_ckpt.is_some(),
+                                        remaining(),
+                                    )
                                 });
-                                let dst_bids = dst_rx
+                                let (dst_bids, dst_ckpt_slot) = dst_rx
                                     .and_then(|rx| rx.recv_timeout(remaining()).ok())
-                                    .unwrap_or_default();
+                                    .unwrap_or_else(|| (Vec::new(), None));
                                 let n = src_blocks.len().min(dst_bids.len());
-                                let dst_ckpt_slot: Option<i32> = if src_ckpt.is_some() && n > 0 {
-                                    self.islands
-                                        .get(island_idx)
-                                        .and_then(|l| {
-                                            l.read()
-                                                .as_ref()?
-                                                .try_enqueue_reserve_pool3_slot(remaining())
-                                        })
-                                        .and_then(|rx| rx.recv_timeout(remaining()).ok())
-                                        .flatten()
-                                } else {
-                                    None
-                                };
                                 let src_ckpt_slot = src_ckpt.map(|(_, _, s, _)| s);
                                 if n == 0 {
                                     skip_reason = Some("no_dst_free_blocks_or_timeout");
@@ -1060,7 +1128,12 @@ impl Sm75Engine {
                     } else {
                         skip_reason = Some("p2p_disabled");
                     }
-                    if p2p_migrated == 0 {
+                    if p2p_migrated > 0 {
+                        dedup_guard.outcome = P2pMigrationOutcome::Succeeded;
+                        self.router
+                            .lock()
+                            .record_committed_prefixes(island_idx, &hashes[..p2p_migrated.min(hashes.len())]);
+                    } else {
                         let fallback_timeout = remaining().max(std::time::Duration::from_millis(500));
                         let rx_opt = self.islands.get(src_id).and_then(|src_lock| {
                             src_lock
@@ -1071,12 +1144,18 @@ impl Sm75Engine {
                         let exported = rx_opt
                             .and_then(|rx| rx.recv_timeout(fallback_timeout).ok())
                             .unwrap_or(0);
+                        dedup_guard.outcome = if exported > 0 {
+                            P2pMigrationOutcome::FallbackCpu
+                        } else {
+                            P2pMigrationOutcome::Failed
+                        };
                         tracing::info!(
                             req_id = %req_id,
                             src_island = src_id,
                             dst_island = island_idx,
                             skip_reason = skip_reason.unwrap_or("unknown"),
                             exported_blocks = exported,
+                            outcome = ?dedup_guard.outcome,
                             "P2P hot KV migration skipped/failed; CPU fallback result"
                         );
                     }
@@ -1370,13 +1449,10 @@ impl Sm75Engine {
             return Ok(false);
         };
         let _lifecycle_guard = lifecycle_lock.lock();
-        let stopped = {
-            let mut guard = lock.write();
-            guard.take()
-        };
-        let Some(island) = stopped else {
+        if lock.read().is_none() {
             return Ok(false);
-        };
+        }
+        // Mark unhealthy FIRST so incoming dispatches skip this island before teardown begins.
         let remaining_healthy = {
             let mut router = self.router.lock();
             router.set_island_healthy(island_id, false);
@@ -1385,9 +1461,19 @@ impl Sm75Engine {
         if remaining_healthy == 0 {
             self.ready.store(false, Ordering::Release);
         }
+        let stopped = {
+            let mut guard = lock.write();
+            guard.take()
+        };
+        let Some(island) = stopped else {
+            self.router.lock().reset_island_prefixes(island_id);
+            return Ok(false);
+        };
         let devs = island.device_ids().to_vec();
         island.shutdown();
         drop(island);
+        // Clear both tracked prefixes and stale load metrics after teardown finishes.
+        self.router.lock().reset_island_prefixes(island_id);
         tracing::info!(
             island_id,
             devices = ?devs,
@@ -1440,6 +1526,7 @@ impl Sm75Engine {
         }
         let healthy_now = {
             let mut router = self.router.lock();
+            router.reset_island_prefixes(island_id);
             router.set_island_healthy(island_id, true);
             router.snapshot().healthy_islands
         };
@@ -1465,10 +1552,14 @@ impl Sm75Engine {
                 router.set_island_healthy(id, false);
             }
         }
-        for lock in &self.islands {
-            if let Some(island) = lock.write().take() {
+        for i in 0..self.islands.len() {
+            // Serialize against concurrent `start_island`/`stop_island` so an island cannot be
+            // resurrected after `shutdown()` marks `shut_down = true`.
+            let _lifecycle_guard = self.island_lifecycle_locks[i].lock();
+            if let Some(island) = self.islands[i].write().take() {
                 island.shutdown();
             }
+            self.router.lock().reset_island_prefixes(i);
         }
         tracing::info!(
             model = %self.config.served_model_name,
@@ -1528,5 +1619,77 @@ impl EngineHandle for Sm75Engine {
 
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire) && !self.shut_down.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use sm75_core::{KvCacheDType, ParallelTopology, QuantScheme};
+
+    fn mock_dp2_engine() -> Arc<Sm75Engine> {
+        let rt = CudaRuntime::new_mock(8, DEFAULT_MOCK_T10_MEM_BYTES);
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Nvfp4,
+            max_model_len: -1,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            spec_mode: SpecMode::Off,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 2,
+            },
+            ..Default::default()
+        };
+        Arc::new(Sm75Engine::start(cfg, rt).expect("start mock dp2 engine"))
+    }
+
+    #[test]
+    fn stop_island_marks_unhealthy_and_resets_prefix_and_load_state() {
+        let engine = mock_dp2_engine();
+        {
+            let mut router = engine.router.lock();
+            router.on_request_dispatched(0, 128, &[10, 20, 30, 40]);
+            router.update_island_telemetry(0, 3, 2048, 0.75);
+        }
+        assert!(engine.stop_island(0).expect("stop island 0"));
+        let snap = engine.router.lock().snapshot();
+        let isl0 = &snap.islands[0];
+        assert!(!isl0.healthy);
+        assert_eq!(isl0.tracked_prefix_blocks, 0);
+        assert_eq!(isl0.active_requests, 0);
+        assert_eq!(isl0.queued_tokens, 0);
+        assert_eq!(isl0.kv_usage_ratio, 0.0);
+
+        // Second stop is a no-op returning Ok(false).
+        assert!(!engine.stop_island(0).expect("stop island 0 again"));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn shutdown_vs_concurrent_start_island_never_resurrects() {
+        let engine = mock_dp2_engine();
+        assert!(engine.stop_island(1).expect("stop island 1"));
+
+        let e_start = Arc::clone(&engine);
+        let e_shut = Arc::clone(&engine);
+        let h_start = std::thread::spawn(move || e_start.start_island(1));
+        let h_shut = std::thread::spawn(move || e_shut.shutdown());
+
+        let _ = h_start.join().expect("join start_island");
+        h_shut.join().expect("join shutdown");
+
+        // Regardless of interleaving, after shutdown() completes no island may remain running
+        // and no subsequent start_island may resurrect one.
+        assert!(!engine.start_island(1).expect("start after shutdown"));
+        assert!(engine.shut_down.load(Ordering::Acquire));
+        for lock in &engine.islands {
+            assert!(lock.read().is_none());
+        }
+        assert!(!engine.is_ready());
     }
 }

@@ -114,10 +114,11 @@ enum IslandCommand {
             Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
         )>,
     },
-    ReserveFreeBlocksForP2p {
+    ReserveP2pResources {
         count: usize,
+        reserve_pool3: bool,
         deadline: Instant,
-        done: std_mpsc::Sender<Vec<i32>>,
+        done: std_mpsc::Sender<(Vec<i32>, Option<i32>)>,
     },
     ExecuteP2pCopy {
         peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
@@ -126,10 +127,6 @@ enum IslandCommand {
         dst_ckpt_slot: Option<i32>,
         deadline: Instant,
         done: std_mpsc::Sender<Result<(usize, usize)>>,
-    },
-    ReservePool3SlotForP2p {
-        deadline: Instant,
-        done: std_mpsc::Sender<Option<i32>>,
     },
     CommitP2pBlocks {
         entries: Vec<(sm75_kvcache::BlockHash, i32)>,
@@ -1095,32 +1092,22 @@ impl EngineIsland {
         Some(rx)
     }
 
-    pub fn try_enqueue_reserve_pool3_slot(
-        &self,
-        timeout: Duration,
-    ) -> Option<std_mpsc::Receiver<Option<i32>>> {
-        let (tx, rx) = std_mpsc::channel();
-        self.inbox
-            .push(IslandCommand::ReservePool3SlotForP2p {
-                deadline: Instant::now() + timeout,
-                done: tx,
-            })
-            .ok()?;
-        Some(rx)
-    }
-
-    pub fn try_enqueue_reserve_p2p_blocks(
+    /// Reserve free KV blocks and (optionally) one Pool 3 checkpoint slot in a single
+    /// coordinator round-trip for incoming P2P migration.
+    pub fn try_enqueue_reserve_p2p_resources(
         &self,
         count: usize,
+        reserve_pool3: bool,
         timeout: Duration,
-    ) -> Option<std_mpsc::Receiver<Vec<i32>>> {
+    ) -> Option<std_mpsc::Receiver<(Vec<i32>, Option<i32>)>> {
         if count == 0 {
             return None;
         }
         let (tx, rx) = std_mpsc::channel();
         self.inbox
-            .push(IslandCommand::ReserveFreeBlocksForP2p {
+            .push(IslandCommand::ReserveP2pResources {
                 count,
+                reserve_pool3,
                 deadline: Instant::now() + timeout,
                 done: tx,
             })
@@ -1946,30 +1933,28 @@ fn island_coordinator_main(
                         kv.release_p2p_src_pool3_pin(ckpt.map(|(_, _, s, _)| s));
                     }
                 }
-                IslandCommand::ReservePool3SlotForP2p { deadline, done } => {
-                    if Instant::now() >= deadline {
-                        let _ = done.send(None);
-                        continue;
-                    }
-                    let slot = kv.reserve_pool3_ckpt_slot();
-                    if let Err(err) = done.send(slot) {
-                        if let Some(s) = err.0 {
-                            kv.allocator_mut().free_gdn_ckpt_slot(s);
-                        }
-                    }
-                }
-                IslandCommand::ReserveFreeBlocksForP2p {
+                IslandCommand::ReserveP2pResources {
                     count,
+                    reserve_pool3,
                     deadline,
                     done,
                 } => {
                     if Instant::now() >= deadline {
-                        let _ = done.send(Vec::new());
+                        let _ = done.send((Vec::new(), None));
                         continue;
                     }
                     let bids = kv.reserve_free_blocks_for_p2p(count);
-                    if let Err(err) = done.send(bids) {
-                        kv.release_reserved_p2p_blocks(&err.0);
+                    let slot = if reserve_pool3 && !bids.is_empty() {
+                        kv.reserve_pool3_ckpt_slot()
+                    } else {
+                        None
+                    };
+                    if let Err(err) = done.send((bids, slot)) {
+                        let (ret_bids, ret_slot) = err.0;
+                        kv.release_reserved_p2p_blocks(&ret_bids);
+                        if let Some(s) = ret_slot {
+                            kv.allocator_mut().free_gdn_ckpt_slot(s);
+                        }
                     }
                 }
                 IslandCommand::ExecuteP2pCopy {
@@ -1984,40 +1969,8 @@ fn island_coordinator_main(
                         let _ = done.send(Ok((0, 0)));
                         continue;
                     }
-                    let kv_res =
-                        workers.execute_kv_block_p2p_copy(Arc::clone(&peer_layouts), pairs);
-                    let combined = match kv_res {
-                        Ok(kv_bytes) => {
-                            let p3_bytes = match (src_ckpt_slot, dst_ckpt_slot) {
-                                (Some(ss), Some(ds)) => {
-                                    match workers.execute_pool3_p2p_copy(peer_layouts, ss, ds) {
-                                        Ok(b) => b,
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                island_id,
-                                                src_ckpt_slot = ss,
-                                                dst_ckpt_slot = ds,
-                                                error = %err,
-                                                "Pool 3 P2P copy failed"
-                                            );
-                                            0
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    tracing::info!(
-                                        island_id,
-                                        src_ckpt_slot = ?src_ckpt_slot,
-                                        dst_ckpt_slot = ?dst_ckpt_slot,
-                                        "Pool 3 P2P copy skipped (missing src/dst slot)"
-                                    );
-                                    0
-                                }
-                            };
-                            Ok((kv_bytes, p3_bytes))
-                        }
-                        Err(e) => Err(e),
-                    };
+                    let combined =
+                        workers.execute_p2p_copy(peer_layouts, pairs, src_ckpt_slot, dst_ckpt_slot);
                     let _ = done.send(combined);
                 }
                 IslandCommand::CommitP2pBlocks {
@@ -2046,7 +1999,16 @@ fn island_coordinator_main(
                             kv.commit_planned_pool3_checkpoint(
                                 ckpt_hash, dst_slot, tok_off, ckpt_idx,
                             );
-                            workers.commit_pool3_p2p_slot(dst_slot, ckpt_hash, tok_off as i32);
+                            if let Err(err) =
+                                workers.commit_pool3_p2p_slot(dst_slot, ckpt_hash, tok_off as i32)
+                            {
+                                tracing::warn!(
+                                    island_id,
+                                    dst_slot,
+                                    error = %err,
+                                    "commit_pool3_p2p_slot failed after P2P commit"
+                                );
+                            }
                         } else {
                             kv.allocator_mut().free_gdn_ckpt_slot(dst_slot);
                         }
