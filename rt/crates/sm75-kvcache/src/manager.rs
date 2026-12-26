@@ -1179,6 +1179,26 @@ impl KvCacheManager {
         let m = self.radix.match_prefix(block_hashes);
         let enforce_ckpt = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
 
+        // Restart recovery fallback: when the in-memory Radix tree misses before the end of the
+        // prompt, probe Tier-3 disk directly by BlockHash so persisted KV blocks survive restarts.
+        let mut disk_fallback_hashes: Vec<BlockHash> = Vec::new();
+        if let Some(ref offload) = self.offload {
+            let start = m.matched_gpu_blocks + m.matched_cpu_blocks;
+            if start < block_hashes.len() {
+                for &h in &block_hashes[start..] {
+                    if offload.is_in_disk_tier(h) {
+                        disk_fallback_hashes.push(h);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut effective_cpu_hashes = m.cpu_offload_hashes.clone();
+        if !disk_fallback_hashes.is_empty() {
+            effective_cpu_hashes.extend_from_slice(&disk_fallback_hashes);
+        }
+
         let keep_limit = if enforce_ckpt {
             let mut deepest_ckpt: Option<usize> = m.best_checkpoint.map(|(i, _)| i);
             for (idx, &h) in m.gpu_hashes.iter().enumerate() {
@@ -1190,7 +1210,7 @@ impl KvCacheManager {
                     deepest_ckpt = Some(deepest_ckpt.map_or(idx, |prev| prev.max(idx)));
                 }
             }
-            for (offset, &h) in m.cpu_offload_hashes.iter().enumerate() {
+            for (offset, &h) in effective_cpu_hashes.iter().enumerate() {
                 let l2_ready = self
                     .state_tier
                     .as_ref()
@@ -1204,7 +1224,7 @@ impl KvCacheManager {
             };
             ckpt_idx + 1
         } else {
-            m.matched_gpu_blocks + m.matched_cpu_blocks
+            m.matched_gpu_blocks + effective_cpu_hashes.len()
         };
 
         let gpu_keep = m.matched_gpu_blocks.min(keep_limit);
@@ -1221,10 +1241,10 @@ impl KvCacheManager {
 
         let cpu_keep = keep_limit
             .saturating_sub(gpu_keep)
-            .min(m.cpu_offload_hashes.len());
+            .min(effective_cpu_hashes.len());
         if cpu_keep > 0 && self.offload.is_some() {
             let page_bytes = self.allocator.decoupled_page_bytes();
-            let cpu_candidates = &m.cpu_offload_hashes[..cpu_keep];
+            let cpu_candidates = &effective_cpu_hashes[..cpu_keep];
             let use_batch_restore = !self.external_gpu_dma
                 && self.allocator.has_gpu_backing()
                 && cpu_candidates.len() > 1

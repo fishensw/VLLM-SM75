@@ -809,6 +809,12 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/v1/responses/{id}",
             get(get_response_handler).delete(delete_response_handler),
         )
+        .route("/admin/islands", get(admin_islands_handler))
+        .route("/admin/islands/{id}/stop", post(admin_stop_island_handler))
+        .route(
+            "/admin/islands/{id}/start",
+            post(admin_start_island_handler),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             bearer_auth_middleware,
@@ -818,12 +824,6 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/monitor/summary", get(monitor_summary_handler))
-        .route("/admin/islands", get(admin_islands_handler))
-        .route("/admin/islands/{id}/stop", post(admin_stop_island_handler))
-        .route(
-            "/admin/islands/{id}/start",
-            post(admin_start_island_handler),
-        )
         .route(
             "/monitor/spec_decode",
             get(spec_decode_get_handler).post(spec_decode_post_handler),

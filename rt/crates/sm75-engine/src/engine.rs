@@ -314,6 +314,7 @@ pub struct Sm75Engine {
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
     islands: Vec<RwLock<Option<EngineIsland>>>,
+    island_lifecycle_locks: Vec<Mutex<()>>,
     aot: Option<Arc<Sm75AotLibrary>>,
     engram_table: Option<Arc<PinnedEngramTable>>,
     real_ple_table: Option<Arc<RealPleDiskTable>>,
@@ -462,6 +463,8 @@ impl Sm75Engine {
             island_topologies.push(domain);
         }
 
+        let island_lifecycle_locks: Vec<Mutex<()>> =
+            (0..dp).map(|_| Mutex::new(())).collect();
         let engine = Self {
             config: cfg,
             topology_plan,
@@ -470,6 +473,7 @@ impl Sm75Engine {
             metrics,
             spec_enabled,
             islands,
+            island_lifecycle_locks,
             aot,
             engram_table,
             real_ple_table,
@@ -966,9 +970,13 @@ impl Sm75Engine {
     /// skip it, then shuts down and drops its worker threads to release GPU VRAM).
     /// Returns `Ok(true)` if the island was stopped, `Ok(false)` if already stopped or out of range.
     pub fn stop_island(&self, island_id: usize) -> Result<bool> {
-        let Some(lock) = self.islands.get(island_id) else {
+        let (Some(lifecycle_lock), Some(lock)) = (
+            self.island_lifecycle_locks.get(island_id),
+            self.islands.get(island_id),
+        ) else {
             return Ok(false);
         };
+        let _lifecycle_guard = lifecycle_lock.lock();
         let remaining_healthy = {
             let mut router = self.router.lock();
             router.set_island_healthy(island_id, false);
@@ -1000,12 +1008,14 @@ impl Sm75Engine {
     /// shared Tier-3 `DiskKvOffloadStore`, then mark it healthy in the router.
     /// Returns `Ok(true)` if started, `Ok(false)` if already running or out of range.
     pub fn start_island(&self, island_id: usize) -> Result<bool> {
-        let (Some(lock), Some(plan)) = (
+        let (Some(lifecycle_lock), Some(lock), Some(plan)) = (
+            self.island_lifecycle_locks.get(island_id),
             self.islands.get(island_id),
             self.topology_plan.island_plans.get(island_id),
         ) else {
             return Ok(false);
         };
+        let _lifecycle_guard = lifecycle_lock.lock();
         if lock.read().is_some() {
             return Ok(false);
         }

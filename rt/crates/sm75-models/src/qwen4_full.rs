@@ -1665,8 +1665,40 @@ struct Pool3GpuCheckpointBank {
     disk_dir: Option<std::path::PathBuf>,
 }
 
-const POOL3_DISK_MAGIC: &[u8; 8] = b"SM75P3V1";
-const POOL3_DISK_HEADER_BYTES: usize = 16;
+const POOL3_DISK_MAGIC: &[u8; 8] = b"SM75P3V2";
+const POOL3_DISK_HEADER_BYTES: usize = 24;
+
+fn pool3_crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn pool3_namespace_hash(
+    model_path: &str,
+    arch: sm75_core::ModelArch,
+    kv_dtype: KvCacheDType,
+    tp: usize,
+    dcp: usize,
+    num_gdn_layers: usize,
+    device_id: i32,
+) -> u64 {
+    let key = format!(
+        "model={model_path}|arch={arch:?}|kv={kv_dtype:?}|tp={tp}|dcp={dcp}|gdn={num_gdn_layers}|dev={device_id}"
+    );
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 fn prune_pool3_disk_dir(dir: &std::path::Path, max_bytes: u64) {
     if max_bytes == 0 {
@@ -1714,10 +1746,13 @@ fn save_pool3_snapshot_file(
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{key:016x}.p3"));
     let tmp = dir.join(format!("{key:016x}.p3.tmp"));
+    let crc = pool3_crc32(bytes);
     let mut out = Vec::with_capacity(POOL3_DISK_HEADER_BYTES + bytes.len());
     out.extend_from_slice(POOL3_DISK_MAGIC);
     out.extend_from_slice(&token_offset.to_le_bytes());
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(bytes);
     std::fs::write(&tmp, &out)?;
     std::fs::rename(&tmp, &path)?;
@@ -1737,10 +1772,17 @@ fn load_pool3_snapshot_file(
     }
     let token_offset = i32::from_le_bytes(raw[8..12].try_into().ok()?);
     let len = u32::from_le_bytes(raw[12..16].try_into().ok()?) as usize;
+    let stored_crc = u32::from_le_bytes(raw[16..20].try_into().ok()?);
     if len != expected_bytes || raw.len() != POOL3_DISK_HEADER_BYTES + len {
         return None;
     }
-    Some((token_offset, raw[POOL3_DISK_HEADER_BYTES..].to_vec()))
+    let payload = &raw[POOL3_DISK_HEADER_BYTES..];
+    if pool3_crc32(payload) != stored_crc {
+        tracing::warn!(key, path = %path.display(), "Pool3 checkpoint CRC32 mismatch; dropping corrupt file");
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some((token_offset, payload.to_vec()))
 }
 
 impl Pool3GpuCheckpointBank {
@@ -2085,30 +2127,35 @@ impl Pool3GpuCheckpointBank {
                 if let Some(ref disk_dir) = self.disk_dir {
                     let _ = ev.synchronize();
                     let total_b = self.host_slab_slot_bytes();
-                    let bytes = unsafe {
+                    let payload = unsafe {
                         std::slice::from_raw_parts(base_addr as *const u8, total_b)
-                    };
+                    }
+                    .to_vec();
                     let max_p3_bytes = std::env::var("SM75_POOL3_DISK_GIB")
                         .ok()
                         .and_then(|s| s.trim().parse::<f64>().ok())
                         .filter(|v| v.is_finite() && *v >= 0.0)
                         .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
                         .unwrap_or(2 * 1024 * 1024 * 1024);
-                    if let Err(err) = save_pool3_snapshot_file(
-                        disk_dir,
-                        spill_key,
-                        token_offset,
-                        bytes,
-                        max_p3_bytes,
-                    )
-                    {
-                        tracing::warn!(
-                            key = spill_key,
-                            dir = %disk_dir.display(),
-                            error = %err,
-                            "Pool3 disk checkpoint save failed"
-                        );
-                    }
+                    let dir_clone = disk_dir.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("sm75-p3-save".to_string())
+                        .spawn(move || {
+                            if let Err(err) = save_pool3_snapshot_file(
+                                &dir_clone,
+                                spill_key,
+                                token_offset,
+                                &payload,
+                                max_p3_bytes,
+                            ) {
+                                tracing::warn!(
+                                    key = spill_key,
+                                    dir = %dir_clone.display(),
+                                    error = %err,
+                                    "Pool3 async disk checkpoint save failed"
+                                );
+                            }
+                        });
                 }
                 self.host_spill.insert(
                     spill_key,
@@ -5949,7 +5996,17 @@ impl Qwen4FullGpuRunner {
         if let Some(ref base) = config.disk_kv_offload_dir {
             let trimmed = base.trim();
             if !trimmed.is_empty() && config.disk_kv_offload_gib > 0.0 {
-                let p3_dir = std::path::PathBuf::from(trimmed).join(format!("pool3-rank-{rank}"));
+                let ns = pool3_namespace_hash(
+                    &config.model_path,
+                    config.arch,
+                    config.kv_dtype,
+                    tp,
+                    dcp,
+                    gdn_pools.len(),
+                    device_id,
+                );
+                let p3_dir = std::path::PathBuf::from(trimmed)
+                    .join(format!("pool3-ns-{ns:016x}-dev{device_id}-rank-{rank}"));
                 pool3_bank.set_disk_dir(Some(p3_dir));
             }
         }
