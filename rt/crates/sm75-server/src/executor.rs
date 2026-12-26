@@ -178,6 +178,12 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     fn dp_telemetry(&self) -> Option<DpTelemetrySummary> {
         None
     }
+
+    /// Stop a single DP island by ID, draining it from the router and releasing its GPU workers.
+    /// Returns `Ok(true)` if stopped, `Ok(false)` if unsupported or out of range.
+    fn stop_island(&self, _island_id: usize) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// RAII guard that calls `executor.cancel(&request_id)` on drop unless `.disarm()`ed

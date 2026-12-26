@@ -873,6 +873,31 @@ impl Sm75Engine {
         out
     }
 
+    /// Stop a single DP island cleanly (marks it unhealthy in the router first so new requests
+    /// skip it, then shuts down its worker threads to release GPU VRAM).
+    /// Returns `Ok(true)` if the island was stopped, `Ok(false)` if `island_id` is out of range.
+    pub fn stop_island(&self, island_id: usize) -> Result<bool> {
+        let Some(island) = self.islands.get(island_id) else {
+            return Ok(false);
+        };
+        let remaining_healthy = {
+            let mut router = self.router.lock();
+            router.set_island_healthy(island_id, false);
+            router.snapshot().healthy_islands
+        };
+        island.shutdown();
+        if remaining_healthy == 0 {
+            self.ready.store(false, Ordering::Release);
+        }
+        tracing::info!(
+            island_id,
+            devices = ?island.device_ids(),
+            remaining_healthy,
+            "stopped single DP island"
+        );
+        Ok(true)
+    }
+
     /// Cleanly shut down all DP islands and join every GPU worker thread.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {

@@ -215,6 +215,10 @@ impl RequestExecutor for EngineServerAdapter {
             islands,
         })
     }
+
+    fn stop_island(&self, island_id: usize) -> sm75_core::Result<bool> {
+        self.engine.stop_island(island_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -818,6 +818,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/monitor/summary", get(monitor_summary_handler))
+        .route("/admin/islands", get(admin_islands_handler))
+        .route("/admin/islands/{id}/stop", post(admin_stop_island_handler))
         .route(
             "/monitor/spec_decode",
             get(spec_decode_get_handler).post(spec_decode_post_handler),
@@ -872,6 +874,40 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
         }),
     )
         .into_response()
+}
+
+async fn admin_islands_handler(State(state): State<Arc<ServerState>>) -> Response {
+    match state.executor.dp_telemetry() {
+        Some(dp) => (StatusCode::OK, Json(dp)).into_response(),
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "num_islands": 0, "healthy_islands": 0, "islands": [] })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_stop_island_handler(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(id): axum::extract::Path<usize>,
+) -> Response {
+    match state.executor.stop_island(id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "stopped", "island_id": id })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn models_handler(State(state): State<Arc<ServerState>>) -> Response {
