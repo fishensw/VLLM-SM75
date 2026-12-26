@@ -10,7 +10,7 @@
 //! (`submit_request`, `submit_generation`, `submit_generation_unbounded`, `abort_request`,
 //! `set_spec_enabled`, `shutdown`) directly compatible with `sm75-server`'s `RequestExecutor`.
 
-use crate::island::{EngineIsland, IslandRouterHooks, SharedDiskStore};
+use crate::island::{EngineIsland, IslandRouterHooks, SharedCpuStore, SharedDiskStore};
 use crate::worker::P2pDomainTopology;
 use parking_lot::{Mutex, RwLock};
 use sm75_core::{
@@ -319,6 +319,9 @@ pub struct Sm75Engine {
     engram_table: Option<Arc<PinnedEngramTable>>,
     real_ple_table: Option<Arc<RealPleDiskTable>>,
     shared_disk: SharedDiskStore,
+    shared_cpu: SharedCpuStore,
+    hot_migrate_min_blocks: usize,
+    hot_migrate_max_blocks: usize,
     router_hooks: IslandRouterHooks,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
@@ -431,6 +434,7 @@ impl Sm75Engine {
         };
 
         let shared_disk: SharedDiskStore = Arc::new(Mutex::new(None));
+        let shared_cpu: SharedCpuStore = Arc::new(Mutex::new(None));
         let mut islands = Vec::with_capacity(dp);
         for island_plan in &topology_plan.island_plans {
             let island = EngineIsland::start(
@@ -445,6 +449,7 @@ impl Sm75Engine {
                 Arc::clone(&spec_enabled),
                 Some(router_hooks.clone()),
                 Some(Arc::clone(&shared_disk)),
+                Some(Arc::clone(&shared_cpu)),
             )?;
             islands.push(RwLock::new(Some(island)));
         }
@@ -465,6 +470,14 @@ impl Sm75Engine {
 
         let island_lifecycle_locks: Vec<Mutex<()>> =
             (0..dp).map(|_| Mutex::new(())).collect();
+        let hot_migrate_min_blocks: usize = std::env::var("SM75_HOT_MIGRATE_MIN_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2048);
+        let hot_migrate_max_blocks: usize = std::env::var("SM75_HOT_MIGRATE_MAX_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096);
         let engine = Self {
             config: cfg,
             topology_plan,
@@ -478,6 +491,9 @@ impl Sm75Engine {
             engram_table,
             real_ple_table,
             shared_disk,
+            shared_cpu,
+            hot_migrate_min_blocks,
+            hot_migrate_max_blocks,
             router_hooks,
             router,
             request_routing,
@@ -681,7 +697,7 @@ impl Sm75Engine {
 
         // Fixed lock order: always acquire `request_routing` BEFORE `router` so `dispatch_request`
         // and `request_routing.insert()` execute atomically without deadlock against `island.rs`.
-        let (island_idx, decision) = {
+        let (island_idx, decision, mm_block_salts, page_size) = {
             let mut routing = self.request_routing.lock();
             let mut router = self.router.lock();
             if router.healthy_island_count() == 0 {
@@ -689,17 +705,57 @@ impl Sm75Engine {
                     "all DP islands are currently unhealthy".to_string(),
                 ));
             }
+            let page_size = router.page_size();
             let mm_block_salts = sm75_kvcache::build_mm_block_salts(
                 &vision_token_positions,
                 tokens_per_image,
                 &mm_block_hashes,
-                router.page_size(),
+                page_size,
             );
             let decision = router.dispatch_request_with_mm_salts(&prompt_tokens, &mm_block_salts);
             let island_idx = decision.island_id.min(self.islands.len().saturating_sub(1));
             routing.insert(req_id.clone(), (island_idx, prompt_tokens.len() as u64));
-            (island_idx, decision)
+            (island_idx, decision, mm_block_salts, page_size)
         };
+        // On-demand hot KV migration via shared Tier-2 CPU pool when overload redirects a
+        // long prefix (bounded by cached SM75_HOT_MIGRATE_MIN_BLOCKS..MAX_BLOCKS).
+        if self.hot_migrate_min_blocks > 0
+            && decision.load_balanced_override
+            && decision.best_prefix_blocks >= self.hot_migrate_min_blocks
+        {
+            if let Some(src_id) = decision.best_prefix_island_id {
+                if src_id != island_idx {
+                    let timeout = std::time::Duration::from_millis(500);
+                    let rx_opt = self.islands.get(src_id).and_then(|src_lock| {
+                        let guard = src_lock.read();
+                        let src_island = guard.as_ref()?;
+                        let mut hashes = sm75_kvcache::compute_block_hashes_with_mm_salts(
+                            &prompt_tokens,
+                            page_size,
+                            &mm_block_salts,
+                        );
+                        if self.hot_migrate_max_blocks > 0
+                            && hashes.len() > self.hot_migrate_max_blocks
+                        {
+                            hashes.truncate(self.hot_migrate_max_blocks);
+                        }
+                        src_island.try_enqueue_export_prefix(hashes, timeout)
+                    });
+                    if let Some(rx) = rx_opt {
+                        let exported = rx.recv_timeout(timeout).unwrap_or(0);
+                        if exported > 0 {
+                            tracing::info!(
+                                req_id = %req_id,
+                                src_island = src_id,
+                                dst_island = island_idx,
+                                exported_blocks = exported,
+                                "migrated hot KV prefix via shared CPU pool on overload redirect"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         *self.last_route_decision.lock() = Some(decision);
 
         let incoming = IncomingRequest {
@@ -1044,6 +1100,7 @@ impl Sm75Engine {
             Arc::clone(&self.spec_enabled),
             Some(self.router_hooks.clone()),
             Some(Arc::clone(&self.shared_disk)),
+            Some(Arc::clone(&self.shared_cpu)),
         )?;
         if self.shut_down.load(Ordering::Acquire) {
             island.shutdown();

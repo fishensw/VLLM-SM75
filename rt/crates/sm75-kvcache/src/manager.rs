@@ -926,6 +926,36 @@ impl KvCacheManager {
         self.pool3.get_layer(block_hash, layer_idx)
     }
 
+    /// Export already-computed GPU prefix blocks matching `block_hashes` into the shared
+    /// Tier-2 CPU offload store without evicting or mutating GPU residency on this island.
+    pub fn export_hot_prefix_to_offload(
+        &mut self,
+        block_hashes: &[BlockHash],
+    ) -> Result<Vec<KvBlockTransferOp>> {
+        if self.offload.is_none() || block_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let m = self.radix.match_prefix(block_hashes);
+        let mut ops = Vec::new();
+        for (&hash, &gpu_block_id) in m.gpu_hashes.iter().zip(m.gpu_block_ids.iter()) {
+            let already_committed = self
+                .offload
+                .as_ref()
+                .is_some_and(|o| o.is_committed(hash));
+            if already_committed {
+                continue;
+            }
+            if let Ok(Some(evicted)) = self.save_gpu_block_to_offload(hash, gpu_block_id) {
+                self.handle_cpu_lru_evicted(evicted);
+            }
+            self.radix.mark_cpu_offloaded(hash, true);
+            if let Some(op) = self.pending_kv_transfers.pop() {
+                ops.push(op);
+            }
+        }
+        Ok(ops)
+    }
+
     fn save_gpu_block_to_offload(
         &mut self,
         hash: BlockHash,
@@ -1186,7 +1216,7 @@ impl KvCacheManager {
             let start = m.matched_gpu_blocks + m.matched_cpu_blocks;
             if start < block_hashes.len() {
                 for &h in &block_hashes[start..] {
-                    if offload.is_in_disk_tier(h) {
+                    if offload.is_committed(h) {
                         disk_fallback_hashes.push(h);
                     } else {
                         break;

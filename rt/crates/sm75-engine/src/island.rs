@@ -101,6 +101,11 @@ enum IslandCommand {
     Abort {
         request_id: RequestId,
     },
+    ExportPrefixToSharedCpu {
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        deadline: Instant,
+        done: std_mpsc::Sender<usize>,
+    },
 }
 
 struct InboxState {
@@ -336,6 +341,7 @@ fn resolve_external_pool3_ready_from_str(
 }
 
 pub(crate) type SharedDiskStore = Arc<Mutex<Option<Arc<DiskKvOffloadStore>>>>;
+pub(crate) type SharedCpuStore = Arc<Mutex<Option<Arc<CpuKvOffloadStore>>>>;
 
 fn init_cpu_kv_offload_store(
     island_id: usize,
@@ -343,7 +349,31 @@ fn init_cpu_kv_offload_store(
     runtime: &Arc<CudaRuntime>,
     page_bytes: usize,
     shared_disk: Option<&SharedDiskStore>,
-) -> Option<CpuKvOffloadStore> {
+    shared_cpu: Option<&SharedCpuStore>,
+) -> Option<Arc<CpuKvOffloadStore>> {
+    // Fast path: reuse the process-wide shared CPU Tier-2 store across DP islands when layout matches.
+    let mut cpu_slot_mismatched = false;
+    if let Some(cpu_slot) = shared_cpu {
+        let guard = cpu_slot.lock();
+        if let Some(ref existing) = *guard {
+            if existing.slot_bytes() == page_bytes {
+                tracing::info!(
+                    island_id,
+                    slot_bytes = page_bytes,
+                    max_slots = existing.max_slots(),
+                    "reusing shared process-wide CpuKvOffloadStore across DP island"
+                );
+                return Some(Arc::clone(existing));
+            }
+            cpu_slot_mismatched = true;
+            tracing::warn!(
+                island_id,
+                existing_slot_bytes = existing.slot_bytes(),
+                requested_slot_bytes = page_bytes,
+                "shared CpuKvOffloadStore slot_bytes mismatch; allocating island-local store"
+            );
+        }
+    }
     let disk_enabled = config
         .disk_kv_offload_dir
         .as_deref()
@@ -361,12 +391,16 @@ fn init_cpu_kv_offload_store(
         // keep a compact 256 MiB pinned staging tier so eviction/restore DMA stays unified.
         0.25
     };
-    let per_island_bytes = (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0 / dp) as usize;
+    let cpu_bytes = if shared_cpu.is_some() && !cpu_slot_mismatched {
+        (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0) as usize
+    } else {
+        (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0 / dp) as usize
+    };
     let alloc_bytes = if runtime.backend() == CudaBackend::RealCuda {
-        per_island_bytes.max(page_bytes)
+        cpu_bytes.max(page_bytes)
     } else {
         // Keep MockCpu test footprint compact (<= 4 MiB per island) while exercising real CPU offload.
-        per_island_bytes
+        cpu_bytes
             .min(4 * 1024 * 1024)
             .max(page_bytes.saturating_mul(2))
     };
@@ -408,7 +442,15 @@ fn init_cpu_kv_offload_store(
                         "shared DiskKvOffloadStore slot_bytes mismatch; skipping reuse"
                     );
                 }
-                return Some(store);
+                drop(guard);
+                let arc = Arc::new(store);
+                if let Some(cpu_slot) = shared_cpu {
+                    let mut cpu_guard = cpu_slot.lock();
+                    if cpu_guard.is_none() {
+                        *cpu_guard = Some(Arc::clone(&arc));
+                    }
+                }
+                return Some(arc);
             }
             let ns_key = format!(
                 "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|page={}|slot={}",
@@ -442,7 +484,15 @@ fn init_cpu_kv_offload_store(
                     );
                 }
             }
-            return Some(store);
+            drop(guard);
+            let arc = Arc::new(store);
+            if let Some(cpu_slot) = shared_cpu {
+                let mut cpu_guard = cpu_slot.lock();
+                if cpu_guard.is_none() {
+                    *cpu_guard = Some(Arc::clone(&arc));
+                }
+            }
+            return Some(arc);
         }
         // Deterministic FNV-1a namespace hash so restarts reuse only compatible KV layouts.
         let ns_key = format!(
@@ -477,7 +527,14 @@ fn init_cpu_kv_offload_store(
             }
         }
     }
-    Some(store)
+    let arc = Arc::new(store);
+    if let Some(cpu_slot) = shared_cpu {
+        let mut cpu_guard = cpu_slot.lock();
+        if cpu_guard.is_none() {
+            *cpu_guard = Some(Arc::clone(&arc));
+        }
+    }
+    Some(arc)
 }
 
 /// Initialize deduplicated replica-group pinned offload stores when `DCP == 1 && kv_heads < tp`
@@ -694,6 +751,7 @@ impl EngineIsland {
         spec_enabled: Arc<AtomicBool>,
         router_hooks: Option<IslandRouterHooks>,
         shared_disk: Option<SharedDiskStore>,
+        shared_cpu: Option<SharedCpuStore>,
     ) -> Result<Self> {
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -740,6 +798,7 @@ impl EngineIsland {
                     spec_enabled,
                     router_hooks,
                     shared_disk,
+                    shared_cpu,
                     inbox_clone,
                     kv_cache_clone,
                     exec_plan_clone,
@@ -937,6 +996,28 @@ impl EngineIsland {
             .is_ok()
     }
 
+    /// Non-blockingly enqueue a request to copy already-computed hot GPU prefix blocks
+    /// into the shared Tier-2 CPU offload pool. Callers wait on the returned receiver
+    /// *outside* any island `RwLock` read guard to avoid delaying shutdown/reloads.
+    pub fn try_enqueue_export_prefix(
+        &self,
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<usize>> {
+        if block_hashes.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ExportPrefixToSharedCpu {
+                block_hashes,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
@@ -1071,6 +1152,7 @@ fn island_coordinator_main(
     spec_enabled: Arc<AtomicBool>,
     router_hooks: Option<IslandRouterHooks>,
     shared_disk: Option<SharedDiskStore>,
+    shared_cpu: Option<SharedCpuStore>,
     inbox: Arc<IslandInbox>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -1137,13 +1219,14 @@ fn island_coordinator_main(
             &runtime,
             offload_slot_bytes,
             shared_disk.as_ref(),
+            shared_cpu.as_ref(),
         );
         // Logical KvCacheManager managing physical block IDs in `0..min_blocks`, Pool 3 GDN/PLE
         // atomic checkpoints, GDS/Leaf-Last Radix prefix reuse, and pinned CPU KV offload.
         // CRITICAL: Enable external GPU DMA immediately on real-weight path because real KV pools
         // live on per-rank GPU workers; this prevents falling back to synthetic metadata-only
         // `block_id.to_le_bytes()` tags or inflating `gpu_to_cpu_bytes` / `cpu_to_gpu_bytes`!
-        let mut kv = KvCacheManager::new(plan, offload);
+        let mut kv = KvCacheManager::new_with_shared_offload(plan, offload);
         kv.set_external_gpu_dma(true);
         kv.set_leaf_idle_seconds(leaf_idle_seconds);
         kv.attach_metrics(Arc::clone(&metrics));
@@ -1194,8 +1277,8 @@ fn island_coordinator_main(
                 &runtime,
                 page_bytes,
                 shared_disk.as_ref(),
+                shared_cpu.as_ref(),
             )
-            .map(Arc::new)
         };
 
         let mut kv = if runtime.backend() == CudaBackend::RealCuda {
@@ -1615,6 +1698,47 @@ fn island_coordinator_main(
                             );
                         }
                     }
+                }
+                IslandCommand::ExportPrefixToSharedCpu {
+                    block_hashes,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(0);
+                        continue;
+                    }
+                    let exported = match kv.export_hot_prefix_to_offload(&block_hashes) {
+                        Ok(ops) if !ops.is_empty() => {
+                            let pre_copied = ops.iter().filter(|op| op.data_copied).count();
+                            let res =
+                                execute_worker_kv_dma(&workers, &mut kv, &metrics, &ops, island_id);
+                            kv.sync_l2_metrics();
+                            metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
+                            match res {
+                                Ok(dma_committed) => dma_committed + pre_copied,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        island_id,
+                                        ops = ops.len(),
+                                        error = %err,
+                                        "on-demand hot KV export DMA failed"
+                                    );
+                                    0
+                                }
+                            }
+                        }
+                        Ok(_) => 0,
+                        Err(err) => {
+                            tracing::warn!(
+                                island_id,
+                                error = %err,
+                                "on-demand hot KV export planning failed"
+                            );
+                            0
+                        }
+                    };
+                    let _ = done.send(exported);
                 }
             }
         }
@@ -2910,9 +3034,26 @@ fn execute_worker_kv_dma(
             run_end += 1;
         }
         let batch = &dma_ops[run_start..run_end];
-        let copied = workers.execute_kv_block_dma(batch)?;
+        let copied = match workers.execute_kv_block_dma(batch) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(store) = offload {
+                    if dir == KvDmaDirection::GpuToCpu {
+                        for op in batch {
+                            store.cancel_reserved_slot(op.block_hash);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
         for (op, &bytes) in batch.iter().zip(copied.iter()) {
             if bytes == 0 {
+                if op.direction == KvDmaDirection::GpuToCpu {
+                    if let Some(store) = offload {
+                        store.cancel_reserved_slot(op.block_hash);
+                    }
+                }
                 continue;
             }
             match op.direction {
@@ -3360,6 +3501,7 @@ mod tests {
             None,
             Arc::clone(&metrics),
             spec_enabled,
+            None,
             None,
             None,
         )
