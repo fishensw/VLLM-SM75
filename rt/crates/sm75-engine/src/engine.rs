@@ -815,9 +815,9 @@ impl Sm75Engine {
                                     .as_ref()?
                                     .try_enqueue_collect_gpu_prefix(hashes.clone(), remaining())
                             });
-                            let src_blocks = src_rx
+                            let (src_blocks, src_ckpt) = src_rx
                                 .and_then(|rx| rx.recv_timeout(remaining()).ok())
-                                .unwrap_or_default();
+                                .unwrap_or_else(|| (Vec::new(), None));
                             if src_blocks.is_empty() {
                                 skip_reason = Some("empty_src_blocks_or_timeout");
                             } else {
@@ -832,12 +832,29 @@ impl Sm75Engine {
                                     .and_then(|rx| rx.recv_timeout(remaining()).ok())
                                     .unwrap_or_default();
                                 let n = src_blocks.len().min(dst_bids.len());
+                                let dst_ckpt_slot: Option<i32> = if src_ckpt.is_some() && n > 0 {
+                                    self.islands
+                                        .get(island_idx)
+                                        .and_then(|l| {
+                                            l.read()
+                                                .as_ref()?
+                                                .try_enqueue_reserve_pool3_slot(remaining())
+                                        })
+                                        .and_then(|rx| rx.recv_timeout(remaining()).ok())
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                                let src_ckpt_slot = src_ckpt.map(|(_, _, s, _)| s);
                                 if n == 0 {
                                     skip_reason = Some("no_dst_free_blocks_or_timeout");
-                                    if !dst_bids.is_empty() {
+                                    if !dst_bids.is_empty() || dst_ckpt_slot.is_some() {
                                         if let Some(l) = self.islands.get(island_idx) {
                                             if let Some(dst) = l.read().as_ref() {
-                                                dst.release_reserved_p2p_blocks(dst_bids);
+                                                dst.release_reserved_p2p_blocks(
+                                                    dst_bids,
+                                                    dst_ckpt_slot,
+                                                );
                                             }
                                         }
                                     }
@@ -851,9 +868,13 @@ impl Sm75Engine {
                                     );
                                     let t_copy = std::time::Instant::now();
                                     let copy_rx = self.islands.get(src_id).and_then(|l| {
-                                        l.read()
-                                            .as_ref()?
-                                            .try_enqueue_p2p_copy(dst_layouts, pairs, remaining())
+                                        l.read().as_ref()?.try_enqueue_p2p_copy(
+                                            dst_layouts,
+                                            pairs,
+                                            src_ckpt_slot,
+                                            dst_ckpt_slot,
+                                            remaining(),
+                                        )
                                     });
                                     // Wait until src finishes (or disconnects) so dst_bids are never
                                     // freed while an async GPU peer write is still in flight.
@@ -864,8 +885,8 @@ impl Sm75Engine {
                                     let copy_ok = copy_res
                                         .as_ref()
                                         .and_then(|r| r.as_ref().ok().copied())
-                                        .filter(|&b| b > 0);
-                                    if let Some(bytes) = copy_ok {
+                                        .filter(|&(kb, _)| kb > 0);
+                                    if let Some((kv_bytes, p3_bytes)) = copy_ok {
                                         let copy_ms = t_copy.elapsed().as_secs_f64() * 1e3;
                                         let entries: Vec<(sm75_kvcache::BlockHash, i32)> =
                                             src_blocks[..n]
@@ -873,11 +894,27 @@ impl Sm75Engine {
                                                 .zip(dst_bids[..n].iter())
                                                 .map(|(&(h, _), &db)| (h, db))
                                                 .collect();
+                                        let commit_pool3 = match (src_ckpt, dst_ckpt_slot) {
+                                            (Some((idx, h, _, tok_off)), Some(ds))
+                                                if p3_bytes > 0 && idx < n =>
+                                            {
+                                                Some((idx, h, ds, tok_off))
+                                            }
+                                            _ => None,
+                                        };
+                                        let unused_p3_slot = if commit_pool3.is_none() {
+                                            dst_ckpt_slot
+                                        } else {
+                                            None
+                                        };
                                         let commit_rx =
                                             self.islands.get(island_idx).and_then(|l| {
                                                 l.read()
                                                     .as_ref()?
-                                                    .try_enqueue_commit_p2p_blocks(entries)
+                                                    .try_enqueue_commit_p2p_blocks(
+                                                        entries,
+                                                        commit_pool3,
+                                                    )
                                             });
                                         // Always give the in-memory Radix commit a generous floor so
                                         // a completed 600+ MiB P2P copy is never discarded at 0ms remaining.
@@ -887,18 +924,20 @@ impl Sm75Engine {
                                             .and_then(|rx| rx.recv_timeout(commit_timeout).ok())
                                             .is_some();
                                         if committed {
-                                            if dst_bids.len() > n {
+                                            if dst_bids.len() > n || unused_p3_slot.is_some() {
                                                 if let Some(l) = self.islands.get(island_idx) {
                                                     if let Some(dst) = l.read().as_ref() {
                                                         dst.release_reserved_p2p_blocks(
                                                             dst_bids[n..].to_vec(),
+                                                            unused_p3_slot,
                                                         );
                                                     }
                                                 }
                                             }
                                             p2p_migrated = n;
+                                            let total_bytes = kv_bytes + p3_bytes;
                                             let gbps = if copy_ms > 0.0 {
-                                                (bytes as f64 / 1e9) / (copy_ms / 1e3)
+                                                (total_bytes as f64 / 1e9) / (copy_ms / 1e3)
                                             } else {
                                                 0.0
                                             };
@@ -907,16 +946,21 @@ impl Sm75Engine {
                                                 src_island = src_id,
                                                 dst_island = island_idx,
                                                 migrated_blocks = n,
-                                                copied_mib_tp_sum = bytes / (1024 * 1024),
+                                                kv_mib_tp_sum = kv_bytes / (1024 * 1024),
+                                                pool3_mib_tp_sum = p3_bytes / (1024 * 1024),
+                                                pool3_synced = commit_pool3.is_some(),
                                                 copy_ms = format!("{copy_ms:.1}"),
                                                 gbps_tp_sum = format!("{gbps:.2}"),
-                                                "migrated hot KV prefix directly over GPU-to-GPU P2P"
+                                                "migrated hot KV + Pool3 prefix directly over GPU-to-GPU P2P"
                                             );
                                         } else {
                                             skip_reason = Some("dst_commit_timeout");
                                             if let Some(l) = self.islands.get(island_idx) {
                                                 if let Some(dst) = l.read().as_ref() {
-                                                    dst.release_reserved_p2p_blocks(dst_bids);
+                                                    dst.release_reserved_p2p_blocks(
+                                                        dst_bids,
+                                                        dst_ckpt_slot,
+                                                    );
                                                 }
                                             }
                                         }
@@ -932,7 +976,10 @@ impl Sm75Engine {
                                         );
                                         if let Some(l) = self.islands.get(island_idx) {
                                             if let Some(dst) = l.read().as_ref() {
-                                                dst.release_reserved_p2p_blocks(dst_bids);
+                                                dst.release_reserved_p2p_blocks(
+                                                    dst_bids,
+                                                    dst_ckpt_slot,
+                                                );
                                             }
                                         }
                                     }

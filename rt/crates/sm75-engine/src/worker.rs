@@ -488,6 +488,11 @@ enum WorkerCommand {
         peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
         pairs: Arc<Vec<(i32, i32)>>,
     },
+    ExecutePool3P2pCopy {
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        src_ckpt_slot: i32,
+        dst_ckpt_slot: i32,
+    },
 }
 
 struct BroadcastPayload {
@@ -1927,6 +1932,67 @@ impl WorkerPool {
         Ok(copied)
     }
 
+    /// Broadcast direct GPU-to-GPU P2P copy of one Pool 3 checkpoint slot across all TP ranks.
+    pub fn execute_pool3_p2p_copy(
+        &self,
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        src_ckpt_slot: i32,
+        dst_ckpt_slot: i32,
+    ) -> Result<usize> {
+        if src_ckpt_slot < 0 || dst_ckpt_slot < 0 {
+            return Ok(0);
+        }
+        if peer_layouts.len() != self.shared.world_size {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "Pool 3 P2P peer world_size mismatch: src={} dst={}",
+                self.shared.world_size,
+                peer_layouts.len()
+            )));
+        }
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for execute_pool3_p2p_copy".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during execute_pool3_p2p_copy".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::ExecutePool3P2pCopy {
+            peer_layouts,
+            src_ckpt_slot,
+            dst_ckpt_slot,
+        });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.p2p_copied_bytes = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let copied = guard.p2p_copied_bytes;
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(copied)
+    }
+
     /// Wait until every GPU worker thread has parked on the idle condvar (0% spin -> P8 idle).
     pub fn wait_until_all_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -2461,6 +2527,42 @@ fn worker_thread_inner(
                     Some(peer) => model.execute_kv_block_p2p_copy(peer, &pairs),
                     None => Err(Sm75Error::InvalidConfig(format!(
                         "missing peer P2P layout for rank={rank}"
+                    ))),
+                };
+                if res.is_err() {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(bytes) => {
+                        guard.p2p_copied_bytes = guard.p2p_copied_bytes.saturating_add(bytes);
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::ExecutePool3P2pCopy {
+                peer_layouts,
+                src_ckpt_slot,
+                dst_ckpt_slot,
+            } => {
+                let res = match peer_layouts.get(rank as usize).and_then(|o| o.as_ref()) {
+                    Some(peer) => {
+                        model.execute_pool3_p2p_copy(peer, src_ckpt_slot, dst_ckpt_slot)
+                    }
+                    None => Err(Sm75Error::InvalidConfig(format!(
+                        "missing peer Pool 3 P2P layout for rank={rank}"
                     ))),
                 };
                 if res.is_err() {

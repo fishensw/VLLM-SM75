@@ -15391,12 +15391,30 @@ impl ModelForward for Qwen4FullGpuRunner {
                 )
             })
             .collect();
+        let pool3_gdn_layers: Vec<(u64, u64)> = self
+            .pool3_bank
+            .gdn_ssm
+            .iter()
+            .zip(self.pool3_bank.gdn_conv.iter())
+            .map(|(s, c)| (s.as_ptr() as u64, c.as_ptr() as u64))
+            .collect();
+        let pool3_ple_conv_ptr = self
+            .pool3_bank
+            .ple_conv
+            .as_ref()
+            .map(|p| p.as_ptr() as u64);
         Some(sm75_core::KvPoolP2pLayout {
             device_id: self.device_id,
             num_kv_blocks: self.num_kv_blocks,
             kv_one_block_bytes,
             comp_one_block_bytes,
             layers,
+            pool3_ckpt_slots: self.pool3_bank.capacity_slots,
+            pool3_gdn_ssm_slot_bytes: self.pool3_bank.gdn_ssm_slot_bytes(),
+            pool3_gdn_conv_slot_bytes: self.pool3_bank.gdn_conv_slot_bytes(),
+            pool3_ple_conv_slot_bytes: self.pool3_bank.ple_conv_slot_bytes(),
+            pool3_gdn_layers,
+            pool3_ple_conv_ptr,
         })
     }
 
@@ -15433,36 +15451,50 @@ impl ModelForward for Qwen4FullGpuRunner {
         let mut total_bytes = 0usize;
         let mut any_enqueued = false;
 
-        let copy_res: Result<()> = (|| {
-            for &(src_bid_i32, dst_bid_i32) in pairs {
-                if src_bid_i32 < 0 || dst_bid_i32 < 0 {
+        // Coalesce contiguous `(src_bid, dst_bid)` runs so we launch large peer copies
+        // instead of tens of thousands of tiny per-block transfers.
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for &(src_bid_i32, dst_bid_i32) in pairs {
+            if src_bid_i32 < 0 || dst_bid_i32 < 0 {
+                continue;
+            }
+            let src_bid = src_bid_i32 as usize;
+            let dst_bid = dst_bid_i32 as usize;
+            if (src_bid as u64) >= local.num_kv_blocks || (dst_bid as u64) >= peer.num_kv_blocks {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "P2P KV block out of range: src={src_bid}/{} dst={dst_bid}/{}",
+                    local.num_kv_blocks, peer.num_kv_blocks
+                )));
+            }
+            if let Some(last) = runs.last_mut() {
+                if src_bid == last.0 + last.2 && dst_bid == last.1 + last.2 {
+                    last.2 += 1;
                     continue;
                 }
-                let src_bid = src_bid_i32 as usize;
-                let dst_bid = dst_bid_i32 as usize;
-                if (src_bid as u64) >= local.num_kv_blocks
-                    || (dst_bid as u64) >= peer.num_kv_blocks
-                {
-                    return Err(Sm75Error::InvalidConfig(format!(
-                        "P2P KV block out of range: src={src_bid}/{} dst={dst_bid}/{}",
-                        local.num_kv_blocks, peer.num_kv_blocks
-                    )));
+            }
+            runs.push((src_bid, dst_bid, 1));
+        }
+
+        let copy_res: Result<()> = (|| {
+            for ((src_k, src_v, src_c), (dst_k, dst_v, dst_c)) in
+                local.layers.iter().zip(peer.layers.iter())
+            {
+                if *src_k == 0 || *src_v == 0 || *dst_k == 0 || *dst_v == 0 {
+                    return Err(Sm75Error::InvalidConfig(
+                        "P2P KV pool has null K/V base pointer".to_string(),
+                    ));
                 }
-                let src_kv_off = src_bid.checked_mul(kv_b).ok_or_else(|| {
-                    Sm75Error::InvalidConfig("P2P src KV offset overflow".to_string())
-                })?;
-                let dst_kv_off = dst_bid.checked_mul(kv_b).ok_or_else(|| {
-                    Sm75Error::InvalidConfig("P2P dst KV offset overflow".to_string())
-                })?;
-                unsafe {
-                    for ((src_k, src_v, src_c), (dst_k, dst_v, dst_c)) in
-                        local.layers.iter().zip(peer.layers.iter())
-                    {
-                        if *src_k == 0 || *src_v == 0 || *dst_k == 0 || *dst_v == 0 {
-                            return Err(Sm75Error::InvalidConfig(
-                                "P2P KV pool has null K/V base pointer".to_string(),
-                            ));
-                        }
+                for &(src_start, dst_start, count) in &runs {
+                    let src_kv_off = src_start.checked_mul(kv_b).ok_or_else(|| {
+                        Sm75Error::InvalidConfig("P2P src KV offset overflow".to_string())
+                    })?;
+                    let dst_kv_off = dst_start.checked_mul(kv_b).ok_or_else(|| {
+                        Sm75Error::InvalidConfig("P2P dst KV offset overflow".to_string())
+                    })?;
+                    let run_kv_bytes = count.checked_mul(kv_b).ok_or_else(|| {
+                        Sm75Error::InvalidConfig("P2P run KV byte overflow".to_string())
+                    })?;
+                    unsafe {
                         let s_k = (*src_k as *const u8).add(src_kv_off) as *const c_void;
                         let d_k = (*dst_k as *mut u8).add(dst_kv_off) as *mut c_void;
                         self.runtime.memcpy_peer_async(
@@ -15470,11 +15502,11 @@ impl ModelForward for Qwen4FullGpuRunner {
                             peer.device_id,
                             s_k,
                             local.device_id,
-                            kv_b,
+                            run_kv_bytes,
                             &self.stream,
                         )?;
                         any_enqueued = true;
-                        total_bytes += kv_b;
+                        total_bytes += run_kv_bytes;
 
                         let s_v = (*src_v as *const u8).add(src_kv_off) as *const c_void;
                         let d_v = (*dst_v as *mut u8).add(dst_kv_off) as *mut c_void;
@@ -15483,10 +15515,10 @@ impl ModelForward for Qwen4FullGpuRunner {
                             peer.device_id,
                             s_v,
                             local.device_id,
-                            kv_b,
+                            run_kv_bytes,
                             &self.stream,
                         )?;
-                        total_bytes += kv_b;
+                        total_bytes += run_kv_bytes;
 
                         if let (Some(sc), Some(dc)) = (src_c, dst_c) {
                             if comp_b > 0 {
@@ -15495,14 +15527,19 @@ impl ModelForward for Qwen4FullGpuRunner {
                                         "P2P compressed K pool has null base pointer".to_string(),
                                     ));
                                 }
-                                let src_c_off = src_bid.checked_mul(comp_b).ok_or_else(|| {
+                                let src_c_off = src_start.checked_mul(comp_b).ok_or_else(|| {
                                     Sm75Error::InvalidConfig(
                                         "P2P src compressed K offset overflow".to_string(),
                                     )
                                 })?;
-                                let dst_c_off = dst_bid.checked_mul(comp_b).ok_or_else(|| {
+                                let dst_c_off = dst_start.checked_mul(comp_b).ok_or_else(|| {
                                     Sm75Error::InvalidConfig(
                                         "P2P dst compressed K offset overflow".to_string(),
+                                    )
+                                })?;
+                                let run_c_bytes = count.checked_mul(comp_b).ok_or_else(|| {
+                                    Sm75Error::InvalidConfig(
+                                        "P2P run compressed K byte overflow".to_string(),
                                     )
                                 })?;
                                 let s_c = (*sc as *const u8).add(src_c_off) as *const c_void;
@@ -15512,10 +15549,10 @@ impl ModelForward for Qwen4FullGpuRunner {
                                     peer.device_id,
                                     s_c,
                                     local.device_id,
-                                    comp_b,
+                                    run_c_bytes,
                                     &self.stream,
                                 )?;
-                                total_bytes += comp_b;
+                                total_bytes += run_c_bytes;
                             }
                         }
                     }
@@ -15525,6 +15562,124 @@ impl ModelForward for Qwen4FullGpuRunner {
         })();
         // Always drain any enqueued peer writes before returning so callers never free
         // destination blocks while an async P2P copy is still in flight.
+        if any_enqueued {
+            let sync_res = self.stream.synchronize();
+            if copy_res.is_ok() {
+                sync_res?;
+            }
+        }
+        copy_res?;
+        Ok(total_bytes)
+    }
+
+    fn execute_pool3_p2p_copy(
+        &mut self,
+        peer: &sm75_core::KvPoolP2pLayout,
+        src_ckpt_slot: i32,
+        dst_ckpt_slot: i32,
+    ) -> Result<usize> {
+        if src_ckpt_slot < 0 || dst_ckpt_slot < 0 {
+            return Ok(0);
+        }
+        if !self.runtime.has_memcpy_peer_async() {
+            return Err(Sm75Error::Internal(
+                "cudaMemcpyPeerAsync unavailable for Pool 3 P2P copy".to_string(),
+            ));
+        }
+        let Some(local) = self.kv_pool_p2p_layout() else {
+            return Ok(0);
+        };
+        if local.pool3_gdn_layers.len() != peer.pool3_gdn_layers.len()
+            || local.pool3_gdn_ssm_slot_bytes != peer.pool3_gdn_ssm_slot_bytes
+            || local.pool3_gdn_conv_slot_bytes != peer.pool3_gdn_conv_slot_bytes
+            || local.pool3_ple_conv_slot_bytes != peer.pool3_ple_conv_slot_bytes
+        {
+            return Err(Sm75Error::InvalidConfig(
+                "Pool 3 P2P layout mismatch between source and destination ranks".to_string(),
+            ));
+        }
+        let s_idx = src_ckpt_slot as usize;
+        let d_idx = dst_ckpt_slot as usize;
+        if s_idx >= local.pool3_ckpt_slots || d_idx >= peer.pool3_ckpt_slots {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "Pool 3 P2P slot out of range: src={s_idx}/{} dst={d_idx}/{}",
+                local.pool3_ckpt_slots, peer.pool3_ckpt_slots
+            )));
+        }
+        self.runtime.set_device(local.device_id)?;
+        self.runtime
+            .enable_peer_access(local.device_id, peer.device_id)?;
+        let ssm_b = local.pool3_gdn_ssm_slot_bytes;
+        let conv_b = local.pool3_gdn_conv_slot_bytes;
+        let ple_b = local.pool3_ple_conv_slot_bytes;
+        let mut total_bytes = 0usize;
+        let mut any_enqueued = false;
+        let copy_res: Result<()> = (|| {
+            unsafe {
+                for (&(src_s, src_c), &(dst_s, dst_c)) in local
+                    .pool3_gdn_layers
+                    .iter()
+                    .zip(peer.pool3_gdn_layers.iter())
+                {
+                    if ssm_b > 0 {
+                        if src_s == 0 || dst_s == 0 {
+                            return Err(Sm75Error::InvalidConfig(
+                                "Pool 3 P2P null GDN SSM base ptr".to_string(),
+                            ));
+                        }
+                        self.runtime.memcpy_peer_async(
+                            (dst_s as *mut u8).add(d_idx * ssm_b) as *mut c_void,
+                            peer.device_id,
+                            (src_s as *const u8).add(s_idx * ssm_b) as *const c_void,
+                            local.device_id,
+                            ssm_b,
+                            &self.stream,
+                        )?;
+                        any_enqueued = true;
+                        total_bytes += ssm_b;
+                    }
+                    if conv_b > 0 {
+                        if src_c == 0 || dst_c == 0 {
+                            return Err(Sm75Error::InvalidConfig(
+                                "Pool 3 P2P null GDN conv base ptr".to_string(),
+                            ));
+                        }
+                        self.runtime.memcpy_peer_async(
+                            (dst_c as *mut u8).add(d_idx * conv_b) as *mut c_void,
+                            peer.device_id,
+                            (src_c as *const u8).add(s_idx * conv_b) as *const c_void,
+                            local.device_id,
+                            conv_b,
+                            &self.stream,
+                        )?;
+                        any_enqueued = true;
+                        total_bytes += conv_b;
+                    }
+                }
+                if ple_b > 0 {
+                    if let (Some(src_p), Some(dst_p)) =
+                        (local.pool3_ple_conv_ptr, peer.pool3_ple_conv_ptr)
+                    {
+                        if src_p == 0 || dst_p == 0 {
+                            return Err(Sm75Error::InvalidConfig(
+                                "Pool 3 P2P null PLE conv base ptr".to_string(),
+                            ));
+                        }
+                        self.runtime.memcpy_peer_async(
+                            (dst_p as *mut u8).add(d_idx * ple_b) as *mut c_void,
+                            peer.device_id,
+                            (src_p as *const u8).add(s_idx * ple_b) as *const c_void,
+                            local.device_id,
+                            ple_b,
+                            &self.stream,
+                        )?;
+                        any_enqueued = true;
+                        total_bytes += ple_b;
+                    }
+                }
+            }
+            Ok(())
+        })();
         if any_enqueued {
             let sync_res = self.stream.synchronize();
             if copy_res.is_ok() {

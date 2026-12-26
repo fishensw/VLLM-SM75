@@ -17,6 +17,13 @@ pub struct KvPoolP2pLayout {
     pub comp_one_block_bytes: usize,
     /// Per-layer `(k_base_ptr, v_base_ptr, optional_compressed_k_base_ptr)` device addresses.
     pub layers: Vec<(u64, u64, Option<u64>)>,
+    /// Optional Pool 3 recurrent checkpoint bank layout for cross-island hybrid-state sync.
+    pub pool3_ckpt_slots: usize,
+    pub pool3_gdn_ssm_slot_bytes: usize,
+    pub pool3_gdn_conv_slot_bytes: usize,
+    pub pool3_ple_conv_slot_bytes: usize,
+    pub pool3_gdn_layers: Vec<(u64, u64)>,
+    pub pool3_ple_conv_ptr: Option<u64>,
 }
 
 /// Output of a forward step on one worker rank.
@@ -122,6 +129,17 @@ pub trait ModelForward: Send + Sync {
         &mut self,
         _peer: &KvPoolP2pLayout,
         _pairs: &[(i32, i32)],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Asynchronously copy one Pool 3 recurrent checkpoint slot (`src_slot -> dst_slot`)
+    /// directly over GPU-to-GPU P2P (`cudaMemcpyPeerAsync`), synchronizing once on completion.
+    fn execute_pool3_p2p_copy(
+        &mut self,
+        _peer: &KvPoolP2pLayout,
+        _src_ckpt_slot: i32,
+        _dst_ckpt_slot: i32,
     ) -> Result<usize> {
         Ok(0)
     }

@@ -945,24 +945,34 @@ impl KvCacheManager {
         self.pool3.get_layer(block_hash, layer_idx)
     }
 
-    /// Return contiguous GPU-resident `(block_hash, physical_block_id)` pairs matching
-    /// `block_hashes` on this island for direct GPU-to-GPU P2P transfer to a peer island.
-    /// Pins returned blocks so they cannot be evicted before `release_p2p_src_pins` runs.
+    /// Return contiguous GPU-resident `(block_hash, physical_block_id)` pairs plus the deepest
+    /// bound Pool 3 checkpoint `(block_index, block_hash, ckpt_slot, token_offset)` along the
+    /// matched prefix for direct GPU-to-GPU P2P transfer to a peer island.
+    /// Pins returned KV blocks so they cannot be evicted before `release_p2p_src_pins` runs.
     pub fn collect_gpu_prefix_blocks(
         &mut self,
         block_hashes: &[BlockHash],
-    ) -> Vec<(BlockHash, i32)> {
+    ) -> (Vec<(BlockHash, i32)>, Option<(usize, BlockHash, i32, u32)>) {
         if block_hashes.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let m = self.radix.match_prefix(block_hashes);
         if !m.gpu_hashes.is_empty() {
             self.radix.pin_chain(&m.gpu_hashes);
         }
-        m.gpu_hashes
-            .into_iter()
-            .zip(m.gpu_block_ids)
-            .collect()
+        let best_ckpt = match (m.best_checkpoint, m.best_checkpoint_hash) {
+            (Some((idx, slot)), Some(h)) if slot >= 0 => {
+                let tok_off = self
+                    .pool3
+                    .get_block(h)
+                    .map(|b| b.token_offset)
+                    .unwrap_or(0);
+                Some((idx, h, slot, tok_off))
+            }
+            _ => None,
+        };
+        let blocks = m.gpu_hashes.into_iter().zip(m.gpu_block_ids).collect();
+        (blocks, best_ckpt)
     }
 
     /// Release pins acquired by `collect_gpu_prefix_blocks` after P2P copy completes or aborts.
