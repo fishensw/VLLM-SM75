@@ -9,7 +9,9 @@
 //! - Load-gap / KV-watermark circuit breaker & unhealthy failover: automatically overflows to
 //!   a healthier lower-load island when the affinity island saturates or becomes unhealthy.
 
-use sm75_kvcache::{compute_block_hashes, BlockHash, DEFAULT_PAGE_SIZE};
+use sm75_kvcache::{
+    compute_block_hashes, compute_block_hashes_with_mm_salts, BlockHash, DEFAULT_PAGE_SIZE,
+};
 use std::collections::{BTreeSet, HashMap};
 
 /// Default queued-token imbalance circuit-breaker threshold across DP islands.
@@ -639,10 +641,29 @@ impl DpIslandRouter {
             self.on_request_dispatched(0, token_ids.len() as u64, &[]);
             return decision;
         }
-
         let hashes = compute_block_hashes(token_ids, self.page_size, mm_block_hashes);
-        let decision = self.route_with_hashes(&hashes, token_ids.len());
-        self.on_request_dispatched(decision.island_id, token_ids.len() as u64, &hashes);
+        self.dispatch_with_hashes(token_ids.len(), &hashes)
+    }
+
+    /// Position-aware variant of `dispatch_request` that injects each multimodal
+    /// image digest at its exact logical block index.
+    pub fn dispatch_request_with_mm_salts(
+        &mut self,
+        token_ids: &[u32],
+        mm_block_salts: &[(usize, [u8; 32])],
+    ) -> RouteDecision {
+        if self.islands.len() == 1 {
+            let decision = self.single_island_decision();
+            self.on_request_dispatched(0, token_ids.len() as u64, &[]);
+            return decision;
+        }
+        let hashes = compute_block_hashes_with_mm_salts(token_ids, self.page_size, mm_block_salts);
+        self.dispatch_with_hashes(token_ids.len(), &hashes)
+    }
+
+    fn dispatch_with_hashes(&mut self, token_len: usize, hashes: &[BlockHash]) -> RouteDecision {
+        let decision = self.route_with_hashes(hashes, token_len);
+        self.on_request_dispatched(decision.island_id, token_len as u64, hashes);
         if decision.prefix_affinity_hit {
             self.total_prefix_hits = self.total_prefix_hits.saturating_add(1);
             if let Some(isl) = self.islands.get_mut(decision.island_id) {

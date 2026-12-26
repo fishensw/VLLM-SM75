@@ -109,6 +109,83 @@ pub fn compute_next_block_hash(
     hash_one_block(parent_hash, block_tokens, salt)
 }
 
+/// Map multimodal image content digests onto the logical block index where each
+/// image's visual tokens start.
+///
+/// Falls back to placing all digests on block `0` when `vision_token_positions`
+/// and `tokens_per_image` do not align 1:1 with `mm_block_hashes`, preserving
+/// strict backward compatibility with legacy callers.
+pub fn build_mm_block_salts(
+    vision_token_positions: &[u32],
+    tokens_per_image: &[u32],
+    mm_block_hashes: &[[u8; 32]],
+    page_size: u32,
+) -> Vec<(usize, [u8; 32])> {
+    if mm_block_hashes.is_empty() {
+        return Vec::new();
+    }
+    let ps = page_size.max(1) as usize;
+    let total_img_tokens: usize = tokens_per_image.iter().map(|&n| n as usize).sum();
+    let aligned = tokens_per_image.len() == mm_block_hashes.len()
+        && tokens_per_image.iter().all(|&n| n > 0)
+        && total_img_tokens == vision_token_positions.len();
+    if !aligned {
+        return mm_block_hashes.iter().map(|&h| (0, h)).collect();
+    }
+    let mut salts = Vec::with_capacity(mm_block_hashes.len());
+    let mut cursor = 0usize;
+    for (&count, &digest) in tokens_per_image.iter().zip(mm_block_hashes.iter()) {
+        let first_pos = vision_token_positions[cursor] as usize;
+        salts.push((first_pos / ps, digest));
+        cursor += count as usize;
+    }
+    salts
+}
+
+/// Incrementally compute the next chained `BlockHash` with position-aware
+/// multimodal salts. Only digests assigned to `block_idx` are folded into this
+/// block; earlier text-only blocks stay completely unsalted so appending an image
+/// later in a long conversation preserves the entire text prefix cache.
+#[inline]
+pub fn compute_next_block_hash_at(
+    parent_hash: Option<BlockHash>,
+    block_idx: usize,
+    block_tokens: &[u32],
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> BlockHash {
+    if mm_block_salts.is_empty() {
+        return hash_one_block(parent_hash, block_tokens, &[]);
+    }
+    let mut local: Vec<[u8; 32]> = Vec::new();
+    for &(blk, digest) in mm_block_salts {
+        if blk == block_idx {
+            local.push(digest);
+        }
+    }
+    hash_one_block(parent_hash, block_tokens, &local)
+}
+
+/// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
+/// injecting each multimodal image digest at its exact logical block index.
+pub fn compute_block_hashes_with_mm_salts(
+    token_ids: &[u32],
+    page_size: u32,
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> Vec<BlockHash> {
+    let ps = page_size.max(1) as usize;
+    let num_full_blocks = token_ids.len() / ps;
+    let mut hashes = Vec::with_capacity(num_full_blocks);
+    let mut parent: Option<BlockHash> = None;
+    for blk in 0..num_full_blocks {
+        let start = blk * ps;
+        let slice = &token_ids[start..start + ps];
+        let h = compute_next_block_hash_at(parent, blk, slice, mm_block_salts);
+        hashes.push(h);
+        parent = Some(h);
+    }
+    hashes
+}
+
 /// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
 /// salted with any multimodal image content digests (`mm_block_hashes`).
 pub fn compute_block_hashes(

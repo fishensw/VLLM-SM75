@@ -13,8 +13,9 @@ use sm75_core::{
     DEFAULT_PLE_PAD_TOKEN_ID,
 };
 use sm75_kvcache::{
-    compute_block_hashes, compute_next_block_hash, BlockHash, KvBlockTransferOp, KvCacheManager,
-    KvTransferDirection, Pool3CheckpointOp, PrefixRestoreResult,
+    build_mm_block_salts, compute_block_hashes_with_mm_salts, compute_next_block_hash_at,
+    BlockHash, KvBlockTransferOp, KvCacheManager, KvTransferDirection, Pool3CheckpointOp,
+    PrefixRestoreResult,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -135,6 +136,7 @@ struct SeqState {
     generated_token_ids: Vec<u32>,
     sampling: SamplingParams,
     mm_block_hashes: Vec<[u8; 32]>,
+    mm_tokens_per_image: Vec<u32>,
     vision: Option<VisionBatch>,
     vision_token_positions: Vec<u32>,
     vision_dispatched: bool,
@@ -189,6 +191,15 @@ impl SeqState {
             pad
         };
         [t_minus_2, t_minus_1]
+    }
+
+    fn mm_block_salts(&self, page_size: u32) -> Vec<(usize, [u8; 32])> {
+        build_mm_block_salts(
+            &self.vision_token_positions,
+            &self.mm_tokens_per_image,
+            &self.mm_block_hashes,
+            page_size,
+        )
     }
 
     fn all_tokens_vec(&self) -> Vec<u32> {
@@ -277,6 +288,17 @@ pub fn compute_mtp_offset_block_hashes(
     page_size: usize,
     mm_block_hashes: &[[u8; 32]],
 ) -> (Vec<BlockHash>, Vec<u32>, SeqSpecMeta) {
+    let salts: Vec<(usize, [u8; 32])> = mm_block_hashes.iter().map(|&h| (0, h)).collect();
+    compute_mtp_offset_block_hashes_with_salts(tokens, page_size, &salts)
+}
+
+/// Position-aware variant of `compute_mtp_offset_block_hashes` injecting each
+/// multimodal image digest at its exact logical block index.
+pub fn compute_mtp_offset_block_hashes_with_salts(
+    tokens: &[u32],
+    page_size: usize,
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> (Vec<BlockHash>, Vec<u32>, SeqSpecMeta) {
     if page_size == 0 || tokens.len() <= page_size {
         return (Vec::new(), Vec::new(), SeqSpecMeta::default());
     }
@@ -307,12 +329,7 @@ pub fn compute_mtp_offset_block_hashes(
         buf.clear();
         buf.extend_from_slice(&tokens[base..end]);
         buf.push(succ);
-        let mm_salt: &[[u8; 32]] = if parent.is_none() {
-            mm_block_hashes
-        } else {
-            &[]
-        };
-        let h = compute_next_block_hash(parent, &buf, mm_salt);
+        let h = compute_next_block_hash_at(parent, blk, &buf, mm_block_salts);
         hashes.push(h);
         successors.push(succ);
         parent = Some(h);
@@ -688,22 +705,23 @@ fn compute_prefill_block_hash_at(
     } else {
         Vec::new()
     };
+    let mm_block_salts = seq.mm_block_salts(page_size as u32);
     for blk in start_blk..=target_block_idx {
         let base = blk * page_size;
         let end = base + page_size;
-        let mm_salt: &[[u8; 32]] = if parent.is_none() {
-            &seq.mm_block_hashes
-        } else {
-            &[]
-        };
         let h = if is_native_mtp {
             let &succ = seq.prompt_token_ids.get(end)?;
             mtp_buf.clear();
             mtp_buf.extend_from_slice(&seq.prompt_token_ids[base..end]);
             mtp_buf.push(succ);
-            compute_next_block_hash(parent, &mtp_buf, mm_salt)
+            compute_next_block_hash_at(parent, blk, &mtp_buf, &mm_block_salts)
         } else {
-            compute_next_block_hash(parent, &seq.prompt_token_ids[base..end], mm_salt)
+            compute_next_block_hash_at(
+                parent,
+                blk,
+                &seq.prompt_token_ids[base..end],
+                &mm_block_salts,
+            )
         };
         parent = Some(h);
     }
@@ -928,6 +946,11 @@ impl ContinuousBatchScheduler {
         }
         let seq_id = self.next_seq_id;
         self.next_seq_id += 1;
+        let mm_tokens_per_image = req
+            .vision
+            .as_ref()
+            .map(|v| v.tokens_per_image.clone())
+            .unwrap_or_default();
         self.waiting.push_back(SeqState {
             seq_id,
             request_id: req.request_id,
@@ -935,6 +958,7 @@ impl ContinuousBatchScheduler {
             generated_token_ids: Vec::new(),
             sampling: req.sampling,
             mm_block_hashes: req.mm_block_hashes,
+            mm_tokens_per_image,
             vision: req.vision,
             vision_token_positions: req.vision_token_positions,
             vision_dispatched: false,
@@ -1124,16 +1148,20 @@ impl ContinuousBatchScheduler {
 
                 let all_toks = seq.all_tokens_vec();
                 let prefix_limit = all_toks.len().saturating_sub(1);
+                let mm_block_salts = seq.mm_block_salts(page_size as u32);
                 let (hashes, mtp_meta) = if is_native_mtp {
-                    let (h, _succs, meta) =
-                        compute_mtp_offset_block_hashes(&all_toks, page_size, &seq.mm_block_hashes);
+                    let (h, _succs, meta) = compute_mtp_offset_block_hashes_with_salts(
+                        &all_toks,
+                        page_size,
+                        &mm_block_salts,
+                    );
                     (h, meta)
                 } else {
                     (
-                        compute_block_hashes(
+                        compute_block_hashes_with_mm_salts(
                             &all_toks[..prefix_limit],
                             page_size as u32,
-                            &seq.mm_block_hashes,
+                            &mm_block_salts,
                         ),
                         SeqSpecMeta::default(),
                     )
@@ -1258,11 +1286,12 @@ impl ContinuousBatchScheduler {
                     let mut candidates = Vec::with_capacity(self.waiting.len());
                     for (q_idx, w) in self.waiting.iter().enumerate() {
                         let (l1_blks, l2_blks) = if self.prefix_caching_enabled {
+                            let w_salts = w.mm_block_salts(page_size as u32);
                             if is_native_mtp {
-                                let (h, _succs, _meta) = compute_mtp_offset_block_hashes(
+                                let (h, _succs, _meta) = compute_mtp_offset_block_hashes_with_salts(
                                     &w.prompt_token_ids,
                                     page_size,
-                                    &w.mm_block_hashes,
+                                    &w_salts,
                                 );
                                 probe_prefix_tiers(
                                     kv,
@@ -1275,10 +1304,10 @@ impl ContinuousBatchScheduler {
                                 )
                             } else {
                                 let plim = w.prompt_token_ids.len().saturating_sub(1);
-                                let h = compute_block_hashes(
+                                let h = compute_block_hashes_with_mm_salts(
                                     &w.prompt_token_ids[..plim],
                                     page_size as u32,
-                                    &w.mm_block_hashes,
+                                    &w_salts,
                                 );
                                 probe_prefix_tiers(
                                     kv,
@@ -1381,19 +1410,20 @@ impl ContinuousBatchScheduler {
                 if self.prefix_caching_enabled {
                     // Prefix cache lookup (+ automatic CPU KV restore) leaving >= 1 token to compute.
                     let prefix_limit = seq.prompt_token_ids.len().saturating_sub(1);
+                    let mm_block_salts = seq.mm_block_salts(page_size as u32);
                     let (prompt_hashes, mtp_meta) = if is_native_mtp {
-                        let (h, _succs, meta) = compute_mtp_offset_block_hashes(
+                        let (h, _succs, meta) = compute_mtp_offset_block_hashes_with_salts(
                             &seq.prompt_token_ids,
                             page_size,
-                            &seq.mm_block_hashes,
+                            &mm_block_salts,
                         );
                         (h, meta)
                     } else {
                         (
-                            compute_block_hashes(
+                            compute_block_hashes_with_mm_salts(
                                 &seq.prompt_token_ids[..prefix_limit],
                                 page_size as u32,
-                                &seq.mm_block_hashes,
+                                &mm_block_salts,
                             ),
                             SeqSpecMeta::default(),
                         )
@@ -2136,12 +2166,9 @@ impl ContinuousBatchScheduler {
                 None
             };
             let parent = seq.cached_block_hashes.last().copied();
-            let mm_salt: &[[u8; 32]] = if parent.is_none() {
-                &seq.mm_block_hashes
-            } else {
-                &[]
-            };
-            let h = compute_next_block_hash(parent, &blk_toks, mm_salt);
+            let blk_idx = seq.cached_block_hashes.len();
+            let mm_block_salts = seq.mm_block_salts(page_size as u32);
+            let h = compute_next_block_hash_at(parent, blk_idx, &blk_toks, &mm_block_salts);
             seq.cached_block_hashes.push(h);
             if let Some(succ) = succ_opt {
                 mtp_lru.record(h, succ);

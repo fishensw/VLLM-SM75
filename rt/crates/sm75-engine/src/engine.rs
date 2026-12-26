@@ -674,6 +674,10 @@ impl Sm75Engine {
             .as_ref()
             .map(|v| v.mm_block_hashes.clone())
             .unwrap_or_default();
+        let tokens_per_image: &[u32] = vision_batch
+            .as_ref()
+            .map(|v| v.tokens_per_image.as_slice())
+            .unwrap_or(&[]);
 
         // Fixed lock order: always acquire `request_routing` BEFORE `router` so `dispatch_request`
         // and `request_routing.insert()` execute atomically without deadlock against `island.rs`.
@@ -685,7 +689,13 @@ impl Sm75Engine {
                     "all DP islands are currently unhealthy".to_string(),
                 ));
             }
-            let decision = router.dispatch_request(&prompt_tokens, &mm_block_hashes);
+            let mm_block_salts = sm75_kvcache::build_mm_block_salts(
+                &vision_token_positions,
+                tokens_per_image,
+                &mm_block_hashes,
+                router.page_size(),
+            );
+            let decision = router.dispatch_request_with_mm_salts(&prompt_tokens, &mm_block_salts);
             let island_idx = decision.island_id.min(self.islands.len().saturating_sub(1));
             routing.insert(req_id.clone(), (island_idx, prompt_tokens.len() as u64));
             (island_idx, decision)
