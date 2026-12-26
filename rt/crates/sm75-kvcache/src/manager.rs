@@ -30,6 +30,8 @@ pub struct PrefixRestoreResult {
     pub restored_transfers: Vec<KvBlockTransferOp>,
 }
 
+const DEFAULT_SHARED_POOL3_MAX_ENTRIES: usize = 65_536;
+
 /// Top-level KV cache manager integrating decoupled 4-pool GPU storage, Radix prefix tree
 /// (GDS + Leaf-Last + `leaf_idle_seconds`), Pool 3 atomic GDN/PLE checkpoints, and
 /// `/dev/shm`-free host-pinned CPU KV offload.
@@ -40,6 +42,8 @@ pub struct KvCacheManager {
     offload: Option<Arc<CpuKvOffloadStore>>,
     state_tier: Option<PremixStateTierManager>,
     shared_pool3_hashes: Option<Arc<parking_lot::Mutex<std::collections::HashSet<BlockHash>>>>,
+    shared_pool3_lru: std::collections::VecDeque<BlockHash>,
+    shared_pool3_max_entries: usize,
     p2p_pinned_pool3_slots: std::collections::HashMap<i32, usize>,
     metrics: Option<Arc<EngineMetrics>>,
     prefix_hit_tokens: u64,
@@ -89,6 +93,8 @@ impl KvCacheManager {
             offload,
             state_tier: None,
             shared_pool3_hashes: None,
+            shared_pool3_lru: std::collections::VecDeque::new(),
+            shared_pool3_max_entries: DEFAULT_SHARED_POOL3_MAX_ENTRIES,
             p2p_pinned_pool3_slots: std::collections::HashMap::new(),
             metrics: None,
             prefix_hit_tokens: 0,
@@ -132,6 +138,8 @@ impl KvCacheManager {
             offload,
             state_tier: None,
             shared_pool3_hashes: None,
+            shared_pool3_lru: std::collections::VecDeque::new(),
+            shared_pool3_max_entries: DEFAULT_SHARED_POOL3_MAX_ENTRIES,
             p2p_pinned_pool3_slots: std::collections::HashMap::new(),
             metrics: None,
             prefix_hit_tokens: 0,
@@ -218,6 +226,27 @@ impl KvCacheManager {
         hashes: Arc<parking_lot::Mutex<std::collections::HashSet<BlockHash>>>,
     ) {
         self.shared_pool3_hashes = Some(hashes);
+    }
+
+    /// Set the bounded capacity for `shared_pool3_hashes` LRU tracking.
+    pub fn set_shared_pool3_max_entries(&mut self, max_entries: usize) {
+        self.shared_pool3_max_entries = max_entries.max(1);
+        if let Some(ref set) = self.shared_pool3_hashes {
+            let mut guard = set.lock();
+            while self.shared_pool3_lru.len() > self.shared_pool3_max_entries {
+                if let Some(evicted) = self.shared_pool3_lru.pop_front() {
+                    guard.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    /// Remove a stale or evicted hash from the shared Pool 3 ready set.
+    pub fn invalidate_shared_pool3_hash(&mut self, hash: BlockHash) {
+        if let Some(ref set) = self.shared_pool3_hashes {
+            set.lock().remove(&hash);
+        }
+        self.shared_pool3_lru.retain(|&h| h != hash);
     }
 
     pub fn shared_pool3_ready(&self, hash: BlockHash) -> bool {
@@ -623,7 +652,15 @@ impl KvCacheManager {
             return false;
         }
         if let Some(ref set) = self.shared_pool3_hashes {
-            set.lock().insert(block_hash);
+            let mut guard = set.lock();
+            if guard.insert(block_hash) {
+                self.shared_pool3_lru.push_back(block_hash);
+                while self.shared_pool3_lru.len() > self.shared_pool3_max_entries {
+                    if let Some(evicted) = self.shared_pool3_lru.pop_front() {
+                        guard.remove(&evicted);
+                    }
+                }
+            }
         }
         self.pool3.mark_external_host_payload(block_hash, true)
     }
@@ -976,7 +1013,7 @@ impl KvCacheManager {
             self.radix.pin_chain(&m.gpu_hashes);
         }
         let best_ckpt = match (m.best_checkpoint, m.best_checkpoint_hash) {
-            (Some((idx, slot)), Some(h)) if slot >= 0 => {
+            (Some((idx, slot)), Some(h)) if slot >= 0 && idx < m.gpu_hashes.len() => {
                 *self.p2p_pinned_pool3_slots.entry(slot).or_insert(0) += 1;
                 let tok_off = self
                     .pool3
@@ -1101,8 +1138,18 @@ impl KvCacheManager {
             if already_committed {
                 continue;
             }
-            if let Ok(Some(evicted)) = self.save_gpu_block_to_offload(hash, gpu_block_id) {
-                self.handle_cpu_lru_evicted(evicted);
+            match self.save_gpu_block_to_offload(hash, gpu_block_id) {
+                Ok(Some(evicted)) => self.handle_cpu_lru_evicted(evicted),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        hash,
+                        gpu_block_id,
+                        error = %err,
+                        "export_hot_prefix_to_offload failed to save block; skipping"
+                    );
+                    continue;
+                }
             }
             self.radix.mark_cpu_offloaded(hash, true);
             if let Some(op) = self.pending_kv_transfers.pop() {
@@ -1366,17 +1413,14 @@ impl KvCacheManager {
         let enforce_ckpt = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
 
         // Restart recovery fallback: when the in-memory Radix tree misses before the end of the
-        // prompt, probe Tier-3 disk directly by BlockHash so persisted KV blocks survive restarts.
+        // prompt, probe CPU+Tier-3 disk in a single batched prefix scan per tier.
         let mut disk_fallback_hashes: Vec<BlockHash> = Vec::new();
         if let Some(ref offload) = self.offload {
             let start = m.matched_gpu_blocks + m.matched_cpu_blocks;
             if start < block_hashes.len() {
-                for &h in &block_hashes[start..] {
-                    if offload.is_committed(h) {
-                        disk_fallback_hashes.push(h);
-                    } else {
-                        break;
-                    }
+                let n = offload.count_committed_prefix(&block_hashes[start..]);
+                if n > 0 {
+                    disk_fallback_hashes.extend_from_slice(&block_hashes[start..start + n]);
                 }
             }
         }
@@ -1392,7 +1436,15 @@ impl KvCacheManager {
                     .state_tier
                     .as_ref()
                     .is_some_and(|t| t.is_l2_ready(h));
-                if self.pool3.is_restorable_from_cpu(h) || self.shared_pool3_ready(h) || l2_ready {
+                let disk_ckpt = self
+                    .offload
+                    .as_ref()
+                    .is_some_and(|o| o.has_disk_checkpoint(h));
+                if self.pool3.is_restorable_from_cpu(h)
+                    || self.shared_pool3_ready(h)
+                    || l2_ready
+                    || disk_ckpt
+                {
                     deepest_ckpt = Some(deepest_ckpt.map_or(idx, |prev| prev.max(idx)));
                 }
             }
@@ -1401,7 +1453,15 @@ impl KvCacheManager {
                     .state_tier
                     .as_ref()
                     .is_some_and(|t| t.is_l2_ready(h));
-                if self.pool3.is_restorable_from_cpu(h) || self.shared_pool3_ready(h) || l2_ready {
+                let disk_ckpt = self
+                    .offload
+                    .as_ref()
+                    .is_some_and(|o| o.has_disk_checkpoint(h));
+                if self.pool3.is_restorable_from_cpu(h)
+                    || self.shared_pool3_ready(h)
+                    || l2_ready
+                    || disk_ckpt
+                {
                     deepest_ckpt = Some(m.matched_gpu_blocks + offset);
                 }
             }
@@ -1443,21 +1503,34 @@ impl KvCacheManager {
                     Vec::with_capacity(cpu_candidates.len());
                 let mut restore_items: Vec<KvRestoreBatchItem> =
                     Vec::with_capacity(cpu_candidates.len());
+                let mut pinned_cpu_hashes: Vec<BlockHash> =
+                    Vec::with_capacity(cpu_candidates.len());
                 for &cpu_hash in cpu_candidates {
                     if self.allocator.free_kv_blocks() == 0
                         && self.radix.evictable_gpu_block_count() == 0
                     {
                         break;
                     }
-                    let present = self
+                    let (pinned_ok, evicted_opt) = self
                         .offload
                         .as_ref()
-                        .is_some_and(|o| o.is_committed(cpu_hash) && o.touch(cpu_hash));
-                    if !present {
+                        .map(|o| {
+                            if o.is_committed(cpu_hash) {
+                                o.touch_and_pin_with_evicted(cpu_hash)
+                            } else {
+                                (false, None)
+                            }
+                        })
+                        .unwrap_or((false, None));
+                    if let Some(evicted) = evicted_opt {
+                        self.handle_cpu_lru_evicted(evicted);
+                    }
+                    if !pinned_ok {
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
                         break;
                     }
+                    pinned_cpu_hashes.push(cpu_hash);
                     let Ok(bid) = self.allocate_block_with_eviction() else {
                         break;
                     };
@@ -1485,16 +1558,46 @@ impl KvCacheManager {
                     });
                 }
 
-                if !restore_items.is_empty() {
+                let (batch_res, disk_evicted) = if !restore_items.is_empty() {
                     // Single Event-gated H2D restore on `dma_stream` for the entire batch!
-                    let batch_res = {
+                    let res = {
                         let Some(ref offload) = self.offload else {
+                            for &(_, bid) in &staged_targets {
+                                self.allocator.free_kv_block(bid);
+                            }
                             return Ok(PrefixRestoreResult::default());
                         };
                         // SAFETY: All `slice` pointers are bounds-checked in `kv_block_device_ptrs`
                         // and owned exclusively by `staged_targets`.
-                        unsafe { offload.restore_blocks_batch(&restore_items)? }
+                        unsafe { offload.restore_blocks_batch_with_evicted(&restore_items) }
                     };
+                    if let Some(ref offload) = self.offload {
+                        for h in pinned_cpu_hashes {
+                            offload.unpin_slot(h);
+                        }
+                    }
+                    match res {
+                        Ok((b, evicted)) => (Some(b), evicted),
+                        Err(e) => {
+                            for &(_, bid) in &staged_targets {
+                                self.allocator.free_kv_block(bid);
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    if let Some(ref offload) = self.offload {
+                        for h in pinned_cpu_hashes {
+                            offload.unpin_slot(h);
+                        }
+                    }
+                    (None, Vec::new())
+                };
+                for ev in disk_evicted {
+                    self.handle_cpu_lru_evicted(ev);
+                }
+
+                if let Some(batch_res) = batch_res {
                     let mut stopped = false;
                     for ((cpu_hash, new_bid), sref_opt) in
                         staged_targets.into_iter().zip(batch_res.restored.into_iter())
@@ -1565,7 +1668,14 @@ impl KvCacheManager {
                 {
                     break;
                 }
-                let present = self.offload.as_ref().is_some_and(|o| o.touch(cpu_hash));
+                let (present, evicted_opt) = self
+                    .offload
+                    .as_ref()
+                    .map(|o| o.touch_with_evicted(cpu_hash))
+                    .unwrap_or((false, None));
+                if let Some(evicted) = evicted_opt {
+                    self.handle_cpu_lru_evicted(evicted);
+                }
                 if !present {
                     self.radix.mark_cpu_offloaded(cpu_hash, false);
                     self.pool3.clear_cpu_offloaded(cpu_hash);
@@ -1584,8 +1694,15 @@ impl KvCacheManager {
                     let Ok(bid) = self.allocate_block_with_eviction() else {
                         break;
                     };
-                    let Some(sref) = self.offload.as_ref().and_then(|o| o.slot_ref(cpu_hash))
-                    else {
+                    let (sref_opt, evicted_opt) = self
+                        .offload
+                        .as_ref()
+                        .map(|o| o.slot_ref_with_evicted(cpu_hash))
+                        .unwrap_or((None, None));
+                    if let Some(evicted) = evicted_opt {
+                        self.handle_cpu_lru_evicted(evicted);
+                    }
+                    let Some(sref) = sref_opt else {
                         self.allocator.free_kv_block(bid);
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
@@ -1601,15 +1718,18 @@ impl KvCacheManager {
                         }
                         // Stage bytes WITHOUT incrementing `cpu_to_gpu_bytes` until GPU block
                         // allocation + H2D write actually succeed!
-                        let sref_opt = {
+                        let (sref_opt, evicted_opt) = {
                             let Some(ref offload) = self.offload else {
                                 break;
                             };
-                            offload.stage_block_bytes_for_restore(
+                            offload.stage_block_bytes_for_restore_with_evicted(
                                 cpu_hash,
                                 &mut self.restore_staging_buf[..page_bytes],
                             )?
                         };
+                        if let Some(evicted) = evicted_opt {
+                            self.handle_cpu_lru_evicted(evicted);
+                        }
                         let Some(sref) = sref_opt else {
                             self.radix.mark_cpu_offloaded(cpu_hash, false);
                             self.pool3.clear_cpu_offloaded(cpu_hash);
@@ -1633,20 +1753,25 @@ impl KvCacheManager {
                             self.allocator.free_kv_block(bid);
                             break;
                         };
-                        let Some(ref offload) = self.offload else {
-                            self.allocator.free_kv_block(bid);
-                            break;
+                        let (sref_opt, evicted_opt) = {
+                            let Some(ref offload) = self.offload else {
+                                self.allocator.free_kv_block(bid);
+                                break;
+                            };
+                            // SAFETY: `slice` pointers and byte lengths are bounds-checked in `kv_block_device_ptrs`.
+                            unsafe {
+                                offload.restore_block_to_gpu_segments_async_with_evicted(
+                                    cpu_hash,
+                                    slice.main_ptr,
+                                    slice.main_bytes,
+                                    slice.indexer_ptr,
+                                    slice.indexer_bytes,
+                                )?
+                            }
                         };
-                        // SAFETY: `slice` pointers and byte lengths are bounds-checked in `kv_block_device_ptrs`.
-                        let sref_opt = unsafe {
-                            offload.restore_block_to_gpu_segments_async(
-                                cpu_hash,
-                                slice.main_ptr,
-                                slice.main_bytes,
-                                slice.indexer_ptr,
-                                slice.indexer_bytes,
-                            )?
-                        };
+                        if let Some(evicted) = evicted_opt {
+                            self.handle_cpu_lru_evicted(evicted);
+                        }
                         let Some(sref) = sref_opt else {
                             self.allocator.free_kv_block(bid);
                             self.radix.mark_cpu_offloaded(cpu_hash, false);
@@ -1659,15 +1784,18 @@ impl KvCacheManager {
                     if self.restore_staging_buf.len() < page_bytes {
                         self.restore_staging_buf.resize(page_bytes, 0);
                     }
-                    let sref_opt = {
+                    let (sref_opt, evicted_opt) = {
                         let Some(ref offload) = self.offload else {
                             break;
                         };
-                        offload.stage_block_bytes_for_restore(
+                        offload.stage_block_bytes_for_restore_with_evicted(
                             cpu_hash,
                             &mut self.restore_staging_buf[..page_bytes],
                         )?
                     };
+                    if let Some(evicted) = evicted_opt {
+                        self.handle_cpu_lru_evicted(evicted);
+                    }
                     let Some(sref) = sref_opt else {
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
@@ -1737,13 +1865,17 @@ impl KvCacheManager {
             let mut target_host_ckpt = None;
             for idx in (min_host_ckpt_idx..matched_hashes.len()).rev() {
                 let h = matched_hashes[idx];
+                let disk_ckpt = self
+                    .offload
+                    .as_ref()
+                    .is_some_and(|o| o.has_disk_checkpoint(h));
                 if let Some(b) = self.pool3.get_block(h) {
                     let l2_ready = self
                         .state_tier
                         .as_ref()
                         .is_some_and(|t| t.is_l2_ready(h));
                     if (!b.gpu_resident || b.ckpt_slot < 0)
-                        && (self.pool3.has_host_payload(h) || l2_ready)
+                        && (self.pool3.has_host_payload(h) || l2_ready || disk_ckpt)
                     {
                         target_host_ckpt = Some((
                             idx,
@@ -1754,6 +1886,12 @@ impl KvCacheManager {
                         ));
                         break;
                     }
+                } else if disk_ckpt {
+                    let tok_off = ((idx + 1) as u32).saturating_mul(self.logical_page_size());
+                    let gdn_layers = (0..self.allocator.plan().layout.num_gdn_layers).collect();
+                    let ple_layers = (0..self.allocator.plan().layout.num_ple_layers).collect();
+                    target_host_ckpt = Some((idx, h, tok_off, gdn_layers, ple_layers));
+                    break;
                 }
             }
             if let Some((idx, h, token_offset, gdn_layers, ple_layers)) = target_host_ckpt {
@@ -2241,5 +2379,188 @@ mod tests {
             mgr.radix().get(h1).is_none(),
             "dead cold L2-evicted radix node must be pruned immediately"
         );
+    }
+
+    fn make_test_manager(kv_blocks: u64, pool3_slots: u32) -> KvCacheManager {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 1,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let layout = KvPoolLayout::compute(&cfg, DEFAULT_PAGE_SIZE);
+        let mut plan = compute_auto_capacity(
+            &cfg,
+            layout.gdn_slot_bytes_per_rank
+                + layout.ple_slot_bytes_per_rank
+                + layout.decoupled_page_bytes * kv_blocks,
+            DEFAULT_PAGE_SIZE,
+        )
+        .unwrap();
+        plan.pool1_blocks = kv_blocks;
+        plan.pool3_ckpt_slots = pool3_slots;
+        let mut mgr = KvCacheManager::new(plan, None);
+        mgr.set_leaf_idle_seconds(None);
+        mgr
+    }
+
+    #[test]
+    fn collect_gpu_prefix_blocks_ignores_cpu_only_checkpoint() {
+        let mut mgr = make_test_manager(2, 2);
+        let ps = mgr.logical_page_size();
+        let h1 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h2 = compute_block_hashes(&(100..100 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let b1 = mgr.allocate_block_with_eviction().unwrap();
+        let b2 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&[h1, h2], &[b1, b2], 0, 1.0, None);
+        let c2 = mgr.reserve_pool3_ckpt_slot().unwrap();
+        mgr.commit_planned_pool3_checkpoint(h2, c2, ps * 2, 1);
+        mgr.release_sequence_blocks(&[h1, h2], &[b1, b2]);
+
+        // Evict h2 (the leaf) to CPU so h1 remains on GPU while h2's checkpoint is CPU-only.
+        let _ = mgr.evict_one_gpu_block_to_cpu().unwrap();
+        let (gpu_blocks, best_ckpt) = mgr.collect_gpu_prefix_blocks(&[h1, h2]);
+        assert_eq!(gpu_blocks.len(), 1);
+        assert_eq!(gpu_blocks[0].0, h1);
+        assert!(
+            best_ckpt.is_none(),
+            "collect_gpu_prefix_blocks must ignore checkpoints beyond gpu_hashes.len()"
+        );
+        mgr.release_p2p_src_pins(&[h1]);
+    }
+
+    #[test]
+    fn export_hot_prefix_to_offload_skips_errors_without_wrong_pop() {
+        let mut mgr = make_test_manager(2, 2);
+        let ps = mgr.logical_page_size();
+        let h1 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h2 = compute_block_hashes(&(100..100 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let b1 = mgr.allocate_block_with_eviction().unwrap();
+        let b2 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&[h1, h2], &[b1, b2], 0, 1.0, None);
+
+        // Attach a CPU offload store whose slot_bytes is too small to hold a page so saving fails.
+        let tiny_offload = Arc::new(CpuKvOffloadStore::new_mock_cpu(16, 16).unwrap());
+        mgr.offload = Some(tiny_offload);
+        // Push a sentinel transfer op that MUST NOT be popped when save fails.
+        mgr.pending_kv_transfers.push(KvBlockTransferOp {
+            direction: KvTransferDirection::GpuToCpu,
+            block_hash: 999,
+            gpu_block_id: 0,
+            cpu_slot_idx: 0,
+            host_ptr_addr: 0,
+            byte_len: 0,
+            stream_idx: 0,
+            data_copied: false,
+        });
+
+        let ops = mgr.export_hot_prefix_to_offload(&[h1, h2]).unwrap();
+        assert!(ops.is_empty(), "failed exports must not return sentinel ops");
+        assert_eq!(
+            mgr.pending_kv_transfers.len(),
+            1,
+            "sentinel pending_kv_transfers entry must remain untouched"
+        );
+        assert_eq!(mgr.pending_kv_transfers[0].block_hash, 999);
+        assert!(!mgr.radix().get(h1).unwrap().in_cpu_offload);
+        assert!(!mgr.radix().get(h2).unwrap().in_cpu_offload);
+    }
+
+    #[test]
+    fn restart_recovery_recognizes_disk_checkpoint_and_prefix() {
+        use crate::disk_offload::DiskKvOffloadStore;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sm75-kv-restart-ckpt-{nanos}"));
+
+        let mut cfg_mgr = make_test_manager(4, 2);
+        let ps = cfg_mgr.logical_page_size();
+        let page_bytes = cfg_mgr.allocator().decoupled_page_bytes();
+        let h1 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h2 = compute_block_hashes(&(100..100 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+
+        let aligned_slot = (page_bytes + 4095) & !4095;
+        let disk = Arc::new(
+            DiskKvOffloadStore::open_persistent(&dir, (aligned_slot * 4) as u64, page_bytes, 0xABCD)
+                .unwrap(),
+        );
+        let payload1 = vec![0xA1u8; page_bytes];
+        let payload2 = vec![0xB2u8; page_bytes];
+        assert!(disk.enqueue_save(h1, payload1));
+        assert!(disk.enqueue_save(h2, payload2));
+        disk.save_checkpoint(h2, b"persisted-gdn-ckpt-h2").unwrap();
+        disk.flush();
+        assert!(disk.contains(h1));
+        assert!(disk.contains(h2));
+        assert!(disk.contains_checkpoint(h2));
+
+        let offload = CpuKvOffloadStore::new_mock_cpu(page_bytes * 2, page_bytes)
+            .unwrap()
+            .with_disk_tier(Arc::clone(&disk));
+        cfg_mgr.offload = Some(Arc::new(offload));
+        assert_eq!(
+            cfg_mgr
+                .offload
+                .as_ref()
+                .unwrap()
+                .count_committed_prefix(&[h1, h2]),
+            2
+        );
+        assert!(cfg_mgr.offload.as_ref().unwrap().has_disk_checkpoint(h2));
+
+        // Fresh Radix tree misses completely, so recovery must probe `count_committed_prefix`
+        // and include `has_disk_checkpoint(h2)` in `deepest_ckpt`.
+        let restored = cfg_mgr
+            .match_and_restore_prefix_aligned(&[h1, h2], true)
+            .unwrap();
+        assert_eq!(restored.matched_hashes, vec![h1, h2]);
+        assert_eq!(restored.cpu_restored_blocks, 2);
+
+        drop(cfg_mgr);
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_restore_pins_cpu_slots_under_gpu_eviction_pressure() {
+        let mut mgr = make_test_manager(2, 2);
+        let ps = mgr.logical_page_size();
+        let page_bytes = mgr.allocator().decoupled_page_bytes();
+        let h1 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let h2 = compute_block_hashes(&(100..100 + ps).collect::<Vec<u32>>(), ps, &[])[0];
+
+        let offload = Arc::new(CpuKvOffloadStore::new_mock_cpu(page_bytes * 2, page_bytes).unwrap());
+        offload.save_block_bytes(h1, &vec![0x11u8; page_bytes]).unwrap();
+        offload.save_block_bytes(h2, &vec![0x22u8; page_bytes]).unwrap();
+
+        // Acquire pin on h1 & h2 as batch restore does, then verify `evict_one_gpu_block_to_cpu`
+        // cannot evict pinned slots from the 2-slot CPU store.
+        let (ok1, _) = offload.touch_and_pin_with_evicted(h1);
+        let (ok2, _) = offload.touch_and_pin_with_evicted(h2);
+        assert!(ok1 && ok2);
+        let err = offload.save_block_bytes(9999, &vec![0x33u8; page_bytes]);
+        assert!(
+            err.is_err(),
+            "pinned CPU slots must not be evicted while batch restore allocates GPU blocks"
+        );
+        offload.unpin_slot(h1);
+        offload.unpin_slot(h2);
+        // Once unpinned, eviction succeeds cleanly.
+        assert_eq!(
+            offload.save_block_bytes(9999, &vec![0x33u8; page_bytes]).unwrap(),
+            Some(h1)
+        );
+        mgr.offload = Some(offload);
     }
 }

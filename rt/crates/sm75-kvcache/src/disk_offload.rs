@@ -15,6 +15,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -22,7 +24,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 const PAGE_ALIGN_BYTES: usize = 4096;
-const DEFAULT_WRITER_QUEUE_CAP: usize = 64;
+const DEFAULT_WRITER_QUEUE_CAP: usize = 512;
+const DEFAULT_WRITER_WORKERS: usize = 2;
 const ARENA_FILE_NAME: &str = "kv_tier3_arena.bin";
 const INDEX_FILE_NAME: &str = "kv_tier3_index.bin";
 const INDEX_TMP_FILE_NAME: &str = "kv_tier3_index.bin.tmp";
@@ -35,9 +38,9 @@ const CKPT_MAGIC: &[u8; 8] = b"SM75CKP1";
 const CKPT_HEADER_BYTES: usize = 8 + 8 + 4 + 4;
 const AUTO_INDEX_FLUSH_INTERVAL: u64 = 128;
 
-/// Standard IEEE CRC32 (table-free compact loop? Use const table for speed).
-const fn make_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// Precomputed slice-by-8 tables for standard IEEE 802.3 CRC32 (`0xEDB88320`).
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -50,23 +53,73 @@ const fn make_crc32_table() -> [u32; 256] {
             }
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
+const CRC32_TABLES: [[u32; 256]; 8] = make_crc32_tables();
 
 #[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_TABLES[0][idx] ^ (crc >> 8);
     }
     !crc
 }
+
+#[cfg(target_os = "linux")]
+fn try_fallocate(file: &File, total_bytes: u64) {
+    extern "C" {
+        fn fallocate(
+            fd: std::os::raw::c_int,
+            mode: std::os::raw::c_int,
+            offset: i64,
+            len: i64,
+        ) -> std::os::raw::c_int;
+    }
+    let Ok(len) = i64::try_from(total_bytes) else {
+        return;
+    };
+    if len <= 0 {
+        return;
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open writable file descriptor for the duration of this call.
+    let rc = unsafe { fallocate(file.as_raw_fd(), 0, 0, len) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::debug!(total_bytes, error = %err, "fallocate unavailable for Tier-3 arena; falling back to sparse writes");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_fallocate(_file: &File, _total_bytes: u64) {}
 
 #[inline]
 fn align_up(value: usize, align: usize) -> usize {
@@ -108,6 +161,8 @@ struct DiskSlotRecord {
     payload_len: usize,
     last_tick: u64,
     crc32: u32,
+    /// In-memory monotonic generation guarding CRC-mismatch eviction against concurrent overwrites.
+    generation: u64,
 }
 
 struct DiskIndexState {
@@ -116,6 +171,7 @@ struct DiskIndexState {
     lru_order: BTreeSet<(u64, BlockHash)>,
     free_slots: VecDeque<usize>,
     tick: u64,
+    next_slot_gen: u64,
 }
 
 impl DiskIndexState {
@@ -126,43 +182,16 @@ impl DiskIndexState {
             lru_order: BTreeSet::new(),
             free_slots: (0..max_slots).collect(),
             tick: 0,
+            next_slot_gen: 1,
         }
     }
 
-    fn alloc_or_reuse_slot(
-        &mut self,
-        hash: BlockHash,
-        payload_len: usize,
-        crc32: u32,
-        evicted_total: &AtomicU64,
-    ) -> Result<usize> {
-        self.tick += 1;
-        let now = self.tick;
-
-        if let Some(existing) = self.entries.get_mut(&hash) {
-            let old_tick = existing.last_tick;
-            self.lru_order.remove(&(old_tick, hash));
-            existing.payload_len = payload_len;
-            existing.last_tick = now;
-            existing.crc32 = crc32;
-            self.lru_order.insert((now, hash));
-            return Ok(existing.slot_idx);
-        }
-
+    /// Reserve an exclusive slot index for an in-flight `pwrite` outside the lock.
+    /// Evicts the LRU committed entry only when no free slots remain.
+    fn reserve_write_slot(&mut self, evicted_total: &AtomicU64) -> Result<usize> {
         if let Some(free) = self.free_slots.pop_front() {
-            self.entries.insert(
-                hash,
-                DiskSlotRecord {
-                    slot_idx: free,
-                    payload_len,
-                    last_tick: now,
-                    crc32,
-                },
-            );
-            self.lru_order.insert((now, hash));
             return Ok(free);
         }
-
         let (old_tick, lru_hash) = self
             .lru_order
             .iter()
@@ -175,20 +204,53 @@ impl DiskIndexState {
             .remove(&lru_hash)
             .ok_or_else(|| Sm75Error::Internal("DiskKvOffloadStore LRU desync".to_string()))?;
         evicted_total.fetch_add(1, Ordering::Relaxed);
-        self.entries.insert(
-            hash,
-            DiskSlotRecord {
-                slot_idx: removed.slot_idx,
-                payload_len,
-                last_tick: now,
-                crc32,
-            },
-        );
-        self.lru_order.insert((now, hash));
         Ok(removed.slot_idx)
     }
 
-    fn touch_existing(&mut self, hash: BlockHash) -> Option<(usize, usize, u32)> {
+    /// Publish a completed `pwrite` at `slot_idx`, returning any superseded or stale slot to `free_slots`.
+    fn commit_write_slot(
+        &mut self,
+        hash: BlockHash,
+        job_generation: u64,
+        slot_idx: usize,
+        payload_len: usize,
+        crc32: u32,
+    ) -> bool {
+        // Ignore stale completions when a newer job for the same hash already won.
+        if let Some(&(latest_pending_gen, _)) = self.pending.get(&hash) {
+            if latest_pending_gen > job_generation {
+                self.free_slots.push_back(slot_idx);
+                return false;
+            }
+        }
+        if let Some(existing) = self.entries.get(&hash) {
+            if existing.generation > job_generation {
+                self.free_slots.push_back(slot_idx);
+                return false;
+            }
+        }
+        self.tick += 1;
+        let now = self.tick;
+        let rec_gen = job_generation.max(self.next_slot_gen);
+        self.next_slot_gen = rec_gen.saturating_add(1);
+        if let Some(old) = self.entries.insert(
+            hash,
+            DiskSlotRecord {
+                slot_idx,
+                payload_len,
+                last_tick: now,
+                crc32,
+                generation: rec_gen,
+            },
+        ) {
+            self.lru_order.remove(&(old.last_tick, hash));
+            self.free_slots.push_back(old.slot_idx);
+        }
+        self.lru_order.insert((now, hash));
+        true
+    }
+
+    fn touch_existing(&mut self, hash: BlockHash) -> Option<(usize, usize, u32, u64)> {
         self.tick += 1;
         let now = self.tick;
         let rec = self.entries.get_mut(&hash)?;
@@ -196,7 +258,7 @@ impl DiskIndexState {
         self.lru_order.remove(&(old_tick, hash));
         rec.last_tick = now;
         self.lru_order.insert((now, hash));
-        Some((rec.slot_idx, rec.payload_len, rec.crc32))
+        Some((rec.slot_idx, rec.payload_len, rec.crc32, rec.generation))
     }
 
     fn serialize_index(
@@ -296,6 +358,7 @@ impl DiskIndexState {
                     payload_len,
                     last_tick,
                     crc32,
+                    generation: 0,
                 },
             );
             lru_order.insert((last_tick, hash));
@@ -313,6 +376,7 @@ impl DiskIndexState {
             lru_order,
             free_slots,
             tick,
+            next_slot_gen: 1,
         })
     }
 }
@@ -378,10 +442,12 @@ pub struct DiskKvOffloadStore {
     index_dirty: Arc<AtomicBool>,
     next_gen: AtomicU64,
     flush_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
+    index_flush_signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     state: Arc<Mutex<DiskIndexState>>,
     counters: Arc<DiskCounters>,
     writer_tx: Mutex<Option<SyncSender<WriteJob>>>,
-    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    writer_handles: Mutex<Vec<JoinHandle<()>>>,
+    index_flusher_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for DiskKvOffloadStore {
@@ -522,6 +588,10 @@ impl DiskKvOffloadStore {
                     ),
                 ))
             })?;
+        let total_arena_bytes = (max_slots as u64).saturating_mul(aligned_slot_bytes as u64);
+        if should_truncate {
+            try_fallocate(&arena_file, total_arena_bytes);
+        }
         let arena_file = Arc::new(arena_file);
         let initial_state = recovered_state.unwrap_or_else(|| DiskIndexState::new(max_slots));
         let recovered_blocks_on_open = initial_state.entries.len();
@@ -529,30 +599,88 @@ impl DiskKvOffloadStore {
         let counters = Arc::new(DiskCounters::new());
         let index_dirty = Arc::new(AtomicBool::new(false));
         let flush_notify = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
+        let index_flush_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let index_flusher_handle = if persistent {
+            let flusher_state = Arc::clone(&state);
+            let flusher_counters = Arc::clone(&counters);
+            let flusher_dirty = Arc::clone(&index_dirty);
+            let flusher_signal = Arc::clone(&index_flush_signal);
+            let flusher_index_path = index_path.clone();
+            let flusher_index_tmp_path = index_tmp_path.clone();
+            let handle = thread::Builder::new()
+                .name("sm75-disk-idx".to_string())
+                .spawn(move || loop {
+                    {
+                        let mut shutdown = flusher_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*shutdown
+                            && flusher_counters
+                                .dirty_since_index_save
+                                .load(Ordering::Relaxed)
+                                < AUTO_INDEX_FLUSH_INTERVAL
+                        {
+                            shutdown = flusher_signal
+                                .1
+                                .wait(shutdown)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if *shutdown {
+                            break;
+                        }
+                    }
+                    flusher_counters
+                        .dirty_since_index_save
+                        .store(0, Ordering::Relaxed);
+                    let bytes = flusher_state.lock().serialize_index(
+                        namespace_hash,
+                        slot_bytes,
+                        aligned_slot_bytes,
+                        max_slots,
+                    );
+                    if write_index_atomic(&flusher_index_path, &flusher_index_tmp_path, &bytes)
+                        .is_ok()
+                    {
+                        flusher_dirty.store(false, Ordering::Release);
+                    }
+                })
+                .map_err(|e| {
+                    Sm75Error::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("DiskKvOffloadStore failed to spawn index flusher thread: {e}"),
+                    ))
+                })?;
+            Some(handle)
+        } else {
+            None
+        };
 
         let (tx, rx) = mpsc::sync_channel::<WriteJob>(DEFAULT_WRITER_QUEUE_CAP);
-        let worker_file = Arc::clone(&arena_file);
-        let worker_state = Arc::clone(&state);
-        let worker_counters = Arc::clone(&counters);
-        let worker_index_path = index_path.clone();
-        let worker_index_tmp_path = index_tmp_path.clone();
-        let worker_dirty = Arc::clone(&index_dirty);
-        let worker_flush_notify = Arc::clone(&flush_notify);
-        let handle = thread::Builder::new()
-            .name("sm75-disk-kv".to_string())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut writer_handles = Vec::with_capacity(DEFAULT_WRITER_WORKERS);
+        for worker_idx in 0..DEFAULT_WRITER_WORKERS {
+            let worker_rx = Arc::clone(&shared_rx);
+            let worker_file = Arc::clone(&arena_file);
+            let worker_state = Arc::clone(&state);
+            let worker_counters = Arc::clone(&counters);
+            let worker_dirty = Arc::clone(&index_dirty);
+            let worker_flush_notify = Arc::clone(&flush_notify);
+            let worker_index_signal = Arc::clone(&index_flush_signal);
+            let handle = thread::Builder::new()
+                .name(format!("sm75-disk-kv-{worker_idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let rx_guard = worker_rx.lock();
+                        rx_guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
                     let payload_len = job.payload.len();
-                    // Compute CRC32 on the background writer thread, outside any mutex.
+                    // Compute slice-by-8 CRC32 on the background writer thread, outside any mutex.
                     let crc32 = crc32_ieee(job.payload.as_slice());
                     let slot_idx = {
                         let mut st = worker_state.lock();
-                        match st.alloc_or_reuse_slot(
-                            job.hash,
-                            payload_len,
-                            crc32,
-                            &worker_counters.evicted_blocks_total,
-                        ) {
+                        match st.reserve_write_slot(&worker_counters.evicted_blocks_total) {
                             Ok(idx) => idx,
                             Err(err) => {
                                 tracing::warn!(hash = job.hash, error = %err, "disk KV slot alloc failed");
@@ -577,60 +705,49 @@ impl DiskKvOffloadStore {
                         }
                     };
                     let offset = (slot_idx as u64) * (aligned_slot_bytes as u64);
-                    match worker_file.write_all_at(job.payload.as_slice(), offset) {
-                        Ok(()) => {
-                            worker_counters
-                                .written_bytes
-                                .fetch_add(payload_len as u64, Ordering::Relaxed);
-                            worker_counters
-                                .saved_blocks_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            if persistent {
-                                worker_dirty.store(true, Ordering::Release);
-                                let dirty_count = worker_counters
-                                    .dirty_since_index_save
-                                    .fetch_add(1, Ordering::Relaxed)
-                                    + 1;
-                                if dirty_count >= AUTO_INDEX_FLUSH_INTERVAL {
+                    let write_res = worker_file.write_all_at(job.payload.as_slice(), offset);
+                    let mut should_notify_index = false;
+                    let notify_empty = {
+                        let mut st = worker_state.lock();
+                        match write_res {
+                            Ok(()) => {
+                                if st.commit_write_slot(
+                                    job.hash,
+                                    job.generation,
+                                    slot_idx,
+                                    payload_len,
+                                    crc32,
+                                ) {
                                     worker_counters
-                                        .dirty_since_index_save
-                                        .store(0, Ordering::Relaxed);
-                                    let bytes = worker_state.lock().serialize_index(
-                                        namespace_hash,
-                                        slot_bytes,
-                                        aligned_slot_bytes,
-                                        max_slots,
-                                    );
-                                    if write_index_atomic(
-                                        &worker_index_path,
-                                        &worker_index_tmp_path,
-                                        &bytes,
-                                    )
-                                    .is_ok()
-                                    {
-                                        worker_dirty.store(false, Ordering::Release);
+                                        .written_bytes
+                                        .fetch_add(payload_len as u64, Ordering::Relaxed);
+                                    worker_counters
+                                        .saved_blocks_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if persistent {
+                                        worker_dirty.store(true, Ordering::Release);
+                                        let dirty_count = worker_counters
+                                            .dirty_since_index_save
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1;
+                                        if dirty_count >= AUTO_INDEX_FLUSH_INTERVAL {
+                                            should_notify_index = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                hash = job.hash,
-                                slot_idx,
-                                offset,
-                                payload_len,
-                                error = %err,
-                                "disk KV pwrite failed"
-                            );
-                            let mut st = worker_state.lock();
-                            if let Some(removed) = st.entries.remove(&job.hash) {
-                                st.lru_order.remove(&(removed.last_tick, job.hash));
-                                st.free_slots.push_back(removed.slot_idx);
+                            Err(err) => {
+                                tracing::warn!(
+                                    hash = job.hash,
+                                    slot_idx,
+                                    offset,
+                                    payload_len,
+                                    error = %err,
+                                    "disk KV pwrite failed"
+                                );
+                                st.free_slots.push_back(slot_idx);
                             }
                         }
-                    }
-                    let notify_empty = {
-                        let mut st = worker_state.lock();
                         if st
                             .pending
                             .get(&job.hash)
@@ -640,6 +757,10 @@ impl DiskKvOffloadStore {
                         }
                         st.pending.is_empty()
                     };
+                    if should_notify_index {
+                        let _g = worker_index_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+                        worker_index_signal.1.notify_one();
+                    }
                     if notify_empty {
                         let _g = worker_flush_notify
                             .0
@@ -647,14 +768,39 @@ impl DiskKvOffloadStore {
                             .unwrap_or_else(|e| e.into_inner());
                         worker_flush_notify.1.notify_all();
                     }
+                })
+                .map_err(|e| {
+                    Sm75Error::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "DiskKvOffloadStore failed to spawn writer thread {worker_idx}: {e}"
+                        ),
+                    ))
+                });
+            match handle {
+                Ok(h) => writer_handles.push(h),
+                Err(err) => {
+                    // Shut down any already-spawned writer and index flusher threads cleanly.
+                    drop(tx);
+                    drop(shared_rx);
+                    for h in writer_handles {
+                        let _ = h.join();
+                    }
+                    {
+                        let mut shutdown = index_flush_signal
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *shutdown = true;
+                        index_flush_signal.1.notify_all();
+                    }
+                    if let Some(h) = index_flusher_handle {
+                        let _ = h.join();
+                    }
+                    return Err(err);
                 }
-            })
-            .map_err(|e| {
-                Sm75Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("DiskKvOffloadStore failed to spawn writer thread: {e}"),
-                ))
-            })?;
+            }
+        }
 
         tracing::info!(
             dir = %dir.display(),
@@ -662,7 +808,9 @@ impl DiskKvOffloadStore {
             persistent,
             namespace_hash,
             recovered_blocks_on_open,
-            capacity_mib = (max_slots as u64 * aligned_slot_bytes as u64) / (1024 * 1024),
+            writer_workers = DEFAULT_WRITER_WORKERS,
+            writer_queue_cap = DEFAULT_WRITER_QUEUE_CAP,
+            capacity_mib = total_arena_bytes / (1024 * 1024),
             slot_bytes,
             aligned_slot_bytes,
             max_slots,
@@ -685,10 +833,12 @@ impl DiskKvOffloadStore {
             index_dirty,
             next_gen: AtomicU64::new(1),
             flush_notify,
+            index_flush_signal,
             state,
             counters,
             writer_tx: Mutex::new(Some(tx)),
-            writer_handle: Mutex::new(Some(handle)),
+            writer_handles: Mutex::new(writer_handles),
+            index_flusher_handle: Mutex::new(index_flusher_handle),
         })
     }
 
@@ -715,6 +865,23 @@ impl DiskKvOffloadStore {
     pub fn contains(&self, hash: BlockHash) -> bool {
         let st = self.state.lock();
         st.pending.contains_key(&hash) || st.entries.contains_key(&hash)
+    }
+
+    /// Count how many contiguous hashes from the start of `hashes` are present in pending or arena storage.
+    pub fn count_present_prefix(&self, hashes: &[BlockHash]) -> usize {
+        if hashes.is_empty() {
+            return 0;
+        }
+        let st = self.state.lock();
+        let mut count = 0usize;
+        for &h in hashes {
+            if st.pending.contains_key(&h) || st.entries.contains_key(&h) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
     }
 
     /// Enqueue an evicted CPU KV block payload for background write to disk.
@@ -800,7 +967,7 @@ impl DiskKvOffloadStore {
             return Ok(Some(buf.len()));
         }
 
-        let Some((slot_idx, payload_len, expected_crc)) = disk_hit else {
+        let Some((slot_idx, payload_len, expected_crc, expected_gen)) = disk_hit else {
             return Ok(None);
         };
         if dst.len() < payload_len {
@@ -822,6 +989,22 @@ impl DiskKvOffloadStore {
             })?;
         let actual_crc = crc32_ieee(&dst[..payload_len]);
         if actual_crc != expected_crc {
+            let mut st = self.state.lock();
+            let still_matches = st.entries.get(&hash).is_some_and(|rec| {
+                rec.slot_idx == slot_idx
+                    && rec.payload_len == payload_len
+                    && rec.crc32 == expected_crc
+                    && rec.generation == expected_gen
+            });
+            if !still_matches {
+                tracing::debug!(
+                    hash,
+                    slot_idx,
+                    expected_gen,
+                    "DiskKvOffloadStore CRC32 mismatch ignored due to concurrent overwrite"
+                );
+                return Ok(None);
+            }
             tracing::warn!(
                 hash,
                 slot_idx,
@@ -829,7 +1012,6 @@ impl DiskKvOffloadStore {
                 actual_crc,
                 "DiskKvOffloadStore CRC32 mismatch; evicting corrupted block"
             );
-            let mut st = self.state.lock();
             if let Some(removed) = st.entries.remove(&hash) {
                 st.lru_order.remove(&(removed.last_tick, hash));
                 st.free_slots.push_back(removed.slot_idx);
@@ -976,7 +1158,20 @@ impl DiskKvOffloadStore {
 impl Drop for DiskKvOffloadStore {
     fn drop(&mut self) {
         drop(self.writer_tx.lock().take());
-        if let Some(handle) = self.writer_handle.lock().take() {
+        let handles = std::mem::take(&mut *self.writer_handles.lock());
+        for handle in handles {
+            let _ = handle.join();
+        }
+        {
+            let mut shutdown = self
+                .index_flush_signal
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *shutdown = true;
+            self.index_flush_signal.1.notify_all();
+        }
+        if let Some(handle) = self.index_flusher_handle.lock().take() {
             let _ = handle.join();
         }
         if self.persistent {
@@ -1141,6 +1336,121 @@ mod tests {
             assert!(!reopened.contains(7));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crc32_slice_by_8_matches_reference_ieee() {
+        fn reference_crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if crc & 1 != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        }
+
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 1023, 4096] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            assert_eq!(
+                crc32_ieee(&payload),
+                reference_crc32(&payload),
+                "slice-by-8 CRC32 mismatch at length {len}"
+            );
+        }
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc_mismatch_does_not_evict_concurrently_overwritten_entry() {
+        let dir = unique_temp_dir("crc-race");
+        let store = DiskKvOffloadStore::new(&dir, 16384, 512).unwrap();
+
+        let old_data = vec![0x11u8; 512];
+        assert!(store.enqueue_save(42, old_data));
+        store.flush();
+
+        // Corrupt the old slot bytes on disk directly so a stale read sees a CRC mismatch.
+        let (old_slot, old_len, old_crc, old_gen) = {
+            let mut st = store.state.lock();
+            st.touch_existing(42).unwrap()
+        };
+        let old_off = (old_slot as u64) * (store.aligned_slot_bytes as u64);
+        let bad = vec![0xFFu8; old_len];
+        store.arena_file.write_all_at(&bad, old_off).unwrap();
+
+        // Overwrite key 42 with a fresh valid payload in a new generation before CRC check runs.
+        let new_data = vec![0x77u8; 512];
+        assert!(store.enqueue_save(42, new_data.clone()));
+        store.flush();
+
+        // Simulate the stale reader's generation-guarded eviction check.
+        let stale_matches = {
+            let st = store.state.lock();
+            st.entries.get(&42).is_some_and(|rec| {
+                rec.slot_idx == old_slot
+                    && rec.payload_len == old_len
+                    && rec.crc32 == old_crc
+                    && rec.generation == old_gen
+            })
+        };
+        assert!(!stale_matches, "stale generation must not match overwritten record");
+        assert_eq!(store.stats().corrupt_blocks_total, 0);
+        let mut out = vec![0u8; 512];
+        assert_eq!(store.read_block_into(42, &mut out).unwrap(), Some(512));
+        assert_eq!(out, new_data);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_promotion_returns_evicted_cpu_hash() {
+        let dir = unique_temp_dir("promote-evict");
+        let disk = Arc::new(DiskKvOffloadStore::new(&dir, 32768, 1024).unwrap());
+        let cpu = CpuKvOffloadStore::new_mock_cpu(2048, 1024)
+            .unwrap()
+            .with_disk_tier(Arc::clone(&disk));
+
+        let b1 = vec![0x11u8; 1024];
+        let b2 = vec![0x22u8; 1024];
+        let b3 = vec![0x33u8; 1024];
+
+        // Fill 2-slot CPU store, then spill block 1 to disk when saving block 3.
+        assert_eq!(cpu.save_block_bytes(1, &b1).unwrap(), None);
+        assert_eq!(cpu.save_block_bytes(2, &b2).unwrap(), None);
+        assert_eq!(cpu.save_block_bytes(3, &b3).unwrap(), Some(1));
+        disk.flush();
+
+        // Promoting block 1 back via `touch_with_evicted` must report evicted LRU block 2.
+        let (hit, evicted) = cpu.touch_with_evicted(1);
+        assert!(hit);
+        assert_eq!(evicted, Some(2));
+        disk.flush();
+
+        // Promoting block 2 back via `slot_ref_with_evicted` must report evicted LRU block 3.
+        let (sref, evicted2) = cpu.slot_ref_with_evicted(2);
+        assert!(sref.is_some());
+        assert_eq!(evicted2, Some(3));
+        disk.flush();
+
+        // Promoting block 3 back via `stage_block_bytes_for_restore_with_evicted` must report evicted LRU block 1.
+        let mut dst = vec![0u8; 1024];
+        let (sref3, evicted3) = cpu
+            .stage_block_bytes_for_restore_with_evicted(3, &mut dst)
+            .unwrap();
+        assert!(sref3.is_some());
+        assert_eq!(evicted3, Some(1));
+        assert_eq!(dst, b3);
+
+        drop(cpu);
+        drop(disk);
         let _ = fs::remove_dir_all(&dir);
     }
 }

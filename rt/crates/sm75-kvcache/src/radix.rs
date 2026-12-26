@@ -62,14 +62,22 @@ const HASH_SEED_K1: u64 = 0x9e37_79b9_7f4a_7c15;
 const HASH_SEED_K2: u64 = 0xbf58_476d_1ce4_e5b9;
 const HASH_SEED_K3: u64 = 0x94d0_49bb_1331_11eb;
 
+static BLOCK_HASH_STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+
+#[inline]
+fn block_hash_state() -> &'static RandomState {
+    BLOCK_HASH_STATE.get_or_init(|| {
+        RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3)
+    })
+}
+
 #[inline]
 fn hash_one_block(
     parent_hash: Option<BlockHash>,
     tokens: &[u32],
     mm_salt: &[[u8; 32]],
 ) -> BlockHash {
-    let state = RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3);
-    let mut h = state.build_hasher();
+    let mut h = block_hash_state().build_hasher();
     match parent_hash {
         Some(p) => {
             h.write_u8(1);
@@ -80,8 +88,25 @@ fn hash_one_block(
         }
     }
     h.write_usize(tokens.len());
-    for &t in tokens {
-        h.write_u32(t);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding bytes and `tokens` is valid for `tokens.len() * 4` bytes.
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        h.write(byte_slice);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; 64];
+        for chunk in tokens.chunks(16) {
+            let mut off = 0usize;
+            for &t in chunk {
+                buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                off += 4;
+            }
+            h.write(&buf[..off]);
+        }
     }
     h.write_usize(mm_salt.len());
     for digest in mm_salt {
@@ -156,13 +181,29 @@ pub fn compute_next_block_hash_at(
     if mm_block_salts.is_empty() {
         return hash_one_block(parent_hash, block_tokens, &[]);
     }
-    let mut local: Vec<[u8; 32]> = Vec::new();
+    let mut stack = [[0u8; 32]; 4];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<[u8; 32]>> = None;
     for &(blk, digest) in mm_block_salts {
         if blk == block_idx {
-            local.push(digest);
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
         }
     }
-    hash_one_block(parent_hash, block_tokens, &local)
+    if let Some(ref v) = overflow {
+        hash_one_block(parent_hash, block_tokens, v)
+    } else {
+        hash_one_block(parent_hash, block_tokens, &stack[..count])
+    }
 }
 
 /// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
@@ -176,10 +217,56 @@ pub fn compute_block_hashes_with_mm_salts(
     let num_full_blocks = token_ids.len() / ps;
     let mut hashes = Vec::with_capacity(num_full_blocks);
     let mut parent: Option<BlockHash> = None;
+    if mm_block_salts.is_empty() {
+        for blk in 0..num_full_blocks {
+            let start = blk * ps;
+            let h = hash_one_block(parent, &token_ids[start..start + ps], &[]);
+            hashes.push(h);
+            parent = Some(h);
+        }
+        return hashes;
+    }
+
+    let is_sorted = mm_block_salts.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted_owned: Option<Vec<(usize, [u8; 32])>> = if is_sorted {
+        None
+    } else {
+        let mut v = mm_block_salts.to_vec();
+        v.sort_by_key(|&(blk, _)| blk);
+        Some(v)
+    };
+    let salts: &[(usize, [u8; 32])] = sorted_owned.as_deref().unwrap_or(mm_block_salts);
+    let mut cursor = 0usize;
+    let mut stack = [[0u8; 32]; 4];
+
     for blk in 0..num_full_blocks {
+        while cursor < salts.len() && salts[cursor].0 < blk {
+            cursor += 1;
+        }
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<[u8; 32]>> = None;
+        while cursor < salts.len() && salts[cursor].0 == blk {
+            let digest = salts[cursor].1;
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
+            cursor += 1;
+        }
         let start = blk * ps;
         let slice = &token_ids[start..start + ps];
-        let h = compute_next_block_hash_at(parent, blk, slice, mm_block_salts);
+        let h = if let Some(ref v) = overflow {
+            hash_one_block(parent, slice, v)
+        } else {
+            hash_one_block(parent, slice, &stack[..count])
+        };
         hashes.push(h);
         parent = Some(h);
     }
