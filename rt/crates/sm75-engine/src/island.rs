@@ -106,6 +106,32 @@ enum IslandCommand {
         deadline: Instant,
         done: std_mpsc::Sender<usize>,
     },
+    CollectGpuPrefixBlocks {
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        deadline: Instant,
+        done: std_mpsc::Sender<Vec<(sm75_kvcache::BlockHash, i32)>>,
+    },
+    ReserveFreeBlocksForP2p {
+        count: usize,
+        deadline: Instant,
+        done: std_mpsc::Sender<Vec<i32>>,
+    },
+    ExecuteP2pCopy {
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        deadline: Instant,
+        done: std_mpsc::Sender<Result<usize>>,
+    },
+    CommitP2pBlocks {
+        entries: Vec<(sm75_kvcache::BlockHash, i32)>,
+        done: std_mpsc::Sender<()>,
+    },
+    ReleaseReservedP2pBlocks {
+        bids: Vec<i32>,
+    },
+    ReleaseP2pSrcPins {
+        hashes: Vec<sm75_kvcache::BlockHash>,
+    },
 }
 
 struct InboxState {
@@ -693,6 +719,7 @@ struct IslandInitReport {
     uses_real_weights: bool,
     prefix_caching_enabled: bool,
     worker_vram_reports: Vec<(i32, u64, u64)>,
+    p2p_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
 }
 
 /// Shared routing bookkeeping hooks passed by `Sm75Engine` so completed/aborted requests
@@ -711,6 +738,7 @@ pub struct EngineIsland {
     uses_real_weights: bool,
     prefix_caching_enabled: bool,
     worker_vram_reports: Vec<(i32, u64, u64)>,
+    p2p_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
     startup_lines: Vec<String>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -845,6 +873,7 @@ impl EngineIsland {
             uses_real_weights: report.uses_real_weights,
             prefix_caching_enabled: report.prefix_caching_enabled,
             worker_vram_reports: report.worker_vram_reports,
+            p2p_layouts: report.p2p_layouts,
             startup_lines: report.startup_lines,
             kv_stats_cache,
             last_execution_plan,
@@ -1019,6 +1048,105 @@ impl EngineIsland {
             })
             .ok()?;
         Some(rx)
+    }
+
+    pub fn p2p_layouts(&self) -> Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>> {
+        Arc::clone(&self.p2p_layouts)
+    }
+
+    pub fn has_full_p2p_layout(&self) -> bool {
+        !self.p2p_layouts.is_empty() && self.p2p_layouts.iter().all(|o| o.is_some())
+    }
+
+    pub fn try_enqueue_collect_gpu_prefix(
+        &self,
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<Vec<(sm75_kvcache::BlockHash, i32)>>> {
+        if block_hashes.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::CollectGpuPrefixBlocks {
+                block_hashes,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_enqueue_reserve_p2p_blocks(
+        &self,
+        count: usize,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<Vec<i32>>> {
+        if count == 0 {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ReserveFreeBlocksForP2p {
+                count,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_enqueue_p2p_copy(
+        &self,
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<Result<usize>>> {
+        if pairs.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ExecuteP2pCopy {
+                peer_layouts,
+                pairs,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_enqueue_commit_p2p_blocks(
+        &self,
+        entries: Vec<(sm75_kvcache::BlockHash, i32)>,
+    ) -> Option<std_mpsc::Receiver<()>> {
+        if entries.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::CommitP2pBlocks { entries, done: tx })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn release_reserved_p2p_blocks(&self, bids: Vec<i32>) {
+        if bids.is_empty() {
+            return;
+        }
+        let _ = self
+            .inbox
+            .push(IslandCommand::ReleaseReservedP2pBlocks { bids });
+    }
+
+    pub fn release_p2p_src_pins(&self, hashes: Vec<sm75_kvcache::BlockHash>) {
+        if hashes.is_empty() {
+            return;
+        }
+        let _ = self
+            .inbox
+            .push(IslandCommand::ReleaseP2pSrcPins { hashes });
     }
 
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
@@ -1426,6 +1554,11 @@ fn island_coordinator_main(
         .with_prefix_caching_enabled(prefix_caching_enabled)
         .with_require_pool3_checkpoint(require_pool3_ckpt)
         .with_external_pool3_ready(external_pool3_ready_init);
+    let p2p_layouts = Arc::new(
+        workers
+            .query_kv_p2p_layouts()
+            .unwrap_or_else(|_| Vec::new()),
+    );
     let init_report = IslandInitReport {
         kv_stats: kv.stats(),
         startup_lines,
@@ -1433,6 +1566,7 @@ fn island_coordinator_main(
         uses_real_weights: use_real_weights,
         prefix_caching_enabled,
         worker_vram_reports,
+        p2p_layouts,
     };
     if init_tx.send(Ok(init_report)).is_err() {
         workers.shutdown();
@@ -1746,6 +1880,53 @@ fn island_coordinator_main(
                         }
                     };
                     let _ = done.send(exported);
+                }
+                IslandCommand::CollectGpuPrefixBlocks {
+                    block_hashes,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(Vec::new());
+                        continue;
+                    }
+                    let found = kv.collect_gpu_prefix_blocks(&block_hashes);
+                    let _ = done.send(found);
+                }
+                IslandCommand::ReserveFreeBlocksForP2p {
+                    count,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(Vec::new());
+                        continue;
+                    }
+                    let bids = kv.reserve_free_blocks_for_p2p(count);
+                    let _ = done.send(bids);
+                }
+                IslandCommand::ExecuteP2pCopy {
+                    peer_layouts,
+                    pairs,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(Ok(0));
+                        continue;
+                    }
+                    let res = workers.execute_kv_block_p2p_copy(peer_layouts, pairs);
+                    let _ = done.send(res);
+                }
+                IslandCommand::CommitP2pBlocks { entries, done } => {
+                    kv.commit_p2p_imported_blocks(&entries);
+                    let _ = done.send(());
+                }
+                IslandCommand::ReleaseReservedP2pBlocks { bids } => {
+                    kv.release_reserved_p2p_blocks(&bids);
+                }
+                IslandCommand::ReleaseP2pSrcPins { hashes } => {
+                    kv.release_p2p_src_pins(&hashes);
                 }
             }
         }

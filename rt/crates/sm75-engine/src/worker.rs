@@ -483,6 +483,11 @@ enum WorkerCommand {
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
     ExecuteKvBlockDma(Arc<Vec<KvBlockDmaOp>>),
+    QueryKvP2pLayouts,
+    ExecuteKvBlockP2pCopy {
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+    },
 }
 
 struct BroadcastPayload {
@@ -494,6 +499,8 @@ struct BroadcastPayload {
     rank0_output: Option<ForwardOutput>,
     pool3_completed: Option<usize>,
     kv_dma_bytes_per_op: Vec<usize>,
+    kv_p2p_layouts: Vec<Option<sm75_core::KvPoolP2pLayout>>,
+    p2p_copied_bytes: usize,
     first_error: Option<String>,
 }
 
@@ -545,6 +552,8 @@ impl BroadcastState {
                 rank0_output: None,
                 pool3_completed: None,
                 kv_dma_bytes_per_op: Vec::new(),
+                kv_p2p_layouts: Vec::new(),
+                p2p_copied_bytes: 0,
                 first_error: None,
             }),
             work_cv: Condvar::new(),
@@ -1819,6 +1828,105 @@ impl WorkerPool {
         Ok(bytes_per_op)
     }
 
+    /// Collect static per-rank UVA KV pool layouts once after worker startup for P2P copy.
+    pub fn query_kv_p2p_layouts(&self) -> Result<Vec<Option<sm75_core::KvPoolP2pLayout>>> {
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Ok(vec![None; self.shared.world_size]);
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Ok(vec![None; self.shared.world_size]);
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::QueryKvP2pLayouts);
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.kv_p2p_layouts = vec![None; self.shared.world_size];
+        guard.p2p_copied_bytes = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let layouts = std::mem::take(&mut guard.kv_p2p_layouts);
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(layouts)
+    }
+
+    /// Broadcast direct GPU-to-GPU P2P KV block copy `(src_bid, dst_bid)` across all TP ranks
+    /// in lockstep (`rank r` on this island -> `peer_layouts[r]` on target island).
+    pub fn execute_kv_block_p2p_copy(
+        &self,
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+    ) -> Result<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        if peer_layouts.len() != self.shared.world_size {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "P2P peer layout world_size mismatch: src={} dst={}",
+                self.shared.world_size,
+                peer_layouts.len()
+            )));
+        }
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for execute_kv_block_p2p_copy".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during execute_kv_block_p2p_copy".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::ExecuteKvBlockP2pCopy {
+            peer_layouts,
+            pairs,
+        });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.p2p_copied_bytes = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let copied = guard.p2p_copied_bytes;
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(copied)
+    }
+
     /// Wait until every GPU worker thread has parked on the idle condvar (0% spin -> P8 idle).
     pub fn wait_until_all_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -2315,6 +2423,53 @@ fn worker_thread_inner(
                                 *dst = dst.saturating_add(src);
                             }
                         }
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::QueryKvP2pLayouts => {
+                let layout = model.kv_pool_p2p_layout();
+                let mut guard = shared.mu.lock();
+                if let Some(slot) = guard.kv_p2p_layouts.get_mut(rank as usize) {
+                    *slot = layout;
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::ExecuteKvBlockP2pCopy {
+                peer_layouts,
+                pairs,
+            } => {
+                let res = match peer_layouts.get(rank as usize).and_then(|o| o.as_ref()) {
+                    Some(peer) => model.execute_kv_block_p2p_copy(peer, &pairs),
+                    None => Err(Sm75Error::InvalidConfig(format!(
+                        "missing peer P2P layout for rank={rank}"
+                    ))),
+                };
+                if res.is_err() {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(bytes) => {
+                        guard.p2p_copied_bytes = guard.p2p_copied_bytes.saturating_add(bytes);
                     }
                     Err(err) => {
                         if guard.first_error.is_none() {

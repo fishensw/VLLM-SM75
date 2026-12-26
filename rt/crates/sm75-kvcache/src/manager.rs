@@ -945,6 +945,90 @@ impl KvCacheManager {
         self.pool3.get_layer(block_hash, layer_idx)
     }
 
+    /// Return contiguous GPU-resident `(block_hash, physical_block_id)` pairs matching
+    /// `block_hashes` on this island for direct GPU-to-GPU P2P transfer to a peer island.
+    /// Pins returned blocks so they cannot be evicted before `release_p2p_src_pins` runs.
+    pub fn collect_gpu_prefix_blocks(
+        &mut self,
+        block_hashes: &[BlockHash],
+    ) -> Vec<(BlockHash, i32)> {
+        if block_hashes.is_empty() {
+            return Vec::new();
+        }
+        let m = self.radix.match_prefix(block_hashes);
+        if !m.gpu_hashes.is_empty() {
+            self.radix.pin_chain(&m.gpu_hashes);
+        }
+        m.gpu_hashes
+            .into_iter()
+            .zip(m.gpu_block_ids)
+            .collect()
+    }
+
+    /// Release pins acquired by `collect_gpu_prefix_blocks` after P2P copy completes or aborts.
+    pub fn release_p2p_src_pins(&mut self, hashes: &[BlockHash]) {
+        if !hashes.is_empty() {
+            self.radix.unpin_chain(hashes);
+        }
+    }
+
+    /// Reserve up to `count` already-free GPU KV blocks on this destination island for an
+    /// incoming P2P prefix copy without evicting any live or cached blocks.
+    pub fn reserve_free_blocks_for_p2p(&mut self, count: usize) -> Vec<i32> {
+        let mut bids = Vec::with_capacity(count);
+        for _ in 0..count {
+            if self.allocator.free_kv_blocks() == 0 {
+                break;
+            }
+            match self.allocator.alloc_kv_block() {
+                Ok(bid) => bids.push(bid),
+                Err(_) => break,
+            }
+        }
+        bids
+    }
+
+    /// Release GPU KV blocks previously reserved for an aborted/failed P2P import.
+    pub fn release_reserved_p2p_blocks(&mut self, bids: &[i32]) {
+        for &bid in bids {
+            if bid >= 0 {
+                self.allocator.free_kv_block(bid);
+            }
+        }
+    }
+
+    /// Commit completed P2P-copied blocks into this island's Radix prefix cache so
+    /// subsequent requests hit them directly in GPU VRAM.
+    ///
+    /// - Skips any hash already GPU-resident on this island (freeing the duplicate `new_bid`)
+    ///   to prevent overwriting/leaking live blocks.
+    /// - Immediately unpins newly registered blocks so they remain evictable under LRU.
+    pub fn commit_p2p_imported_blocks(&mut self, entries: &[(BlockHash, i32)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut new_hashes = Vec::with_capacity(entries.len());
+        let mut new_bids = Vec::with_capacity(entries.len());
+        for &(h, bid) in entries {
+            if self
+                .radix
+                .get(h)
+                .is_some_and(|node| node.block_id.is_some())
+            {
+                if bid >= 0 {
+                    self.allocator.free_kv_block(bid);
+                }
+                continue;
+            }
+            new_hashes.push(h);
+            new_bids.push(bid);
+        }
+        if !new_hashes.is_empty() {
+            self.register_computed_blocks(&new_hashes, &new_bids, 0, 0.0, None);
+            self.radix.unpin_chain(&new_hashes);
+        }
+    }
+
     /// Export already-computed GPU prefix blocks matching `block_hashes` into the shared
     /// Tier-2 CPU offload store without evicting or mutating GPU residency on this island.
     pub fn export_hot_prefix_to_offload(

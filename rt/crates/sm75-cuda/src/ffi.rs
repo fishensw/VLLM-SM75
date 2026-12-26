@@ -138,6 +138,16 @@ pub struct CudartApi {
     pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub memcpy_peer:
         Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize) -> c_int>,
+    pub memcpy_peer_async: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            *const c_void,
+            c_int,
+            usize,
+            *mut c_void,
+        ) -> c_int,
+    >,
     pub memcpy_async:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int,
     pub memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, *mut c_void) -> c_int,
@@ -194,6 +204,7 @@ impl CudartApi {
             free_host: get_sym(&lib, b"cudaFreeHost\0")?,
             memcpy: get_sym(&lib, b"cudaMemcpy\0")?,
             memcpy_peer: get_sym(&lib, b"cudaMemcpyPeer\0"),
+            memcpy_peer_async: get_sym(&lib, b"cudaMemcpyPeerAsync\0"),
             memcpy_async: get_sym(&lib, b"cudaMemcpyAsync\0")?,
             memset_async: get_sym(&lib, b"cudaMemsetAsync\0")?,
             stream_create_with_flags: get_sym(&lib, b"cudaStreamCreateWithFlags\0")?,

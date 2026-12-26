@@ -8,6 +8,17 @@ use crate::step::{
 };
 use std::sync::Arc;
 
+/// Static per-rank UVA base pointers and strides for direct GPU-to-GPU P2P KV block copy.
+#[derive(Debug, Clone, Default)]
+pub struct KvPoolP2pLayout {
+    pub device_id: i32,
+    pub num_kv_blocks: u64,
+    pub kv_one_block_bytes: usize,
+    pub comp_one_block_bytes: usize,
+    /// Per-layer `(k_base_ptr, v_base_ptr, optional_compressed_k_base_ptr)` device addresses.
+    pub layers: Vec<(u64, u64, Option<u64>)>,
+}
+
 /// Output of a forward step on one worker rank.
 #[derive(Debug, Clone, Default)]
 pub struct ForwardOutput {
@@ -97,6 +108,22 @@ pub trait ModelForward: Send + Sync {
     /// (Pool1 K + Pool1 V + optional Pool2 compressed K).
     fn kv_block_payload_bytes_per_rank(&self) -> usize {
         0
+    }
+
+    /// Optional static UVA layout of this rank's KV pool for direct GPU-to-GPU P2P block copy.
+    fn kv_pool_p2p_layout(&self) -> Option<KvPoolP2pLayout> {
+        None
+    }
+
+    /// Asynchronously copy `(src_block_id, dst_block_id)` pairs directly from this rank's KV pool
+    /// to `peer`'s KV pool over PCIe/NVLink P2P (`cudaMemcpyPeerAsync`), synchronizing once at the
+    /// end of the batch. Returns the total bytes copied.
+    fn execute_kv_block_p2p_copy(
+        &mut self,
+        _peer: &KvPoolP2pLayout,
+        _pairs: &[(i32, i32)],
+    ) -> Result<usize> {
+        Ok(0)
     }
 
     /// Optional per-step compact vocabulary grammar bitmask hook applied prior to sampling.

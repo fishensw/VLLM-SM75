@@ -781,6 +781,58 @@ impl CudaRuntime {
         }
     }
 
+    /// Return `true` if `cudaMemcpyPeerAsync` is dynamically loaded and available.
+    pub fn has_memcpy_peer_async(&self) -> bool {
+        self.cudart
+            .as_ref()
+            .is_some_and(|rt| rt.memcpy_peer_async.is_some())
+    }
+
+    /// Asynchronously copy `bytes` directly from `src_dev:src` to `dst_dev:dst` over PCIe/NVLink P2P
+    /// without traversing host RAM. Callers must ensure peer access is enabled and synchronize via
+    /// stream/event ordering before reading `dst` or freeing `src`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be valid device allocations on `src_dev` and `dst_dev` covering at least
+    /// `bytes` bytes, and must remain valid until `stream` completes this copy.
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst: *mut c_void,
+        dst_dev: i32,
+        src: *const c_void,
+        src_dev: i32,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(rt) = self.cudart.as_ref() else {
+            return Err(Sm75Error::Cuda {
+                code: -1,
+                msg: "cudaMemcpyPeerAsync unavailable on mock runtime".to_string(),
+            });
+        };
+        let Some(f) = rt.memcpy_peer_async else {
+            return Err(Sm75Error::Cuda {
+                code: -1,
+                msg: "cudaMemcpyPeerAsync symbol not found in libcudart".to_string(),
+            });
+        };
+        let rc = f(dst, dst_dev, src, src_dev, bytes, stream.raw());
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            let _ = rt.clear_last_error();
+            Err(Sm75Error::Cuda {
+                code: rc,
+                msg: format!(
+                    "cudaMemcpyPeerAsync(src_dev={src_dev}, dst_dev={dst_dev}, bytes={bytes}) failed: {rc}"
+                ),
+            })
+        }
+    }
+
     pub fn enable_peer_access(&self, device: i32, peer_device: i32) -> Result<()> {
         if device == peer_device {
             return Ok(());
