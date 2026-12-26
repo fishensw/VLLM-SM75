@@ -384,7 +384,25 @@ fn init_cpu_kv_offload_store(
         let disk_dir = std::path::PathBuf::from(base_dir).join(format!("island-{island_id}"));
         let disk_bytes =
             ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64;
-        match DiskKvOffloadStore::new(&disk_dir, disk_bytes, page_bytes) {
+        // Deterministic FNV-1a namespace hash so restarts reuse only compatible KV layouts.
+        let ns_key = format!(
+            "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|dp={}|page={}|slot={}",
+            config.model_path,
+            config.arch,
+            config.kv_dtype,
+            config.topology.tp,
+            config.topology.ep,
+            config.topology.dcp,
+            config.topology.dp,
+            DEFAULT_PAGE_SIZE,
+            page_bytes,
+        );
+        let mut namespace_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in ns_key.as_bytes() {
+            namespace_hash ^= b as u64;
+            namespace_hash = namespace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        match DiskKvOffloadStore::open_persistent(&disk_dir, disk_bytes, page_bytes, namespace_hash) {
             Ok(disk) => {
                 store.set_disk_tier(Arc::new(disk));
             }

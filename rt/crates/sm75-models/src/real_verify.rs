@@ -239,6 +239,47 @@ fn host_matmul_f16_nt(x_f16: &[u16], w_f16: &[u16], m: usize, n: usize, k: usize
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifyCacheEnvelope {
+    fingerprint: u64,
+    report: RealWeightVerifyReport,
+}
+
+fn compute_model_dir_fingerprint(dir: &Path, device_id: i32, allow_cuda: bool) -> u64 {
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            let relevant = name == "config.json"
+                || name == "model.safetensors.index.json"
+                || name == "tokenizer.json"
+                || name.ends_with(".safetensors");
+            if !relevant {
+                continue;
+            }
+            if let Ok(meta) = item.metadata() {
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                entries.push((name, meta.len(), mtime_secs));
+            }
+        }
+    }
+    entries.sort();
+    let mut buf = format!("dev={device_id}|cuda={allow_cuda}|v=1|");
+    for (name, len, mtime) in entries {
+        buf.push_str(&format!("{name}:{len}:{mtime};"));
+    }
+    fnv1a_64(buf.as_bytes())
+}
+
+fn verify_cache_path(dir: &Path, device_id: i32) -> std::path::PathBuf {
+    dir.join(format!(".sm75-verify-cache-dev{device_id}.json"))
+}
+
 /// Inspect a real Safetensors model directory and (when CUDA + `libvllm_sm75_aot.so` are
 /// available) bind real layer-0 + vision tensors onto GPU (`< 64 MiB` total VRAM) and execute
 /// live SM75 AOT CUDA kernels with checksum & numerical sanity checks.
@@ -246,7 +287,40 @@ pub fn verify_real_weights_dir(
     model_dir: impl AsRef<Path>,
     device_id: i32,
 ) -> Result<RealWeightVerifyReport> {
-    verify_real_weights_dir_inner(model_dir.as_ref(), device_id, true)
+    let dir = model_dir.as_ref();
+    let cache_disabled = std::env::var("SM75_DISABLE_VERIFY_CACHE")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let fingerprint = compute_model_dir_fingerprint(dir, device_id, true);
+    let cache_path = verify_cache_path(dir, device_id);
+    if !cache_disabled {
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(env) = serde_json::from_str::<VerifyCacheEnvelope>(&raw) {
+                if env.fingerprint == fingerprint && env.report.errors.is_empty() {
+                    tracing::info!(
+                        cache = %cache_path.display(),
+                        fingerprint,
+                        "reused cached real-weight verification report"
+                    );
+                    return Ok(env.report);
+                }
+            }
+        }
+    }
+    let report = verify_real_weights_dir_inner(dir, device_id, true)?;
+    if !cache_disabled && report.errors.is_empty() {
+        let env = VerifyCacheEnvelope {
+            fingerprint,
+            report: report.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&env) {
+            let tmp = dir.join(format!(".sm75-verify-cache-dev{device_id}.json.tmp"));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &cache_path);
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn verify_real_weights_dir_inner(
