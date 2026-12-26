@@ -2506,6 +2506,7 @@ fn worker_thread_inner(
                 continue;
             }
             WorkerCommand::QueryKvP2pLayouts => {
+                let _ = model.ensure_pool3_p2p_ready();
                 let layout = model.kv_pool_p2p_layout();
                 let mut guard = shared.mu.lock();
                 if let Some(slot) = guard.kv_p2p_layouts.get_mut(rank as usize) {

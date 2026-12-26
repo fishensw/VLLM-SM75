@@ -122,6 +122,12 @@ pub trait ModelForward: Send + Sync {
         None
     }
 
+    /// Eagerly allocate the pre-budgeted Pool 3 checkpoint bank (if lazy) so both DP islands
+    /// expose identical UVA pointers in `kv_pool_p2p_layout()` right after startup.
+    fn ensure_pool3_p2p_ready(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Asynchronously copy `(src_block_id, dst_block_id)` pairs directly from this rank's KV pool
     /// to `peer`'s KV pool over PCIe/NVLink P2P (`cudaMemcpyPeerAsync`), synchronizing once at the
     /// end of the batch. Returns the total bytes copied.

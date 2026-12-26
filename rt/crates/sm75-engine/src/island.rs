@@ -1969,10 +1969,30 @@ fn island_coordinator_main(
                     let combined = match kv_res {
                         Ok(kv_bytes) => {
                             let p3_bytes = match (src_ckpt_slot, dst_ckpt_slot) {
-                                (Some(ss), Some(ds)) => workers
-                                    .execute_pool3_p2p_copy(peer_layouts, ss, ds)
-                                    .unwrap_or(0),
-                                _ => 0,
+                                (Some(ss), Some(ds)) => {
+                                    match workers.execute_pool3_p2p_copy(peer_layouts, ss, ds) {
+                                        Ok(b) => b,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                island_id,
+                                                src_ckpt_slot = ss,
+                                                dst_ckpt_slot = ds,
+                                                error = %err,
+                                                "Pool 3 P2P copy failed"
+                                            );
+                                            0
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    tracing::info!(
+                                        island_id,
+                                        src_ckpt_slot = ?src_ckpt_slot,
+                                        dst_ckpt_slot = ?dst_ckpt_slot,
+                                        "Pool 3 P2P copy skipped (missing src/dst slot)"
+                                    );
+                                    0
+                                }
                             };
                             Ok((kv_bytes, p3_bytes))
                         }

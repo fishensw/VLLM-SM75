@@ -15418,6 +15418,16 @@ impl ModelForward for Qwen4FullGpuRunner {
         })
     }
 
+    fn ensure_pool3_p2p_ready(&mut self) -> Result<()> {
+        if self.pool3_bank.capacity_slots == 0 && self.pool3_bank.max_slots > 0 {
+            self.runtime.set_device(self.device_id)?;
+            self.pool3_bank
+                .ensure_slot(&self.runtime, &self.stream, 0)?;
+            self.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
     fn execute_kv_block_p2p_copy(
         &mut self,
         peer: &sm75_core::KvPoolP2pLayout,

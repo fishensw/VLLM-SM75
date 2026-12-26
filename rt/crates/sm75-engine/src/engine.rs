@@ -948,6 +948,8 @@ impl Sm75Engine {
                                                 migrated_blocks = n,
                                                 kv_mib_tp_sum = kv_bytes / (1024 * 1024),
                                                 pool3_mib_tp_sum = p3_bytes / (1024 * 1024),
+                                                src_ckpt = ?src_ckpt,
+                                                dst_ckpt_slot = ?dst_ckpt_slot,
                                                 pool3_synced = commit_pool3.is_some(),
                                                 copy_ms = format!("{copy_ms:.1}"),
                                                 gbps_tp_sum = format!("{gbps:.2}"),
