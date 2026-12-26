@@ -184,6 +184,12 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     fn stop_island(&self, _island_id: usize) -> Result<bool> {
         Ok(false)
     }
+
+    /// Restart a previously stopped DP island by ID and mark it healthy in the router.
+    /// Returns `Ok(true)` if started, `Ok(false)` if already running, unsupported, or out of range.
+    fn start_island(&self, _island_id: usize) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// RAII guard that calls `executor.cancel(&request_id)` on drop unless `.disarm()`ed

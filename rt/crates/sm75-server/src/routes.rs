@@ -821,6 +821,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/admin/islands", get(admin_islands_handler))
         .route("/admin/islands/{id}/stop", post(admin_stop_island_handler))
         .route(
+            "/admin/islands/{id}/start",
+            post(admin_start_island_handler),
+        )
+        .route(
             "/monitor/spec_decode",
             get(spec_decode_get_handler).post(spec_decode_post_handler),
         )
@@ -900,6 +904,29 @@ async fn admin_stop_island_handler(
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_start_island_handler(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(id): axum::extract::Path<usize>,
+) -> Response {
+    match state.executor.start_island(id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "started", "island_id": id })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("island {id} already running, not found, or unsupported") })),
         )
             .into_response(),
         Err(err) => (

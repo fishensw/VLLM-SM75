@@ -10,9 +10,9 @@
 //! (`submit_request`, `submit_generation`, `submit_generation_unbounded`, `abort_request`,
 //! `set_spec_enabled`, `shutdown`) directly compatible with `sm75-server`'s `RequestExecutor`.
 
-use crate::island::{EngineIsland, IslandRouterHooks};
+use crate::island::{EngineIsland, IslandRouterHooks, SharedDiskStore};
 use crate::worker::P2pDomainTopology;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sm75_core::{
     EngineHandle, EngineMetrics, KvPoolStats, ModelArch, RequestId, Result, SamplingParams,
     Sm75Config, Sm75Error, SpecMode, TokenDelta, VisionBatch,
@@ -313,7 +313,12 @@ pub struct Sm75Engine {
     runtime: Arc<CudaRuntime>,
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
-    islands: Vec<EngineIsland>,
+    islands: Vec<RwLock<Option<EngineIsland>>>,
+    aot: Option<Arc<Sm75AotLibrary>>,
+    engram_table: Option<Arc<PinnedEngramTable>>,
+    real_ple_table: Option<Arc<RealPleDiskTable>>,
+    shared_disk: SharedDiskStore,
+    router_hooks: IslandRouterHooks,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
     last_route_decision: Mutex<Option<RouteDecision>>,
@@ -424,6 +429,7 @@ impl Sm75Engine {
             None
         };
 
+        let shared_disk: SharedDiskStore = Arc::new(Mutex::new(None));
         let mut islands = Vec::with_capacity(dp);
         for island_plan in &topology_plan.island_plans {
             let island = EngineIsland::start(
@@ -437,13 +443,16 @@ impl Sm75Engine {
                 Arc::clone(&metrics),
                 Arc::clone(&spec_enabled),
                 Some(router_hooks.clone()),
+                Some(Arc::clone(&shared_disk)),
             )?;
-            islands.push(island);
+            islands.push(RwLock::new(Some(island)));
         }
 
         // Probe read-only 2-level P2P domain descriptors AFTER workers initialize BlockingSyncGuard.
         let mut island_topologies = Vec::with_capacity(islands.len());
-        for island in &islands {
+        for island_lock in &islands {
+            let guard = island_lock.read();
+            let island = guard.as_ref().expect("island just started");
             let (_, domain) = P2pDomainTopology::probe_with_override(
                 &runtime,
                 island.device_ids(),
@@ -461,6 +470,11 @@ impl Sm75Engine {
             metrics,
             spec_enabled,
             islands,
+            aot,
+            engram_table,
+            real_ple_table,
+            shared_disk,
+            router_hooks,
             router,
             request_routing,
             last_route_decision: Mutex::new(None),
@@ -473,8 +487,12 @@ impl Sm75Engine {
         for line in agg_stats.vllm_compat_startup_lines() {
             tracing::info!(target: "sm75_engine::startup", "{line}");
         }
-        let island_devices: Vec<&[i32]> =
-            engine.islands.iter().map(EngineIsland::device_ids).collect();
+        let island_devices: Vec<Vec<i32>> = engine
+            .topology_plan
+            .island_plans
+            .iter()
+            .map(|p| p.device_ids.clone())
+            .collect();
         tracing::info!(
             model = %engine.config.served_model_name,
             arch = ?engine.config.arch,
@@ -552,7 +570,13 @@ impl Sm75Engine {
         )?;
         let req_id_cleanup = incoming.request_id.clone();
         let prompt_len_cleanup = incoming.prompt_token_ids.len() as u64;
-        match self.islands[island_idx].submit_bounded_with_grammar(incoming, grammar) {
+        let submit_res = match self.islands[island_idx].read().as_ref() {
+            Some(island) => island.submit_bounded_with_grammar(incoming, grammar),
+            None => Err(Sm75Error::Internal(format!(
+                "DP island {island_idx} is currently stopped"
+            ))),
+        };
+        match submit_res {
             Ok(rx) => Ok(rx),
             Err(err) => {
                 // Fixed lock order: `request_routing` -> `router` (matches `island.rs` & `prepare_routed_request`).
@@ -605,7 +629,13 @@ impl Sm75Engine {
         )?;
         let req_id_cleanup = incoming.request_id.clone();
         let prompt_len_cleanup = incoming.prompt_token_ids.len() as u64;
-        match self.islands[island_idx].submit_unbounded_with_grammar(incoming, grammar) {
+        let submit_res = match self.islands[island_idx].read().as_ref() {
+            Some(island) => island.submit_unbounded_with_grammar(incoming, grammar),
+            None => Err(Sm75Error::Internal(format!(
+                "DP island {island_idx} is currently stopped"
+            ))),
+        };
+        match submit_res {
             Ok(rx) => Ok(rx),
             Err(err) => {
                 // Fixed lock order: `request_routing` -> `router` (matches `island.rs` & `prepare_routed_request`).
@@ -673,15 +703,19 @@ impl Sm75Engine {
     pub fn abort_request(&self, req_id: &str) -> bool {
         let routed = self.request_routing.lock().get(req_id).copied();
         if let Some((island_idx, _)) = routed {
-            if let Some(island) = self.islands.get(island_idx) {
-                return island.abort_request(req_id.to_string());
+            if let Some(island_lock) = self.islands.get(island_idx) {
+                if let Some(island) = island_lock.read().as_ref() {
+                    return island.abort_request(req_id.to_string());
+                }
             }
         }
         // Best-effort broadcast if routing entry was already cleared or not yet recorded.
         let mut any = false;
-        for island in &self.islands {
-            if island.abort_request(req_id.to_string()) {
-                any = true;
+        for island_lock in &self.islands {
+            if let Some(island) = island_lock.read().as_ref() {
+                if island.abort_request(req_id.to_string()) {
+                    any = true;
+                }
             }
         }
         any
@@ -706,7 +740,10 @@ impl Sm75Engine {
     }
 
     pub fn island_device_ids(&self, island_id: usize) -> Option<&[i32]> {
-        self.islands.get(island_id).map(EngineIsland::device_ids)
+        self.topology_plan
+            .island_plans
+            .get(island_id)
+            .map(|p| p.device_ids.as_slice())
     }
 
     pub fn last_route_decision(&self) -> Option<RouteDecision> {
@@ -774,11 +811,45 @@ impl Sm75Engine {
         self.islands
             .iter()
             .enumerate()
-            .map(|(id, island)| {
-                let kv = island.kv_stats();
+            .map(|(id, island_lock)| {
+                let guard = island_lock.read();
                 let topo = self.island_topologies.get(id);
                 let plan = self.topology_plan.island_plans.get(id);
                 let r_state = router_snap.islands.get(id);
+                let Some(island) = guard.as_ref() else {
+                    return IslandStatus {
+                        island_id: id,
+                        device_ids: plan.map(|p| p.device_ids.clone()).unwrap_or_default(),
+                        root_complex_ids: plan
+                            .map(|p| p.root_complex_ids.clone())
+                            .unwrap_or_default(),
+                        pix_group_size: topo.map_or(0, |t| t.pix_group_size),
+                        node_group_size: topo.map_or(0, |t| t.node_group_size),
+                        node_group_count: topo.map_or(0, |t| t.node_group_count),
+                        dual_root_complex: topo.is_some_and(|t| t.dual_root_complex),
+                        dcp_intra_pix: topo.is_some_and(|t| t.dcp_intra_pix),
+                        healthy: false,
+                        is_idle: false,
+                        uses_real_weights: false,
+                        active_requests: 0,
+                        queued_tokens: 0,
+                        kv_usage_ratio: 0.0,
+                        kv_used_blocks: 0,
+                        kv_total_blocks: 0,
+                        prefix_hit_tokens: 0,
+                        prefix_query_tokens: 0,
+                        tracked_prefix_blocks: 0,
+                        routed_requests_total: r_state.map_or(0, |s| s.routed_requests_total),
+                        prefix_hit_requests_total: r_state
+                            .map_or(0, |s| s.prefix_hit_requests_total),
+                        overload_redirects_total: r_state.map_or(0, |s| s.overload_redirects_total),
+                        unhealthy_failovers_total: r_state
+                            .map_or(0, |s| s.unhealthy_failovers_total),
+                        cuda_graph_captures: 0,
+                        cuda_graph_replays: 0,
+                    };
+                };
+                let kv = island.kv_stats();
                 let kv_usage_ratio = r_state.map(|s| s.kv_usage_ratio).unwrap_or_else(|| {
                     if kv.total_blocks > 0 {
                         (kv.used_blocks as f64) / (kv.total_blocks as f64)
@@ -827,13 +898,22 @@ impl Sm75Engine {
 
     /// True when all DP islands loaded real Safetensors weights onto GPU (`Qwen4FullGpuRunner`).
     pub fn uses_real_weights(&self) -> bool {
-        !self.islands.is_empty() && self.islands.iter().all(EngineIsland::uses_real_weights)
+        !self.islands.is_empty()
+            && self
+                .islands
+                .iter()
+                .filter_map(|l| l.read().as_ref().map(EngineIsland::uses_real_weights))
+                .any(|v| v)
     }
 
     /// True when every DP island coordinator and all its GPU worker threads are parked idle
     /// on Condvar (`BlockingSync` -> Tesla T10 P8 idle power drop).
     pub fn all_workers_idle(&self) -> bool {
-        !self.islands.is_empty() && self.islands.iter().all(EngineIsland::is_idle)
+        !self.islands.is_empty()
+            && self
+                .islands
+                .iter()
+                .all(|l| l.read().as_ref().is_none_or(EngineIsland::is_idle))
     }
 
     /// True if `libnccl.so.2` was loaded by the underlying `CudaRuntime`.
@@ -843,28 +923,37 @@ impl Sm75Engine {
 
     /// Total decode CUDA Graph captures across all DP islands (per-step count).
     pub fn cuda_graph_captures(&self) -> u64 {
-        self.islands.iter().map(EngineIsland::cuda_graph_captures).sum()
+        self.islands
+            .iter()
+            .filter_map(|l| l.read().as_ref().map(EngineIsland::cuda_graph_captures))
+            .sum()
     }
 
     /// Total decode CUDA Graph replays across all DP islands (per-step count).
     pub fn cuda_graph_replays(&self) -> u64 {
-        self.islands.iter().map(EngineIsland::cuda_graph_replays).sum()
+        self.islands
+            .iter()
+            .filter_map(|l| l.read().as_ref().map(EngineIsland::cuda_graph_replays))
+            .sum()
     }
 
     /// Per-GPU `(device_id, weights_vram_bytes, kv_vram_bytes)` reported after real weight loading.
     pub fn worker_vram_reports(&self) -> Vec<(i32, u64, u64)> {
-        self.islands
-            .iter()
-            .flat_map(|isl| isl.worker_vram_reports().iter().copied())
-            .collect()
+        let mut out = Vec::new();
+        for lock in &self.islands {
+            if let Some(isl) = lock.read().as_ref() {
+                out.extend_from_slice(isl.worker_vram_reports());
+            }
+        }
+        out
     }
 
     /// Live `(device_id, free_bytes, total_bytes)` queried from `cudaMemGetInfo` for every GPU
     /// assigned to this engine.
     pub fn gpu_mem_info(&self) -> Vec<(i32, usize, usize)> {
         let mut out = Vec::new();
-        for island in &self.islands {
-            for &dev in island.device_ids() {
+        for plan in &self.topology_plan.island_plans {
+            for &dev in &plan.device_ids {
                 if let Ok((free_b, total_b)) = self.runtime.mem_get_info(dev) {
                     out.push((dev, free_b, total_b));
                 }
@@ -874,10 +963,10 @@ impl Sm75Engine {
     }
 
     /// Stop a single DP island cleanly (marks it unhealthy in the router first so new requests
-    /// skip it, then shuts down its worker threads to release GPU VRAM).
-    /// Returns `Ok(true)` if the island was stopped, `Ok(false)` if `island_id` is out of range.
+    /// skip it, then shuts down and drops its worker threads to release GPU VRAM).
+    /// Returns `Ok(true)` if the island was stopped, `Ok(false)` if already stopped or out of range.
     pub fn stop_island(&self, island_id: usize) -> Result<bool> {
-        let Some(island) = self.islands.get(island_id) else {
+        let Some(lock) = self.islands.get(island_id) else {
             return Ok(false);
         };
         let remaining_healthy = {
@@ -885,15 +974,69 @@ impl Sm75Engine {
             router.set_island_healthy(island_id, false);
             router.snapshot().healthy_islands
         };
+        let stopped = {
+            let mut guard = lock.write();
+            guard.take()
+        };
+        let Some(island) = stopped else {
+            return Ok(false);
+        };
+        let devs = island.device_ids().to_vec();
         island.shutdown();
+        drop(island);
         if remaining_healthy == 0 {
             self.ready.store(false, Ordering::Release);
         }
         tracing::info!(
             island_id,
-            devices = ?island.device_ids(),
+            devices = ?devs,
             remaining_healthy,
             "stopped single DP island"
+        );
+        Ok(true)
+    }
+
+    /// Restart a previously stopped DP island in-place, reusing the shared PLE table and
+    /// shared Tier-3 `DiskKvOffloadStore`, then mark it healthy in the router.
+    /// Returns `Ok(true)` if started, `Ok(false)` if already running or out of range.
+    pub fn start_island(&self, island_id: usize) -> Result<bool> {
+        let (Some(lock), Some(plan)) = (
+            self.islands.get(island_id),
+            self.topology_plan.island_plans.get(island_id),
+        ) else {
+            return Ok(false);
+        };
+        if lock.read().is_some() {
+            return Ok(false);
+        }
+        let island = EngineIsland::start(
+            plan.island_id,
+            self.config.clone(),
+            plan.device_ids.clone(),
+            Arc::clone(&self.runtime),
+            self.aot.clone(),
+            self.engram_table.clone(),
+            self.real_ple_table.clone(),
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.spec_enabled),
+            Some(self.router_hooks.clone()),
+            Some(Arc::clone(&self.shared_disk)),
+        )?;
+        {
+            let mut guard = lock.write();
+            *guard = Some(island);
+        }
+        let healthy_now = {
+            let mut router = self.router.lock();
+            router.set_island_healthy(island_id, true);
+            router.snapshot().healthy_islands
+        };
+        self.ready.store(true, Ordering::Release);
+        tracing::info!(
+            island_id,
+            devices = ?plan.device_ids,
+            healthy_islands = healthy_now,
+            "restarted single DP island in-place"
         );
         Ok(true)
     }
@@ -910,8 +1053,10 @@ impl Sm75Engine {
                 router.set_island_healthy(id, false);
             }
         }
-        for island in &self.islands {
-            island.shutdown();
+        for lock in &self.islands {
+            if let Some(island) = lock.write().take() {
+                island.shutdown();
+            }
         }
         tracing::info!(
             model = %self.config.served_model_name,
@@ -937,21 +1082,30 @@ impl EngineHandle for Sm75Engine {
     }
 
     fn kv_stats(&self) -> KvPoolStats {
-        let Some(first) = self.islands.first() else {
-            return KvPoolStats::default();
-        };
-        let mut agg = first.kv_stats();
-        for island in self.islands.iter().skip(1) {
+        let mut agg = KvPoolStats::default();
+        let mut initialized = false;
+        for lock in &self.islands {
+            let guard = lock.read();
+            let Some(island) = guard.as_ref() else {
+                continue;
+            };
             let s = island.kv_stats();
-            agg.total_blocks = agg.total_blocks.saturating_add(s.total_blocks);
-            agg.used_blocks = agg.used_blocks.saturating_add(s.used_blocks);
-            agg.cpu_kv_bytes = agg.cpu_kv_bytes.saturating_add(s.cpu_kv_bytes);
-            agg.total_gpu_kv_tokens = agg.total_gpu_kv_tokens.saturating_add(s.total_gpu_kv_tokens);
-            agg.prefix_hit_tokens = agg.prefix_hit_tokens.saturating_add(s.prefix_hit_tokens);
-            agg.prefix_query_tokens = agg.prefix_query_tokens.saturating_add(s.prefix_query_tokens);
-            agg.cpu_to_gpu_bytes = agg.cpu_to_gpu_bytes.saturating_add(s.cpu_to_gpu_bytes);
-            agg.gpu_to_cpu_bytes = agg.gpu_to_cpu_bytes.saturating_add(s.gpu_to_cpu_bytes);
-            agg.preemptions = agg.preemptions.saturating_add(s.preemptions);
+            if !initialized {
+                agg = s;
+                initialized = true;
+            } else {
+                agg.total_blocks = agg.total_blocks.saturating_add(s.total_blocks);
+                agg.used_blocks = agg.used_blocks.saturating_add(s.used_blocks);
+                agg.cpu_kv_bytes = agg.cpu_kv_bytes.saturating_add(s.cpu_kv_bytes);
+                agg.total_gpu_kv_tokens =
+                    agg.total_gpu_kv_tokens.saturating_add(s.total_gpu_kv_tokens);
+                agg.prefix_hit_tokens = agg.prefix_hit_tokens.saturating_add(s.prefix_hit_tokens);
+                agg.prefix_query_tokens =
+                    agg.prefix_query_tokens.saturating_add(s.prefix_query_tokens);
+                agg.cpu_to_gpu_bytes = agg.cpu_to_gpu_bytes.saturating_add(s.cpu_to_gpu_bytes);
+                agg.gpu_to_cpu_bytes = agg.gpu_to_cpu_bytes.saturating_add(s.gpu_to_cpu_bytes);
+                agg.preemptions = agg.preemptions.saturating_add(s.preemptions);
+            }
         }
         if agg.effective_max_model_len > 0 {
             agg.max_concurrency_ratio =

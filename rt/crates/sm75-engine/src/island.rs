@@ -335,11 +335,14 @@ fn resolve_external_pool3_ready_from_str(
     }
 }
 
+pub(crate) type SharedDiskStore = Arc<Mutex<Option<Arc<DiskKvOffloadStore>>>>;
+
 fn init_cpu_kv_offload_store(
     island_id: usize,
     config: &Sm75Config,
     runtime: &Arc<CudaRuntime>,
     page_bytes: usize,
+    shared_disk: Option<&SharedDiskStore>,
 ) -> Option<CpuKvOffloadStore> {
     let disk_enabled = config
         .disk_kv_offload_dir
@@ -381,9 +384,57 @@ fn init_cpu_kv_offload_store(
     };
     if disk_enabled {
         let base_dir = config.disk_kv_offload_dir.as_deref().unwrap_or_default().trim();
-        let disk_dir = std::path::PathBuf::from(base_dir).join(format!("island-{island_id}"));
-        let disk_bytes =
-            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64;
+        let disk_dir = if shared_disk.is_some() {
+            std::path::PathBuf::from(base_dir).join("shared")
+        } else {
+            std::path::PathBuf::from(base_dir).join(format!("island-{island_id}"))
+        };
+        let disk_bytes = if shared_disk.is_some() {
+            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64
+        };
+        // Reuse existing shared DiskKvOffloadStore across all DP islands in this process.
+        if let Some(slot) = shared_disk {
+            let mut guard = slot.lock();
+            if let Some(ref existing) = *guard {
+                store.set_disk_tier(Arc::clone(existing));
+                return Some(store);
+            }
+            let ns_key = format!(
+                "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|page={}|slot={}",
+                config.model_path,
+                config.arch,
+                config.kv_dtype,
+                config.topology.tp,
+                config.topology.ep,
+                config.topology.dcp,
+                DEFAULT_PAGE_SIZE,
+                page_bytes,
+            );
+            let mut namespace_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in ns_key.as_bytes() {
+                namespace_hash ^= b as u64;
+                namespace_hash = namespace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            match DiskKvOffloadStore::open_persistent(&disk_dir, disk_bytes, page_bytes, namespace_hash) {
+                Ok(disk) => {
+                    let arc = Arc::new(disk);
+                    store.set_disk_tier(Arc::clone(&arc));
+                    *guard = Some(arc);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        island_id,
+                        dir = %disk_dir.display(),
+                        disk_mib = disk_bytes / (1024 * 1024),
+                        error = %err,
+                        "shared DiskKvOffloadStore unavailable; continuing with CPU-only KV offload"
+                    );
+                }
+            }
+            return Some(store);
+        }
         // Deterministic FNV-1a namespace hash so restarts reuse only compatible KV layouts.
         let ns_key = format!(
             "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|dp={}|page={}|slot={}",
@@ -633,6 +684,7 @@ impl EngineIsland {
         metrics: Arc<EngineMetrics>,
         spec_enabled: Arc<AtomicBool>,
         router_hooks: Option<IslandRouterHooks>,
+        shared_disk: Option<SharedDiskStore>,
     ) -> Result<Self> {
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -678,6 +730,7 @@ impl EngineIsland {
                     metrics,
                     spec_enabled,
                     router_hooks,
+                    shared_disk,
                     inbox_clone,
                     kv_cache_clone,
                     exec_plan_clone,
@@ -1008,6 +1061,7 @@ fn island_coordinator_main(
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
     router_hooks: Option<IslandRouterHooks>,
+    shared_disk: Option<SharedDiskStore>,
     inbox: Arc<IslandInbox>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -1068,7 +1122,13 @@ fn island_coordinator_main(
         };
         let startup_lines = plan.stats.vllm_compat_startup_lines();
         // Attach real `/dev/shm`-free 16 GiB pinned `CpuKvOffloadStore` for GPU eviction & restore!
-        let offload = init_cpu_kv_offload_store(island_id, &config, &runtime, offload_slot_bytes);
+        let offload = init_cpu_kv_offload_store(
+            island_id,
+            &config,
+            &runtime,
+            offload_slot_bytes,
+            shared_disk.as_ref(),
+        );
         // Logical KvCacheManager managing physical block IDs in `0..min_blocks`, Pool 3 GDN/PLE
         // atomic checkpoints, GDS/Leaf-Last Radix prefix reuse, and pinned CPU KV offload.
         // CRITICAL: Enable external GPU DMA immediately on real-weight path because real KV pools
@@ -1119,7 +1179,14 @@ fn island_coordinator_main(
             );
             Some(Arc::clone(&stores[0].1))
         } else {
-            init_cpu_kv_offload_store(island_id, &config, &runtime, page_bytes).map(Arc::new)
+            init_cpu_kv_offload_store(
+                island_id,
+                &config,
+                &runtime,
+                page_bytes,
+                shared_disk.as_ref(),
+            )
+            .map(Arc::new)
         };
 
         let mut kv = if runtime.backend() == CudaBackend::RealCuda {
@@ -3284,6 +3351,7 @@ mod tests {
             None,
             Arc::clone(&metrics),
             spec_enabled,
+            None,
             None,
         )
         .unwrap();

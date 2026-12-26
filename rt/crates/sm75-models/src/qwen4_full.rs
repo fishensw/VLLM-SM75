@@ -1668,11 +1668,48 @@ struct Pool3GpuCheckpointBank {
 const POOL3_DISK_MAGIC: &[u8; 8] = b"SM75P3V1";
 const POOL3_DISK_HEADER_BYTES: usize = 16;
 
+fn prune_pool3_disk_dir(dir: &std::path::Path, max_bytes: u64) {
+    if max_bytes == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("p3") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        files.push((mtime, len, path));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 fn save_pool3_snapshot_file(
     dir: &std::path::Path,
     key: u64,
     token_offset: i32,
     bytes: &[u8],
+    max_dir_bytes: u64,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{key:016x}.p3"));
@@ -1684,6 +1721,7 @@ fn save_pool3_snapshot_file(
     out.extend_from_slice(bytes);
     std::fs::write(&tmp, &out)?;
     std::fs::rename(&tmp, &path)?;
+    prune_pool3_disk_dir(dir, max_dir_bytes);
     Ok(())
 }
 
@@ -2050,8 +2088,19 @@ impl Pool3GpuCheckpointBank {
                     let bytes = unsafe {
                         std::slice::from_raw_parts(base_addr as *const u8, total_b)
                     };
-                    if let Err(err) =
-                        save_pool3_snapshot_file(disk_dir, spill_key, token_offset, bytes)
+                    let max_p3_bytes = std::env::var("SM75_POOL3_DISK_GIB")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64)
+                        .unwrap_or(2 * 1024 * 1024 * 1024);
+                    if let Err(err) = save_pool3_snapshot_file(
+                        disk_dir,
+                        spill_key,
+                        token_offset,
+                        bytes,
+                        max_p3_bytes,
+                    )
                     {
                         tracing::warn!(
                             key = spill_key,
