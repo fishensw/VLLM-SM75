@@ -1965,27 +1965,43 @@ fn island_coordinator_main(
                     }
                     let mut errs: Vec<String> = Vec::new();
                     let kv_exported = match kv.export_all_gpu_blocks_to_offload(max_blocks) {
-                        Ok(ops) if !ops.is_empty() => {
-                            let pre_copied = ops.iter().filter(|op| op.data_copied).count();
-                            let res =
-                                execute_worker_kv_dma(&workers, &mut kv, &metrics, &ops, island_id);
-                            kv.sync_l2_metrics();
-                            metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
-                            match res {
-                                Ok(dma_committed) => dma_committed + pre_copied,
-                                Err(err) => {
-                                    tracing::error!(
-                                        island_id,
-                                        ops = ops.len(),
-                                        error = %err,
-                                        "drain hot KV export DMA failed"
-                                    );
-                                    errs.push(format!("kv dma failed: {err}"));
-                                    0
+                        Ok(report) => {
+                            if report.failed_blocks > 0 {
+                                errs.push(format!(
+                                    "kv export failed for {} block(s): {}",
+                                    report.failed_blocks,
+                                    report.first_error.as_deref().unwrap_or("unknown")
+                                ));
+                            }
+                            if !report.ops.is_empty() {
+                                let pre_copied =
+                                    report.ops.iter().filter(|op| op.data_copied).count();
+                                let res = execute_worker_kv_dma(
+                                    &workers,
+                                    &mut kv,
+                                    &metrics,
+                                    &report.ops,
+                                    island_id,
+                                );
+                                kv.sync_l2_metrics();
+                                metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
+                                match res {
+                                    Ok(dma_committed) => dma_committed + pre_copied,
+                                    Err(err) => {
+                                        tracing::error!(
+                                            island_id,
+                                            ops = report.ops.len(),
+                                            error = %err,
+                                            "drain hot KV export DMA failed"
+                                        );
+                                        errs.push(format!("kv dma failed: {err}"));
+                                        0
+                                    }
                                 }
+                            } else {
+                                0
                             }
                         }
-                        Ok(_) => 0,
                         Err(err) => {
                             tracing::error!(
                                 island_id,

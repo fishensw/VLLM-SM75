@@ -246,6 +246,10 @@ impl RequestExecutor for EngineServerAdapter {
     fn shutdown(&self) {
         self.engine.shutdown();
     }
+
+    fn shutdown_drain_failed(&self) -> bool {
+        self.engine.shutdown_drain_failed()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2084,6 +2088,10 @@ async fn async_main(applied_nccl_defaults: Vec<(&'static str, &'static str)>) ->
         return ExitCode::FAILURE;
     }
     exec_for_shutdown.shutdown();
+    if exec_for_shutdown.shutdown_drain_failed() {
+        tracing::error!("sm75-rt exiting with failure due to KV drain/flush errors during shutdown");
+        return ExitCode::FAILURE;
+    }
 
     ExitCode::SUCCESS
 }

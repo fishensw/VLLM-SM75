@@ -16,7 +16,7 @@ pub use capacity::{
     VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
 };
 pub use disk_offload::{DiskKvOffloadStore, DiskOffloadStats};
-pub use manager::{KvCacheManager, PrefixRestoreResult};
+pub use manager::{ExportGpuBlocksReport, KvCacheManager, PrefixRestoreResult};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
     CpuOffloadStats, KvBlockTransferOp, KvOffloadBatchEntry, KvOffloadBatchItem, KvReplicaGroup,

@@ -70,6 +70,14 @@ impl std::fmt::Debug for KvCacheManager {
     }
 }
 
+/// Outcome of exporting GPU-resident KV blocks into Tier-2/Tier-3 offload.
+#[derive(Debug, Default)]
+pub struct ExportGpuBlocksReport {
+    pub ops: Vec<KvBlockTransferOp>,
+    pub failed_blocks: usize,
+    pub first_error: Option<String>,
+}
+
 impl KvCacheManager {
     pub fn new(plan: KvCapacityPlan, offload: Option<CpuKvOffloadStore>) -> Self {
         Self::new_with_shared_offload(plan, offload.map(Arc::new))
@@ -1172,9 +1180,9 @@ impl KvCacheManager {
     pub fn export_all_gpu_blocks_to_offload(
         &mut self,
         max_blocks: usize,
-    ) -> Result<Vec<KvBlockTransferOp>> {
+    ) -> Result<ExportGpuBlocksReport> {
         let Some(ref offload) = self.offload else {
-            return Ok(Vec::new());
+            return Ok(ExportGpuBlocksReport::default());
         };
         let ckpt_hashes = self.pool3.gpu_resident_block_hashes();
         for hash in ckpt_hashes {
@@ -1186,10 +1194,10 @@ impl KvCacheManager {
             hashes.truncate(max_blocks);
         }
         if hashes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ExportGpuBlocksReport::default());
         }
 
-        let mut ops = Vec::new();
+        let mut report = ExportGpuBlocksReport::default();
         for hash in hashes {
             let Some(gpu_block_id) = self.radix.get(hash).and_then(|n| n.block_id) else {
                 continue;
@@ -1208,21 +1216,25 @@ impl KvCacheManager {
                 Ok(Some(evicted)) => self.handle_cpu_lru_evicted(evicted),
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(
+                    tracing::error!(
                         hash,
                         gpu_block_id,
                         error = %err,
-                        "export_all_gpu_blocks_to_offload failed to save block; skipping"
+                        "export_all_gpu_blocks_to_offload failed to save block"
                     );
+                    report.failed_blocks += 1;
+                    if report.first_error.is_none() {
+                        report.first_error = Some(err.to_string());
+                    }
                     continue;
                 }
             }
             self.radix.mark_cpu_offloaded(hash, true);
             if let Some(op) = self.pending_kv_transfers.pop() {
-                ops.push(op);
+                report.ops.push(op);
             }
         }
-        Ok(ops)
+        Ok(report)
     }
 
     fn save_gpu_block_to_offload(
@@ -2686,8 +2698,10 @@ mod tests {
         assert!(collected[1..].contains(&h_a));
         assert!(collected[1..].contains(&h_b));
 
-        let ops = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
-        assert_eq!(ops.len(), 3);
+        let report = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
+        assert_eq!(report.failed_blocks, 0);
+        assert!(report.first_error.is_none());
+        assert_eq!(report.ops.len(), 3);
         for h in [h_root, h_a, h_b] {
             let node = mgr.radix().get(h).unwrap();
             assert!(node.in_cpu_offload, "block {h} must be marked cpu-offloaded");
@@ -2697,12 +2711,35 @@ mod tests {
         assert!(!disk.contains_checkpoint(h_b));
 
         // Second export with all blocks already offloaded is a no-op.
-        let ops_again = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
-        assert!(ops_again.is_empty());
+        let report_again = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
+        assert_eq!(report_again.failed_blocks, 0);
+        assert!(report_again.ops.is_empty());
 
         drop(mgr);
         drop(offload);
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_all_gpu_blocks_to_offload_reports_block_failures() {
+        let mut mgr = make_test_manager(4, 2);
+        let ps = mgr.logical_page_size();
+        let page_bytes = mgr.allocator().decoupled_page_bytes();
+        // Zero-capacity offload store forces reserve_slot / save errors.
+        let offload = Arc::new(CpuKvOffloadStore::new_mock_cpu(page_bytes, page_bytes).unwrap());
+        mgr.offload = Some(Arc::clone(&offload));
+
+        let h1 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+        let bid1 = mgr.allocator_mut().alloc_kv_block().unwrap();
+        mgr.radix_mut().insert_or_touch(None, h1, bid1, 1.0, None);
+        // Pin an entry in the single offload slot so exporting h1 fails with capacity error.
+        let h_pin = 0xDEAD_BEEFu64;
+        offload.reserve_slot(h_pin, page_bytes).unwrap();
+
+        let report = mgr.export_all_gpu_blocks_to_offload(0).unwrap();
+        assert_eq!(report.failed_blocks, 1);
+        assert!(report.first_error.is_some());
+        assert!(report.ops.is_empty());
     }
 }

@@ -203,6 +203,11 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
 
     /// Gracefully drain and shut down the underlying engine on server exit.
     fn shutdown(&self) {}
+
+    /// Return whether KV drain or disk flush failed during [`Self::shutdown`].
+    fn shutdown_drain_failed(&self) -> bool {
+        false
+    }
 }
 
 /// RAII guard that calls `executor.cancel(&request_id)` on drop unless `.disarm()`ed
