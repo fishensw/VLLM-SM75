@@ -493,6 +493,11 @@ enum WorkerCommand {
         src_ckpt_slot: i32,
         dst_ckpt_slot: i32,
     },
+    CommitPool3P2pSlot {
+        ckpt_slot: i32,
+        block_hash: u64,
+        token_offset: i32,
+    },
 }
 
 struct BroadcastPayload {
@@ -1932,6 +1937,39 @@ impl WorkerPool {
         Ok(copied)
     }
 
+    /// Broadcast Pool 3 GPU bank metadata update across all TP ranks after a P2P slot commit.
+    pub fn commit_pool3_p2p_slot(&self, ckpt_slot: i32, block_hash: u64, token_offset: i32) {
+        if ckpt_slot < 0 {
+            return;
+        }
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return;
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::CommitPool3P2pSlot {
+            ckpt_slot,
+            block_hash,
+            token_offset,
+        });
+        guard.completed_ranks = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+    }
+
     /// Broadcast direct GPU-to-GPU P2P copy of one Pool 3 checkpoint slot across all TP ranks.
     pub fn execute_pool3_p2p_copy(
         &self,
@@ -2506,7 +2544,14 @@ fn worker_thread_inner(
                 continue;
             }
             WorkerCommand::QueryKvP2pLayouts => {
-                let _ = model.ensure_pool3_p2p_ready();
+                if let Err(err) = model.ensure_pool3_p2p_ready() {
+                    tracing::warn!(
+                        rank,
+                        device_id,
+                        error = %err,
+                        "failed to pre-allocate Pool 3 bank for P2P layout parity"
+                    );
+                }
                 let layout = model.kv_pool_p2p_layout();
                 let mut guard = shared.mu.lock();
                 if let Some(slot) = guard.kv_p2p_layouts.get_mut(rank as usize) {
@@ -2581,6 +2626,21 @@ fn worker_thread_inner(
                         }
                     }
                 }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::CommitPool3P2pSlot {
+                ckpt_slot,
+                block_hash,
+                token_offset,
+            } => {
+                model.commit_pool3_p2p_slot(ckpt_slot, block_hash, token_offset);
+                let mut guard = shared.mu.lock();
                 guard.completed_ranks += 1;
                 if guard.completed_ranks == shared.world_size {
                     shared.done_cv.notify_one();

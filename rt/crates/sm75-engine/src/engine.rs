@@ -327,7 +327,7 @@ pub struct Sm75Engine {
     hot_migrate_max_blocks: usize,
     hot_migrate_timeout_ms: u64,
     p2p_kv_migrate_enabled: bool,
-    inflight_p2p: Arc<Mutex<HashSet<(usize, usize, u64)>>>,
+    inflight_p2p: Arc<(std::sync::Mutex<HashSet<(usize, usize, u64)>>, std::sync::Condvar)>,
     router_hooks: IslandRouterHooks,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
@@ -515,7 +515,7 @@ impl Sm75Engine {
             hot_migrate_max_blocks,
             hot_migrate_timeout_ms,
             p2p_kv_migrate_enabled,
-            inflight_p2p: Arc::new(Mutex::new(HashSet::new())),
+            inflight_p2p: Arc::new((std::sync::Mutex::new(HashSet::new()), std::sync::Condvar::new())),
             router_hooks,
             router,
             request_routing,
@@ -768,7 +768,14 @@ impl Sm75Engine {
                     hashes.truncate(self.hot_migrate_max_blocks);
                 }
                 let dedup_key = (src_id, island_idx, hashes.last().copied().unwrap_or(0));
-                let is_leader = self.inflight_p2p.lock().insert(dedup_key);
+                let is_leader = {
+                    let mut set = self
+                        .inflight_p2p
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    set.insert(dedup_key)
+                };
                 if !is_leader {
                     tracing::info!(
                         req_id = %req_id,
@@ -777,23 +784,32 @@ impl Sm75Engine {
                         blocks = hashes.len(),
                         "joining in-flight hot KV migration for identical prefix"
                     );
-                    while self.inflight_p2p.lock().contains(&dedup_key)
-                        && !remaining().is_zero()
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    let (mu, cv) = &*self.inflight_p2p;
+                    let mut set = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while set.contains(&dedup_key) {
+                        let wait = remaining();
+                        if wait.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cv
+                            .wait_timeout(set, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        set = next;
                     }
                 } else {
                     struct DedupGuard<'a> {
-                        set: &'a Mutex<HashSet<(usize, usize, u64)>>,
+                        state: &'a (std::sync::Mutex<HashSet<(usize, usize, u64)>>, std::sync::Condvar),
                         key: (usize, usize, u64),
                     }
                     impl Drop for DedupGuard<'_> {
                         fn drop(&mut self) {
-                            self.set.lock().remove(&self.key);
+                            let mut set = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                            set.remove(&self.key);
+                            self.state.1.notify_all();
                         }
                     }
                     let _dedup_guard = DedupGuard {
-                        set: &self.inflight_p2p,
+                        state: &self.inflight_p2p,
                         key: dedup_key,
                     };
                     let mut p2p_migrated = 0usize;
@@ -820,6 +836,13 @@ impl Sm75Engine {
                                 .unwrap_or_else(|| (Vec::new(), None));
                             if src_blocks.is_empty() {
                                 skip_reason = Some("empty_src_blocks_or_timeout");
+                                if let Some((_, _, slot, _)) = src_ckpt {
+                                    if let Some(l) = self.islands.get(src_id) {
+                                        if let Some(src) = l.read().as_ref() {
+                                            src.release_p2p_src_pins(Vec::new(), Some(slot));
+                                        }
+                                    }
+                                }
                             } else {
                                 let src_pin_hashes: Vec<sm75_kvcache::BlockHash> =
                                     src_blocks.iter().map(|&(h, _)| h).collect();
@@ -907,6 +930,8 @@ impl Sm75Engine {
                                         } else {
                                             None
                                         };
+                                        let commit_state =
+                                            Arc::new(std::sync::atomic::AtomicU8::new(0));
                                         let commit_rx =
                                             self.islands.get(island_idx).and_then(|l| {
                                                 l.read()
@@ -914,12 +939,14 @@ impl Sm75Engine {
                                                     .try_enqueue_commit_p2p_blocks(
                                                         entries,
                                                         commit_pool3,
+                                                        Arc::clone(&commit_state),
                                                     )
                                             });
                                         // Always give the in-memory Radix commit a generous floor so
                                         // a completed 600+ MiB P2P copy is never discarded at 0ms remaining.
                                         let commit_timeout = remaining()
                                             .max(std::time::Duration::from_millis(500));
+                                        let commit_enqueued = commit_rx.is_some();
                                         let committed = commit_rx
                                             .and_then(|rx| rx.recv_timeout(commit_timeout).ok())
                                             .is_some();
@@ -957,12 +984,48 @@ impl Sm75Engine {
                                             );
                                         } else {
                                             skip_reason = Some("dst_commit_timeout");
-                                            if let Some(l) = self.islands.get(island_idx) {
-                                                if let Some(dst) = l.read().as_ref() {
-                                                    dst.release_reserved_p2p_blocks(
-                                                        dst_bids,
-                                                        dst_ckpt_slot,
+                                            if !commit_enqueued {
+                                                // Commit command was never queued; engine owns all reservations.
+                                                if let Some(l) = self.islands.get(island_idx) {
+                                                    if let Some(dst) = l.read().as_ref() {
+                                                        dst.release_reserved_p2p_blocks(
+                                                            dst_bids,
+                                                            dst_ckpt_slot,
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                // Transition 0 -> 2 (aborted). If dst already moved to 1
+                                                // (committed), dst owns `entries` and `commit_pool3`;
+                                                // skip redundant CPU fallback. Either way, engine
+                                                // releases only the un-enqueued tail.
+                                                if commit_state
+                                                    .compare_exchange(
+                                                        0,
+                                                        2,
+                                                        Ordering::AcqRel,
+                                                        Ordering::Acquire,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    p2p_migrated = n;
+                                                    tracing::info!(
+                                                        req_id = %req_id,
+                                                        src_island = src_id,
+                                                        dst_island = island_idx,
+                                                        migrated_blocks = n,
+                                                        "dst CommitP2pBlocks already committed after wait timeout; skipping CPU fallback"
                                                     );
+                                                }
+                                                if dst_bids.len() > n || unused_p3_slot.is_some() {
+                                                    if let Some(l) = self.islands.get(island_idx) {
+                                                        if let Some(dst) = l.read().as_ref() {
+                                                            dst.release_reserved_p2p_blocks(
+                                                                dst_bids[n..].to_vec(),
+                                                                unused_p3_slot,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -986,10 +1049,10 @@ impl Sm75Engine {
                                         }
                                     }
                                 }
-                                // Always release source Radix pins after copy/abort completes.
+                                // Always release source Radix + Pool 3 pins after copy/abort completes.
                                 if let Some(l) = self.islands.get(src_id) {
                                     if let Some(src) = l.read().as_ref() {
-                                        src.release_p2p_src_pins(src_pin_hashes);
+                                        src.release_p2p_src_pins(src_pin_hashes, src_ckpt_slot);
                                     }
                                 }
                             }
@@ -998,14 +1061,15 @@ impl Sm75Engine {
                         skip_reason = Some("p2p_disabled");
                     }
                     if p2p_migrated == 0 {
+                        let fallback_timeout = remaining().max(std::time::Duration::from_millis(500));
                         let rx_opt = self.islands.get(src_id).and_then(|src_lock| {
                             src_lock
                                 .read()
                                 .as_ref()?
-                                .try_enqueue_export_prefix(hashes, remaining())
+                                .try_enqueue_export_prefix(hashes, fallback_timeout)
                         });
                         let exported = rx_opt
-                            .and_then(|rx| rx.recv_timeout(remaining()).ok())
+                            .and_then(|rx| rx.recv_timeout(fallback_timeout).ok())
                             .unwrap_or(0);
                         tracing::info!(
                             req_id = %req_id,

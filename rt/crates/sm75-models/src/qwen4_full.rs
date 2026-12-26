@@ -15700,6 +15700,13 @@ impl ModelForward for Qwen4FullGpuRunner {
         Ok(total_bytes)
     }
 
+    fn commit_pool3_p2p_slot(&mut self, ckpt_slot: i32, block_hash: u64, token_offset: i32) {
+        if ckpt_slot >= 0 && (ckpt_slot as usize) < self.pool3_bank.capacity_slots {
+            self.pool3_bank
+                .mark_committed_with_hash(ckpt_slot as usize, token_offset, Some(block_hash));
+        }
+    }
+
     fn set_grammar_mask_hook(&mut self, hook: Option<&GrammarMaskHook>) -> Result<()> {
         self.grammar_mask_hook = hook.filter(|h| h.has_any_mask()).cloned();
         Ok(())

@@ -1786,15 +1786,38 @@ impl ContinuousBatchScheduler {
             }
 
             let chunk_end = start_pos + token_ids.len();
-            let chunk_covers_vision = seq.vision_token_positions.is_empty()
-                || seq
-                    .vision_token_positions
-                    .iter()
-                    .any(|&p| (p as usize) >= start_pos && (p as usize) < chunk_end);
+            let total_vis_pos = seq.vision_token_positions.len();
+            let vis_before = seq
+                .vision_token_positions
+                .iter()
+                .filter(|&&p| (p as usize) < start_pos)
+                .count();
+            let vis_in_chunk = seq
+                .vision_token_positions
+                .iter()
+                .filter(|&&p| (p as usize) >= start_pos && (p as usize) < chunk_end)
+                .count();
+            let chunk_covers_vision = total_vis_pos == 0 || vis_in_chunk > 0;
+            let all_vision_covered = total_vis_pos == 0 || (vis_before + vis_in_chunk >= total_vis_pos);
             if has_pending_vision && chunk_covers_vision {
-                if let Some(vb) = seq.vision.clone() {
-                    batch_vision = Some(vb);
-                    seq.vision_dispatched = true;
+                if let Some(vb) = seq.vision.as_ref() {
+                    let sliced_vb = if total_vis_pos > 0
+                        && (vis_before > 0 || vis_in_chunk < total_vis_pos)
+                        && vb.patch_embeds_f16.len() % total_vis_pos == 0
+                    {
+                        let hidden = vb.patch_embeds_f16.len() / total_vis_pos;
+                        let lo = vis_before * hidden;
+                        let hi = (vis_before + vis_in_chunk) * hidden;
+                        let mut partial = vb.clone();
+                        partial.patch_embeds_f16 = vb.patch_embeds_f16[lo..hi].to_vec();
+                        partial
+                    } else {
+                        vb.clone()
+                    };
+                    batch_vision = Some(sliced_vb);
+                    if all_vision_covered {
+                        seq.vision_dispatched = true;
+                    }
                 }
             }
 

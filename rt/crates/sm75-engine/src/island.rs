@@ -134,6 +134,7 @@ enum IslandCommand {
     CommitP2pBlocks {
         entries: Vec<(sm75_kvcache::BlockHash, i32)>,
         pool3_ckpt: Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        state: Arc<std::sync::atomic::AtomicU8>,
         done: std_mpsc::Sender<()>,
     },
     ReleaseReservedP2pBlocks {
@@ -142,6 +143,7 @@ enum IslandCommand {
     },
     ReleaseP2pSrcPins {
         hashes: Vec<sm75_kvcache::BlockHash>,
+        pool3_slot: Option<i32>,
     },
 }
 
@@ -1155,6 +1157,7 @@ impl EngineIsland {
         &self,
         entries: Vec<(sm75_kvcache::BlockHash, i32)>,
         pool3_ckpt: Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        state: Arc<std::sync::atomic::AtomicU8>,
     ) -> Option<std_mpsc::Receiver<()>> {
         if entries.is_empty() && pool3_ckpt.is_none() {
             return None;
@@ -1164,6 +1167,7 @@ impl EngineIsland {
             .push(IslandCommand::CommitP2pBlocks {
                 entries,
                 pool3_ckpt,
+                state,
                 done: tx,
             })
             .ok()?;
@@ -1179,13 +1183,17 @@ impl EngineIsland {
             .push(IslandCommand::ReleaseReservedP2pBlocks { bids, pool3_slot });
     }
 
-    pub fn release_p2p_src_pins(&self, hashes: Vec<sm75_kvcache::BlockHash>) {
-        if hashes.is_empty() {
+    pub fn release_p2p_src_pins(
+        &self,
+        hashes: Vec<sm75_kvcache::BlockHash>,
+        pool3_slot: Option<i32>,
+    ) {
+        if hashes.is_empty() && pool3_slot.is_none() {
             return;
         }
         let _ = self
             .inbox
-            .push(IslandCommand::ReleaseP2pSrcPins { hashes });
+            .push(IslandCommand::ReleaseP2pSrcPins { hashes, pool3_slot });
     }
 
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
@@ -1930,7 +1938,13 @@ fn island_coordinator_main(
                         continue;
                     }
                     let found = kv.collect_gpu_prefix_blocks(&block_hashes);
-                    let _ = done.send(found);
+                    if let Err(err) = done.send(found) {
+                        let (blocks, ckpt) = err.0;
+                        let pin_hashes: Vec<sm75_kvcache::BlockHash> =
+                            blocks.into_iter().map(|(h, _)| h).collect();
+                        kv.release_p2p_src_pins(&pin_hashes);
+                        kv.release_p2p_src_pool3_pin(ckpt.map(|(_, _, s, _)| s));
+                    }
                 }
                 IslandCommand::ReservePool3SlotForP2p { deadline, done } => {
                     if Instant::now() >= deadline {
@@ -1938,7 +1952,11 @@ fn island_coordinator_main(
                         continue;
                     }
                     let slot = kv.reserve_pool3_ckpt_slot();
-                    let _ = done.send(slot);
+                    if let Err(err) = done.send(slot) {
+                        if let Some(s) = err.0 {
+                            kv.allocator_mut().free_gdn_ckpt_slot(s);
+                        }
+                    }
                 }
                 IslandCommand::ReserveFreeBlocksForP2p {
                     count,
@@ -1950,7 +1968,9 @@ fn island_coordinator_main(
                         continue;
                     }
                     let bids = kv.reserve_free_blocks_for_p2p(count);
-                    let _ = done.send(bids);
+                    if let Err(err) = done.send(bids) {
+                        kv.release_reserved_p2p_blocks(&err.0);
+                    }
                 }
                 IslandCommand::ExecuteP2pCopy {
                     peer_layouts,
@@ -2003,11 +2023,33 @@ fn island_coordinator_main(
                 IslandCommand::CommitP2pBlocks {
                     entries,
                     pool3_ckpt,
+                    state,
                     done,
                 } => {
-                    kv.commit_p2p_imported_blocks(&entries);
+                    // Atomically transition 0 (pending) -> 1 (committed); if engine already
+                    // transitioned 0 -> 2 (aborted on timeout), release locally without committing.
+                    if state
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        let bids: Vec<i32> = entries.into_iter().map(|(_, b)| b).collect();
+                        kv.release_reserved_p2p_blocks(&bids);
+                        if let Some((_, _, dst_slot, _)) = pool3_ckpt {
+                            kv.allocator_mut().free_gdn_ckpt_slot(dst_slot);
+                        }
+                        continue;
+                    }
+                    let p3_hash = pool3_ckpt.map(|(_, h, _, _)| h);
+                    let commit_p3 = kv.commit_p2p_imported_blocks(&entries, p3_hash);
                     if let Some((ckpt_idx, ckpt_hash, dst_slot, tok_off)) = pool3_ckpt {
-                        kv.commit_planned_pool3_checkpoint(ckpt_hash, dst_slot, tok_off, ckpt_idx);
+                        if commit_p3 {
+                            kv.commit_planned_pool3_checkpoint(
+                                ckpt_hash, dst_slot, tok_off, ckpt_idx,
+                            );
+                            workers.commit_pool3_p2p_slot(dst_slot, ckpt_hash, tok_off as i32);
+                        } else {
+                            kv.allocator_mut().free_gdn_ckpt_slot(dst_slot);
+                        }
                     }
                     let _ = done.send(());
                 }
@@ -2017,8 +2059,9 @@ fn island_coordinator_main(
                         kv.allocator_mut().free_gdn_ckpt_slot(slot);
                     }
                 }
-                IslandCommand::ReleaseP2pSrcPins { hashes } => {
+                IslandCommand::ReleaseP2pSrcPins { hashes, pool3_slot } => {
                     kv.release_p2p_src_pins(&hashes);
+                    kv.release_p2p_src_pool3_pin(pool3_slot);
                 }
             }
         }

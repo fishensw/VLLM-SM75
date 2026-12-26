@@ -150,6 +150,9 @@ pub trait ModelForward: Send + Sync {
         Ok(0)
     }
 
+    /// Update destination rank's Pool 3 GPU bank metadata after a P2P slot copy commits.
+    fn commit_pool3_p2p_slot(&mut self, _ckpt_slot: i32, _block_hash: u64, _token_offset: i32) {}
+
     /// Optional per-step compact vocabulary grammar bitmask hook applied prior to sampling.
     fn set_grammar_mask_hook(&mut self, _hook: Option<&GrammarMaskHook>) -> Result<()> {
         Ok(())

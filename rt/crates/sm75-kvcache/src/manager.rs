@@ -40,6 +40,7 @@ pub struct KvCacheManager {
     offload: Option<Arc<CpuKvOffloadStore>>,
     state_tier: Option<PremixStateTierManager>,
     shared_pool3_hashes: Option<Arc<parking_lot::Mutex<std::collections::HashSet<BlockHash>>>>,
+    p2p_pinned_pool3_slots: std::collections::HashMap<i32, usize>,
     metrics: Option<Arc<EngineMetrics>>,
     prefix_hit_tokens: u64,
     prefix_query_tokens: u64,
@@ -88,6 +89,7 @@ impl KvCacheManager {
             offload,
             state_tier: None,
             shared_pool3_hashes: None,
+            p2p_pinned_pool3_slots: std::collections::HashMap::new(),
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -130,6 +132,7 @@ impl KvCacheManager {
             offload,
             state_tier: None,
             shared_pool3_hashes: None,
+            p2p_pinned_pool3_slots: std::collections::HashMap::new(),
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -570,14 +573,25 @@ impl KvCacheManager {
         if let Some(slot) = self.allocator.alloc_gdn_ckpt_slot() {
             return Some(slot);
         }
+        let mut combined_buf: Vec<i32>;
+        let effective_protected: &[i32] = if self.p2p_pinned_pool3_slots.is_empty() {
+            protected_slots
+        } else {
+            combined_buf = Vec::with_capacity(
+                protected_slots.len() + self.p2p_pinned_pool3_slots.len(),
+            );
+            combined_buf.extend_from_slice(protected_slots);
+            combined_buf.extend(self.p2p_pinned_pool3_slots.keys().copied());
+            &combined_buf
+        };
         if self
-            .evict_one_pool3_checkpoint_excluding(protected_slots)
+            .evict_one_pool3_checkpoint_excluding(effective_protected)
             .is_some()
         {
             return self.allocator.alloc_gdn_ckpt_slot();
         }
         if self
-            .recycle_oldest_pool3_checkpoint(protected_slots)
+            .recycle_oldest_pool3_checkpoint(effective_protected)
             .is_some()
         {
             return self.allocator.alloc_gdn_ckpt_slot();
@@ -948,7 +962,8 @@ impl KvCacheManager {
     /// Return contiguous GPU-resident `(block_hash, physical_block_id)` pairs plus the deepest
     /// bound Pool 3 checkpoint `(block_index, block_hash, ckpt_slot, token_offset)` along the
     /// matched prefix for direct GPU-to-GPU P2P transfer to a peer island.
-    /// Pins returned KV blocks so they cannot be evicted before `release_p2p_src_pins` runs.
+    /// Pins returned KV blocks AND the returned Pool 3 checkpoint slot so neither can be
+    /// evicted before `release_p2p_src_pins` runs.
     pub fn collect_gpu_prefix_blocks(
         &mut self,
         block_hashes: &[BlockHash],
@@ -962,6 +977,7 @@ impl KvCacheManager {
         }
         let best_ckpt = match (m.best_checkpoint, m.best_checkpoint_hash) {
             (Some((idx, slot)), Some(h)) if slot >= 0 => {
+                *self.p2p_pinned_pool3_slots.entry(slot).or_insert(0) += 1;
                 let tok_off = self
                     .pool3
                     .get_block(h)
@@ -975,10 +991,24 @@ impl KvCacheManager {
         (blocks, best_ckpt)
     }
 
-    /// Release pins acquired by `collect_gpu_prefix_blocks` after P2P copy completes or aborts.
+    /// Release KV block pins and optional Pool 3 checkpoint slot pin acquired by
+    /// `collect_gpu_prefix_blocks` after P2P copy completes or aborts.
     pub fn release_p2p_src_pins(&mut self, hashes: &[BlockHash]) {
         if !hashes.is_empty() {
             self.radix.unpin_chain(hashes);
+        }
+    }
+
+    /// Release a Pool 3 checkpoint slot pin acquired by `collect_gpu_prefix_blocks`.
+    pub fn release_p2p_src_pool3_pin(&mut self, slot: Option<i32>) {
+        if let Some(s) = slot {
+            if let Some(cnt) = self.p2p_pinned_pool3_slots.get_mut(&s) {
+                if *cnt <= 1 {
+                    self.p2p_pinned_pool3_slots.remove(&s);
+                } else {
+                    *cnt -= 1;
+                }
+            }
         }
     }
 
@@ -1013,9 +1043,15 @@ impl KvCacheManager {
     /// - Skips any hash already GPU-resident on this island (freeing the duplicate `new_bid`)
     ///   to prevent overwriting/leaking live blocks.
     /// - Immediately unpins newly registered blocks so they remain evictable under LRU.
-    pub fn commit_p2p_imported_blocks(&mut self, entries: &[(BlockHash, i32)]) {
+    /// - Returns `true` if `pool3_ckpt_hash` is present and eligible to bind (i.e. newly
+    ///   imported or its GPU-resident node does not yet carry a Pool 3 checkpoint slot).
+    pub fn commit_p2p_imported_blocks(
+        &mut self,
+        entries: &[(BlockHash, i32)],
+        pool3_ckpt_hash: Option<BlockHash>,
+    ) -> bool {
         if entries.is_empty() {
-            return;
+            return false;
         }
         let mut new_hashes = Vec::with_capacity(entries.len());
         let mut new_bids = Vec::with_capacity(entries.len());
@@ -1036,6 +1072,13 @@ impl KvCacheManager {
         if !new_hashes.is_empty() {
             self.register_computed_blocks(&new_hashes, &new_bids, 0, 0.0, None);
             self.radix.unpin_chain(&new_hashes);
+        }
+        match pool3_ckpt_hash {
+            None => false,
+            Some(ch) => self
+                .radix
+                .get(ch)
+                .is_some_and(|n| n.block_id.is_some() && n.checkpoint_slot.is_none()),
         }
     }
 

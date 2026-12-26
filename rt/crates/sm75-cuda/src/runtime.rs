@@ -239,6 +239,7 @@ pub struct CudaRuntime {
     devices: Vec<DeviceInfo>,
     mock_current_device: Mutex<i32>,
     mock_device_flags: Mutex<Vec<u32>>,
+    enabled_peers: Mutex<std::collections::HashSet<(i32, i32)>>,
     mock_allocated_bytes: AtomicUsize,
 }
 
@@ -361,6 +362,7 @@ impl CudaRuntime {
             devices,
             mock_current_device: Mutex::new(0),
             mock_device_flags: Mutex::new(Vec::new()),
+            enabled_peers: Mutex::new(std::collections::HashSet::new()),
             mock_allocated_bytes: AtomicUsize::new(0),
         }))
     }
@@ -388,6 +390,7 @@ impl CudaRuntime {
             devices,
             mock_current_device: Mutex::new(0),
             mock_device_flags: Mutex::new(vec![0u32; count]),
+            enabled_peers: Mutex::new(std::collections::HashSet::new()),
             mock_allocated_bytes: AtomicUsize::new(0),
         })
     }
@@ -837,15 +840,20 @@ impl CudaRuntime {
         if device == peer_device {
             return Ok(());
         }
+        if self.enabled_peers.lock().contains(&(device, peer_device)) {
+            return Ok(());
+        }
         self.set_device(device)?;
         match self.cudart.as_ref() {
             Some(rt) => {
                 let rc = unsafe { (rt.device_enable_peer_access)(peer_device, 0) };
                 if rc == CUDA_SUCCESS {
+                    self.enabled_peers.lock().insert((device, peer_device));
                     Ok(())
                 } else if rc == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
                     // Scrub sticky cudaErrorPeerAccessAlreadyEnabled so subsequent CUDA calls stay clean.
                     let _ = rt.clear_last_error();
+                    self.enabled_peers.lock().insert((device, peer_device));
                     Ok(())
                 } else {
                     let _ = rt.clear_last_error();
@@ -857,7 +865,10 @@ impl CudaRuntime {
                     })
                 }
             }
-            None => Ok(()),
+            None => {
+                self.enabled_peers.lock().insert((device, peer_device));
+                Ok(())
+            }
         }
     }
 
@@ -867,6 +878,7 @@ impl CudaRuntime {
         if device == peer_device {
             return;
         }
+        self.enabled_peers.lock().remove(&(device, peer_device));
         if let Some(rt) = self.cudart.as_ref() {
             if let Some(disable) = rt.device_disable_peer_access {
                 let mut orig_dev: c_int = 0;
