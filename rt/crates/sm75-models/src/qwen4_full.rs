@@ -6381,17 +6381,8 @@ impl Qwen4FullGpuRunner {
         if let Some(ref base) = config.disk_kv_offload_dir {
             let trimmed = base.trim();
             if !trimmed.is_empty() && config.disk_kv_offload_gib > 0.0 {
-                let ns = pool3_namespace_hash(
-                    &config.model_path,
-                    config.arch,
-                    config.kv_dtype,
-                    tp,
-                    dcp,
-                    gdn_pools.len(),
-                    device_id,
-                );
                 let p3_dir = std::path::PathBuf::from(trimmed)
-                    .join(format!("pool3-ns-{ns:016x}-dev{device_id}-rank-{rank}"));
+                    .join(format!("pool3-ns-{shared_ns:016x}-rank-{rank}"));
                 pool3_bank.set_disk_dir(Some(p3_dir));
             }
         }
