@@ -1155,6 +1155,19 @@ impl CpuKvOffloadStore {
                 return Ok(None);
             };
             let mut inner = self.state.lock();
+            if let Some((existing_slot, existing_len, existing_ready)) = inner.touch_existing(hash) {
+                if !existing_ready {
+                    return Ok(None);
+                }
+                let off = existing_slot * self.slot_bytes;
+                return Ok(Some(CpuOffloadSlotRef {
+                    block_hash: hash,
+                    cpu_slot_idx: existing_slot,
+                    host_ptr_addr: self.pinned_base_addr + off,
+                    byte_len: existing_len,
+                    stream_idx,
+                }));
+            }
             let (promoted_slot, _evicted) = inner.alloc_or_reuse_slot(
                 hash,
                 disk_len,

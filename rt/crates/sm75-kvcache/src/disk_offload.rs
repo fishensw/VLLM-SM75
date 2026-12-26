@@ -556,11 +556,20 @@ impl DiskKvOffloadStore {
                             Ok(idx) => idx,
                             Err(err) => {
                                 tracing::warn!(hash = job.hash, error = %err, "disk KV slot alloc failed");
-                                if st.pending.get(&job.hash).is_some_and(|(g, _)| *g == job.generation) {
+                                if st
+                                    .pending
+                                    .get(&job.hash)
+                                    .is_some_and(|(g, _)| *g == job.generation)
+                                {
                                     st.pending.remove(&job.hash);
                                 }
-                                if st.pending.is_empty() {
-                                    let _g = worker_flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                                let notify_empty = st.pending.is_empty();
+                                drop(st);
+                                if notify_empty {
+                                    let _g = worker_flush_notify
+                                        .0
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     worker_flush_notify.1.notify_all();
                                 }
                                 continue;
