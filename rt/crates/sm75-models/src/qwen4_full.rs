@@ -1661,6 +1661,48 @@ struct Pool3GpuCheckpointBank {
     host_spill: HashMap<u64, HostPool3Snapshot>,
     host_spill_lru: VecDeque<u64>,
     max_host_spill_slots: usize,
+    /// Optional Tier-3 persistent directory for per-rank Pool 3 GDN/PLE checkpoints.
+    disk_dir: Option<std::path::PathBuf>,
+}
+
+const POOL3_DISK_MAGIC: &[u8; 8] = b"SM75P3V1";
+const POOL3_DISK_HEADER_BYTES: usize = 16;
+
+fn save_pool3_snapshot_file(
+    dir: &std::path::Path,
+    key: u64,
+    token_offset: i32,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{key:016x}.p3"));
+    let tmp = dir.join(format!("{key:016x}.p3.tmp"));
+    let mut out = Vec::with_capacity(POOL3_DISK_HEADER_BYTES + bytes.len());
+    out.extend_from_slice(POOL3_DISK_MAGIC);
+    out.extend_from_slice(&token_offset.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_pool3_snapshot_file(
+    dir: &std::path::Path,
+    key: u64,
+    expected_bytes: usize,
+) -> Option<(i32, Vec<u8>)> {
+    let path = dir.join(format!("{key:016x}.p3"));
+    let raw = std::fs::read(&path).ok()?;
+    if raw.len() < POOL3_DISK_HEADER_BYTES || &raw[0..8] != POOL3_DISK_MAGIC {
+        return None;
+    }
+    let token_offset = i32::from_le_bytes(raw[8..12].try_into().ok()?);
+    let len = u32::from_le_bytes(raw[12..16].try_into().ok()?) as usize;
+    if len != expected_bytes || raw.len() != POOL3_DISK_HEADER_BYTES + len {
+        return None;
+    }
+    Some((token_offset, raw[POOL3_DISK_HEADER_BYTES..].to_vec()))
 }
 
 impl Pool3GpuCheckpointBank {
@@ -1706,7 +1748,12 @@ impl Pool3GpuCheckpointBank {
             host_spill: HashMap::new(),
             host_spill_lru: VecDeque::new(),
             max_host_spill_slots,
+            disk_dir: None,
         }
+    }
+
+    fn set_disk_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.disk_dir = dir;
     }
 
     #[inline]
@@ -1997,6 +2044,23 @@ impl Pool3GpuCheckpointBank {
                 }
                 let ev = runtime.create_event()?;
                 ev.record(stream)?;
+                if let Some(ref disk_dir) = self.disk_dir {
+                    let _ = ev.synchronize();
+                    let total_b = self.host_slab_slot_bytes();
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(base_addr as *const u8, total_b)
+                    };
+                    if let Err(err) =
+                        save_pool3_snapshot_file(disk_dir, spill_key, token_offset, bytes)
+                    {
+                        tracing::warn!(
+                            key = spill_key,
+                            dir = %disk_dir.display(),
+                            error = %err,
+                            "Pool3 disk checkpoint save failed"
+                        );
+                    }
+                }
                 self.host_spill.insert(
                     spill_key,
                     HostPool3Snapshot {
@@ -2024,12 +2088,49 @@ impl Pool3GpuCheckpointBank {
         let key = block_hash
             .filter(|&h| h != 0)
             .unwrap_or_else(|| Self::fallback_slot_key(ckpt_slot));
-        let Some((token_offset, slab_slot)) = self
+        let (token_offset, slab_slot) = match self
             .host_spill
             .get(&key)
             .map(|s| (s.token_offset, s.slab_slot))
-        else {
-            return Ok(false);
+        {
+            Some(hit) => hit,
+            None => {
+                let Some(disk_dir) = self.disk_dir.clone() else {
+                    return Ok(false);
+                };
+                let expected = self.host_slab_slot_bytes();
+                let Some((disk_tok_off, disk_bytes)) =
+                    load_pool3_snapshot_file(&disk_dir, key, expected)
+                else {
+                    return Ok(false);
+                };
+                let Some(slab_slot) = self.acquire_slab_slot_for_key(runtime, key)? else {
+                    return Ok(false);
+                };
+                let base_addr = self
+                    .host_slab
+                    .as_ref()
+                    .and_then(|s| s.slot_host_ptr_addr(slab_slot))
+                    .ok_or_else(|| {
+                        Sm75Error::Internal(format!(
+                            "HostStateSlab missing pinned pointer for disk restore slot {slab_slot}"
+                        ))
+                    })?;
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(base_addr as *mut u8, expected);
+                    dst.copy_from_slice(&disk_bytes);
+                }
+                self.host_spill.insert(
+                    key,
+                    HostPool3Snapshot {
+                        token_offset: disk_tok_off,
+                        slab_slot,
+                        dma_done_ev: None,
+                    },
+                );
+                self.touch_host_lru(key);
+                (disk_tok_off, slab_slot)
+            }
         };
         self.ensure_slot(runtime, stream, ckpt_slot)?;
         if let Some(entry) = self.host_spill.get(&key) {
@@ -5788,7 +5889,7 @@ impl Qwen4FullGpuRunner {
             "Qwen4FullGpuRunner (R1B SM75 INT8 + R1A compress4 + unbounded graph) ready on GPU"
         );
 
-        let pool3_bank = Pool3GpuCheckpointBank::new(
+        let mut pool3_bank = Pool3GpuCheckpointBank::new(
             gdn_pools.len(),
             gdn_v_heads,
             gdn_conv_ch,
@@ -5796,6 +5897,13 @@ impl Qwen4FullGpuRunner {
             max_pool3_slots,
             tp,
         );
+        if let Some(ref base) = config.disk_kv_offload_dir {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() && config.disk_kv_offload_gib > 0.0 {
+                let p3_dir = std::path::PathBuf::from(trimmed).join(format!("pool3-rank-{rank}"));
+                pool3_bank.set_disk_dir(Some(p3_dir));
+            }
+        }
         let eager_vision = std::env::var("SM75_EAGER_LOAD_VISION")
             .ok()
             .as_deref()
