@@ -322,6 +322,7 @@ pub struct CpuKvOffloadStore {
     batch_dma: Mutex<BatchDmaChannel>,
     next_stream: AtomicUsize,
     replica_group: Option<KvReplicaGroup>,
+    disk_scratch: Mutex<Vec<u8>>,
     state: Mutex<OffloadState>,
     gpu_to_cpu_bytes: AtomicU64,
     cpu_to_gpu_bytes: AtomicU64,
@@ -394,6 +395,7 @@ impl CpuKvOffloadStore {
             }),
             next_stream: AtomicUsize::new(0),
             replica_group: None,
+            disk_scratch: Mutex::new(Vec::new()),
             state: Mutex::new(OffloadState {
                 pinned_slab,
                 slot_bytes,
@@ -550,9 +552,12 @@ impl CpuKvOffloadStore {
             }
             disk
         };
-        // Perform blocking disk read outside `self.state.lock()`.
-        let mut tmp = vec![0u8; self.slot_bytes];
-        let Ok(Some(disk_len)) = disk.read_block_into(hash, &mut tmp) else {
+        // Perform blocking disk read outside `self.state.lock()` using reusable scratch buffer.
+        let mut scratch = self.disk_scratch.lock();
+        if scratch.len() < self.slot_bytes {
+            scratch.resize(self.slot_bytes, 0u8);
+        }
+        let Ok(Some(disk_len)) = disk.read_block_into(hash, &mut scratch[..self.slot_bytes]) else {
             return false;
         };
         let mut inner = self.state.lock();
@@ -565,7 +570,8 @@ impl CpuKvOffloadStore {
             return false;
         };
         let off = promoted_slot * self.slot_bytes;
-        inner.pinned_slab.as_mut_slice()[off..off + disk_len].copy_from_slice(&tmp[..disk_len]);
+        inner.pinned_slab.as_mut_slice()[off..off + disk_len]
+            .copy_from_slice(&scratch[..disk_len]);
         true
     }
 
@@ -590,9 +596,14 @@ impl CpuKvOffloadStore {
             }
             disk
         };
-        // Perform blocking disk read outside `self.state.lock()`.
-        let mut tmp = vec![0u8; self.slot_bytes];
-        let disk_len = disk.read_block_into(hash, &mut tmp).ok()??;
+        // Perform blocking disk read outside `self.state.lock()` using reusable scratch buffer.
+        let mut scratch = self.disk_scratch.lock();
+        if scratch.len() < self.slot_bytes {
+            scratch.resize(self.slot_bytes, 0u8);
+        }
+        let disk_len = disk
+            .read_block_into(hash, &mut scratch[..self.slot_bytes])
+            .ok()??;
         let mut inner = self.state.lock();
         let (slot_idx, payload_len) = match inner.entries.get(&hash) {
             Some(rec) => (rec.slot_idx, rec.payload_len),
@@ -602,7 +613,7 @@ impl CpuKvOffloadStore {
                     .ok()?;
                 let off = promoted_slot * self.slot_bytes;
                 inner.pinned_slab.as_mut_slice()[off..off + disk_len]
-                    .copy_from_slice(&tmp[..disk_len]);
+                    .copy_from_slice(&scratch[..disk_len]);
                 (promoted_slot, disk_len)
             }
         };
@@ -1143,10 +1154,20 @@ impl CpuKvOffloadStore {
             let Some(disk_len) = disk.read_block_into(hash, dst)? else {
                 return Ok(None);
             };
+            let mut inner = self.state.lock();
+            let (promoted_slot, _evicted) = inner.alloc_or_reuse_slot(
+                hash,
+                disk_len,
+                true,
+                &self.evicted_blocks_total,
+            )?;
+            let off = promoted_slot * self.slot_bytes;
+            inner.pinned_slab.as_mut_slice()[off..off + disk_len]
+                .copy_from_slice(&dst[..disk_len]);
             return Ok(Some(CpuOffloadSlotRef {
                 block_hash: hash,
-                cpu_slot_idx: usize::MAX,
-                host_ptr_addr: 0,
+                cpu_slot_idx: promoted_slot,
+                host_ptr_addr: self.pinned_base_addr + off,
                 byte_len: disk_len,
                 stream_idx,
             }));

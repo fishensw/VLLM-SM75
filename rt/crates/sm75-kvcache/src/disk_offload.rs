@@ -207,7 +207,7 @@ impl DiskIndexState {
         max_slots: usize,
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            INDEX_HEADER_BYTES + self.entries.len().saturating_mul(INDEX_ENTRY_BYTES),
+            INDEX_HEADER_BYTES + self.entries.len().saturating_mul(INDEX_ENTRY_BYTES) + 4,
         );
         out.extend_from_slice(INDEX_MAGIC);
         out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
@@ -224,6 +224,8 @@ impl DiskIndexState {
             out.extend_from_slice(&rec.last_tick.to_le_bytes());
             out.extend_from_slice(&rec.crc32.to_le_bytes());
         }
+        let trailer_crc = crc32_ieee(&out);
+        out.extend_from_slice(&trailer_crc.to_le_bytes());
         out
     }
 
@@ -235,16 +237,22 @@ impl DiskIndexState {
         expected_max_slots: usize,
         arena_len: u64,
     ) -> Option<Self> {
-        if bytes.len() < INDEX_HEADER_BYTES || &bytes[0..8] != INDEX_MAGIC {
+        if bytes.len() < INDEX_HEADER_BYTES + 4 || &bytes[0..8] != INDEX_MAGIC {
             return None;
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-        let ns = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
-        let slot_b = u64::from_le_bytes(bytes[20..28].try_into().ok()?) as usize;
-        let aligned_b = u64::from_le_bytes(bytes[28..36].try_into().ok()?) as usize;
-        let max_slots = u64::from_le_bytes(bytes[36..44].try_into().ok()?) as usize;
-        let tick = u64::from_le_bytes(bytes[44..52].try_into().ok()?);
-        let entry_count = u64::from_le_bytes(bytes[52..60].try_into().ok()?) as usize;
+        let body_len = bytes.len() - 4;
+        let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().ok()?);
+        let body = &bytes[..body_len];
+        if crc32_ieee(body) != stored_crc {
+            return None;
+        }
+        let version = u32::from_le_bytes(body[8..12].try_into().ok()?);
+        let ns = u64::from_le_bytes(body[12..20].try_into().ok()?);
+        let slot_b = u64::from_le_bytes(body[20..28].try_into().ok()?) as usize;
+        let aligned_b = u64::from_le_bytes(body[28..36].try_into().ok()?) as usize;
+        let max_slots = u64::from_le_bytes(body[36..44].try_into().ok()?) as usize;
+        let tick = u64::from_le_bytes(body[44..52].try_into().ok()?);
+        let entry_count = u64::from_le_bytes(body[52..60].try_into().ok()?) as usize;
 
         if version != INDEX_VERSION
             || ns != expected_namespace
@@ -255,7 +263,7 @@ impl DiskIndexState {
             return None;
         }
         let expected_len = INDEX_HEADER_BYTES.checked_add(entry_count.checked_mul(INDEX_ENTRY_BYTES)?)?;
-        if bytes.len() != expected_len {
+        if body.len() != expected_len {
             return None;
         }
 
@@ -264,11 +272,11 @@ impl DiskIndexState {
         let mut lru_order = BTreeSet::new();
         let mut cursor = INDEX_HEADER_BYTES;
         for _ in 0..entry_count {
-            let hash = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().ok()?);
-            let slot_idx = u64::from_le_bytes(bytes[cursor + 8..cursor + 16].try_into().ok()?) as usize;
-            let payload_len = u64::from_le_bytes(bytes[cursor + 16..cursor + 24].try_into().ok()?) as usize;
-            let last_tick = u64::from_le_bytes(bytes[cursor + 24..cursor + 32].try_into().ok()?);
-            let crc32 = u32::from_le_bytes(bytes[cursor + 32..cursor + 36].try_into().ok()?);
+            let hash = u64::from_le_bytes(body[cursor..cursor + 8].try_into().ok()?);
+            let slot_idx = u64::from_le_bytes(body[cursor + 8..cursor + 16].try_into().ok()?) as usize;
+            let payload_len = u64::from_le_bytes(body[cursor + 16..cursor + 24].try_into().ok()?) as usize;
+            let last_tick = u64::from_le_bytes(body[cursor + 24..cursor + 32].try_into().ok()?);
+            let crc32 = u32::from_le_bytes(body[cursor + 32..cursor + 36].try_into().ok()?);
             cursor += INDEX_ENTRY_BYTES;
 
             if slot_idx >= max_slots || used[slot_idx] || payload_len == 0 || payload_len > slot_b {
@@ -457,24 +465,40 @@ impl DiskKvOffloadStore {
 
         let mut recovered_state: Option<DiskIndexState> = None;
         if persistent && arena_path.is_file() && index_path.is_file() {
-            if let (Ok(meta), Ok(idx_bytes)) = (fs::metadata(&arena_path), fs::read(&index_path)) {
-                recovered_state = DiskIndexState::load_from_index_bytes(
-                    &idx_bytes,
+            let meta = fs::metadata(&arena_path).map_err(|e| {
+                Sm75Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "DiskKvOffloadStore cannot stat arena '{}': {e}",
+                        arena_path.display()
+                    ),
+                ))
+            })?;
+            let idx_bytes = fs::read(&index_path).map_err(|e| {
+                Sm75Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "DiskKvOffloadStore cannot read index '{}': {e}",
+                        index_path.display()
+                    ),
+                ))
+            })?;
+            recovered_state = DiskIndexState::load_from_index_bytes(
+                &idx_bytes,
+                namespace_hash,
+                slot_bytes,
+                aligned_slot_bytes,
+                max_slots,
+                meta.len(),
+            );
+            if recovered_state.is_none() {
+                tracing::warn!(
+                    dir = %dir.display(),
                     namespace_hash,
-                    slot_bytes,
-                    aligned_slot_bytes,
-                    max_slots,
-                    meta.len(),
+                    "Tier-3 disk KV index mismatch or corruption; resetting arena"
                 );
-                if recovered_state.is_none() {
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        namespace_hash,
-                        "Tier-3 disk KV index mismatch or corruption; resetting arena"
-                    );
-                    let _ = fs::remove_dir_all(&checkpoint_dir);
-                    let _ = fs::create_dir_all(&checkpoint_dir);
-                }
+                let _ = fs::remove_dir_all(&checkpoint_dir);
+                let _ = fs::create_dir_all(&checkpoint_dir);
             }
         } else if persistent {
             // Fresh or missing index: clear stale checkpoints so forks never pair with missing KV.

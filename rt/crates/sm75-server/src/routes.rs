@@ -891,10 +891,35 @@ async fn admin_islands_handler(State(state): State<Arc<ServerState>>) -> Respons
     }
 }
 
+fn admin_mutation_allowed(state: &ServerState) -> bool {
+    let has_key = state
+        .executor
+        .config()
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if has_key {
+        return true;
+    }
+    matches!(
+        std::env::var("SM75_ADMIN_OPEN").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
 async fn admin_stop_island_handler(
     State(state): State<Arc<ServerState>>,
     axum::extract::Path(id): axum::extract::Path<usize>,
 ) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin stop/start requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
     let exec = Arc::clone(&state.executor);
     let res = tokio::task::spawn_blocking(move || exec.stop_island(id)).await;
     match res {
@@ -925,6 +950,15 @@ async fn admin_start_island_handler(
     State(state): State<Arc<ServerState>>,
     axum::extract::Path(id): axum::extract::Path<usize>,
 ) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin stop/start requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
     let exec = Arc::clone(&state.executor);
     let res = tokio::task::spawn_blocking(move || exec.start_island(id)).await;
     match res {
