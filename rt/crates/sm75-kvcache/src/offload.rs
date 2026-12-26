@@ -643,11 +643,13 @@ impl CpuKvOffloadStore {
 
     /// Drain all RAM-resident committed KV blocks not yet present in Tier-3 disk via blocking
     /// sends, wait for all background writes to complete, and atomically persist the Tier-3 index.
-    /// Returns the number of blocks enqueued for Tier-3 persistence.
-    pub fn flush_all_to_disk(&self) -> usize {
+    /// Returns the number of blocks enqueued for Tier-3 persistence, or an error if any enqueue,
+    /// disk write, or index persistence step failed.
+    pub fn flush_all_to_disk(&self) -> Result<usize> {
         let Some(disk) = self.disk_tier() else {
-            return 0;
+            return Ok(0);
         };
+        let errors_before = disk.write_errors_total();
         let hashes: Vec<BlockHash> = {
             let mut inner = self.state.lock();
             let candidates: Vec<BlockHash> = inner
@@ -668,6 +670,7 @@ impl CpuKvOffloadStore {
         };
 
         let mut flushed = 0usize;
+        let mut failed_enqueues = 0usize;
         for hash in hashes {
             let payload = {
                 let inner = self.state.lock();
@@ -683,12 +686,20 @@ impl CpuKvOffloadStore {
             if let Some(bytes) = payload {
                 if disk.enqueue_save_blocking(hash, bytes) {
                     flushed += 1;
+                } else {
+                    failed_enqueues += 1;
                 }
             }
             self.state.lock().clear_in_flight(hash);
         }
-        disk.flush();
-        flushed
+        disk.flush()?;
+        let new_write_errors = disk.write_errors_total().saturating_sub(errors_before);
+        if failed_enqueues > 0 || new_write_errors > 0 {
+            return Err(Sm75Error::Internal(format!(
+                "disk KV flush incomplete: flushed={flushed}, failed_enqueues={failed_enqueues}, write_errors={new_write_errors}"
+            )));
+        }
+        Ok(flushed)
     }
 
     /// Count how many contiguous hashes from the start of `hashes` are committed in RAM or Tier-3 disk.

@@ -394,6 +394,7 @@ struct DiskCounters {
     restored_blocks_total: AtomicU64,
     evicted_blocks_total: AtomicU64,
     dropped_blocks_total: AtomicU64,
+    write_errors_total: AtomicU64,
     corrupt_blocks_total: AtomicU64,
     dirty_since_index_save: AtomicU64,
 }
@@ -407,6 +408,7 @@ impl DiskCounters {
             restored_blocks_total: AtomicU64::new(0),
             evicted_blocks_total: AtomicU64::new(0),
             dropped_blocks_total: AtomicU64::new(0),
+            write_errors_total: AtomicU64::new(0),
             corrupt_blocks_total: AtomicU64::new(0),
             dirty_since_index_save: AtomicU64::new(0),
         }
@@ -753,6 +755,9 @@ impl DiskKvOffloadStore {
                                 }
                             }
                             Err(err) => {
+                                worker_counters
+                                    .write_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(
                                     hash = job.hash,
                                     slot_idx,
@@ -1209,8 +1214,13 @@ impl DiskKvOffloadStore {
         Ok(())
     }
 
+    /// Return the cumulative count of background disk `pwrite` errors.
+    pub fn write_errors_total(&self) -> u64 {
+        self.counters.write_errors_total.load(Ordering::Relaxed)
+    }
+
     /// Block until all currently queued background writes have finished, then persist index.
-    pub fn flush(&self) {
+    pub fn flush(&self) -> Result<()> {
         let mut guard = self.flush_notify.0.lock().unwrap_or_else(|e| e.into_inner());
         while !self.state.lock().pending.is_empty() {
             guard = self
@@ -1221,10 +1231,9 @@ impl DiskKvOffloadStore {
         }
         drop(guard);
         if self.persistent {
-            if let Err(err) = self.persist_index() {
-                tracing::warn!(error = %err, "DiskKvOffloadStore index flush failed");
-            }
+            self.persist_index()?;
         }
+        Ok(())
     }
 
     pub fn stats(&self) -> DiskOffloadStats {
@@ -1306,7 +1315,7 @@ mod tests {
         let b3 = vec![0x33u8; 512];
         assert!(store.enqueue_save(1, b1.clone()));
         assert!(store.enqueue_save(2, b2.clone()));
-        store.flush();
+        store.flush().unwrap();
         assert!(store.contains(1));
         assert!(store.contains(2));
 
@@ -1316,7 +1325,7 @@ mod tests {
         assert_eq!(out, b1);
 
         assert!(store.enqueue_save(3, b3.clone()));
-        store.flush();
+        store.flush().unwrap();
 
         assert!(store.contains(1));
         assert!(!store.contains(2));
@@ -1349,7 +1358,7 @@ mod tests {
         assert!(cpu.contains(10));
         assert!(cpu.is_committed(10));
 
-        disk.flush();
+        disk.flush().unwrap();
 
         let mut restored = vec![0u8; 1024];
         let slot_ref = cpu
@@ -1378,7 +1387,7 @@ mod tests {
             assert!(store.enqueue_save(101, b1.clone()));
             assert!(store.enqueue_save(202, b2.clone()));
             store.save_checkpoint(101, b"gdn-ple-fork-state-101").unwrap();
-            store.flush();
+            store.flush().unwrap();
         }
 
         // Reopen with same namespace: KV blocks and fork checkpoint must survive restart.
@@ -1416,7 +1425,7 @@ mod tests {
         {
             let store = DiskKvOffloadStore::open_persistent(&dir, 8192, 512, ns).unwrap();
             assert!(store.enqueue_save(7, b1.clone()));
-            store.flush();
+            store.flush().unwrap();
         }
         // Flip a byte inside the arena payload.
         let arena_path = dir.join(ARENA_FILE_NAME);
@@ -1470,7 +1479,7 @@ mod tests {
 
         let old_data = vec![0x11u8; 512];
         assert!(store.enqueue_save(42, old_data));
-        store.flush();
+        store.flush().unwrap();
 
         // Corrupt the old slot bytes on disk directly so a stale read sees a CRC mismatch.
         let (old_slot, old_len, old_crc, old_gen) = {
@@ -1484,7 +1493,7 @@ mod tests {
         // Overwrite key 42 with a fresh valid payload in a new generation before CRC check runs.
         let new_data = vec![0x77u8; 512];
         assert!(store.enqueue_save(42, new_data.clone()));
-        store.flush();
+        store.flush().unwrap();
 
         // Simulate the stale reader's generation-guarded eviction check.
         let stale_matches = {
@@ -1522,19 +1531,19 @@ mod tests {
         assert_eq!(cpu.save_block_bytes(1, &b1).unwrap(), None);
         assert_eq!(cpu.save_block_bytes(2, &b2).unwrap(), None);
         assert_eq!(cpu.save_block_bytes(3, &b3).unwrap(), Some(1));
-        disk.flush();
+        disk.flush().unwrap();
 
         // Promoting block 1 back via `touch_with_evicted` must report evicted LRU block 2.
         let (hit, evicted) = cpu.touch_with_evicted(1);
         assert!(hit);
         assert_eq!(evicted, Some(2));
-        disk.flush();
+        disk.flush().unwrap();
 
         // Promoting block 2 back via `slot_ref_with_evicted` must report evicted LRU block 3.
         let (sref, evicted2) = cpu.slot_ref_with_evicted(2);
         assert!(sref.is_some());
         assert_eq!(evicted2, Some(3));
-        disk.flush();
+        disk.flush().unwrap();
 
         // Promoting block 3 back via `stage_block_bytes_for_restore_with_evicted` must report evicted LRU block 1.
         let mut dst = vec![0u8; 1024];
@@ -1574,14 +1583,14 @@ mod tests {
             // No block has spilled yet because CPU RAM fits all 6 blocks.
             assert_eq!(disk.stats().stored_blocks, 0);
 
-            let flushed = cpu.flush_all_to_disk();
+            let flushed = cpu.flush_all_to_disk().unwrap();
             assert_eq!(flushed, payloads.len());
             assert_eq!(disk.stats().stored_blocks, payloads.len());
             assert_eq!(disk.stats().pending_blocks, 0);
             assert_eq!(disk.stats().dropped_blocks_total, 0);
 
             // Second flush is a no-op since all blocks are already in Tier-3 disk.
-            assert_eq!(cpu.flush_all_to_disk(), 0);
+            assert_eq!(cpu.flush_all_to_disk().unwrap(), 0);
 
             // Record a checkpoint marker and ensure it survives reopen too.
             cpu.record_disk_checkpoint(1003);
@@ -1602,6 +1611,36 @@ mod tests {
         }
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_all_to_disk_reports_index_persist_error() {
+        let dir = unique_temp_dir("flush-persist-err");
+        let slot_bytes = 1024usize;
+        let capacity = 16 * 1024u64;
+        let disk =
+            Arc::new(DiskKvOffloadStore::open_persistent(&dir, capacity, slot_bytes, 0x1234).unwrap());
+        let cpu = CpuKvOffloadStore::new_mock_cpu(slot_bytes * 4, slot_bytes)
+            .unwrap()
+            .with_disk_tier(Arc::clone(&disk));
+
+        cpu.save_block_bytes(1, &vec![0xABu8; slot_bytes]).unwrap();
+        // Replace index_tmp_path with a directory so atomic index write fails even as root.
+        let _ = fs::remove_file(&disk.index_tmp_path);
+        fs::create_dir(&disk.index_tmp_path).unwrap();
+        let err = cpu
+            .flush_all_to_disk()
+            .expect_err("flush_all_to_disk must fail when index persistence fails");
+        assert!(
+            err.to_string().to_lowercase().contains("index")
+                || err.to_string().to_lowercase().contains("directory"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir(&disk.index_tmp_path);
+        drop(cpu);
+        drop(disk);
         let _ = fs::remove_dir_all(&dir);
     }
 }

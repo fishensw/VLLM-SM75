@@ -409,6 +409,7 @@ pub struct Sm75Engine {
     last_route_decision: Mutex<Option<RouteDecision>>,
     ready: AtomicBool,
     shut_down: AtomicBool,
+    shutdown_drain_failed: AtomicBool,
 }
 
 impl std::fmt::Debug for Sm75Engine {
@@ -611,6 +612,7 @@ impl Sm75Engine {
             last_route_decision: Mutex::new(None),
             ready: AtomicBool::new(true),
             shut_down: AtomicBool::new(false),
+            shutdown_drain_failed: AtomicBool::new(false),
         };
 
         // Emit vLLM-compatible startup KV capacity lines parsed by Ultra console.
@@ -1506,16 +1508,29 @@ impl Sm75Engine {
             return Ok(false);
         };
         let devs = island.device_ids().to_vec();
-        if drain_kv_on_shutdown_enabled(&self.config) {
-            let (kv_blocks, pool3_ckpts) =
-                island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15));
-            tracing::info!(
-                island_id,
-                kv_blocks_exported = kv_blocks,
-                pool3_ckpts_spilled = pool3_ckpts,
-                "drained hot KV and Pool 3 checkpoints before island shutdown"
-            );
-        }
+        let drain_err = if drain_kv_on_shutdown_enabled(&self.config) {
+            match island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15)) {
+                Ok((kv_blocks, pool3_ckpts)) => {
+                    tracing::info!(
+                        island_id,
+                        kv_blocks_exported = kv_blocks,
+                        pool3_ckpts_spilled = pool3_ckpts,
+                        "drained hot KV and Pool 3 checkpoints before island shutdown"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::error!(
+                        island_id,
+                        error = %err,
+                        "failed to drain hot KV and Pool 3 checkpoints before island shutdown"
+                    );
+                    Some(err)
+                }
+            }
+        } else {
+            None
+        };
         island.shutdown();
         drop(island);
         // Clear both tracked prefixes and stale load metrics after teardown finishes.
@@ -1526,6 +1541,9 @@ impl Sm75Engine {
             remaining_healthy,
             "stopped single DP island"
         );
+        if let Some(err) = drain_err {
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -1586,23 +1604,50 @@ impl Sm75Engine {
         Ok(true)
     }
 
+    /// Return whether any KV drain or disk flush error occurred during [`Self::shutdown`].
+    pub fn shutdown_drain_failed(&self) -> bool {
+        self.shutdown_drain_failed.load(Ordering::Acquire)
+    }
+
     /// Stop all running DP islands (draining hot KV + Pool 3 into shared RAM) while keeping
     /// the process alive with PLE table, shared CPU KV, and shared Pool 3 RAM intact.
     /// When `flush_to_disk` is `true`, also flushes shared CPU KV to Tier-3 disk.
     pub fn sleep_all_islands(&self, flush_to_disk: bool) -> Result<SleepSummary> {
         let total_islands = self.islands.len();
         let mut stopped_islands = 0usize;
+        let mut errs: Vec<String> = Vec::new();
         for id in 0..total_islands {
-            if self.stop_island(id)? {
-                stopped_islands += 1;
+            match self.stop_island(id) {
+                Ok(true) => stopped_islands += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(island_id = id, error = %err, "island stop drain failed during sleep");
+                    errs.push(format!("island {id}: {err}"));
+                }
             }
         }
         let flushed_to_disk_blocks = if flush_to_disk {
             let shared_cpu = self.shared_cpu.lock().clone();
-            shared_cpu.map(|cpu| cpu.flush_all_to_disk()).unwrap_or(0)
+            match shared_cpu {
+                Some(cpu) => match cpu.flush_all_to_disk() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        tracing::error!(error = %err, "shared CPU KV disk flush failed during sleep");
+                        errs.push(format!("disk flush: {err}"));
+                        0
+                    }
+                },
+                None => 0,
+            }
         } else {
             0
         };
+        if !errs.is_empty() {
+            return Err(Sm75Error::Internal(format!(
+                "sleep_all_islands drain failed: {}",
+                errs.join("; ")
+            )));
+        }
         tracing::info!(
             stopped_islands,
             total_islands,
@@ -1661,14 +1706,24 @@ impl Sm75Engine {
             let _lifecycle_guard = self.island_lifecycle_locks[i].lock();
             if let Some(island) = self.islands[i].write().take() {
                 if drain_enabled {
-                    let (kv_blocks, pool3_ckpts) =
-                        island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15));
-                    tracing::info!(
-                        island_id = i,
-                        kv_blocks_exported = kv_blocks,
-                        pool3_ckpts_spilled = pool3_ckpts,
-                        "drained hot KV and Pool 3 checkpoints before engine shutdown"
-                    );
+                    match island.drain_hot_kv_to_offload(0, std::time::Duration::from_secs(15)) {
+                        Ok((kv_blocks, pool3_ckpts)) => {
+                            tracing::info!(
+                                island_id = i,
+                                kv_blocks_exported = kv_blocks,
+                                pool3_ckpts_spilled = pool3_ckpts,
+                                "drained hot KV and Pool 3 checkpoints before engine shutdown"
+                            );
+                        }
+                        Err(err) => {
+                            self.shutdown_drain_failed.store(true, Ordering::Release);
+                            tracing::error!(
+                                island_id = i,
+                                error = %err,
+                                "failed to drain hot KV and Pool 3 checkpoints before engine shutdown"
+                            );
+                        }
+                    }
                 }
                 island.shutdown();
             }
@@ -1677,11 +1732,21 @@ impl Sm75Engine {
         if drain_enabled {
             let shared_cpu = self.shared_cpu.lock().clone();
             if let Some(cpu) = shared_cpu {
-                let flushed = cpu.flush_all_to_disk();
-                tracing::info!(
-                    flushed_blocks = flushed,
-                    "flushed shared CPU KV offload to Tier-3 disk on shutdown"
-                );
+                match cpu.flush_all_to_disk() {
+                    Ok(flushed) => {
+                        tracing::info!(
+                            flushed_blocks = flushed,
+                            "flushed shared CPU KV offload to Tier-3 disk on shutdown"
+                        );
+                    }
+                    Err(err) => {
+                        self.shutdown_drain_failed.store(true, Ordering::Release);
+                        tracing::error!(
+                            error = %err,
+                            "failed to flush shared CPU KV offload to Tier-3 disk on shutdown"
+                        );
+                    }
+                }
             }
         }
         tracing::info!(
@@ -1871,5 +1936,6 @@ mod lifecycle_tests {
         }
 
         engine.shutdown();
+        assert!(!engine.shutdown_drain_failed());
     }
 }

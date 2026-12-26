@@ -145,7 +145,7 @@ enum IslandCommand {
     DrainHotKvToOffload {
         max_blocks: usize,
         deadline: Instant,
-        done: std_mpsc::Sender<(usize, usize)>,
+        done: std_mpsc::Sender<Result<(usize, usize)>>,
     },
 }
 
@@ -1190,9 +1190,13 @@ impl EngineIsland {
 
     /// Export hot GPU-resident KV blocks and active Pool 3 checkpoints into shared CPU/disk offload
     /// before tearing down this island. Returns `(kv_blocks_exported, pool3_ckpts_spilled)`.
-    pub fn drain_hot_kv_to_offload(&self, max_blocks: usize, timeout: Duration) -> (usize, usize) {
+    pub fn drain_hot_kv_to_offload(
+        &self,
+        max_blocks: usize,
+        timeout: Duration,
+    ) -> Result<(usize, usize)> {
         if self.shut_down.load(Ordering::Acquire) {
-            return (0, 0);
+            return Ok((0, 0));
         }
         let (tx, rx) = std_mpsc::channel();
         if self
@@ -1204,9 +1208,16 @@ impl EngineIsland {
             })
             .is_err()
         {
-            return (0, 0);
+            return Err(Sm75Error::Internal(
+                "island inbox closed during hot KV drain".into(),
+            ));
         }
-        rx.recv_timeout(timeout).unwrap_or((0, 0))
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(err) => Err(Sm75Error::Internal(format!(
+                "drain_hot_kv_to_offload failed: {err}"
+            ))),
+        }
     }
 
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
@@ -1947,9 +1958,12 @@ fn island_coordinator_main(
                     done,
                 } => {
                     if Instant::now() >= deadline {
-                        let _ = done.send((0, 0));
+                        let _ = done.send(Err(Sm75Error::Internal(format!(
+                            "island {island_id} drain hot KV timed out before start"
+                        ))));
                         continue;
                     }
+                    let mut errs: Vec<String> = Vec::new();
                     let kv_exported = match kv.export_all_gpu_blocks_to_offload(max_blocks) {
                         Ok(ops) if !ops.is_empty() => {
                             let pre_copied = ops.iter().filter(|op| op.data_copied).count();
@@ -1960,38 +1974,48 @@ fn island_coordinator_main(
                             match res {
                                 Ok(dma_committed) => dma_committed + pre_copied,
                                 Err(err) => {
-                                    tracing::warn!(
+                                    tracing::error!(
                                         island_id,
                                         ops = ops.len(),
                                         error = %err,
                                         "drain hot KV export DMA failed"
                                     );
+                                    errs.push(format!("kv dma failed: {err}"));
                                     0
                                 }
                             }
                         }
                         Ok(_) => 0,
                         Err(err) => {
-                            tracing::warn!(
+                            tracing::error!(
                                 island_id,
                                 error = %err,
                                 "drain hot KV export planning failed"
                             );
+                            errs.push(format!("kv export planning failed: {err}"));
                             0
                         }
                     };
                     let pool3_spilled = match workers.drain_pool3_checkpoints() {
                         Ok(spilled) => spilled,
                         Err(err) => {
-                            tracing::warn!(
+                            tracing::error!(
                                 island_id,
                                 error = %err,
                                 "drain Pool 3 checkpoints failed"
                             );
+                            errs.push(format!("pool3 drain failed: {err}"));
                             0
                         }
                     };
-                    let _ = done.send((kv_exported, pool3_spilled));
+                    if errs.is_empty() {
+                        let _ = done.send(Ok((kv_exported, pool3_spilled)));
+                    } else {
+                        let _ = done.send(Err(Sm75Error::Internal(format!(
+                            "island {island_id} drain failed: {}",
+                            errs.join("; ")
+                        ))));
+                    }
                 }
                 IslandCommand::CollectGpuPrefixBlocks {
                     block_hashes,

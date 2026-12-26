@@ -2566,7 +2566,7 @@ mod tests {
         assert!(disk.enqueue_save(h1, payload1));
         assert!(disk.enqueue_save(h2, payload2));
         disk.save_checkpoint(h2, b"persisted-gdn-ckpt-h2").unwrap();
-        disk.flush();
+        disk.flush().unwrap();
         assert!(disk.contains(h1));
         assert!(disk.contains(h2));
         assert!(disk.contains_checkpoint(h2));
