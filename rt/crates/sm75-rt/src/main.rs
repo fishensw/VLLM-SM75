@@ -215,6 +215,41 @@ impl RequestExecutor for EngineServerAdapter {
             islands,
         })
     }
+
+    fn stop_island(&self, island_id: usize) -> sm75_core::Result<bool> {
+        self.engine.stop_island(island_id)
+    }
+
+    fn start_island(&self, island_id: usize) -> sm75_core::Result<bool> {
+        self.engine.start_island(island_id)
+    }
+
+    fn sleep_all(&self, flush_to_disk: bool) -> sm75_core::Result<serde_json::Value> {
+        let summary = self.engine.sleep_all_islands(flush_to_disk)?;
+        Ok(serde_json::json!({
+            "stopped_islands": summary.stopped_islands,
+            "total_islands": summary.total_islands,
+            "flushed_to_disk_blocks": summary.flushed_to_disk_blocks,
+            "disk_flush_requested": summary.disk_flush_requested,
+        }))
+    }
+
+    fn wake_all(&self) -> sm75_core::Result<serde_json::Value> {
+        let summary = self.engine.wake_all_islands()?;
+        Ok(serde_json::json!({
+            "started_islands": summary.started_islands,
+            "total_islands": summary.total_islands,
+            "healthy_islands": summary.healthy_islands,
+        }))
+    }
+
+    fn shutdown(&self) {
+        self.engine.shutdown();
+    }
+
+    fn shutdown_drain_failed(&self) -> bool {
+        self.engine.shutdown_drain_failed()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -454,6 +489,14 @@ struct Cli {
     /// Host pinned RAM allocated for Tier-2 CPU KV prefix offload (GiB).
     #[arg(long, global = true, default_value_t = 16.0)]
     cpu_kv_offload_gib: f32,
+
+    /// Directory for Tier-3 disk KV prefix offload arena (`SM75_DISK_KV_DIR`).
+    #[arg(long, env = "SM75_DISK_KV_DIR", global = true)]
+    disk_kv_offload_dir: Option<String>,
+
+    /// Fixed quota for Tier-3 disk KV prefix offload arena in GiB (`0` disables).
+    #[arg(long, env = "SM75_DISK_KV_GIB", global = true, default_value_t = 0.0)]
+    disk_kv_offload_gib: f32,
 
     /// Active MoE experts per token (Qwen4 `k_train=8`; setting != 8 enables Watch Your Norms calibration).
     #[arg(long, global = true)]
@@ -836,6 +879,8 @@ fn build_config_with_detection(
         long_prefill_token_threshold: cli.long_prefill_token_threshold,
         gpu_memory_utilization: cli.gpu_memory_utilization,
         cpu_kv_offload_gib: cli.cpu_kv_offload_gib,
+        disk_kv_offload_dir: cli.disk_kv_offload_dir.clone(),
+        disk_kv_offload_gib: cli.disk_kv_offload_gib,
         moe_top_k: cli.moe_top_k.or(match arch {
             ModelArch::Qwen4Moe35BA3B => Some(8),
             ModelArch::Qwen38Dense27B => None,
@@ -2035,8 +2080,16 @@ async fn async_main(applied_nccl_defaults: Vec<(&'static str, &'static str)>) ->
     };
     let bind_addr = SocketAddr::new(ip, cfg.port);
 
-    if let Err(e) = serve(state, bind_addr).await {
+    let exec_for_shutdown = Arc::clone(&state.executor);
+    let serve_res = serve(state, bind_addr).await;
+    if let Err(e) = serve_res {
         tracing::error!(error = %e, "sm75-rt server exited with error");
+        exec_for_shutdown.shutdown();
+        return ExitCode::FAILURE;
+    }
+    exec_for_shutdown.shutdown();
+    if exec_for_shutdown.shutdown_drain_failed() {
+        tracing::error!("sm75-rt exiting with failure due to KV drain/flush errors during shutdown");
         return ExitCode::FAILURE;
     }
 

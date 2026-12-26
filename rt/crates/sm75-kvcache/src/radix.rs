@@ -7,7 +7,7 @@
 
 use ahash::{AHashMap, RandomState};
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::time::Instant;
 
@@ -62,14 +62,22 @@ const HASH_SEED_K1: u64 = 0x9e37_79b9_7f4a_7c15;
 const HASH_SEED_K2: u64 = 0xbf58_476d_1ce4_e5b9;
 const HASH_SEED_K3: u64 = 0x94d0_49bb_1331_11eb;
 
+static BLOCK_HASH_STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+
+#[inline]
+fn block_hash_state() -> &'static RandomState {
+    BLOCK_HASH_STATE.get_or_init(|| {
+        RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3)
+    })
+}
+
 #[inline]
 fn hash_one_block(
     parent_hash: Option<BlockHash>,
     tokens: &[u32],
     mm_salt: &[[u8; 32]],
 ) -> BlockHash {
-    let state = RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3);
-    let mut h = state.build_hasher();
+    let mut h = block_hash_state().build_hasher();
     match parent_hash {
         Some(p) => {
             h.write_u8(1);
@@ -80,8 +88,25 @@ fn hash_one_block(
         }
     }
     h.write_usize(tokens.len());
-    for &t in tokens {
-        h.write_u32(t);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding bytes and `tokens` is valid for `tokens.len() * 4` bytes.
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        h.write(byte_slice);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; 64];
+        for chunk in tokens.chunks(16) {
+            let mut off = 0usize;
+            for &t in chunk {
+                buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                off += 4;
+            }
+            h.write(&buf[..off]);
+        }
     }
     h.write_usize(mm_salt.len());
     for digest in mm_salt {
@@ -107,6 +132,145 @@ pub fn compute_next_block_hash(
         &[]
     };
     hash_one_block(parent_hash, block_tokens, salt)
+}
+
+/// Map multimodal image content digests onto the logical block index where each
+/// image's visual tokens start.
+///
+/// Falls back to placing all digests on block `0` when `vision_token_positions`
+/// and `tokens_per_image` do not align 1:1 with `mm_block_hashes`, preserving
+/// strict backward compatibility with legacy callers.
+pub fn build_mm_block_salts(
+    vision_token_positions: &[u32],
+    tokens_per_image: &[u32],
+    mm_block_hashes: &[[u8; 32]],
+    page_size: u32,
+) -> Vec<(usize, [u8; 32])> {
+    if mm_block_hashes.is_empty() {
+        return Vec::new();
+    }
+    let ps = page_size.max(1) as usize;
+    let total_img_tokens: usize = tokens_per_image.iter().map(|&n| n as usize).sum();
+    let aligned = tokens_per_image.len() == mm_block_hashes.len()
+        && tokens_per_image.iter().all(|&n| n > 0)
+        && total_img_tokens == vision_token_positions.len();
+    if !aligned {
+        return mm_block_hashes.iter().map(|&h| (0, h)).collect();
+    }
+    let mut salts = Vec::with_capacity(mm_block_hashes.len());
+    let mut cursor = 0usize;
+    for (&count, &digest) in tokens_per_image.iter().zip(mm_block_hashes.iter()) {
+        let first_pos = vision_token_positions[cursor] as usize;
+        salts.push((first_pos / ps, digest));
+        cursor += count as usize;
+    }
+    salts
+}
+
+/// Incrementally compute the next chained `BlockHash` with position-aware
+/// multimodal salts. Only digests assigned to `block_idx` are folded into this
+/// block; earlier text-only blocks stay completely unsalted so appending an image
+/// later in a long conversation preserves the entire text prefix cache.
+#[inline]
+pub fn compute_next_block_hash_at(
+    parent_hash: Option<BlockHash>,
+    block_idx: usize,
+    block_tokens: &[u32],
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> BlockHash {
+    if mm_block_salts.is_empty() {
+        return hash_one_block(parent_hash, block_tokens, &[]);
+    }
+    let mut stack = [[0u8; 32]; 4];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<[u8; 32]>> = None;
+    for &(blk, digest) in mm_block_salts {
+        if blk == block_idx {
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
+        }
+    }
+    if let Some(ref v) = overflow {
+        hash_one_block(parent_hash, block_tokens, v)
+    } else {
+        hash_one_block(parent_hash, block_tokens, &stack[..count])
+    }
+}
+
+/// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
+/// injecting each multimodal image digest at its exact logical block index.
+pub fn compute_block_hashes_with_mm_salts(
+    token_ids: &[u32],
+    page_size: u32,
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> Vec<BlockHash> {
+    let ps = page_size.max(1) as usize;
+    let num_full_blocks = token_ids.len() / ps;
+    let mut hashes = Vec::with_capacity(num_full_blocks);
+    let mut parent: Option<BlockHash> = None;
+    if mm_block_salts.is_empty() {
+        for blk in 0..num_full_blocks {
+            let start = blk * ps;
+            let h = hash_one_block(parent, &token_ids[start..start + ps], &[]);
+            hashes.push(h);
+            parent = Some(h);
+        }
+        return hashes;
+    }
+
+    let is_sorted = mm_block_salts.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted_owned: Option<Vec<(usize, [u8; 32])>> = if is_sorted {
+        None
+    } else {
+        let mut v = mm_block_salts.to_vec();
+        v.sort_by_key(|&(blk, _)| blk);
+        Some(v)
+    };
+    let salts: &[(usize, [u8; 32])] = sorted_owned.as_deref().unwrap_or(mm_block_salts);
+    let mut cursor = 0usize;
+    let mut stack = [[0u8; 32]; 4];
+
+    for blk in 0..num_full_blocks {
+        while cursor < salts.len() && salts[cursor].0 < blk {
+            cursor += 1;
+        }
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<[u8; 32]>> = None;
+        while cursor < salts.len() && salts[cursor].0 == blk {
+            let digest = salts[cursor].1;
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
+            cursor += 1;
+        }
+        let start = blk * ps;
+        let slice = &token_ids[start..start + ps];
+        let h = if let Some(ref v) = overflow {
+            hash_one_block(parent, slice, v)
+        } else {
+            hash_one_block(parent, slice, &stack[..count])
+        };
+        hashes.push(h);
+        parent = Some(h);
+    }
+    hashes
 }
 
 /// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
@@ -495,6 +659,35 @@ impl RadixPrefixCache {
 
     pub fn cpu_offloaded_count(&self) -> usize {
         self.cpu_offloaded_count
+    }
+
+    /// Collect all committed GPU-resident block hashes that are not yet marked CPU-offloaded,
+    /// ordered parent-before-child via BFS from the radix roots so prefix chains stay intact
+    /// when truncated by `max_blocks`.
+    pub fn collect_gpu_resident_hashes(&self) -> Vec<BlockHash> {
+        let mut roots: Vec<(u64, BlockHash)> = self
+            .nodes
+            .values()
+            .filter(|n| n.parent.is_none_or(|p| !self.nodes.contains_key(&p)))
+            .map(|n| (n.last_access_tick, n.hash))
+            .collect();
+        // Visit hotter prefix trees first while preserving parent-before-child order.
+        roots.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut queue: VecDeque<BlockHash> = roots.into_iter().map(|(_, h)| h).collect();
+        let mut out = Vec::with_capacity(self.gpu_resident_count);
+        while let Some(hash) = queue.pop_front() {
+            let Some(node) = self.nodes.get(&hash) else {
+                continue;
+            };
+            if node.block_id.is_some_and(|id| id >= 0) && !node.in_cpu_offload {
+                out.push(hash);
+            }
+            for &child in &node.children {
+                queue.push_back(child);
+            }
+        }
+        out
     }
 
     pub fn gds_clock(&self) -> f64 {

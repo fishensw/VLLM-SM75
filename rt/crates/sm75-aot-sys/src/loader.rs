@@ -1776,8 +1776,8 @@ pub struct Sm75AotLibrary {
     fn_quantize_per_row_i8_fp16: Option<FnQuantizePerRowI8Fp16>,
     fn_dequant_i32_per_row_col_to_fp16: Option<FnDequantI32PerRowColToFp16>,
     // Kept last so symbols remain valid for the lifetime of this struct.
-    _humming_lib: Option<Library>,
-    _lib: Library,
+    _humming_lib: Option<std::mem::ManuallyDrop<Library>>,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 // SAFETY: `libloading::Library` keeps the shared object mapped, and all loaded C-ABI
@@ -2164,8 +2164,8 @@ impl Sm75AotLibrary {
                 &lib,
                 b"sm75_dequant_i32_per_row_col_to_fp16\0",
             ),
-            _humming_lib: humming_lib,
-            _lib: lib,
+            _humming_lib: humming_lib.map(std::mem::ManuallyDrop::new),
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 

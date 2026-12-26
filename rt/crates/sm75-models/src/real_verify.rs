@@ -239,6 +239,66 @@ fn host_matmul_f16_nt(x_f16: &[u16], w_f16: &[u16], m: usize, n: usize, k: usize
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifyCacheEnvelope {
+    fingerprint: u64,
+    report: RealWeightVerifyReport,
+}
+
+fn compute_model_dir_fingerprint(dir: &Path, device_id: i32, allow_cuda: bool) -> u64 {
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            let relevant = name == "config.json"
+                || name == "model.safetensors.index.json"
+                || name == "tokenizer.json"
+                || name.ends_with(".safetensors");
+            if !relevant {
+                continue;
+            }
+            if let Ok(meta) = item.metadata() {
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                entries.push((name, meta.len(), mtime_secs));
+            }
+        }
+    }
+    entries.sort();
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let aot_info = match std::env::var("SM75_AOT_LIB_PATH") {
+        Ok(path) if !path.trim().is_empty() => {
+            let trimmed = path.trim();
+            match std::fs::metadata(trimmed) {
+                Ok(meta) => {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    format!("path={trimmed}|size={}|mtime={mtime_secs}", meta.len())
+                }
+                Err(_) => format!("path={trimmed}|missing"),
+            }
+        }
+        _ => "none".to_string(),
+    };
+    let mut buf = format!("dev={device_id}|cuda={allow_cuda}|v=2|pkg={pkg_ver}|aot={aot_info}|");
+    for (name, len, mtime) in entries {
+        buf.push_str(&format!("{name}:{len}:{mtime};"));
+    }
+    fnv1a_64(buf.as_bytes())
+}
+
+fn verify_cache_path(dir: &Path, device_id: i32) -> std::path::PathBuf {
+    dir.join(format!(".sm75-verify-cache-dev{device_id}.json"))
+}
+
 /// Inspect a real Safetensors model directory and (when CUDA + `libvllm_sm75_aot.so` are
 /// available) bind real layer-0 + vision tensors onto GPU (`< 64 MiB` total VRAM) and execute
 /// live SM75 AOT CUDA kernels with checksum & numerical sanity checks.
@@ -246,7 +306,46 @@ pub fn verify_real_weights_dir(
     model_dir: impl AsRef<Path>,
     device_id: i32,
 ) -> Result<RealWeightVerifyReport> {
-    verify_real_weights_dir_inner(model_dir.as_ref(), device_id, true)
+    let dir = model_dir.as_ref();
+    let cache_disabled = std::env::var("SM75_DISABLE_VERIFY_CACHE")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let fingerprint = compute_model_dir_fingerprint(dir, device_id, true);
+    let cache_path = verify_cache_path(dir, device_id);
+    if !cache_disabled {
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(env) = serde_json::from_str::<VerifyCacheEnvelope>(&raw) {
+                if env.fingerprint == fingerprint && env.report.errors.is_empty() {
+                    tracing::info!(
+                        cache = %cache_path.display(),
+                        fingerprint,
+                        "reused cached real-weight verification report"
+                    );
+                    return Ok(env.report);
+                }
+            }
+        }
+    }
+    let report = verify_real_weights_dir_inner(dir, device_id, true)?;
+    if !cache_disabled && report.errors.is_empty() {
+        let env = VerifyCacheEnvelope {
+            fingerprint,
+            report: report.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&env) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_CACHE_TMP_ID: AtomicU64 = AtomicU64::new(0);
+            let tmp_id = NEXT_CACHE_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(
+                ".sm75-verify-cache-dev{device_id}.json.tmp.{}.{tmp_id}",
+                std::process::id()
+            ));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &cache_path);
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn verify_real_weights_dir_inner(
@@ -1221,6 +1320,35 @@ mod tests {
         assert!(report.cpu_weight_sanity.contains_key("embed_tokens_8rows_f16"));
         assert!(report.cpu_weight_sanity["embed_tokens_8rows_f16"].all_finite);
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn compute_model_dir_fingerprint_tracks_aot_so_changes() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sm75-verify-fp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("config.json"), b"{}").unwrap();
+        let aot_path = tmp_dir.join("libvllm_sm75_aot.so");
+        std::fs::write(&aot_path, b"v1").unwrap();
+
+        let prev_aot = std::env::var_os("SM75_AOT_LIB_PATH");
+        std::env::set_var("SM75_AOT_LIB_PATH", &aot_path);
+        let fp1 = compute_model_dir_fingerprint(&tmp_dir, 0, true);
+        std::fs::write(&aot_path, b"v2-longer").unwrap();
+        let fp2 = compute_model_dir_fingerprint(&tmp_dir, 0, true);
+        std::env::remove_var("SM75_AOT_LIB_PATH");
+        let fp3 = compute_model_dir_fingerprint(&tmp_dir, 0, true);
+        match prev_aot {
+            Some(v) => std::env::set_var("SM75_AOT_LIB_PATH", v),
+            None => std::env::remove_var("SM75_AOT_LIB_PATH"),
+        }
+
+        assert_ne!(fp1, fp2, "changing AOT .so size must change fingerprint");
+        assert_ne!(fp1, fp3, "removing SM75_AOT_LIB_PATH must change fingerprint");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

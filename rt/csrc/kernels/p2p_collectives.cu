@@ -2877,7 +2877,7 @@ void p2p_hier_single_cta_residual_rmsnorm_fp16_vec8_kernel(
 }
 
 // 8-GPU 2-Level PIX+NODE Single-CTA Fused AllReduce + HC Combine Norm (elems <= 32768, H % 8 == 0).
-__global__ __launch_bounds__(kArThreads)
+__global__ __launch_bounds__(kArThreads, 1)
 void p2p_hier_single_cta_hc_combine_norm_fp16_vec8_kernel(
     const uint4* local_input_v,
     uint4* out_ar_v,
@@ -4978,7 +4978,7 @@ __device__ __forceinline__ void cta_hier_ag_s1_barrier(
 }
 
 // 2-Level PIX+NODE Single-CTA FP32 AllReduce (1 launch, in-place safe).
-__global__ __launch_bounds__(kArThreads)
+__global__ __launch_bounds__(kArThreads, 1)
 void p2p_hier_single_cta_ar_fp32_kernel(
     const float* local_input,
     float* output,

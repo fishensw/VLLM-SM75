@@ -239,6 +239,7 @@ pub struct CudaRuntime {
     devices: Vec<DeviceInfo>,
     mock_current_device: Mutex<i32>,
     mock_device_flags: Mutex<Vec<u32>>,
+    enabled_peers: Mutex<std::collections::HashSet<(i32, i32)>>,
     mock_allocated_bytes: AtomicUsize,
 }
 
@@ -361,6 +362,7 @@ impl CudaRuntime {
             devices,
             mock_current_device: Mutex::new(0),
             mock_device_flags: Mutex::new(Vec::new()),
+            enabled_peers: Mutex::new(std::collections::HashSet::new()),
             mock_allocated_bytes: AtomicUsize::new(0),
         }))
     }
@@ -388,6 +390,7 @@ impl CudaRuntime {
             devices,
             mock_current_device: Mutex::new(0),
             mock_device_flags: Mutex::new(vec![0u32; count]),
+            enabled_peers: Mutex::new(std::collections::HashSet::new()),
             mock_allocated_bytes: AtomicUsize::new(0),
         })
     }
@@ -781,19 +784,78 @@ impl CudaRuntime {
         }
     }
 
+    /// Return `true` if `cudaMemcpyPeerAsync` is dynamically loaded and available.
+    pub fn has_memcpy_peer_async(&self) -> bool {
+        self.cudart
+            .as_ref()
+            .is_some_and(|rt| rt.memcpy_peer_async.is_some())
+    }
+
+    /// Asynchronously copy `bytes` directly from `src_dev:src` to `dst_dev:dst` over PCIe/NVLink P2P
+    /// without traversing host RAM. Callers must ensure peer access is enabled and synchronize via
+    /// stream/event ordering before reading `dst` or freeing `src`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be valid device allocations on `src_dev` and `dst_dev` covering at least
+    /// `bytes` bytes, and must remain valid until `stream` completes this copy.
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst: *mut c_void,
+        dst_dev: i32,
+        src: *const c_void,
+        src_dev: i32,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(rt) = self.cudart.as_ref() else {
+            return Err(Sm75Error::Cuda {
+                code: -1,
+                msg: "cudaMemcpyPeerAsync unavailable on mock runtime".to_string(),
+            });
+        };
+        let Some(f) = rt.memcpy_peer_async else {
+            return Err(Sm75Error::Cuda {
+                code: -1,
+                msg: "cudaMemcpyPeerAsync symbol not found in libcudart".to_string(),
+            });
+        };
+        let rc = f(dst, dst_dev, src, src_dev, bytes, stream.raw());
+        if rc == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            let _ = rt.clear_last_error();
+            Err(Sm75Error::Cuda {
+                code: rc,
+                msg: format!(
+                    "cudaMemcpyPeerAsync(src_dev={src_dev}, dst_dev={dst_dev}, bytes={bytes}) failed: {rc}"
+                ),
+            })
+        }
+    }
+
     pub fn enable_peer_access(&self, device: i32, peer_device: i32) -> Result<()> {
         if device == peer_device {
             return Ok(());
         }
-        self.set_device(device)?;
+        if self.enabled_peers.lock().contains(&(device, peer_device)) {
+            return Ok(());
+        }
         match self.cudart.as_ref() {
             Some(rt) => {
+                let mut orig_dev: c_int = 0;
+                let has_orig = unsafe { (rt.get_device)(&mut orig_dev) } == CUDA_SUCCESS;
+                self.set_device(device)?;
                 let rc = unsafe { (rt.device_enable_peer_access)(peer_device, 0) };
-                if rc == CUDA_SUCCESS {
+                let res = if rc == CUDA_SUCCESS {
+                    self.enabled_peers.lock().insert((device, peer_device));
                     Ok(())
                 } else if rc == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
                     // Scrub sticky cudaErrorPeerAccessAlreadyEnabled so subsequent CUDA calls stay clean.
                     let _ = rt.clear_last_error();
+                    self.enabled_peers.lock().insert((device, peer_device));
                     Ok(())
                 } else {
                     let _ = rt.clear_last_error();
@@ -803,9 +865,17 @@ impl CudaRuntime {
                             "cudaDeviceEnablePeerAccess(dev={device}, peer={peer_device}) failed: {rc}"
                         ),
                     })
+                };
+                if has_orig {
+                    let _ = unsafe { (rt.set_device)(orig_dev) };
                 }
+                res
             }
-            None => Ok(()),
+            None => {
+                self.set_device(device)?;
+                self.enabled_peers.lock().insert((device, peer_device));
+                Ok(())
+            }
         }
     }
 
@@ -815,6 +885,7 @@ impl CudaRuntime {
         if device == peer_device {
             return;
         }
+        self.enabled_peers.lock().remove(&(device, peer_device));
         if let Some(rt) = self.cudart.as_ref() {
             if let Some(disable) = rt.device_disable_peer_access {
                 let mut orig_dev: c_int = 0;

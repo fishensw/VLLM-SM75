@@ -19,7 +19,9 @@ pub use step::{
     RequestId, SamplingParams, SeqId, SeqSpecMeta, SequenceStep, StepPlan, TokenDelta,
     TokenLogprobEntry, VerifyResult, VisionBatch, DEFAULT_PLE_PAD_TOKEN_ID,
 };
-pub use traits::{EngineHandle, ForwardOutput, ModelForward, SpecDrafter, VisionEncoder};
+pub use traits::{
+    EngineHandle, ForwardOutput, KvPoolP2pLayout, ModelForward, SpecDrafter, VisionEncoder,
+};
 
 #[cfg(test)]
 mod tests {

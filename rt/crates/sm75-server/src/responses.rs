@@ -615,10 +615,8 @@ fn parse_input_turns(input: Option<&ResponsesInput>) -> Result<(Vec<ParsedInputT
                             })?;
                         let parts = parse_content_parts(obj.get("output"), "function_call_output")?;
                         for p in &parts {
-                            if matches!(p, ParsedInputPart::ImageSource(_)) {
-                                return Err(Sm75Error::InvalidConfig(format!(
-                                    "input[{idx}] input_image is not supported in function_call_output; only role='user' messages may include images"
-                                )));
+                            if let ParsedInputPart::ImageSource(src) = p {
+                                image_sources.push(src.clone());
                             }
                         }
                         turns.push(ParsedInputTurn::FunctionCallOutput {
@@ -1451,10 +1449,25 @@ mod tests {
             {"type": "function_call_output", "call_id": "call_1", "output": [img_part.clone()]}
         ]))
         .unwrap();
-        let fco_err = parse_input_turns(Some(&fco_inp))
-            .err()
-            .expect("expected function_call_output image rejection");
-        assert!(fco_err.to_string().contains("function_call_output"));
+        let (fco_turns, fco_imgs) = parse_input_turns(Some(&fco_inp)).unwrap();
+        assert_eq!(fco_turns.len(), 1);
+        assert_eq!(fco_imgs.len(), 1);
+
+        let img_part_2 = json!({"type": "input_image", "image_url": "data:image/png;base64,BBBB"});
+        let mixed_inp: ResponsesInput = serde_json::from_value(json!([
+            {"type": "message", "role": "user", "content": [img_part.clone()]},
+            {"type": "function_call", "call_id": "call_2", "name": "read_image", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": [
+                {"type": "input_text", "text": "screenshot:"},
+                img_part_2.clone()
+            ]}
+        ]))
+        .unwrap();
+        let (mixed_turns, mixed_imgs) = parse_input_turns(Some(&mixed_inp)).unwrap();
+        assert_eq!(mixed_turns.len(), 3);
+        assert_eq!(mixed_imgs.len(), 2);
+        assert_eq!(mixed_imgs[0], img_part["image_url"].as_str().unwrap());
+        assert_eq!(mixed_imgs[1], "data:image/png;base64,BBBB");
 
         let user_inp: ResponsesInput = serde_json::from_value(json!([
             {"type": "message", "role": "user", "content": [img_part]}

@@ -2,6 +2,7 @@
 //! with O(log N) LRU block eviction and a 3-stream staggered async H2D/D2H QoS transfer queue
 //! tracking exact `cpu_to_gpu_bytes` and `gpu_to_cpu_bytes`.
 
+use crate::disk_offload::DiskKvOffloadStore;
 use crate::radix::BlockHash;
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
@@ -200,11 +201,23 @@ struct BatchDmaChannel {
     done_event: CudaEvent,
 }
 
+struct PendingDiskSpill {
+    disk: Arc<DiskKvOffloadStore>,
+    hash: BlockHash,
+    payload: Vec<u8>,
+}
+
 struct OffloadState {
     pinned_slab: PinnedBuffer,
+    slot_bytes: usize,
+    disk_tier: Option<Arc<DiskKvOffloadStore>>,
     entries: AHashMap<BlockHash, SlotRecord>,
     lru_order: BTreeSet<(u64, BlockHash)>,
+    /// Subset of `lru_order` containing ONLY entries with `in_flight_refs == 0` for strict O(log N) eviction.
+    evictable_lru: BTreeSet<(u64, BlockHash)>,
     free_slots: VecDeque<usize>,
+    /// Reusable payload buffers to avoid heap allocation while holding `OffloadState` mutex during disk spill.
+    spill_buf_pool: Vec<Vec<u8>>,
     tick: u64,
 }
 
@@ -215,7 +228,7 @@ impl OffloadState {
         payload_len: usize,
         data_ready: bool,
         evicted_blocks_total: &AtomicU64,
-    ) -> Result<(usize, Option<BlockHash>)> {
+    ) -> Result<(usize, Option<BlockHash>, Option<PendingDiskSpill>)> {
         self.tick += 1;
         let now = self.tick;
 
@@ -227,11 +240,13 @@ impl OffloadState {
             }
             let old_tick = existing.last_tick;
             self.lru_order.remove(&(old_tick, hash));
+            self.evictable_lru.remove(&(old_tick, hash));
             existing.payload_len = payload_len;
             existing.last_tick = now;
             existing.data_ready = data_ready;
             self.lru_order.insert((now, hash));
-            return Ok((existing.slot_idx, None));
+            self.evictable_lru.insert((now, hash));
+            return Ok((existing.slot_idx, None, None));
         }
 
         if let Some(free) = self.free_slots.pop_front() {
@@ -246,24 +261,57 @@ impl OffloadState {
                 },
             );
             self.lru_order.insert((now, hash));
-            return Ok((free, None));
+            self.evictable_lru.insert((now, hash));
+            return Ok((free, None, None));
         }
 
-        // O(log N) LRU eviction inside CPU offload store, skipping any slot with in-flight DMA.
-        let candidate = self
-            .lru_order
+        // Strict O(log N) LRU eviction using the pre-filtered `evictable_lru` index (`in_flight_refs == 0`).
+        let (old_tick, lru_hash) = self
+            .evictable_lru
             .iter()
+            .next()
             .copied()
-            .find(|(_, h)| self.entries.get(h).is_some_and(|r| r.in_flight_refs == 0));
-        let (old_tick, lru_hash) = candidate.ok_or_else(|| {
-            Sm75Error::Internal(
-                "CpuKvOffloadStore has no non-in-flight slot for LRU eviction".to_string(),
-            )
-        })?;
+            .ok_or_else(|| {
+                Sm75Error::Internal(
+                    "CpuKvOffloadStore has no non-in-flight slot for LRU eviction".to_string(),
+                )
+            })?;
+        self.evictable_lru.remove(&(old_tick, lru_hash));
         self.lru_order.remove(&(old_tick, lru_hash));
         let removed = self.entries.remove(&lru_hash).ok_or_else(|| {
             Sm75Error::Internal("CpuKvOffloadStore LRU index desynchronized".to_string())
         })?;
+        let pending_spill = if removed.data_ready && removed.payload_len > 0 {
+            if let Some(ref disk) = self.disk_tier {
+                // Skip redundant memcpy/CRC/pwrite when an immutable block is already persisted on disk.
+                if disk.contains(lru_hash) {
+                    None
+                } else {
+                    let off = removed.slot_idx * self.slot_bytes;
+                    let end = off + removed.payload_len;
+                    let slab = self.pinned_slab.as_slice();
+                    if end <= slab.len() {
+                        let mut buf = self
+                            .spill_buf_pool
+                            .pop()
+                            .unwrap_or_else(|| Vec::with_capacity(removed.payload_len));
+                        buf.clear();
+                        buf.extend_from_slice(&slab[off..end]);
+                        Some(PendingDiskSpill {
+                            disk: Arc::clone(disk),
+                            hash: lru_hash,
+                            payload: buf,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         evicted_blocks_total.fetch_add(1, Ordering::Relaxed);
         self.entries.insert(
             hash,
@@ -276,7 +324,8 @@ impl OffloadState {
             },
         );
         self.lru_order.insert((now, hash));
-        Ok((removed.slot_idx, Some(lru_hash)))
+        self.evictable_lru.insert((now, hash));
+        Ok((removed.slot_idx, Some(lru_hash), pending_spill))
     }
 
     fn touch_existing(&mut self, hash: BlockHash) -> Option<(usize, usize, bool)> {
@@ -287,13 +336,46 @@ impl OffloadState {
         self.lru_order.remove(&(old_tick, hash));
         rec.last_tick = now;
         self.lru_order.insert((now, hash));
+        if rec.in_flight_refs == 0 {
+            self.evictable_lru.remove(&(old_tick, hash));
+            self.evictable_lru.insert((now, hash));
+        }
         Some((rec.slot_idx, rec.payload_len, rec.data_ready))
+    }
+
+    fn add_in_flight(&mut self, hash: BlockHash) {
+        if let Some(rec) = self.entries.get_mut(&hash) {
+            if rec.in_flight_refs == 0 {
+                self.evictable_lru.remove(&(rec.last_tick, hash));
+            }
+            rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
+        }
     }
 
     fn clear_in_flight(&mut self, hash: BlockHash) {
         if let Some(rec) = self.entries.get_mut(&hash) {
-            rec.in_flight_refs = rec.in_flight_refs.saturating_sub(1);
+            let prev = rec.in_flight_refs;
+            rec.in_flight_refs = prev.saturating_sub(1);
+            if prev == 1 && rec.in_flight_refs == 0 {
+                self.evictable_lru.insert((rec.last_tick, hash));
+            }
         }
+    }
+
+    fn remove_entry(&mut self, hash: BlockHash) -> Option<SlotRecord> {
+        let removed = self.entries.remove(&hash)?;
+        self.lru_order.remove(&(removed.last_tick, hash));
+        self.evictable_lru.remove(&(removed.last_tick, hash));
+        Some(removed)
+    }
+
+    fn restore_entry(&mut self, hash: BlockHash, rec: SlotRecord) {
+        let key = (rec.last_tick, hash);
+        self.lru_order.insert(key);
+        if rec.in_flight_refs == 0 {
+            self.evictable_lru.insert(key);
+        }
+        self.entries.insert(hash, rec);
     }
 }
 
@@ -315,6 +397,7 @@ pub struct CpuKvOffloadStore {
     saved_blocks_total: AtomicU64,
     restored_blocks_total: AtomicU64,
     evicted_blocks_total: AtomicU64,
+    dropped_disk_spills_total: AtomicU64,
     batch_syncs_total: AtomicU64,
     batch_dma_ops_total: AtomicU64,
 }
@@ -383,9 +466,13 @@ impl CpuKvOffloadStore {
             replica_group: None,
             state: Mutex::new(OffloadState {
                 pinned_slab,
+                slot_bytes,
+                disk_tier: None,
                 entries: AHashMap::with_capacity(max_slots),
                 lru_order: BTreeSet::new(),
+                evictable_lru: BTreeSet::new(),
                 free_slots: (0..max_slots).collect(),
+                spill_buf_pool: Vec::new(),
                 tick: 0,
             }),
             gpu_to_cpu_bytes: AtomicU64::new(0),
@@ -393,6 +480,7 @@ impl CpuKvOffloadStore {
             saved_blocks_total: AtomicU64::new(0),
             restored_blocks_total: AtomicU64::new(0),
             evicted_blocks_total: AtomicU64::new(0),
+            dropped_disk_spills_total: AtomicU64::new(0),
             batch_syncs_total: AtomicU64::new(0),
             batch_dma_ops_total: AtomicU64::new(0),
         })
@@ -402,6 +490,22 @@ impl CpuKvOffloadStore {
     pub fn with_replica_group(mut self, group: KvReplicaGroup) -> Self {
         self.replica_group = Some(group);
         self
+    }
+
+    /// Attach a Tier-3 `DiskKvOffloadStore` to spill LRU-evicted CPU blocks onto disk.
+    pub fn with_disk_tier(self, disk: Arc<DiskKvOffloadStore>) -> Self {
+        self.set_disk_tier(disk);
+        self
+    }
+
+    /// Set or replace the Tier-3 `DiskKvOffloadStore` at runtime.
+    pub fn set_disk_tier(&self, disk: Arc<DiskKvOffloadStore>) {
+        self.state.lock().disk_tier = Some(disk);
+    }
+
+    /// Return the attached Tier-3 `DiskKvOffloadStore`, if enabled.
+    pub fn disk_tier(&self) -> Option<Arc<DiskKvOffloadStore>> {
+        self.state.lock().disk_tier.as_ref().map(Arc::clone)
     }
 
     pub fn set_replica_group(&mut self, group: KvReplicaGroup) {
@@ -471,36 +575,348 @@ impl CpuKvOffloadStore {
     }
 
     pub fn contains(&self, hash: BlockHash) -> bool {
-        self.state.lock().entries.contains_key(&hash)
+        let inner = self.state.lock();
+        if inner.entries.contains_key(&hash) {
+            return true;
+        }
+        inner
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains(hash))
     }
 
-    /// Return `true` iff `hash` is stored in the CPU offload slab AND real payload bytes
-    /// have been written or committed via `commit_saved_slot`.
+    /// Return `true` iff `hash` is stored in the CPU offload slab (with committed bytes)
+    /// or spilled into the attached Tier-3 disk arena.
     pub fn is_committed(&self, hash: BlockHash) -> bool {
+        let inner = self.state.lock();
+        if inner.entries.get(&hash).is_some_and(|r| r.data_ready) {
+            return true;
+        }
+        inner
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains(hash))
+    }
+
+    /// Return the total number of evicted CPU blocks dropped because the Tier-3 disk queue was full.
+    pub fn dropped_disk_spills_total(&self) -> u64 {
+        self.dropped_disk_spills_total.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn flush_pending_spill(&self, spill: Option<PendingDiskSpill>) -> bool {
+        let Some(s) = spill else {
+            return true;
+        };
+        if s.disk.enqueue_save(s.hash, s.payload) {
+            true
+        } else {
+            self.dropped_disk_spills_total
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                hash = s.hash,
+                "Tier-3 disk spill dropped due to writer queue backpressure"
+            );
+            false
+        }
+    }
+
+    /// Return `true` iff `hash` is currently stored (or queued for write) in Tier-3 disk.
+    pub fn is_in_disk_tier(&self, hash: BlockHash) -> bool {
         self.state
             .lock()
-            .entries
-            .get(&hash)
-            .is_some_and(|r| r.data_ready)
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains(hash))
+    }
+
+    /// Return `true` iff a persistent mid-prefix fork checkpoint exists in Tier-3 disk for `hash`.
+    pub fn has_disk_checkpoint(&self, hash: BlockHash) -> bool {
+        self.state
+            .lock()
+            .disk_tier
+            .as_ref()
+            .is_some_and(|disk| disk.contains_checkpoint(hash))
+    }
+
+    /// Record a mid-prefix fork checkpoint marker in Tier-3 disk when persistent offload is active.
+    pub fn record_disk_checkpoint(&self, hash: BlockHash) {
+        if let Some(disk) = self.disk_tier() {
+            disk.record_checkpoint(hash);
+        }
+    }
+
+    /// Drain all RAM-resident committed KV blocks not yet present in Tier-3 disk via blocking
+    /// sends, wait for all background writes to complete, and atomically persist the Tier-3 index.
+    /// Returns the number of blocks enqueued for Tier-3 persistence, or an error if any enqueue,
+    /// disk write, or index persistence step failed.
+    pub fn flush_all_to_disk(&self) -> Result<usize> {
+        let Some(disk) = self.disk_tier() else {
+            return Ok(0);
+        };
+        let errors_before = disk.write_errors_total();
+        let hashes: Vec<BlockHash> = {
+            let mut inner = self.state.lock();
+            let candidates: Vec<BlockHash> = inner
+                .entries
+                .iter()
+                .filter_map(|(&h, rec)| {
+                    if rec.data_ready && rec.payload_len > 0 && !disk.contains(h) {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for &h in &candidates {
+                inner.add_in_flight(h);
+            }
+            candidates
+        };
+
+        let mut flushed = 0usize;
+        let mut failed_enqueues = 0usize;
+        for hash in hashes {
+            let payload = {
+                let inner = self.state.lock();
+                inner.entries.get(&hash).and_then(|rec| {
+                    if !rec.data_ready || rec.payload_len == 0 {
+                        return None;
+                    }
+                    let offset = rec.slot_idx * inner.slot_bytes;
+                    let slice = &inner.pinned_slab.as_slice()[offset..offset + rec.payload_len];
+                    Some(slice.to_vec())
+                })
+            };
+            if let Some(bytes) = payload {
+                if disk.enqueue_save_blocking(hash, bytes) {
+                    flushed += 1;
+                } else {
+                    failed_enqueues += 1;
+                }
+            }
+            self.state.lock().clear_in_flight(hash);
+        }
+        disk.flush()?;
+        let new_write_errors = disk.write_errors_total().saturating_sub(errors_before);
+        if failed_enqueues > 0 || new_write_errors > 0 {
+            return Err(Sm75Error::Internal(format!(
+                "disk KV flush incomplete: flushed={flushed}, failed_enqueues={failed_enqueues}, write_errors={new_write_errors}"
+            )));
+        }
+        Ok(flushed)
+    }
+
+    /// Count how many contiguous hashes from the start of `hashes` are committed in RAM or Tier-3 disk.
+    /// Uses at most one lock acquisition on `self.state` and one on `disk`.
+    pub fn count_committed_prefix(&self, hashes: &[BlockHash]) -> usize {
+        if hashes.is_empty() {
+            return 0;
+        }
+        let (ram_prefix, disk_opt) = {
+            let inner = self.state.lock();
+            let mut count = 0usize;
+            for &h in hashes {
+                if inner.entries.get(&h).is_some_and(|r| r.data_ready) {
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            (count, inner.disk_tier.as_ref().map(Arc::clone))
+        };
+        if ram_prefix == hashes.len() {
+            return ram_prefix;
+        }
+        if let Some(disk) = disk_opt {
+            ram_prefix + disk.count_present_prefix(&hashes[ram_prefix..])
+        } else {
+            ram_prefix
+        }
+    }
+
+    /// Promote `hash` from Tier-3 disk directly into a pre-reserved pinned slab slot (`in_flight_refs = 1`)
+    /// with zero extra `memcpy` and zero lock held during disk I/O.
+    /// Returns `Ok(Some((slot_idx, payload_len, evicted_hash)))` on hit.
+    /// When `keep_pinned` is `true`, leaves `in_flight_refs = 1` on the returned slot.
+    fn promote_from_disk_direct(
+        &self,
+        hash: BlockHash,
+        disk: &Arc<DiskKvOffloadStore>,
+        keep_pinned: bool,
+    ) -> Option<(usize, usize, Option<BlockHash>)> {
+        let (slot_idx, evicted_hash, pending_spill) = {
+            let mut inner = self.state.lock();
+            if let Some((existing_slot, existing_len, existing_ready)) = inner.touch_existing(hash)
+            {
+                if !existing_ready {
+                    return None;
+                }
+                if keep_pinned {
+                    inner.add_in_flight(hash);
+                }
+                return Some((existing_slot, existing_len, None));
+            }
+            let (slot_idx, evicted_hash, pending_spill) =
+                inner.alloc_or_reuse_slot(hash, 0, false, &self.evicted_blocks_total).ok()?;
+            inner.add_in_flight(hash);
+            (slot_idx, evicted_hash, pending_spill)
+        };
+        self.flush_pending_spill(pending_spill);
+
+        // SAFETY: While `in_flight_refs == 1 && data_ready == false`, `alloc_or_reuse_slot` never
+        // evicts or overwrites `slot_idx`, and readers ignore `!data_ready` entries.
+        let off = slot_idx * self.slot_bytes;
+        let slot_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                (self.pinned_base_addr + off) as *mut u8,
+                self.slot_bytes,
+            )
+        };
+        let read_res = disk.read_block_into(hash, slot_slice);
+
+        let mut inner = self.state.lock();
+        match read_res {
+            Ok(Some(disk_len)) => {
+                if let Some(rec) = inner.entries.get_mut(&hash) {
+                    rec.payload_len = disk_len;
+                    rec.data_ready = true;
+                }
+                if !keep_pinned {
+                    inner.clear_in_flight(hash);
+                }
+                Some((slot_idx, disk_len, evicted_hash))
+            }
+            _ => {
+                inner.clear_in_flight(hash);
+                let reclaim = inner
+                    .entries
+                    .get(&hash)
+                    .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0);
+                if reclaim {
+                    if let Some(removed) = inner.remove_entry(hash) {
+                        inner.free_slots.push_back(removed.slot_idx);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Release an `in_flight_refs` pin previously acquired via `touch_and_pin_with_evicted`.
+    pub fn unpin_slot(&self, hash: BlockHash) {
+        self.state.lock().clear_in_flight(hash);
+    }
+
+    /// Promote `hash` to MRU (from Tier-3 disk if needed) and pin its CPU slot with `in_flight_refs += 1`
+    /// so concurrent GPU evictions cannot evict it before batch H2D restore begins.
+    /// Returns `(pinned_ok, evicted_hash)`.
+    pub fn touch_and_pin_with_evicted(&self, hash: BlockHash) -> (bool, Option<BlockHash>) {
+        let disk = {
+            let mut inner = self.state.lock();
+            if let Some((_, _, data_ready)) = inner.touch_existing(hash) {
+                if !data_ready {
+                    return (false, None);
+                }
+                inner.add_in_flight(hash);
+                return (true, None);
+            }
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return (false, None);
+            };
+            if !disk.contains(hash) {
+                return (false, None);
+            }
+            disk
+        };
+        match self.promote_from_disk_direct(hash, &disk, true) {
+            Some((_, _, evicted)) => (true, evicted),
+            None => (false, None),
+        }
+    }
+
+    /// Promote `hash` to MRU in O(log N) and return `(hit, evicted_hash)`.
+    /// If `hash` was spilled to Tier-3 disk, promotes it directly into a pre-reserved pinned slot.
+    pub fn touch_with_evicted(&self, hash: BlockHash) -> (bool, Option<BlockHash>) {
+        let disk = {
+            let mut inner = self.state.lock();
+            if let Some((_, _, data_ready)) = inner.touch_existing(hash) {
+                return (data_ready, None);
+            }
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return (false, None);
+            };
+            if !disk.contains(hash) {
+                return (false, None);
+            }
+            disk
+        };
+        match self.promote_from_disk_direct(hash, &disk, false) {
+            Some((_, _, evicted)) => (true, evicted),
+            None => (false, None),
+        }
     }
 
     /// Promote `hash` to MRU in O(log N) so concurrent GPU eviction does not evict it before restore.
+    /// If `hash` was spilled to Tier-3 disk, read it back into a CPU pinned slot.
     pub fn touch(&self, hash: BlockHash) -> bool {
-        self.state.lock().touch_existing(hash).is_some()
+        self.touch_with_evicted(hash).0
+    }
+
+    /// Lookup the pinned host slot descriptor for `hash` without mutating byte counters,
+    /// returning `(slot_ref, evicted_hash)` when a Tier-3 disk promotion evicts a CPU LRU block.
+    pub fn slot_ref_with_evicted(
+        &self,
+        hash: BlockHash,
+    ) -> (Option<CpuOffloadSlotRef>, Option<BlockHash>) {
+        let disk = {
+            let inner = self.state.lock();
+            if let Some(rec) = inner.entries.get(&hash) {
+                if !rec.data_ready {
+                    return (None, None);
+                }
+                let stream_idx = rec.slot_idx % OFFLOAD_QOS_STREAMS;
+                return (
+                    Some(CpuOffloadSlotRef {
+                        block_hash: hash,
+                        cpu_slot_idx: rec.slot_idx,
+                        host_ptr_addr: self.pinned_base_addr + rec.slot_idx * self.slot_bytes,
+                        byte_len: rec.payload_len,
+                        stream_idx,
+                    }),
+                    None,
+                );
+            }
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return (None, None);
+            };
+            if !disk.contains(hash) {
+                return (None, None);
+            }
+            disk
+        };
+        let Some((slot_idx, payload_len, evicted)) =
+            self.promote_from_disk_direct(hash, &disk, false)
+        else {
+            return (None, None);
+        };
+        let stream_idx = slot_idx % OFFLOAD_QOS_STREAMS;
+        (
+            Some(CpuOffloadSlotRef {
+                block_hash: hash,
+                cpu_slot_idx: slot_idx,
+                host_ptr_addr: self.pinned_base_addr + slot_idx * self.slot_bytes,
+                byte_len: payload_len,
+                stream_idx,
+            }),
+            evicted,
+        )
     }
 
     /// Lookup the pinned host slot descriptor for `hash` without mutating byte counters.
+    /// If `hash` is only in Tier-3 disk, promotes it into a CPU pinned slot first.
     pub fn slot_ref(&self, hash: BlockHash) -> Option<CpuOffloadSlotRef> {
-        let inner = self.state.lock();
-        let rec = inner.entries.get(&hash)?;
-        let stream_idx = rec.slot_idx % OFFLOAD_QOS_STREAMS;
-        Some(CpuOffloadSlotRef {
-            block_hash: hash,
-            cpu_slot_idx: rec.slot_idx,
-            host_ptr_addr: self.pinned_base_addr + rec.slot_idx * self.slot_bytes,
-            byte_len: rec.payload_len,
-            stream_idx,
-        })
+        self.slot_ref_with_evicted(hash).0
     }
 
     /// Reserve a host-pinned slot for external worker GPU -> CPU DMA (`R2-03`) without incrementing
@@ -518,12 +934,14 @@ impl CpuKvOffloadStore {
             )));
         }
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
-        let mut inner = self.state.lock();
-        let (slot_idx, evicted_hash) =
-            inner.alloc_or_reuse_slot(hash, payload_len, false, &self.evicted_blocks_total)?;
-        if let Some(rec) = inner.entries.get_mut(&hash) {
-            rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-        }
+        let (slot_idx, evicted_hash, pending_spill) = {
+            let mut inner = self.state.lock();
+            let (slot_idx, evicted_hash, pending_spill) =
+                inner.alloc_or_reuse_slot(hash, payload_len, false, &self.evicted_blocks_total)?;
+            inner.add_in_flight(hash);
+            (slot_idx, evicted_hash, pending_spill)
+        };
+        self.flush_pending_spill(pending_spill);
         Ok((
             CpuOffloadSlotRef {
                 block_hash: hash,
@@ -546,8 +964,7 @@ impl CpuKvOffloadStore {
             .get(&hash)
             .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0);
         if reclaim {
-            if let Some(removed) = inner.entries.remove(&hash) {
-                inner.lru_order.remove(&(removed.last_tick, hash));
+            if let Some(removed) = inner.remove_entry(hash) {
                 inner.free_slots.push_back(removed.slot_idx);
                 return true;
             }
@@ -565,8 +982,7 @@ impl CpuKvOffloadStore {
                 .get(&hash)
                 .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0);
             if reclaim {
-                if let Some(removed) = inner.entries.remove(&hash) {
-                    inner.lru_order.remove(&(removed.last_tick, hash));
+                if let Some(removed) = inner.remove_entry(hash) {
                     inner.free_slots.push_back(removed.slot_idx);
                 }
             }
@@ -576,19 +992,21 @@ impl CpuKvOffloadStore {
             )));
         }
         let mut inner = self.state.lock();
-        let rec = inner.entries.get_mut(&hash).ok_or_else(|| {
-            Sm75Error::Internal(format!(
+        if !inner.entries.contains_key(&hash) {
+            return Err(Sm75Error::Internal(format!(
                 "CpuKvOffloadStore commit_saved_slot missing reserved hash {hash}"
-            ))
-        })?;
-        rec.in_flight_refs = rec.in_flight_refs.saturating_sub(1);
-        rec.payload_len = copied_bytes;
-        rec.data_ready = copied_bytes > 0;
-        let should_reclaim = !rec.data_ready && rec.in_flight_refs == 0;
+            )));
+        }
+        inner.clear_in_flight(hash);
+        let should_reclaim = if let Some(rec) = inner.entries.get_mut(&hash) {
+            rec.payload_len = copied_bytes;
+            rec.data_ready = copied_bytes > 0;
+            !rec.data_ready && rec.in_flight_refs == 0
+        } else {
+            false
+        };
         if should_reclaim {
-            let removed = inner.entries.remove(&hash);
-            if let Some(removed) = removed {
-                inner.lru_order.remove(&(removed.last_tick, hash));
+            if let Some(removed) = inner.remove_entry(hash) {
                 inner.free_slots.push_back(removed.slot_idx);
             }
         }
@@ -647,12 +1065,16 @@ impl CpuKvOffloadStore {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let _stream = &self.transfer_streams[stream_idx];
 
-        let mut inner = self.state.lock();
-        let (slot_idx, evicted_hash) =
-            inner.alloc_or_reuse_slot(hash, src.len(), true, &self.evicted_blocks_total)?;
+        let (slot_idx, evicted_hash, pending_spill, off) = {
+            let mut inner = self.state.lock();
+            let (slot_idx, evicted_hash, pending_spill) =
+                inner.alloc_or_reuse_slot(hash, src.len(), true, &self.evicted_blocks_total)?;
 
-        let off = slot_idx * self.slot_bytes;
-        inner.pinned_slab.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+            let off = slot_idx * self.slot_bytes;
+            inner.pinned_slab.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+            (slot_idx, evicted_hash, pending_spill, off)
+        };
+        self.flush_pending_spill(pending_spill);
         self.gpu_to_cpu_bytes
             .fetch_add(src.len() as u64, Ordering::Relaxed);
         self.saved_blocks_total.fetch_add(1, Ordering::Relaxed);
@@ -719,13 +1141,11 @@ impl CpuKvOffloadStore {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let stream = &self.transfer_streams[stream_idx];
 
-        let (slot_idx, evicted_hash, off, first_err) = {
+        let (slot_idx, evicted_hash, pending_spill, off, first_err) = {
             let mut inner = self.state.lock();
-            let (slot_idx, evicted_hash) =
+            let (slot_idx, evicted_hash, pending_spill) =
                 inner.alloc_or_reuse_slot(hash, total_bytes, false, &self.evicted_blocks_total)?;
-            if let Some(rec) = inner.entries.get_mut(&hash) {
-                rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-            }
+            inner.add_in_flight(hash);
 
             let off = slot_idx * self.slot_bytes;
             let slab = inner.pinned_slab.as_mut_slice();
@@ -752,8 +1172,9 @@ impl CpuKvOffloadStore {
                     }
                 }
             }
-            (slot_idx, evicted_hash, off, err_opt)
+            (slot_idx, evicted_hash, pending_spill, off, err_opt)
         };
+        self.flush_pending_spill(pending_spill);
         // Release `state.lock()` BEFORE synchronizing DMA so all 3 QoS streams overlap freely!
         let sync_res = stream.synchronize();
         let ok = first_err.is_none() && sync_res.is_ok();
@@ -764,12 +1185,11 @@ impl CpuKvOffloadStore {
                 if let Some(rec) = inner.entries.get_mut(&hash) {
                     rec.data_ready = true;
                 }
-            } else if let Some(removed) = inner.entries.remove(&hash) {
+            } else if let Some(removed) = inner.remove_entry(hash) {
                 if !removed.data_ready && removed.in_flight_refs == 0 {
-                    inner.lru_order.remove(&(removed.last_tick, hash));
                     inner.free_slots.push_back(removed.slot_idx);
                 } else {
-                    inner.entries.insert(hash, removed);
+                    inner.restore_entry(hash, removed);
                 }
             }
         }
@@ -840,7 +1260,7 @@ impl CpuKvOffloadStore {
         }
 
         let dma = self.batch_dma.lock();
-        let (allocated, enqueued_ops, first_err, record_err) = {
+        let (allocated, pending_spills, enqueued_ops, first_err, record_err) = {
             let mut inner = self.state.lock();
             let reusable_capacity = inner.free_slots.len()
                 + inner
@@ -861,16 +1281,18 @@ impl CpuKvOffloadStore {
 
             let mut allocated: Vec<(BlockHash, usize, usize, Option<BlockHash>, usize)> =
                 Vec::with_capacity(items.len());
+            let mut pending_spills: Vec<PendingDiskSpill> = Vec::new();
             for (item, &(total_bytes, _)) in items.iter().zip(item_totals.iter()) {
-                let (slot_idx, evicted_hash) = inner.alloc_or_reuse_slot(
+                let (slot_idx, evicted_hash, spill_opt) = inner.alloc_or_reuse_slot(
                     item.hash,
                     total_bytes,
                     false,
                     &self.evicted_blocks_total,
                 )?;
-                if let Some(rec) = inner.entries.get_mut(&item.hash) {
-                    rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
+                if let Some(s) = spill_opt {
+                    pending_spills.push(s);
                 }
+                inner.add_in_flight(item.hash);
                 let off = slot_idx * self.slot_bytes;
                 allocated.push((item.hash, slot_idx, total_bytes, evicted_hash, off));
             }
@@ -917,8 +1339,11 @@ impl CpuKvOffloadStore {
             } else {
                 None
             };
-            (allocated, enqueued_ops, first_err, record_err)
+            (allocated, pending_spills, enqueued_ops, first_err, record_err)
         };
+        for spill in pending_spills {
+            self.flush_pending_spill(Some(spill));
+        }
         // `self.state` mutex is RELEASED before the single batch-end CUDA Event synchronize!
         let sync_res = if enqueued_ops > 0 {
             self.batch_syncs_total.fetch_add(1, Ordering::Relaxed);
@@ -940,12 +1365,11 @@ impl CpuKvOffloadStore {
                     if let Some(rec) = inner.entries.get_mut(&hash) {
                         rec.data_ready = true;
                     }
-                } else if let Some(removed) = inner.entries.remove(&hash) {
+                } else if let Some(removed) = inner.remove_entry(hash) {
                     if !removed.data_ready && removed.in_flight_refs == 0 {
-                        inner.lru_order.remove(&(removed.last_tick, hash));
                         inner.free_slots.push_back(removed.slot_idx);
                     } else {
-                        inner.entries.insert(hash, removed);
+                        inner.restore_entry(hash, removed);
                     }
                 }
             }
@@ -1011,22 +1435,62 @@ impl CpuKvOffloadStore {
     }
 
     /// Copy a committed cached block payload from the host-pinned CPU store into `dst` WITHOUT
-    /// incrementing `cpu_to_gpu_bytes` yet (callers MUST call `record_staged_restore_committed`
-    /// only after target GPU block allocation & H2D write succeed!).
-    pub fn stage_block_bytes_for_restore(
+    /// incrementing `cpu_to_gpu_bytes` yet, returning `(slot_ref, evicted_hash)` when a Tier-3
+    /// disk promotion evicts a CPU LRU block.
+    pub fn stage_block_bytes_for_restore_with_evicted(
         &self,
         hash: BlockHash,
         dst: &mut [u8],
-    ) -> Result<Option<CpuOffloadSlotRef>> {
+    ) -> Result<(Option<CpuOffloadSlotRef>, Option<BlockHash>)> {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let _stream = &self.transfer_streams[stream_idx];
 
         let mut inner = self.state.lock();
         let Some((slot_idx, payload_len, data_ready)) = inner.touch_existing(hash) else {
-            return Ok(None);
+            let Some(disk) = inner.disk_tier.as_ref().map(Arc::clone) else {
+                return Ok((None, None));
+            };
+            drop(inner);
+            let Some(disk_len) = disk.read_block_into(hash, dst)? else {
+                return Ok((None, None));
+            };
+            let (slot_idx, payload_len, evicted, pending_spill) = {
+                let mut inner = self.state.lock();
+                if let Some((existing_slot, existing_len, existing_ready)) =
+                    inner.touch_existing(hash)
+                {
+                    if !existing_ready {
+                        return Ok((None, None));
+                    }
+                    (existing_slot, existing_len, None, None)
+                } else {
+                    let (promoted_slot, evicted, pending_spill) = inner.alloc_or_reuse_slot(
+                        hash,
+                        disk_len,
+                        true,
+                        &self.evicted_blocks_total,
+                    )?;
+                    let off = promoted_slot * self.slot_bytes;
+                    inner.pinned_slab.as_mut_slice()[off..off + disk_len]
+                        .copy_from_slice(&dst[..disk_len]);
+                    (promoted_slot, disk_len, evicted, pending_spill)
+                }
+            };
+            self.flush_pending_spill(pending_spill);
+            let off = slot_idx * self.slot_bytes;
+            return Ok((
+                Some(CpuOffloadSlotRef {
+                    block_hash: hash,
+                    cpu_slot_idx: slot_idx,
+                    host_ptr_addr: self.pinned_base_addr + off,
+                    byte_len: payload_len,
+                    stream_idx,
+                }),
+                evicted,
+            ));
         };
         if !data_ready {
-            return Ok(None);
+            return Ok((None, None));
         }
         if dst.len() < payload_len {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -1036,13 +1500,27 @@ impl CpuKvOffloadStore {
         }
         let off = slot_idx * self.slot_bytes;
         dst[..payload_len].copy_from_slice(&inner.pinned_slab.as_slice()[off..off + payload_len]);
-        Ok(Some(CpuOffloadSlotRef {
-            block_hash: hash,
-            cpu_slot_idx: slot_idx,
-            host_ptr_addr: self.pinned_base_addr + off,
-            byte_len: payload_len,
-            stream_idx,
-        }))
+        Ok((
+            Some(CpuOffloadSlotRef {
+                block_hash: hash,
+                cpu_slot_idx: slot_idx,
+                host_ptr_addr: self.pinned_base_addr + off,
+                byte_len: payload_len,
+                stream_idx,
+            }),
+            None,
+        ))
+    }
+
+    /// Copy a committed cached block payload from the host-pinned CPU store into `dst` WITHOUT
+    /// incrementing `cpu_to_gpu_bytes` yet (callers MUST call `record_staged_restore_committed`
+    /// only after target GPU block allocation & H2D write succeed!).
+    pub fn stage_block_bytes_for_restore(
+        &self,
+        hash: BlockHash,
+        dst: &mut [u8],
+    ) -> Result<Option<CpuOffloadSlotRef>> {
+        Ok(self.stage_block_bytes_for_restore_with_evicted(hash, dst)?.0)
     }
 
     /// Record committed H2D bytes for a previously staged CPU -> GPU restore AFTER GPU block
@@ -1098,35 +1576,51 @@ impl CpuKvOffloadStore {
             .map(|r| r.stream_idx))
     }
 
-    /// Async pinned CPU -> GPU H2D restore of decoupled Pool 1 (MainAttention) + optional Pool 2
-    /// (QsaIndexer) directly from the host-pinned slab over the 3-stream staggered QoS queue.
-    /// Increments `cpu_to_gpu_bytes` by exact transferred bytes on hit!
+    /// Async pinned CPU -> GPU H2D restore returning `(slot_ref, evicted_hash)` when a Tier-3
+    /// disk promotion evicts a CPU LRU block. Blocking disk I/O runs outside `self.state.lock()`.
     ///
     /// # Safety
     /// `main_gpu_dst` must point to at least `main_bytes` writable GPU bytes, and if
     /// `indexer_gpu_dst` is `Some(p)`, `p` must point to at least `indexer_bytes` writable GPU bytes.
-    pub unsafe fn restore_block_to_gpu_segments_async(
+    pub unsafe fn restore_block_to_gpu_segments_async_with_evicted(
         &self,
         hash: BlockHash,
         main_gpu_dst: *mut c_void,
         main_bytes: usize,
         indexer_gpu_dst: Option<*mut c_void>,
         indexer_bytes: usize,
-    ) -> Result<Option<CpuOffloadSlotRef>> {
+    ) -> Result<(Option<CpuOffloadSlotRef>, Option<BlockHash>)> {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let stream = &self.transfer_streams[stream_idx];
+
+        let mut evicted_from_disk_promotion: Option<BlockHash> = None;
+        let disk_to_promote = {
+            let mut inner = self.state.lock();
+            if inner.touch_existing(hash).is_some() {
+                None
+            } else {
+                match inner.disk_tier.as_ref().map(Arc::clone) {
+                    Some(disk) if disk.contains(hash) => Some(disk),
+                    _ => return Ok((None, None)),
+                }
+            }
+        };
+        if let Some(disk) = disk_to_promote {
+            let Some((_, _, evicted)) = self.promote_from_disk_direct(hash, &disk, false) else {
+                return Ok((None, None));
+            };
+            evicted_from_disk_promotion = evicted;
+        }
 
         let (slot_idx, off, total_copied, first_err) = {
             let mut inner = self.state.lock();
             let Some((slot_idx, payload_len, data_ready)) = inner.touch_existing(hash) else {
-                return Ok(None);
+                return Ok((None, evicted_from_disk_promotion));
             };
             if !data_ready {
-                return Ok(None);
+                return Ok((None, evicted_from_disk_promotion));
             }
-            if let Some(rec) = inner.entries.get_mut(&hash) {
-                rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-            }
+            inner.add_in_flight(hash);
 
             let main_copy = main_bytes.min(payload_len);
             let idx_copy = if indexer_gpu_dst.is_some() {
@@ -1177,13 +1671,42 @@ impl CpuKvOffloadStore {
         self.cpu_to_gpu_bytes
             .fetch_add(total_copied as u64, Ordering::Relaxed);
         self.restored_blocks_total.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(CpuOffloadSlotRef {
-            block_hash: hash,
-            cpu_slot_idx: slot_idx,
-            host_ptr_addr: self.pinned_base_addr + off,
-            byte_len: total_copied,
-            stream_idx,
-        }))
+        Ok((
+            Some(CpuOffloadSlotRef {
+                block_hash: hash,
+                cpu_slot_idx: slot_idx,
+                host_ptr_addr: self.pinned_base_addr + off,
+                byte_len: total_copied,
+                stream_idx,
+            }),
+            evicted_from_disk_promotion,
+        ))
+    }
+
+    /// Async pinned CPU -> GPU H2D restore of decoupled Pool 1 (MainAttention) + optional Pool 2
+    /// (QsaIndexer) directly from the host-pinned slab over the 3-stream staggered QoS queue.
+    /// Increments `cpu_to_gpu_bytes` by exact transferred bytes on hit!
+    ///
+    /// # Safety
+    /// `main_gpu_dst` must point to at least `main_bytes` writable GPU bytes, and if
+    /// `indexer_gpu_dst` is `Some(p)`, `p` must point to at least `indexer_bytes` writable GPU bytes.
+    pub unsafe fn restore_block_to_gpu_segments_async(
+        &self,
+        hash: BlockHash,
+        main_gpu_dst: *mut c_void,
+        main_bytes: usize,
+        indexer_gpu_dst: Option<*mut c_void>,
+        indexer_bytes: usize,
+    ) -> Result<Option<CpuOffloadSlotRef>> {
+        Ok(self
+            .restore_block_to_gpu_segments_async_with_evicted(
+                hash,
+                main_gpu_dst,
+                main_bytes,
+                indexer_gpu_dst,
+                indexer_bytes,
+            )?
+            .0)
     }
 
     /// Event-gated batched pinned CPU -> GPU H2D restore on the single dedicated `dma_stream`.
@@ -1197,8 +1720,44 @@ impl CpuKvOffloadStore {
         &self,
         items: &[KvRestoreBatchItem],
     ) -> Result<BatchDmaResult> {
+        self.restore_blocks_batch_with_evicted(items)
+            .map(|(res, _)| res)
+    }
+
+    /// Restore a batch of KV blocks and return any CPU hashes evicted during disk promotion.
+    ///
+    /// # Safety
+    /// Callers must ensure all GPU pointers in `items` remain valid and exclusively owned
+    /// for at least the specified byte length until this call returns.
+    pub unsafe fn restore_blocks_batch_with_evicted(
+        &self,
+        items: &[KvRestoreBatchItem],
+    ) -> Result<(BatchDmaResult, Vec<BlockHash>)> {
         if items.is_empty() {
-            return Ok(BatchDmaResult::default());
+            return Ok((BatchDmaResult::default(), Vec::new()));
+        }
+
+        // Pre-promote any RAM misses from Tier-3 disk outside `self.state.lock()` and pin them.
+        let disk_opt = self.state.lock().disk_tier.as_ref().map(Arc::clone);
+        let mut disk_pinned: Vec<BlockHash> = Vec::new();
+        let mut disk_evicted: Vec<BlockHash> = Vec::new();
+        if let Some(ref disk) = disk_opt {
+            for item in items {
+                let need_disk = {
+                    let inner = self.state.lock();
+                    !inner.entries.contains_key(&item.hash)
+                };
+                if need_disk && disk.contains(item.hash) {
+                    if let Some((_, _, evicted)) =
+                        self.promote_from_disk_direct(item.hash, disk, true)
+                    {
+                        disk_pinned.push(item.hash);
+                        if let Some(ev) = evicted {
+                            disk_evicted.push(ev);
+                        }
+                    }
+                }
+            }
         }
 
         let dma = self.batch_dma.lock();
@@ -1217,9 +1776,7 @@ impl CpuKvOffloadStore {
                     planned.push(None);
                     continue;
                 }
-                if let Some(rec) = inner.entries.get_mut(&item.hash) {
-                    rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-                }
+                inner.add_in_flight(item.hash);
                 in_flight_hashes.push(item.hash);
                 let main_copy = item.main_bytes.min(payload_len);
                 let idx_copy = if item.indexer_gpu_ptr.is_some() {
@@ -1292,6 +1849,9 @@ impl CpuKvOffloadStore {
             for h in in_flight_hashes {
                 inner.clear_in_flight(h);
             }
+            for h in disk_pinned {
+                inner.clear_in_flight(h);
+            }
         }
         drop(dma);
 
@@ -1333,13 +1893,16 @@ impl CpuKvOffloadStore {
                 .fetch_add(completed_ops as u64, Ordering::Relaxed);
         }
 
-        Ok(BatchDmaResult {
-            completed_ops,
-            total_bytes: total_bytes_all,
-            event_syncs: u64::from(enqueued_ops > 0),
-            offloaded: Vec::new(),
-            restored,
-        })
+        Ok((
+            BatchDmaResult {
+                completed_ops,
+                total_bytes: total_bytes_all,
+                event_syncs: u64::from(enqueued_ops > 0),
+                offloaded: Vec::new(),
+                restored,
+            },
+            disk_evicted,
+        ))
     }
 
     pub fn remove(&self, hash: BlockHash) -> bool {
@@ -1351,8 +1914,7 @@ impl CpuKvOffloadStore {
         {
             return false;
         }
-        if let Some(removed) = inner.entries.remove(&hash) {
-            inner.lru_order.remove(&(removed.last_tick, hash));
+        if let Some(removed) = inner.remove_entry(hash) {
             inner.free_slots.push_back(removed.slot_idx);
             true
         } else {

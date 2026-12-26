@@ -809,6 +809,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/v1/responses/{id}",
             get(get_response_handler).delete(delete_response_handler),
         )
+        .route("/admin/islands", get(admin_islands_handler))
+        .route("/admin/islands/{id}/stop", post(admin_stop_island_handler))
+        .route(
+            "/admin/islands/{id}/start",
+            post(admin_start_island_handler),
+        )
+        .route("/admin/sleep", post(admin_sleep_handler))
+        .route("/admin/wake", post(admin_wake_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             bearer_auth_middleware,
@@ -872,6 +880,199 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
         }),
     )
         .into_response()
+}
+
+async fn admin_islands_handler(State(state): State<Arc<ServerState>>) -> Response {
+    match state.executor.dp_telemetry() {
+        Some(dp) => (StatusCode::OK, Json(dp)).into_response(),
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "num_islands": 0, "healthy_islands": 0, "islands": [] })),
+        )
+            .into_response(),
+    }
+}
+
+fn admin_mutation_allowed(state: &ServerState) -> bool {
+    let has_key = state
+        .executor
+        .config()
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if has_key {
+        return true;
+    }
+    matches!(
+        std::env::var("SM75_ADMIN_OPEN").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+async fn admin_sleep_handler(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin sleep/wake requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
+    let flush_to_disk = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(v) => v
+                .get("flush_to_disk")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.sleep_all(flush_to_disk)).await;
+    match res {
+        Ok(Ok(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("sleep_all task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_wake_handler(State(state): State<Arc<ServerState>>) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin sleep/wake requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.wake_all()).await;
+    match res {
+        Ok(Ok(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("wake_all task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_stop_island_handler(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(id): axum::extract::Path<usize>,
+) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin stop/start requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.stop_island(id)).await;
+    match res {
+        Ok(Ok(true)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "stopped", "island_id": id })),
+        )
+            .into_response(),
+        Ok(Ok(false)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("stop_island task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_start_island_handler(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(id): axum::extract::Path<usize>,
+) -> Response {
+    if !admin_mutation_allowed(&state) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "admin stop/start requires --api-key (or SM75_ADMIN_OPEN=1 for trusted local testing)"
+            })),
+        )
+            .into_response();
+    }
+    let exec = Arc::clone(&state.executor);
+    let res = tokio::task::spawn_blocking(move || exec.start_island(id)).await;
+    match res {
+        Ok(Ok(true)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "started", "island_id": id })),
+        )
+            .into_response(),
+        Ok(Ok(false)) => {
+            let already_running = state
+                .executor
+                .dp_telemetry()
+                .is_some_and(|dp| dp.islands.iter().any(|i| i.island_id == id && i.healthy));
+            if already_running {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "already_running", "island_id": id })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
+                )
+                    .into_response()
+            }
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("start_island task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn models_handler(State(state): State<Arc<ServerState>>) -> Response {
@@ -2784,5 +2985,198 @@ mod tests {
         assert_eq!(parsed.choices[0].text, "hello ");
         assert_eq!(parsed.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(*cancelled.lock().unwrap(), vec![parsed.id]);
+    }
+
+    #[tokio::test]
+    async fn admin_start_island_returns_ok_when_already_running_and_not_found_when_missing() {
+        use sm75_core::{EngineHandle, Sm75Config};
+
+        struct IslandMockExecutor {
+            inner: crate::executor::EchoMockExecutor,
+        }
+        impl EngineHandle for IslandMockExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.inner.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.inner.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.inner.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        impl RequestExecutor for IslandMockExecutor {
+            fn submit(
+                &self,
+                req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                self.inner.submit(req)
+            }
+            fn cancel(&self, request_id: &str) {
+                self.inner.cancel(request_id)
+            }
+            fn dp_telemetry(&self) -> Option<crate::executor::DpTelemetrySummary> {
+                Some(crate::executor::DpTelemetrySummary {
+                    num_islands: 2,
+                    healthy_islands: 1,
+                    islands: vec![
+                        crate::executor::DpIslandMetric {
+                            island_id: 0,
+                            healthy: true,
+                            ..Default::default()
+                        },
+                        crate::executor::DpIslandMetric {
+                            island_id: 1,
+                            healthy: false,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+            }
+            fn start_island(&self, _island_id: usize) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let mut cfg = Sm75Config::default();
+        cfg.api_key = Some("secret".to_string());
+        cfg.normalize_and_validate().unwrap();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(IslandMockExecutor {
+            inner: crate::executor::EchoMockExecutor::new(cfg, Arc::clone(&tok)),
+        });
+        let state = Arc::new(ServerState::new(exec, tok));
+        let addr = spawn_routes_test_server(state).await;
+
+        let (st0, _, body0) = http_call(
+            addr,
+            "POST",
+            "/admin/islands/0/start",
+            &[("authorization", "Bearer secret")],
+            None,
+        )
+        .await;
+        assert_eq!(st0, 200, "body: {body0}");
+        let v0: serde_json::Value = serde_json::from_str(&body0).unwrap();
+        assert_eq!(v0["status"], "already_running");
+        assert_eq!(v0["island_id"], 0);
+
+        let (st9, _, body9) = http_call(
+            addr,
+            "POST",
+            "/admin/islands/9/start",
+            &[("authorization", "Bearer secret")],
+            None,
+        )
+        .await;
+        assert_eq!(st9, 404, "body: {body9}");
+    }
+
+    #[tokio::test]
+    async fn admin_sleep_and_wake_enforce_auth_gating() {
+        use sm75_core::{EngineHandle, Sm75Config};
+
+        struct SleepWakeMockExecutor {
+            inner: crate::executor::EchoMockExecutor,
+        }
+        impl EngineHandle for SleepWakeMockExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.inner.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.inner.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.inner.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        impl RequestExecutor for SleepWakeMockExecutor {
+            fn submit(
+                &self,
+                req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                self.inner.submit(req)
+            }
+            fn cancel(&self, request_id: &str) {
+                self.inner.cancel(request_id)
+            }
+            fn sleep_all(&self, flush_to_disk: bool) -> Result<serde_json::Value> {
+                Ok(serde_json::json!({
+                    "stopped_islands": 2,
+                    "flush_to_disk": flush_to_disk,
+                }))
+            }
+            fn wake_all(&self) -> Result<serde_json::Value> {
+                Ok(serde_json::json!({
+                    "started_islands": 2,
+                }))
+            }
+        }
+
+        // Closed mode: no api_key (and SM75_ADMIN_OPEN not set) -> 403.
+        let mut closed_cfg = Sm75Config::default();
+        closed_cfg.api_key = None;
+        closed_cfg.normalize_and_validate().unwrap();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let closed_exec = Arc::new(SleepWakeMockExecutor {
+            inner: crate::executor::EchoMockExecutor::new(closed_cfg, Arc::clone(&tok)),
+        });
+        let closed_addr = spawn_routes_test_server(Arc::new(ServerState::new(
+            closed_exec,
+            Arc::clone(&tok),
+        )))
+        .await;
+
+        let (st_sleep_closed, _, body_sc) =
+            http_call(closed_addr, "POST", "/admin/sleep", &[], None).await;
+        assert_eq!(st_sleep_closed, 403, "body: {body_sc}");
+        let (st_wake_closed, _, body_wc) =
+            http_call(closed_addr, "POST", "/admin/wake", &[], None).await;
+        assert_eq!(st_wake_closed, 403, "body: {body_wc}");
+
+        // Open mode: api_key configured + valid Bearer token -> 200.
+        let mut open_cfg = Sm75Config::default();
+        open_cfg.api_key = Some("secret".to_string());
+        open_cfg.normalize_and_validate().unwrap();
+        let open_exec = Arc::new(SleepWakeMockExecutor {
+            inner: crate::executor::EchoMockExecutor::new(open_cfg, Arc::clone(&tok)),
+        });
+        let open_addr =
+            spawn_routes_test_server(Arc::new(ServerState::new(open_exec, tok))).await;
+
+        let (st_sleep_open, _, body_so) = http_call(
+            open_addr,
+            "POST",
+            "/admin/sleep",
+            &[
+                ("authorization", "Bearer secret"),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"flush_to_disk": true}"#),
+        )
+        .await;
+        assert_eq!(st_sleep_open, 200, "body: {body_so}");
+        let vs: serde_json::Value = serde_json::from_str(&body_so).unwrap();
+        assert_eq!(vs["stopped_islands"], 2);
+        assert_eq!(vs["flush_to_disk"], true);
+
+        let (st_wake_open, _, body_wo) = http_call(
+            open_addr,
+            "POST",
+            "/admin/wake",
+            &[("authorization", "Bearer secret")],
+            None,
+        )
+        .await;
+        assert_eq!(st_wake_open, 200, "body: {body_wo}");
+        let vw: serde_json::Value = serde_json::from_str(&body_wo).unwrap();
+        assert_eq!(vw["started_islands"], 2);
     }
 }

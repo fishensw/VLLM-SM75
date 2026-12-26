@@ -3,6 +3,7 @@
 //! and `/dev/shm`-free 16 GiB pinned CPU KV offload store.
 
 pub mod capacity;
+pub mod disk_offload;
 pub mod manager;
 pub mod offload;
 pub mod pools;
@@ -14,7 +15,8 @@ pub use capacity::{
     DEFAULT_PAGE_SIZE, VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16,
     VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
 };
-pub use manager::{KvCacheManager, PrefixRestoreResult};
+pub use disk_offload::{DiskKvOffloadStore, DiskOffloadStats};
+pub use manager::{ExportGpuBlocksReport, KvCacheManager, PrefixRestoreResult};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
     CpuOffloadStats, KvBlockTransferOp, KvOffloadBatchEntry, KvOffloadBatchItem, KvReplicaGroup,
@@ -28,8 +30,9 @@ pub use pools::{
     POOL3_PERIODIC_RESERVE_NUMERATOR,
 };
 pub use radix::{
-    compute_block_hashes, compute_next_block_hash, BlockHash, DFlashWindowMatch, EvictedBlock,
-    PrefillCostModel, PrefixMatch, PrefixNodeRole, RadixNode, RadixPrefixCache,
+    build_mm_block_salts, compute_block_hashes, compute_block_hashes_with_mm_salts,
+    compute_next_block_hash, compute_next_block_hash_at, BlockHash, DFlashWindowMatch,
+    EvictedBlock, PrefillCostModel, PrefixMatch, PrefixNodeRole, RadixNode, RadixPrefixCache,
     DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
     DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K,
 };
@@ -291,6 +294,60 @@ mod tests {
                 assert_eq!(inc_uncond, full);
             }
         }
+    }
+
+    #[test]
+    fn position_aware_mm_block_salts_preserve_text_prefix_and_isolate_images() {
+        let ps = 16u32;
+        let tokens: Vec<u32> = (0..64).collect(); // 4 full blocks: 0, 1, 2, 3
+        let text_hashes = compute_block_hashes(&tokens, ps, &[]);
+
+        let img_a = [0xAAu8; 32];
+        let img_b = [0xBBu8; 32];
+        // Image starts at token 34 (inside block 2), spans 4 tokens.
+        let vis_pos = vec![34, 35, 36, 37];
+        let counts = vec![4u32];
+
+        let salts_a = build_mm_block_salts(&vis_pos, &counts, &[img_a], ps);
+        let salts_b = build_mm_block_salts(&vis_pos, &counts, &[img_b], ps);
+        assert_eq!(salts_a, vec![(2, img_a)]);
+        assert_eq!(salts_b, vec![(2, img_b)]);
+
+        let hashes_a = compute_block_hashes_with_mm_salts(&tokens, ps, &salts_a);
+        let hashes_b = compute_block_hashes_with_mm_salts(&tokens, ps, &salts_b);
+
+        // Text-only blocks before the image must match pure text bit-for-bit.
+        assert_eq!(hashes_a[0], text_hashes[0]);
+        assert_eq!(hashes_a[1], text_hashes[1]);
+        assert_eq!(hashes_b[0], text_hashes[0]);
+        assert_eq!(hashes_b[1], text_hashes[1]);
+
+        // Image block and all descendant blocks must diverge between images and pure text.
+        assert_ne!(hashes_a[2], text_hashes[2]);
+        assert_ne!(hashes_a[2], hashes_b[2]);
+        assert_ne!(hashes_a[3], hashes_b[3]);
+
+        // Incremental hashing must match full hashing bit-for-bit.
+        let mut inc = Vec::new();
+        for blk in 0..4usize {
+            let parent = inc.last().copied();
+            let h = compute_next_block_hash_at(
+                parent,
+                blk,
+                &tokens[blk * 16..(blk + 1) * 16],
+                &salts_a,
+            );
+            inc.push(h);
+        }
+        assert_eq!(inc, hashes_a);
+
+        // Unaligned fallback places digests on block 0.
+        let fallback = build_mm_block_salts(&[], &[], &[img_a], ps);
+        assert_eq!(fallback, vec![(0, img_a)]);
+        assert_eq!(
+            compute_block_hashes_with_mm_salts(&tokens, ps, &fallback),
+            compute_block_hashes(&tokens, ps, &[img_a])
+        );
     }
 
     #[test]

@@ -16,7 +16,8 @@ use sm75_core::{
 use sm75_cuda::{CudaBackend, CudaRuntime};
 use sm75_kvcache::{
     build_replica_group_offload_stores, compute_auto_capacity,
-    estimate_available_kv_bytes_per_rank, CpuKvOffloadStore, KvBlockTransferOp, KvCacheManager,
+    estimate_available_kv_bytes_per_rank, CpuKvOffloadStore, DiskKvOffloadStore,
+    KvBlockTransferOp, KvCacheManager,
     KvCapacityPlan, KvOffloadBatchItem, KvPoolLayout, KvReplicaGroup, KvRestoreBatchItem,
     KvTransferDirection, Pool3CheckpointOp, DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PAGE_SIZE,
     PLE_RAM_RESERVE_BYTES,
@@ -99,6 +100,52 @@ enum IslandCommand {
     },
     Abort {
         request_id: RequestId,
+    },
+    ExportPrefixToSharedCpu {
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        deadline: Instant,
+        done: std_mpsc::Sender<usize>,
+    },
+    CollectGpuPrefixBlocks {
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        deadline: Instant,
+        done: std_mpsc::Sender<(
+            Vec<(sm75_kvcache::BlockHash, i32)>,
+            Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        )>,
+    },
+    ReserveP2pResources {
+        count: usize,
+        reserve_pool3: bool,
+        deadline: Instant,
+        done: std_mpsc::Sender<(Vec<i32>, Option<i32>)>,
+    },
+    ExecuteP2pCopy {
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        src_ckpt_slot: Option<i32>,
+        dst_ckpt_slot: Option<i32>,
+        deadline: Instant,
+        done: std_mpsc::Sender<Result<(usize, usize)>>,
+    },
+    CommitP2pBlocks {
+        entries: Vec<(sm75_kvcache::BlockHash, i32)>,
+        pool3_ckpt: Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        state: Arc<std::sync::atomic::AtomicU8>,
+        done: std_mpsc::Sender<()>,
+    },
+    ReleaseReservedP2pBlocks {
+        bids: Vec<i32>,
+        pool3_slot: Option<i32>,
+    },
+    ReleaseP2pSrcPins {
+        hashes: Vec<sm75_kvcache::BlockHash>,
+        pool3_slot: Option<i32>,
+    },
+    DrainHotKvToOffload {
+        max_blocks: usize,
+        deadline: Instant,
+        done: std_mpsc::Sender<Result<(usize, usize)>>,
     },
 }
 
@@ -334,28 +381,73 @@ fn resolve_external_pool3_ready_from_str(
     }
 }
 
+pub(crate) type SharedDiskStore = Arc<Mutex<Option<Arc<DiskKvOffloadStore>>>>;
+pub(crate) type SharedCpuStore = Arc<Mutex<Option<Arc<CpuKvOffloadStore>>>>;
+pub(crate) type SharedPool3Hashes = Arc<Mutex<HashSet<sm75_kvcache::BlockHash>>>;
+
 fn init_cpu_kv_offload_store(
     island_id: usize,
     config: &Sm75Config,
     runtime: &Arc<CudaRuntime>,
     page_bytes: usize,
-) -> Option<CpuKvOffloadStore> {
-    if config.cpu_kv_offload_gib <= 0.0 || page_bytes == 0 {
+    shared_disk: Option<&SharedDiskStore>,
+    shared_cpu: Option<&SharedCpuStore>,
+) -> Option<Arc<CpuKvOffloadStore>> {
+    // Fast path: reuse the process-wide shared CPU Tier-2 store across DP islands when layout matches.
+    let mut cpu_slot_mismatched = false;
+    if let Some(cpu_slot) = shared_cpu {
+        let guard = cpu_slot.lock();
+        if let Some(ref existing) = *guard {
+            if existing.slot_bytes() == page_bytes {
+                tracing::info!(
+                    island_id,
+                    slot_bytes = page_bytes,
+                    max_slots = existing.max_slots(),
+                    "reusing shared process-wide CpuKvOffloadStore across DP island"
+                );
+                return Some(Arc::clone(existing));
+            }
+            cpu_slot_mismatched = true;
+            tracing::warn!(
+                island_id,
+                existing_slot_bytes = existing.slot_bytes(),
+                requested_slot_bytes = page_bytes,
+                "shared CpuKvOffloadStore slot_bytes mismatch; allocating island-local store"
+            );
+        }
+    }
+    let disk_enabled = config
+        .disk_kv_offload_dir
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+        && config.disk_kv_offload_gib > 0.0
+        && config.disk_kv_offload_gib.is_finite();
+    if (config.cpu_kv_offload_gib <= 0.0 && !disk_enabled) || page_bytes == 0 {
         return None;
     }
     let dp = config.topology.dp.max(1) as f64;
-    let per_island_bytes =
-        ((config.cpu_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as usize;
+    let effective_cpu_gib = if config.cpu_kv_offload_gib > 0.0 {
+        config.cpu_kv_offload_gib as f64
+    } else {
+        // When only Tier-3 disk KV offload is requested (`--cpu-kv-offload-gib 0`),
+        // keep a compact 256 MiB pinned staging tier so eviction/restore DMA stays unified.
+        0.25
+    };
+    let cpu_bytes = if shared_cpu.is_some() && !cpu_slot_mismatched {
+        (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0) as usize
+    } else {
+        (effective_cpu_gib * 1024.0 * 1024.0 * 1024.0 / dp) as usize
+    };
     let alloc_bytes = if runtime.backend() == CudaBackend::RealCuda {
-        per_island_bytes.max(page_bytes)
+        cpu_bytes.max(page_bytes)
     } else {
         // Keep MockCpu test footprint compact (<= 4 MiB per island) while exercising real CPU offload.
-        per_island_bytes
+        cpu_bytes
             .min(4 * 1024 * 1024)
             .max(page_bytes.saturating_mul(2))
     };
-    match CpuKvOffloadStore::new(runtime, alloc_bytes, page_bytes) {
-        Ok(store) => Some(store),
+    let store = match CpuKvOffloadStore::new(runtime, alloc_bytes, page_bytes) {
+        Ok(store) => store,
         Err(err) => {
             tracing::warn!(
                 island_id,
@@ -363,9 +455,128 @@ fn init_cpu_kv_offload_store(
                 error = %err,
                 "CpuKvOffloadStore unavailable; continuing with GPU-only KV cache"
             );
-            None
+            return None;
+        }
+    };
+    if disk_enabled {
+        let base_dir = config.disk_kv_offload_dir.as_deref().unwrap_or_default().trim();
+        let disk_dir = if shared_disk.is_some() {
+            std::path::PathBuf::from(base_dir).join("shared")
+        } else {
+            std::path::PathBuf::from(base_dir).join(format!("island-{island_id}"))
+        };
+        let disk_bytes = if shared_disk.is_some() {
+            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            ((config.disk_kv_offload_gib as f64) * 1024.0 * 1024.0 * 1024.0 / dp) as u64
+        };
+        // Reuse existing shared DiskKvOffloadStore across all DP islands in this process.
+        if let Some(slot) = shared_disk {
+            let mut guard = slot.lock();
+            if let Some(ref existing) = *guard {
+                if existing.slot_bytes() == page_bytes {
+                    store.set_disk_tier(Arc::clone(existing));
+                } else {
+                    tracing::warn!(
+                        island_id,
+                        existing_slot_bytes = existing.slot_bytes(),
+                        requested_slot_bytes = page_bytes,
+                        "shared DiskKvOffloadStore slot_bytes mismatch; skipping reuse"
+                    );
+                }
+                drop(guard);
+                let arc = Arc::new(store);
+                if let Some(cpu_slot) = shared_cpu {
+                    let mut cpu_guard = cpu_slot.lock();
+                    if cpu_guard.is_none() {
+                        *cpu_guard = Some(Arc::clone(&arc));
+                    }
+                }
+                return Some(arc);
+            }
+            let ns_key = format!(
+                "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|page={}|slot={}",
+                config.model_path,
+                config.arch,
+                config.kv_dtype,
+                config.topology.tp,
+                config.topology.ep,
+                config.topology.dcp,
+                DEFAULT_PAGE_SIZE,
+                page_bytes,
+            );
+            let mut namespace_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in ns_key.as_bytes() {
+                namespace_hash ^= b as u64;
+                namespace_hash = namespace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            match DiskKvOffloadStore::open_persistent(&disk_dir, disk_bytes, page_bytes, namespace_hash) {
+                Ok(disk) => {
+                    let arc = Arc::new(disk);
+                    store.set_disk_tier(Arc::clone(&arc));
+                    *guard = Some(arc);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        island_id,
+                        dir = %disk_dir.display(),
+                        disk_mib = disk_bytes / (1024 * 1024),
+                        error = %err,
+                        "shared DiskKvOffloadStore unavailable; continuing with CPU-only KV offload"
+                    );
+                }
+            }
+            drop(guard);
+            let arc = Arc::new(store);
+            if let Some(cpu_slot) = shared_cpu {
+                let mut cpu_guard = cpu_slot.lock();
+                if cpu_guard.is_none() {
+                    *cpu_guard = Some(Arc::clone(&arc));
+                }
+            }
+            return Some(arc);
+        }
+        // Deterministic FNV-1a namespace hash so restarts reuse only compatible KV layouts.
+        let ns_key = format!(
+            "model={}|arch={:?}|kv={:?}|tp={}|ep={}|dcp={}|dp={}|page={}|slot={}",
+            config.model_path,
+            config.arch,
+            config.kv_dtype,
+            config.topology.tp,
+            config.topology.ep,
+            config.topology.dcp,
+            config.topology.dp,
+            DEFAULT_PAGE_SIZE,
+            page_bytes,
+        );
+        let mut namespace_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in ns_key.as_bytes() {
+            namespace_hash ^= b as u64;
+            namespace_hash = namespace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        match DiskKvOffloadStore::open_persistent(&disk_dir, disk_bytes, page_bytes, namespace_hash) {
+            Ok(disk) => {
+                store.set_disk_tier(Arc::new(disk));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    island_id,
+                    dir = %disk_dir.display(),
+                    disk_mib = disk_bytes / (1024 * 1024),
+                    error = %err,
+                    "DiskKvOffloadStore unavailable; continuing with CPU-only KV offload"
+                );
+            }
         }
     }
+    let arc = Arc::new(store);
+    if let Some(cpu_slot) = shared_cpu {
+        let mut cpu_guard = cpu_slot.lock();
+        if cpu_guard.is_none() {
+            *cpu_guard = Some(Arc::clone(&arc));
+        }
+    }
+    Some(arc)
 }
 
 /// Initialize deduplicated replica-group pinned offload stores when `DCP == 1 && kv_heads < tp`
@@ -523,6 +734,7 @@ struct IslandInitReport {
     uses_real_weights: bool,
     prefix_caching_enabled: bool,
     worker_vram_reports: Vec<(i32, u64, u64)>,
+    p2p_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
 }
 
 /// Shared routing bookkeeping hooks passed by `Sm75Engine` so completed/aborted requests
@@ -541,6 +753,7 @@ pub struct EngineIsland {
     uses_real_weights: bool,
     prefix_caching_enabled: bool,
     worker_vram_reports: Vec<(i32, u64, u64)>,
+    p2p_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
     startup_lines: Vec<String>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -581,6 +794,9 @@ impl EngineIsland {
         metrics: Arc<EngineMetrics>,
         spec_enabled: Arc<AtomicBool>,
         router_hooks: Option<IslandRouterHooks>,
+        shared_disk: Option<SharedDiskStore>,
+        shared_cpu: Option<SharedCpuStore>,
+        shared_pool3_hashes: Option<SharedPool3Hashes>,
     ) -> Result<Self> {
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -626,6 +842,9 @@ impl EngineIsland {
                     metrics,
                     spec_enabled,
                     router_hooks,
+                    shared_disk,
+                    shared_cpu,
+                    shared_pool3_hashes,
                     inbox_clone,
                     kv_cache_clone,
                     exec_plan_clone,
@@ -669,6 +888,7 @@ impl EngineIsland {
             uses_real_weights: report.uses_real_weights,
             prefix_caching_enabled: report.prefix_caching_enabled,
             worker_vram_reports: report.worker_vram_reports,
+            p2p_layouts: report.p2p_layouts,
             startup_lines: report.startup_lines,
             kv_stats_cache,
             last_execution_plan,
@@ -823,6 +1043,183 @@ impl EngineIsland {
             .is_ok()
     }
 
+    /// Non-blockingly enqueue a request to copy already-computed hot GPU prefix blocks
+    /// into the shared Tier-2 CPU offload pool. Callers wait on the returned receiver
+    /// *outside* any island `RwLock` read guard to avoid delaying shutdown/reloads.
+    pub fn try_enqueue_export_prefix(
+        &self,
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<usize>> {
+        if block_hashes.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ExportPrefixToSharedCpu {
+                block_hashes,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn p2p_layouts(&self) -> Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>> {
+        Arc::clone(&self.p2p_layouts)
+    }
+
+    pub fn has_full_p2p_layout(&self) -> bool {
+        !self.p2p_layouts.is_empty() && self.p2p_layouts.iter().all(|o| o.is_some())
+    }
+
+    pub fn try_enqueue_collect_gpu_prefix(
+        &self,
+        block_hashes: Vec<sm75_kvcache::BlockHash>,
+        timeout: Duration,
+    ) -> Option<
+        std_mpsc::Receiver<(
+            Vec<(sm75_kvcache::BlockHash, i32)>,
+            Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        )>,
+    > {
+        if block_hashes.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::CollectGpuPrefixBlocks {
+                block_hashes,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    /// Reserve free KV blocks and (optionally) one Pool 3 checkpoint slot in a single
+    /// coordinator round-trip for incoming P2P migration.
+    pub fn try_enqueue_reserve_p2p_resources(
+        &self,
+        count: usize,
+        reserve_pool3: bool,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<(Vec<i32>, Option<i32>)>> {
+        if count == 0 {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ReserveP2pResources {
+                count,
+                reserve_pool3,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_enqueue_p2p_copy(
+        &self,
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        src_ckpt_slot: Option<i32>,
+        dst_ckpt_slot: Option<i32>,
+        timeout: Duration,
+    ) -> Option<std_mpsc::Receiver<Result<(usize, usize)>>> {
+        if pairs.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::ExecuteP2pCopy {
+                peer_layouts,
+                pairs,
+                src_ckpt_slot,
+                dst_ckpt_slot,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_enqueue_commit_p2p_blocks(
+        &self,
+        entries: Vec<(sm75_kvcache::BlockHash, i32)>,
+        pool3_ckpt: Option<(usize, sm75_kvcache::BlockHash, i32, u32)>,
+        state: Arc<std::sync::atomic::AtomicU8>,
+    ) -> Option<std_mpsc::Receiver<()>> {
+        if entries.is_empty() && pool3_ckpt.is_none() {
+            return None;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.inbox
+            .push(IslandCommand::CommitP2pBlocks {
+                entries,
+                pool3_ckpt,
+                state,
+                done: tx,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn release_reserved_p2p_blocks(&self, bids: Vec<i32>, pool3_slot: Option<i32>) {
+        if bids.is_empty() && pool3_slot.is_none() {
+            return;
+        }
+        let _ = self
+            .inbox
+            .push(IslandCommand::ReleaseReservedP2pBlocks { bids, pool3_slot });
+    }
+
+    pub fn release_p2p_src_pins(
+        &self,
+        hashes: Vec<sm75_kvcache::BlockHash>,
+        pool3_slot: Option<i32>,
+    ) {
+        if hashes.is_empty() && pool3_slot.is_none() {
+            return;
+        }
+        let _ = self
+            .inbox
+            .push(IslandCommand::ReleaseP2pSrcPins { hashes, pool3_slot });
+    }
+
+    /// Export hot GPU-resident KV blocks and active Pool 3 checkpoints into shared CPU/disk offload
+    /// before tearing down this island. Returns `(kv_blocks_exported, pool3_ckpts_spilled)`.
+    pub fn drain_hot_kv_to_offload(
+        &self,
+        max_blocks: usize,
+        timeout: Duration,
+    ) -> Result<(usize, usize)> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Ok((0, 0));
+        }
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .inbox
+            .push(IslandCommand::DrainHotKvToOffload {
+                max_blocks,
+                deadline: Instant::now() + timeout,
+                done: tx,
+            })
+            .is_err()
+        {
+            return Err(Sm75Error::Internal(
+                "island inbox closed during hot KV drain".into(),
+            ));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(err) => Err(Sm75Error::Internal(format!(
+                "drain_hot_kv_to_offload failed: {err}"
+            ))),
+        }
+    }
+
     /// Gracefully shut down the island coordinator and its underlying N-GPU `WorkerPool`.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
@@ -956,6 +1353,9 @@ fn island_coordinator_main(
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
     router_hooks: Option<IslandRouterHooks>,
+    shared_disk: Option<SharedDiskStore>,
+    shared_cpu: Option<SharedCpuStore>,
+    shared_pool3_hashes: Option<SharedPool3Hashes>,
     inbox: Arc<IslandInbox>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -1016,13 +1416,23 @@ fn island_coordinator_main(
         };
         let startup_lines = plan.stats.vllm_compat_startup_lines();
         // Attach real `/dev/shm`-free 16 GiB pinned `CpuKvOffloadStore` for GPU eviction & restore!
-        let offload = init_cpu_kv_offload_store(island_id, &config, &runtime, offload_slot_bytes);
+        let offload = init_cpu_kv_offload_store(
+            island_id,
+            &config,
+            &runtime,
+            offload_slot_bytes,
+            shared_disk.as_ref(),
+            shared_cpu.as_ref(),
+        );
         // Logical KvCacheManager managing physical block IDs in `0..min_blocks`, Pool 3 GDN/PLE
         // atomic checkpoints, GDS/Leaf-Last Radix prefix reuse, and pinned CPU KV offload.
         // CRITICAL: Enable external GPU DMA immediately on real-weight path because real KV pools
         // live on per-rank GPU workers; this prevents falling back to synthetic metadata-only
         // `block_id.to_le_bytes()` tags or inflating `gpu_to_cpu_bytes` / `cpu_to_gpu_bytes`!
-        let mut kv = KvCacheManager::new(plan, offload);
+        let mut kv = KvCacheManager::new_with_shared_offload(plan, offload);
+        if let Some(ref set) = shared_pool3_hashes {
+            kv.attach_shared_pool3_hashes(Arc::clone(set));
+        }
         kv.set_external_gpu_dma(true);
         kv.set_leaf_idle_seconds(leaf_idle_seconds);
         kv.attach_metrics(Arc::clone(&metrics));
@@ -1067,7 +1477,14 @@ fn island_coordinator_main(
             );
             Some(Arc::clone(&stores[0].1))
         } else {
-            init_cpu_kv_offload_store(island_id, &config, &runtime, page_bytes).map(Arc::new)
+            init_cpu_kv_offload_store(
+                island_id,
+                &config,
+                &runtime,
+                page_bytes,
+                shared_disk.as_ref(),
+                shared_cpu.as_ref(),
+            )
         };
 
         let mut kv = if runtime.backend() == CudaBackend::RealCuda {
@@ -1208,6 +1625,11 @@ fn island_coordinator_main(
         .with_prefix_caching_enabled(prefix_caching_enabled)
         .with_require_pool3_checkpoint(require_pool3_ckpt)
         .with_external_pool3_ready(external_pool3_ready_init);
+    let p2p_layouts = Arc::new(
+        workers
+            .query_kv_p2p_layouts()
+            .unwrap_or_else(|_| Vec::new()),
+    );
     let init_report = IslandInitReport {
         kv_stats: kv.stats(),
         startup_lines,
@@ -1215,6 +1637,7 @@ fn island_coordinator_main(
         uses_real_weights: use_real_weights,
         prefix_caching_enabled,
         worker_vram_reports,
+        p2p_layouts,
     };
     if init_tx.send(Ok(init_report)).is_err() {
         workers.shutdown();
@@ -1487,6 +1910,238 @@ fn island_coordinator_main(
                             );
                         }
                     }
+                }
+                IslandCommand::ExportPrefixToSharedCpu {
+                    block_hashes,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(0);
+                        continue;
+                    }
+                    let exported = match kv.export_hot_prefix_to_offload(&block_hashes) {
+                        Ok(ops) if !ops.is_empty() => {
+                            let pre_copied = ops.iter().filter(|op| op.data_copied).count();
+                            let res =
+                                execute_worker_kv_dma(&workers, &mut kv, &metrics, &ops, island_id);
+                            kv.sync_l2_metrics();
+                            metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
+                            match res {
+                                Ok(dma_committed) => dma_committed + pre_copied,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        island_id,
+                                        ops = ops.len(),
+                                        error = %err,
+                                        "on-demand hot KV export DMA failed"
+                                    );
+                                    0
+                                }
+                            }
+                        }
+                        Ok(_) => 0,
+                        Err(err) => {
+                            tracing::warn!(
+                                island_id,
+                                error = %err,
+                                "on-demand hot KV export planning failed"
+                            );
+                            0
+                        }
+                    };
+                    let _ = done.send(exported);
+                }
+                IslandCommand::DrainHotKvToOffload {
+                    max_blocks,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(Err(Sm75Error::Internal(format!(
+                            "island {island_id} drain hot KV timed out before start"
+                        ))));
+                        continue;
+                    }
+                    let mut errs: Vec<String> = Vec::new();
+                    let kv_exported = match kv.export_all_gpu_blocks_to_offload(max_blocks) {
+                        Ok(report) => {
+                            if report.failed_blocks > 0 {
+                                errs.push(format!(
+                                    "kv export failed for {} block(s): {}",
+                                    report.failed_blocks,
+                                    report.first_error.as_deref().unwrap_or("unknown")
+                                ));
+                            }
+                            if !report.ops.is_empty() {
+                                let pre_copied =
+                                    report.ops.iter().filter(|op| op.data_copied).count();
+                                let res = execute_worker_kv_dma(
+                                    &workers,
+                                    &mut kv,
+                                    &metrics,
+                                    &report.ops,
+                                    island_id,
+                                );
+                                kv.sync_l2_metrics();
+                                metrics.set_island_l2_gauges(island_id, &kv.l2_state_metrics());
+                                match res {
+                                    Ok(dma_committed) => dma_committed + pre_copied,
+                                    Err(err) => {
+                                        tracing::error!(
+                                            island_id,
+                                            ops = report.ops.len(),
+                                            error = %err,
+                                            "drain hot KV export DMA failed"
+                                        );
+                                        errs.push(format!("kv dma failed: {err}"));
+                                        0
+                                    }
+                                }
+                            } else {
+                                0
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                island_id,
+                                error = %err,
+                                "drain hot KV export planning failed"
+                            );
+                            errs.push(format!("kv export planning failed: {err}"));
+                            0
+                        }
+                    };
+                    let pool3_spilled = match workers.drain_pool3_checkpoints() {
+                        Ok(spilled) => spilled,
+                        Err(err) => {
+                            tracing::error!(
+                                island_id,
+                                error = %err,
+                                "drain Pool 3 checkpoints failed"
+                            );
+                            errs.push(format!("pool3 drain failed: {err}"));
+                            0
+                        }
+                    };
+                    if errs.is_empty() {
+                        let _ = done.send(Ok((kv_exported, pool3_spilled)));
+                    } else {
+                        let _ = done.send(Err(Sm75Error::Internal(format!(
+                            "island {island_id} drain failed: {}",
+                            errs.join("; ")
+                        ))));
+                    }
+                }
+                IslandCommand::CollectGpuPrefixBlocks {
+                    block_hashes,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send((Vec::new(), None));
+                        continue;
+                    }
+                    let found = kv.collect_gpu_prefix_blocks(&block_hashes);
+                    if let Err(err) = done.send(found) {
+                        let (blocks, ckpt) = err.0;
+                        let pin_hashes: Vec<sm75_kvcache::BlockHash> =
+                            blocks.into_iter().map(|(h, _)| h).collect();
+                        kv.release_p2p_src_pins(&pin_hashes);
+                        kv.release_p2p_src_pool3_pin(ckpt.map(|(_, _, s, _)| s));
+                    }
+                }
+                IslandCommand::ReserveP2pResources {
+                    count,
+                    reserve_pool3,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send((Vec::new(), None));
+                        continue;
+                    }
+                    let bids = kv.reserve_free_blocks_for_p2p(count);
+                    let slot = if reserve_pool3 && !bids.is_empty() {
+                        kv.reserve_pool3_ckpt_slot()
+                    } else {
+                        None
+                    };
+                    if let Err(err) = done.send((bids, slot)) {
+                        let (ret_bids, ret_slot) = err.0;
+                        kv.release_reserved_p2p_blocks(&ret_bids);
+                        if let Some(s) = ret_slot {
+                            kv.allocator_mut().free_gdn_ckpt_slot(s);
+                        }
+                    }
+                }
+                IslandCommand::ExecuteP2pCopy {
+                    peer_layouts,
+                    pairs,
+                    src_ckpt_slot,
+                    dst_ckpt_slot,
+                    deadline,
+                    done,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = done.send(Ok((0, 0)));
+                        continue;
+                    }
+                    let combined =
+                        workers.execute_p2p_copy(peer_layouts, pairs, src_ckpt_slot, dst_ckpt_slot);
+                    let _ = done.send(combined);
+                }
+                IslandCommand::CommitP2pBlocks {
+                    entries,
+                    pool3_ckpt,
+                    state,
+                    done,
+                } => {
+                    // Atomically transition 0 (pending) -> 1 (committed); if engine already
+                    // transitioned 0 -> 2 (aborted on timeout), release locally without committing.
+                    if state
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        let bids: Vec<i32> = entries.into_iter().map(|(_, b)| b).collect();
+                        kv.release_reserved_p2p_blocks(&bids);
+                        if let Some((_, _, dst_slot, _)) = pool3_ckpt {
+                            kv.allocator_mut().free_gdn_ckpt_slot(dst_slot);
+                        }
+                        continue;
+                    }
+                    let p3_hash = pool3_ckpt.map(|(_, h, _, _)| h);
+                    let commit_p3 = kv.commit_p2p_imported_blocks(&entries, p3_hash);
+                    if let Some((ckpt_idx, ckpt_hash, dst_slot, tok_off)) = pool3_ckpt {
+                        if commit_p3 {
+                            kv.commit_planned_pool3_checkpoint(
+                                ckpt_hash, dst_slot, tok_off, ckpt_idx,
+                            );
+                            if let Err(err) =
+                                workers.commit_pool3_p2p_slot(dst_slot, ckpt_hash, tok_off as i32)
+                            {
+                                tracing::warn!(
+                                    island_id,
+                                    dst_slot,
+                                    error = %err,
+                                    "commit_pool3_p2p_slot failed after P2P commit"
+                                );
+                            }
+                        } else {
+                            kv.allocator_mut().free_gdn_ckpt_slot(dst_slot);
+                        }
+                    }
+                    let _ = done.send(());
+                }
+                IslandCommand::ReleaseReservedP2pBlocks { bids, pool3_slot } => {
+                    kv.release_reserved_p2p_blocks(&bids);
+                    if let Some(slot) = pool3_slot {
+                        kv.allocator_mut().free_gdn_ckpt_slot(slot);
+                    }
+                }
+                IslandCommand::ReleaseP2pSrcPins { hashes, pool3_slot } => {
+                    kv.release_p2p_src_pins(&hashes);
+                    kv.release_p2p_src_pool3_pin(pool3_slot);
                 }
             }
         }
@@ -2782,9 +3437,26 @@ fn execute_worker_kv_dma(
             run_end += 1;
         }
         let batch = &dma_ops[run_start..run_end];
-        let copied = workers.execute_kv_block_dma(batch)?;
+        let copied = match workers.execute_kv_block_dma(batch) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(store) = offload {
+                    if dir == KvDmaDirection::GpuToCpu {
+                        for op in batch {
+                            store.cancel_reserved_slot(op.block_hash);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
         for (op, &bytes) in batch.iter().zip(copied.iter()) {
             if bytes == 0 {
+                if op.direction == KvDmaDirection::GpuToCpu {
+                    if let Some(store) = offload {
+                        store.cancel_reserved_slot(op.block_hash);
+                    }
+                }
                 continue;
             }
             match op.direction {
@@ -3232,6 +3904,9 @@ mod tests {
             None,
             Arc::clone(&metrics),
             spec_enabled,
+            None,
+            None,
+            None,
             None,
         )
         .unwrap();

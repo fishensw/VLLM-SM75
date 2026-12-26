@@ -12,8 +12,8 @@ pub mod island;
 pub mod worker;
 
 pub use engine::{
-    BoxedTokenGrammar, EngineTopologyPlan, IslandStatus, IslandTopologyPlan, Sm75Engine,
-    TokenGrammarController,
+    drain_kv_on_shutdown_enabled, BoxedTokenGrammar, EngineTopologyPlan, IslandStatus,
+    IslandTopologyPlan, SleepSummary, Sm75Engine, TokenGrammarController, WakeSummary,
 };
 pub use island::{EngineIsland, STREAM_CHANNEL_CAPACITY};
 pub use sm75_scheduler::dp_router::{DpRouterSnapshot, IslandTelemetrySnapshot, RouteReason};

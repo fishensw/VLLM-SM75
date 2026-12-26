@@ -483,6 +483,19 @@ enum WorkerCommand {
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
     ExecuteKvBlockDma(Arc<Vec<KvBlockDmaOp>>),
+    QueryKvP2pLayouts,
+    ExecuteP2pCopy {
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        src_ckpt_slot: Option<i32>,
+        dst_ckpt_slot: Option<i32>,
+    },
+    CommitPool3P2pSlot {
+        ckpt_slot: i32,
+        block_hash: u64,
+        token_offset: i32,
+    },
+    DrainPool3Checkpoints,
 }
 
 struct BroadcastPayload {
@@ -494,6 +507,9 @@ struct BroadcastPayload {
     rank0_output: Option<ForwardOutput>,
     pool3_completed: Option<usize>,
     kv_dma_bytes_per_op: Vec<usize>,
+    kv_p2p_layouts: Vec<Option<sm75_core::KvPoolP2pLayout>>,
+    p2p_kv_copied_bytes: usize,
+    p2p_pool3_copied_bytes: usize,
     first_error: Option<String>,
 }
 
@@ -545,6 +561,9 @@ impl BroadcastState {
                 rank0_output: None,
                 pool3_completed: None,
                 kv_dma_bytes_per_op: Vec::new(),
+                kv_p2p_layouts: Vec::new(),
+                p2p_kv_copied_bytes: 0,
+                p2p_pool3_copied_bytes: 0,
                 first_error: None,
             }),
             work_cv: Condvar::new(),
@@ -1819,6 +1838,209 @@ impl WorkerPool {
         Ok(bytes_per_op)
     }
 
+    /// Collect static per-rank UVA KV pool layouts once after worker startup for P2P copy.
+    pub fn query_kv_p2p_layouts(&self) -> Result<Vec<Option<sm75_core::KvPoolP2pLayout>>> {
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Ok(vec![None; self.shared.world_size]);
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Ok(vec![None; self.shared.world_size]);
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::QueryKvP2pLayouts);
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.kv_p2p_layouts = vec![None; self.shared.world_size];
+        guard.p2p_kv_copied_bytes = 0;
+        guard.p2p_pool3_copied_bytes = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let layouts = std::mem::take(&mut guard.kv_p2p_layouts);
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(layouts)
+    }
+
+    /// Broadcast direct GPU-to-GPU P2P copy of KV blocks and optional Pool 3 checkpoint slot
+    /// across all TP ranks in a single lockstep barrier. Returns `(kv_bytes, pool3_bytes)`.
+    pub fn execute_p2p_copy(
+        &self,
+        peer_layouts: Arc<Vec<Option<sm75_core::KvPoolP2pLayout>>>,
+        pairs: Arc<Vec<(i32, i32)>>,
+        src_ckpt_slot: Option<i32>,
+        dst_ckpt_slot: Option<i32>,
+    ) -> Result<(usize, usize)> {
+        if pairs.is_empty() {
+            return Ok((0, 0));
+        }
+        if peer_layouts.len() != self.shared.world_size {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "P2P peer layout world_size mismatch: src={} dst={}",
+                self.shared.world_size,
+                peer_layouts.len()
+            )));
+        }
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for execute_p2p_copy".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during execute_p2p_copy".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::ExecuteP2pCopy {
+            peer_layouts,
+            pairs,
+            src_ckpt_slot,
+            dst_ckpt_slot,
+        });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.p2p_kv_copied_bytes = 0;
+        guard.p2p_pool3_copied_bytes = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let kv_copied = guard.p2p_kv_copied_bytes;
+        let p3_copied = guard.p2p_pool3_copied_bytes;
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok((kv_copied, p3_copied))
+    }
+
+    /// Broadcast Pool 3 GPU bank metadata update across all TP ranks after a P2P slot commit.
+    pub fn commit_pool3_p2p_slot(
+        &self,
+        ckpt_slot: i32,
+        block_hash: u64,
+        token_offset: i32,
+    ) -> Result<()> {
+        if ckpt_slot < 0 {
+            return Ok(());
+        }
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for commit_pool3_p2p_slot".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during commit_pool3_p2p_slot".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::CommitPool3P2pSlot {
+            ckpt_slot,
+            block_hash,
+            token_offset,
+        });
+        guard.completed_ranks = 0;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        Ok(())
+    }
+
+    /// Spill all active GPU-resident Pool 3 checkpoints across all TP ranks to shared RAM/disk.
+    pub fn drain_pool3_checkpoints(&self) -> Result<usize> {
+        if self.shut_down.load(Ordering::Acquire) || self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool unavailable for drain_pool3_checkpoints".to_string(),
+            ));
+        }
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown || guard.poisoned {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shutting down during drain_pool3_checkpoints".to_string(),
+            ));
+        }
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::DrainPool3Checkpoints);
+        guard.completed_ranks = 0;
+        guard.pool3_completed = None;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+        let err = guard.first_error.take();
+        let completed = guard.pool3_completed.take();
+        let aborted = guard.shutdown
+            || guard.poisoned
+            || self.shared.poisoned.load(Ordering::Acquire)
+            || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
+        guard.command = None;
+        drop(guard);
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        if aborted {
+            return Err(Sm75Error::Internal(
+                "WorkerPool aborted during drain_pool3_checkpoints".to_string(),
+            ));
+        }
+        Ok(completed.unwrap_or(0))
+    }
+
     /// Wait until every GPU worker thread has parked on the idle condvar (0% spin -> P8 idle).
     pub fn wait_until_all_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -2315,6 +2537,129 @@ fn worker_thread_inner(
                                 *dst = dst.saturating_add(src);
                             }
                         }
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::QueryKvP2pLayouts => {
+                if let Err(err) = model.ensure_pool3_p2p_ready() {
+                    tracing::warn!(
+                        rank,
+                        device_id,
+                        error = %err,
+                        "failed to pre-allocate Pool 3 bank for P2P layout parity"
+                    );
+                }
+                let layout = model.kv_pool_p2p_layout();
+                let mut guard = shared.mu.lock();
+                if let Some(slot) = guard.kv_p2p_layouts.get_mut(rank as usize) {
+                    *slot = layout;
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::ExecuteP2pCopy {
+                peer_layouts,
+                pairs,
+                src_ckpt_slot,
+                dst_ckpt_slot,
+            } => {
+                let res = match peer_layouts.get(rank as usize).and_then(|o| o.as_ref()) {
+                    Some(peer) => model
+                        .execute_kv_block_p2p_copy(peer, &pairs)
+                        .map(|kv_bytes| {
+                            let p3_bytes = match (src_ckpt_slot, dst_ckpt_slot) {
+                                (Some(ss), Some(ds)) if ss >= 0 && ds >= 0 => {
+                                    match model.execute_pool3_p2p_copy(peer, ss, ds) {
+                                        Ok(b) => b,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                rank,
+                                                device_id,
+                                                src_ckpt_slot = ss,
+                                                dst_ckpt_slot = ds,
+                                                error = %err,
+                                                "Pool 3 P2P copy failed inside fused barrier"
+                                            );
+                                            0
+                                        }
+                                    }
+                                }
+                                _ => 0,
+                            };
+                            (kv_bytes, p3_bytes)
+                        }),
+                    None => Err(Sm75Error::InvalidConfig(format!(
+                        "missing peer P2P layout for rank={rank}"
+                    ))),
+                };
+                if res.is_err() {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok((kv_bytes, p3_bytes)) => {
+                        guard.p2p_kv_copied_bytes =
+                            guard.p2p_kv_copied_bytes.saturating_add(kv_bytes);
+                        guard.p2p_pool3_copied_bytes =
+                            guard.p2p_pool3_copied_bytes.saturating_add(p3_bytes);
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::CommitPool3P2pSlot {
+                ckpt_slot,
+                block_hash,
+                token_offset,
+            } => {
+                model.commit_pool3_p2p_slot(ckpt_slot, block_hash, token_offset);
+                let mut guard = shared.mu.lock();
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::DrainPool3Checkpoints => {
+                let res = model.drain_pool3_gpu_checkpoints();
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(done) => {
+                        guard.pool3_completed = Some(match guard.pool3_completed {
+                            Some(prev) => prev.max(done),
+                            None => done,
+                        });
                     }
                     Err(err) => {
                         if guard.first_error.is_none() {
