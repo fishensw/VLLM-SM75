@@ -843,11 +843,13 @@ impl CudaRuntime {
         if self.enabled_peers.lock().contains(&(device, peer_device)) {
             return Ok(());
         }
-        self.set_device(device)?;
         match self.cudart.as_ref() {
             Some(rt) => {
+                let mut orig_dev: c_int = 0;
+                let has_orig = unsafe { (rt.get_device)(&mut orig_dev) } == CUDA_SUCCESS;
+                self.set_device(device)?;
                 let rc = unsafe { (rt.device_enable_peer_access)(peer_device, 0) };
-                if rc == CUDA_SUCCESS {
+                let res = if rc == CUDA_SUCCESS {
                     self.enabled_peers.lock().insert((device, peer_device));
                     Ok(())
                 } else if rc == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
@@ -863,9 +865,14 @@ impl CudaRuntime {
                             "cudaDeviceEnablePeerAccess(dev={device}, peer={peer_device}) failed: {rc}"
                         ),
                     })
+                };
+                if has_orig {
+                    let _ = unsafe { (rt.set_device)(orig_dev) };
                 }
+                res
             }
             None => {
+                self.set_device(device)?;
                 self.enabled_peers.lock().insert((device, peer_device));
                 Ok(())
             }

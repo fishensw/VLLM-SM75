@@ -967,11 +967,25 @@ async fn admin_start_island_handler(
             Json(serde_json::json!({ "status": "started", "island_id": id })),
         )
             .into_response(),
-        Ok(Ok(false)) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("island {id} already running, not found, or unsupported") })),
-        )
-            .into_response(),
+        Ok(Ok(false)) => {
+            let already_running = state
+                .executor
+                .dp_telemetry()
+                .is_some_and(|dp| dp.islands.iter().any(|i| i.island_id == id && i.healthy));
+            if already_running {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "already_running", "island_id": id })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": format!("island {id} not found or unsupported") })),
+                )
+                    .into_response()
+            }
+        }
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -2895,5 +2909,94 @@ mod tests {
         assert_eq!(parsed.choices[0].text, "hello ");
         assert_eq!(parsed.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(*cancelled.lock().unwrap(), vec![parsed.id]);
+    }
+
+    #[tokio::test]
+    async fn admin_start_island_returns_ok_when_already_running_and_not_found_when_missing() {
+        use sm75_core::{EngineHandle, Sm75Config};
+
+        struct IslandMockExecutor {
+            inner: crate::executor::EchoMockExecutor,
+        }
+        impl EngineHandle for IslandMockExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.inner.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.inner.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.inner.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        impl RequestExecutor for IslandMockExecutor {
+            fn submit(
+                &self,
+                req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                self.inner.submit(req)
+            }
+            fn cancel(&self, request_id: &str) {
+                self.inner.cancel(request_id)
+            }
+            fn dp_telemetry(&self) -> Option<crate::executor::DpTelemetrySummary> {
+                Some(crate::executor::DpTelemetrySummary {
+                    num_islands: 2,
+                    healthy_islands: 1,
+                    islands: vec![
+                        crate::executor::DpIslandMetric {
+                            island_id: 0,
+                            healthy: true,
+                            ..Default::default()
+                        },
+                        crate::executor::DpIslandMetric {
+                            island_id: 1,
+                            healthy: false,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+            }
+            fn start_island(&self, _island_id: usize) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let mut cfg = Sm75Config::default();
+        cfg.api_key = Some("secret".to_string());
+        cfg.normalize_and_validate().unwrap();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(IslandMockExecutor {
+            inner: crate::executor::EchoMockExecutor::new(cfg, Arc::clone(&tok)),
+        });
+        let state = Arc::new(ServerState::new(exec, tok));
+        let addr = spawn_routes_test_server(state).await;
+
+        let (st0, _, body0) = http_call(
+            addr,
+            "POST",
+            "/admin/islands/0/start",
+            &[("authorization", "Bearer secret")],
+            None,
+        )
+        .await;
+        assert_eq!(st0, 200, "body: {body0}");
+        let v0: serde_json::Value = serde_json::from_str(&body0).unwrap();
+        assert_eq!(v0["status"], "already_running");
+        assert_eq!(v0["island_id"], 0);
+
+        let (st9, _, body9) = http_call(
+            addr,
+            "POST",
+            "/admin/islands/9/start",
+            &[("authorization", "Bearer secret")],
+            None,
+        )
+        .await;
+        assert_eq!(st9, 404, "body: {body9}");
     }
 }

@@ -1670,20 +1670,30 @@ struct Pool3GpuCheckpointBank {
 }
 
 struct SharedPool3RankCache {
-    entries: HashMap<u64, (i32, Arc<[u8]>)>,
-    order: VecDeque<u64>,
+    entries: HashMap<u64, (u64, i32, Arc<[u8]>)>,
+    lru: std::collections::BTreeSet<(u64, u64)>,
+    next_gen: u64,
     max_bytes: u64,
     used_bytes: u64,
+    ref_count: usize,
 }
 
 impl SharedPool3RankCache {
     fn new(max_bytes: u64) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            lru: std::collections::BTreeSet::new(),
+            next_gen: 1,
             max_bytes,
             used_bytes: 0,
+            ref_count: 0,
         }
+    }
+
+    fn bump_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        g
     }
 
     fn put(&mut self, key: u64, token_offset: i32, payload: Arc<[u8]>) {
@@ -1691,32 +1701,46 @@ impl SharedPool3RankCache {
             return;
         }
         let len = payload.len() as u64;
-        if let Some((_, prev)) = self.entries.remove(&key) {
+        if let Some((old_gen, _, prev)) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(prev.len() as u64);
-            self.order.retain(|&k| k != key);
+            self.lru.remove(&(old_gen, key));
         }
         while self.used_bytes.saturating_add(len) > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, oldest)) = self.lru.pop_first() else {
                 break;
             };
-            if let Some((_, old_val)) = self.entries.remove(&oldest) {
+            if let Some((_, _, old_val)) = self.entries.remove(&oldest) {
                 self.used_bytes = self.used_bytes.saturating_sub(old_val.len() as u64);
             }
         }
+        let gen = self.bump_gen();
         self.used_bytes = self.used_bytes.saturating_add(len);
-        self.entries.insert(key, (token_offset, payload));
-        self.order.push_back(key);
+        self.entries.insert(key, (gen, token_offset, payload));
+        self.lru.insert((gen, key));
     }
 
     fn get(&mut self, key: u64, expected_len: usize) -> Option<(i32, Arc<[u8]>)> {
-        let (tok_off, payload) = self.entries.get(&key)?;
-        if payload.len() != expected_len {
-            return None;
+        let (old_gen, tok_off, payload) = {
+            let (old_gen, tok_off, payload) = self.entries.get(&key)?;
+            if payload.len() != expected_len {
+                return None;
+            }
+            (*old_gen, *tok_off, Arc::clone(payload))
+        };
+        self.lru.remove(&(old_gen, key));
+        let new_gen = self.bump_gen();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = new_gen;
         }
-        let res = (*tok_off, Arc::clone(payload));
-        self.order.retain(|&k| k != key);
-        self.order.push_back(key);
-        Some(res)
+        self.lru.insert((new_gen, key));
+        Some((tok_off, payload))
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.used_bytes = 0;
     }
 }
 
@@ -1726,6 +1750,34 @@ fn shared_pool3_registry() -> &'static std::sync::Mutex<HashMap<(u64, usize), Sh
         std::sync::Mutex<HashMap<(u64, usize), SharedPool3RankCache>>,
     > = std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn retain_shared_pool3_cache_ref(key: (u64, usize), max_bytes: u64) {
+    if let Ok(mut reg) = shared_pool3_registry().lock() {
+        let cache = reg
+            .entry(key)
+            .or_insert_with(|| SharedPool3RankCache::new(max_bytes));
+        cache.max_bytes = max_bytes;
+        cache.ref_count = cache.ref_count.saturating_add(1);
+    }
+}
+
+fn release_shared_pool3_cache_ref(key: (u64, usize)) {
+    if let Ok(mut reg) = shared_pool3_registry().lock() {
+        if let Some(cache) = reg.get_mut(&key) {
+            cache.ref_count = cache.ref_count.saturating_sub(1);
+            if cache.ref_count == 0 {
+                reg.remove(&key);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn clear_shared_pool3_cache_for_key(key: (u64, usize)) {
+    if let Ok(mut reg) = shared_pool3_registry().lock() {
+        reg.remove(&key);
+    }
 }
 
 fn shared_pool3_budget_bytes_per_rank(tp: usize) -> u64 {
@@ -1811,20 +1863,25 @@ fn save_pool3_snapshot_file(
     max_dir_bytes: u64,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{key:016x}.p3"));
-    let tmp = dir.join(format!("{key:016x}.p3.tmp"));
+    let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{key:016x}.p3.tmp.{}.{tmp_id}",
+        std::process::id()
+    ));
     let crc = pool3_crc32(bytes);
-    let mut out = Vec::with_capacity(POOL3_DISK_HEADER_BYTES + bytes.len());
-    out.extend_from_slice(POOL3_DISK_MAGIC);
-    out.extend_from_slice(&token_offset.to_le_bytes());
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(bytes);
+    let mut header = [0u8; POOL3_DISK_HEADER_BYTES];
+    header[0..8].copy_from_slice(POOL3_DISK_MAGIC);
+    header[8..12].copy_from_slice(&token_offset.to_le_bytes());
+    header[12..16].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&crc.to_le_bytes());
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&out)?;
+        f.write_all(&header)?;
+        f.write_all(bytes)?;
         f.sync_data()?;
     }
     std::fs::rename(&tmp, &path)?;
@@ -1909,7 +1966,19 @@ impl Pool3GpuCheckpointBank {
     }
 
     fn set_shared_cache_key(&mut self, ns: u64, rank: usize, max_bytes: u64) {
-        self.shared_cache_key = Some((ns, rank));
+        let new_key = (ns, rank);
+        if let Some(old_key) = self.shared_cache_key.replace(new_key) {
+            if old_key != new_key {
+                release_shared_pool3_cache_ref(old_key);
+                retain_shared_pool3_cache_ref(new_key, max_bytes);
+            } else if let Ok(mut reg) = shared_pool3_registry().lock() {
+                if let Some(cache) = reg.get_mut(&new_key) {
+                    cache.max_bytes = max_bytes;
+                }
+            }
+        } else {
+            retain_shared_pool3_cache_ref(new_key, max_bytes);
+        }
         self.shared_cache_max_bytes = max_bytes;
     }
 
@@ -2248,18 +2317,29 @@ impl Pool3GpuCheckpointBank {
                 }
                 let ev = runtime.create_event()?;
                 ev.record(stream)?;
-                if self.disk_writer_tx.is_some() || self.shared_cache_key.is_some() {
-                    let _ = ev.synchronize();
-                    let total_b = self.host_slab_slot_bytes();
+                let total_b = self.host_slab_slot_bytes();
+                let publish_shared = self.shared_cache_key.is_some()
+                    && self.shared_cache_max_bytes > 0
+                    && (total_b as u64) <= self.shared_cache_max_bytes;
+                let publish_disk = self.disk_writer_tx.is_some();
+                if publish_shared || publish_disk {
+                    if let Err(err) = ev.synchronize() {
+                        if let Some(ref mut slab) = self.host_slab {
+                            slab.free_slot(slab_slot);
+                        }
+                        return Err(err);
+                    }
                     let payload: Arc<[u8]> = Arc::from(unsafe {
                         std::slice::from_raw_parts(base_addr as *const u8, total_b)
                     });
-                    if let Some(cache_key) = self.shared_cache_key {
-                        if let Ok(mut reg) = shared_pool3_registry().lock() {
-                            let cache = reg.entry(cache_key).or_insert_with(|| {
-                                SharedPool3RankCache::new(self.shared_cache_max_bytes)
-                            });
-                            cache.put(spill_key, token_offset, Arc::clone(&payload));
+                    if publish_shared {
+                        if let Some(cache_key) = self.shared_cache_key {
+                            if let Ok(mut reg) = shared_pool3_registry().lock() {
+                                let cache = reg.entry(cache_key).or_insert_with(|| {
+                                    SharedPool3RankCache::new(self.shared_cache_max_bytes)
+                                });
+                                cache.put(spill_key, token_offset, Arc::clone(&payload));
+                            }
                         }
                     }
                     if let Some(ref tx) = self.disk_writer_tx {
@@ -2303,6 +2383,18 @@ impl Pool3GpuCheckpointBank {
             Some(hit) => hit,
             None => {
                 let expected = self.host_slab_slot_bytes();
+                enum RestoredPool3Bytes {
+                    Shared(Arc<[u8]>),
+                    Disk(Vec<u8>),
+                }
+                impl RestoredPool3Bytes {
+                    fn as_slice(&self) -> &[u8] {
+                        match self {
+                            Self::Shared(arc) => arc.as_ref(),
+                            Self::Disk(vec) => vec.as_slice(),
+                        }
+                    }
+                }
                 let found = self
                     .shared_cache_key
                     .and_then(|cache_key| {
@@ -2312,10 +2404,11 @@ impl Pool3GpuCheckpointBank {
                             .get_mut(&cache_key)
                             .and_then(|c| c.get(key, expected))
                     })
-                    .map(|(off, arc)| (off, arc.to_vec()))
+                    .map(|(off, arc)| (off, RestoredPool3Bytes::Shared(arc)))
                     .or_else(|| {
                         let disk_dir = self.disk_dir.as_ref()?;
                         load_pool3_snapshot_file(disk_dir, key, expected)
+                            .map(|(off, bytes)| (off, RestoredPool3Bytes::Disk(bytes)))
                     });
                 let Some((disk_tok_off, disk_bytes)) = found else {
                     return Ok(false);
@@ -2334,7 +2427,7 @@ impl Pool3GpuCheckpointBank {
                     })?;
                 unsafe {
                     let dst = std::slice::from_raw_parts_mut(base_addr as *mut u8, expected);
-                    dst.copy_from_slice(&disk_bytes);
+                    dst.copy_from_slice(disk_bytes.as_slice());
                 }
                 self.host_spill.insert(
                     key,
@@ -2404,6 +2497,9 @@ impl Drop for Pool3GpuCheckpointBank {
         drop(self.disk_writer_tx.take());
         if let Some(handle) = self.disk_writer_handle.take() {
             let _ = handle.join();
+        }
+        if let Some(cache_key) = self.shared_cache_key.take() {
+            release_shared_pool3_cache_ref(cache_key);
         }
     }
 }
@@ -15637,10 +15733,16 @@ impl ModelForward for Qwen4FullGpuRunner {
                                 "Pool 3 P2P null GDN SSM base ptr".to_string(),
                             ));
                         }
+                        let dst_off = d_idx.checked_mul(ssm_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P GDN SSM dst offset overflow".to_string())
+                        })?;
+                        let src_off = s_idx.checked_mul(ssm_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P GDN SSM src offset overflow".to_string())
+                        })?;
                         self.runtime.memcpy_peer_async(
-                            (dst_s as *mut u8).add(d_idx * ssm_b) as *mut c_void,
+                            (dst_s as *mut u8).add(dst_off) as *mut c_void,
                             peer.device_id,
-                            (src_s as *const u8).add(s_idx * ssm_b) as *const c_void,
+                            (src_s as *const u8).add(src_off) as *const c_void,
                             local.device_id,
                             ssm_b,
                             &self.stream,
@@ -15654,10 +15756,16 @@ impl ModelForward for Qwen4FullGpuRunner {
                                 "Pool 3 P2P null GDN conv base ptr".to_string(),
                             ));
                         }
+                        let dst_off = d_idx.checked_mul(conv_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P GDN conv dst offset overflow".to_string())
+                        })?;
+                        let src_off = s_idx.checked_mul(conv_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P GDN conv src offset overflow".to_string())
+                        })?;
                         self.runtime.memcpy_peer_async(
-                            (dst_c as *mut u8).add(d_idx * conv_b) as *mut c_void,
+                            (dst_c as *mut u8).add(dst_off) as *mut c_void,
                             peer.device_id,
-                            (src_c as *const u8).add(s_idx * conv_b) as *const c_void,
+                            (src_c as *const u8).add(src_off) as *const c_void,
                             local.device_id,
                             conv_b,
                             &self.stream,
@@ -15675,10 +15783,16 @@ impl ModelForward for Qwen4FullGpuRunner {
                                 "Pool 3 P2P null PLE conv base ptr".to_string(),
                             ));
                         }
+                        let dst_off = d_idx.checked_mul(ple_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P PLE conv dst offset overflow".to_string())
+                        })?;
+                        let src_off = s_idx.checked_mul(ple_b).ok_or_else(|| {
+                            Sm75Error::InvalidConfig("Pool 3 P2P PLE conv src offset overflow".to_string())
+                        })?;
                         self.runtime.memcpy_peer_async(
-                            (dst_p as *mut u8).add(d_idx * ple_b) as *mut c_void,
+                            (dst_p as *mut u8).add(dst_off) as *mut c_void,
                             peer.device_id,
-                            (src_p as *const u8).add(s_idx * ple_b) as *const c_void,
+                            (src_p as *const u8).add(src_off) as *const c_void,
                             local.device_id,
                             ple_b,
                             &self.stream,
@@ -18474,5 +18588,70 @@ mod tests {
 
         // 11 GiB 2080Ti TP=4: free ~10.2 GiB, est_base ~5.34 GiB, est_vec4 ~4.3 GiB -> remaining ~0.56 GiB < 4 GiB => FALSE!
         assert!(!should_enable_skinny_vec4((102 * gib) / 10, est_vec4_tp4, 4));
+    }
+
+    #[test]
+    fn shared_pool3_rank_cache_lru_eviction_and_refcount_cleanup() {
+        let mut cache = SharedPool3RankCache::new(8);
+        cache.put(1, 10, Arc::from([1u8, 2, 3, 4]));
+        cache.put(2, 20, Arc::from([5u8, 6, 7, 8]));
+        assert_eq!(cache.used_bytes, 8);
+        // Touch key 1 so key 2 becomes the oldest LRU entry.
+        let hit = cache.get(1, 4).unwrap();
+        assert_eq!(hit.0, 10);
+        // Inserting key 3 (4 bytes) must evict key 2, keeping key 1.
+        cache.put(3, 30, Arc::from([9u8, 10, 11, 12]));
+        assert!(cache.get(1, 4).is_some());
+        assert!(cache.get(2, 4).is_none());
+        assert!(cache.get(3, 4).is_some());
+        assert_eq!(cache.used_bytes, 8);
+        cache.clear();
+        assert_eq!(cache.used_bytes, 0);
+        assert!(cache.entries.is_empty());
+        assert!(cache.lru.is_empty());
+
+        // Refcounting prevents wiping a live peer island sharing the same `(ns, rank)` key.
+        let key = (0xDEAD_BEEF_CAFE_0042, 3);
+        clear_shared_pool3_cache_for_key(key);
+        retain_shared_pool3_cache_ref(key, 64);
+        retain_shared_pool3_cache_ref(key, 64);
+        if let Ok(mut reg) = shared_pool3_registry().lock() {
+            reg.get_mut(&key)
+                .unwrap()
+                .put(7, 128, Arc::from([0xAAu8; 8]));
+        }
+        release_shared_pool3_cache_ref(key);
+        // One live ref remains -> entry must still be present.
+        assert!(shared_pool3_registry()
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .and_then(|c| c.get(7, 8))
+            .is_some());
+        release_shared_pool3_cache_ref(key);
+        // Last ref released -> registry entry must be removed.
+        assert!(!shared_pool3_registry().lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn save_pool3_snapshot_file_roundtrip_and_no_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm75-pool3-save-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let payload: Vec<u8> = (0..128).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+        save_pool3_snapshot_file(&dir, 0x1234_5678, 512, &payload, 1024 * 1024).unwrap();
+        let (tok_off, loaded) = load_pool3_snapshot_file(&dir, 0x1234_5678, payload.len()).unwrap();
+        assert_eq!(tok_off, 512);
+        assert_eq!(loaded, payload);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
