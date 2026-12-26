@@ -1785,7 +1785,13 @@ impl ContinuousBatchScheduler {
                 slot_mapping.push(phys_blk * (page_size as i64) + (blk_off as i64));
             }
 
-            if has_pending_vision {
+            let chunk_end = start_pos + token_ids.len();
+            let chunk_covers_vision = seq.vision_token_positions.is_empty()
+                || seq
+                    .vision_token_positions
+                    .iter()
+                    .any(|&p| (p as usize) >= start_pos && (p as usize) < chunk_end);
+            if has_pending_vision && chunk_covers_vision {
                 if let Some(vb) = seq.vision.clone() {
                     batch_vision = Some(vb);
                     seq.vision_dispatched = true;
@@ -1858,6 +1864,16 @@ impl ContinuousBatchScheduler {
                 (-1, -1)
             };
 
+            let step_vision_positions: Vec<u32> = if is_prefill {
+                let chunk_start = start_pos as u32;
+                let chunk_len = token_ids.len() as u32;
+                seq.vision_token_positions
+                    .iter()
+                    .filter_map(|&p| p.checked_sub(chunk_start).filter(|&rel| rel < chunk_len))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             step_sequences.push(SequenceStep {
                 seq_id: seq.seq_id,
                 token_ids,
@@ -1874,7 +1890,7 @@ impl ContinuousBatchScheduler {
                 draft_token_ids,
                 draft_tokens,
                 sampling: seq.sampling.clone(),
-                vision_token_positions: seq.vision_token_positions.clone(),
+                vision_token_positions: step_vision_positions,
             });
         }
 
