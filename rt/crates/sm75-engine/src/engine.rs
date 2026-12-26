@@ -325,7 +325,9 @@ pub struct Sm75Engine {
     shared_pool3_hashes: SharedPool3Hashes,
     hot_migrate_min_blocks: usize,
     hot_migrate_max_blocks: usize,
+    hot_migrate_timeout_ms: u64,
     p2p_kv_migrate_enabled: bool,
+    inflight_p2p: Arc<Mutex<HashSet<(usize, usize, u64)>>>,
     router_hooks: IslandRouterHooks,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
@@ -484,6 +486,11 @@ impl Sm75Engine {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(4096);
+        let hot_migrate_timeout_ms: u64 = std::env::var("SM75_HOT_MIGRATE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2000);
         let p2p_kv_migrate_enabled: bool = std::env::var("SM75_P2P_KV_MIGRATE")
             .ok()
             .map(|v| v.trim() != "0")
@@ -506,7 +513,9 @@ impl Sm75Engine {
             shared_pool3_hashes,
             hot_migrate_min_blocks,
             hot_migrate_max_blocks,
+            hot_migrate_timeout_ms,
             p2p_kv_migrate_enabled,
+            inflight_p2p: Arc::new(Mutex::new(HashSet::new())),
             router_hooks,
             router,
             request_routing,
@@ -732,27 +741,63 @@ impl Sm75Engine {
         };
         // On-demand hot KV migration when overload redirects a long prefix:
         // 1. Prefer direct intra-node GPU-to-GPU P2P copy (`cudaMemcpyPeerAsync`, bypassing host PCIe 3.0 x4 uplink).
-        // 2. Fall back seamlessly to the shared Tier-2 CPU offload pool on any failure or insufficient free VRAM.
-        if self.hot_migrate_min_blocks > 0
-            && decision.load_balanced_override
-            && decision.best_prefix_blocks >= self.hot_migrate_min_blocks
-        {
-            if let Some(src_id) = decision.best_prefix_island_id {
-                if src_id != island_idx {
-                    let total_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(500);
-                    let remaining = || total_deadline.saturating_duration_since(std::time::Instant::now());
-                    let mut hashes = sm75_kvcache::compute_block_hashes_with_mm_salts(
-                        &prompt_tokens,
-                        page_size,
-                        &mm_block_salts,
+        // 2. Deduplicate concurrent migrations of the same `(src, dst, prefix_tail_hash)`.
+        // 3. Fall back seamlessly to the shared Tier-2 CPU offload pool on any failure or insufficient free VRAM.
+        if decision.load_balanced_override && self.hot_migrate_min_blocks > 0 {
+            let best_src = decision.best_prefix_island_id;
+            let best_blks = decision.best_prefix_blocks;
+            if best_blks < self.hot_migrate_min_blocks || best_src.is_none() || best_src == Some(island_idx) {
+                tracing::info!(
+                    req_id = %req_id,
+                    src_island = ?best_src,
+                    dst_island = island_idx,
+                    best_prefix_blocks = best_blks,
+                    min_blocks = self.hot_migrate_min_blocks,
+                    "skipping hot KV migration on overload redirect"
+                );
+            } else if let Some(src_id) = best_src {
+                let total_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(self.hot_migrate_timeout_ms);
+                let remaining = || total_deadline.saturating_duration_since(std::time::Instant::now());
+                let mut hashes = sm75_kvcache::compute_block_hashes_with_mm_salts(
+                    &prompt_tokens,
+                    page_size,
+                    &mm_block_salts,
+                );
+                if self.hot_migrate_max_blocks > 0 && hashes.len() > self.hot_migrate_max_blocks {
+                    hashes.truncate(self.hot_migrate_max_blocks);
+                }
+                let dedup_key = (src_id, island_idx, hashes.last().copied().unwrap_or(0));
+                let is_leader = self.inflight_p2p.lock().insert(dedup_key);
+                if !is_leader {
+                    tracing::info!(
+                        req_id = %req_id,
+                        src_island = src_id,
+                        dst_island = island_idx,
+                        blocks = hashes.len(),
+                        "joining in-flight hot KV migration for identical prefix"
                     );
-                    if self.hot_migrate_max_blocks > 0
-                        && hashes.len() > self.hot_migrate_max_blocks
+                    while self.inflight_p2p.lock().contains(&dedup_key)
+                        && !remaining().is_zero()
                     {
-                        hashes.truncate(self.hot_migrate_max_blocks);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
+                } else {
+                    struct DedupGuard<'a> {
+                        set: &'a Mutex<HashSet<(usize, usize, u64)>>,
+                        key: (usize, usize, u64),
+                    }
+                    impl Drop for DedupGuard<'_> {
+                        fn drop(&mut self) {
+                            self.set.lock().remove(&self.key);
+                        }
+                    }
+                    let _dedup_guard = DedupGuard {
+                        set: &self.inflight_p2p,
+                        key: dedup_key,
+                    };
                     let mut p2p_migrated = 0usize;
+                    let mut skip_reason: Option<&'static str> = None;
                     if self.p2p_kv_migrate_enabled {
                         let dst_layouts_opt = self.islands.get(island_idx).and_then(|dst_lock| {
                             let guard = dst_lock.read();
@@ -762,7 +807,9 @@ impl Sm75Engine {
                         let src_has_p2p = self.islands.get(src_id).is_some_and(|src_lock| {
                             src_lock.read().as_ref().is_some_and(|s| s.has_full_p2p_layout())
                         });
-                        if let (true, Some(dst_layouts)) = (src_has_p2p, dst_layouts_opt) {
+                        if !(src_has_p2p && dst_layouts_opt.is_some()) {
+                            skip_reason = Some("missing_p2p_layout");
+                        } else if let Some(dst_layouts) = dst_layouts_opt {
                             let src_rx = self.islands.get(src_id).and_then(|l| {
                                 l.read()
                                     .as_ref()?
@@ -771,7 +818,9 @@ impl Sm75Engine {
                             let src_blocks = src_rx
                                 .and_then(|rx| rx.recv_timeout(remaining()).ok())
                                 .unwrap_or_default();
-                            if !src_blocks.is_empty() {
+                            if src_blocks.is_empty() {
+                                skip_reason = Some("empty_src_blocks_or_timeout");
+                            } else {
                                 let src_pin_hashes: Vec<sm75_kvcache::BlockHash> =
                                     src_blocks.iter().map(|&(h, _)| h).collect();
                                 let dst_rx = self.islands.get(island_idx).and_then(|l| {
@@ -783,7 +832,16 @@ impl Sm75Engine {
                                     .and_then(|rx| rx.recv_timeout(remaining()).ok())
                                     .unwrap_or_default();
                                 let n = src_blocks.len().min(dst_bids.len());
-                                if n > 0 {
+                                if n == 0 {
+                                    skip_reason = Some("no_dst_free_blocks_or_timeout");
+                                    if !dst_bids.is_empty() {
+                                        if let Some(l) = self.islands.get(island_idx) {
+                                            if let Some(dst) = l.read().as_ref() {
+                                                dst.release_reserved_p2p_blocks(dst_bids);
+                                            }
+                                        }
+                                    }
+                                } else {
                                     let pairs: Arc<Vec<(i32, i32)>> = Arc::new(
                                         src_blocks[..n]
                                             .iter()
@@ -791,6 +849,7 @@ impl Sm75Engine {
                                             .map(|(&(_, sb), &db)| (sb, db))
                                             .collect(),
                                     );
+                                    let t_copy = std::time::Instant::now();
                                     let copy_rx = self.islands.get(src_id).and_then(|l| {
                                         l.read()
                                             .as_ref()?
@@ -798,11 +857,16 @@ impl Sm75Engine {
                                     });
                                     // Wait until src finishes (or disconnects) so dst_bids are never
                                     // freed while an async GPU peer write is still in flight.
-                                    let copy_ok = match copy_rx {
-                                        Some(rx) => rx.recv().ok().and_then(|r| r.ok()).filter(|&b| b > 0),
+                                    let copy_res = match copy_rx {
+                                        Some(rx) => rx.recv().ok(),
                                         None => None,
                                     };
+                                    let copy_ok = copy_res
+                                        .as_ref()
+                                        .and_then(|r| r.as_ref().ok().copied())
+                                        .filter(|&b| b > 0);
                                     if let Some(bytes) = copy_ok {
+                                        let copy_ms = t_copy.elapsed().as_secs_f64() * 1e3;
                                         let entries: Vec<(sm75_kvcache::BlockHash, i32)> =
                                             src_blocks[..n]
                                                 .iter()
@@ -829,28 +893,43 @@ impl Sm75Engine {
                                                 }
                                             }
                                             p2p_migrated = n;
+                                            let gbps = if copy_ms > 0.0 {
+                                                (bytes as f64 / 1e9) / (copy_ms / 1e3)
+                                            } else {
+                                                0.0
+                                            };
                                             tracing::info!(
                                                 req_id = %req_id,
                                                 src_island = src_id,
                                                 dst_island = island_idx,
                                                 migrated_blocks = n,
                                                 copied_mib_tp_sum = bytes / (1024 * 1024),
+                                                copy_ms = format!("{copy_ms:.1}"),
+                                                gbps_tp_sum = format!("{gbps:.2}"),
                                                 "migrated hot KV prefix directly over GPU-to-GPU P2P"
                                             );
-                                        } else if let Some(l) = self.islands.get(island_idx) {
+                                        } else {
+                                            skip_reason = Some("dst_commit_timeout");
+                                            if let Some(l) = self.islands.get(island_idx) {
+                                                if let Some(dst) = l.read().as_ref() {
+                                                    dst.release_reserved_p2p_blocks(dst_bids);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        skip_reason = Some("p2p_copy_failed_or_zero");
+                                        tracing::warn!(
+                                            req_id = %req_id,
+                                            src_island = src_id,
+                                            dst_island = island_idx,
+                                            blocks = n,
+                                            copy_res = ?copy_res,
+                                            "P2P KV copy failed; falling back to shared CPU pool"
+                                        );
+                                        if let Some(l) = self.islands.get(island_idx) {
                                             if let Some(dst) = l.read().as_ref() {
                                                 dst.release_reserved_p2p_blocks(dst_bids);
                                             }
-                                        }
-                                    } else if let Some(l) = self.islands.get(island_idx) {
-                                        if let Some(dst) = l.read().as_ref() {
-                                            dst.release_reserved_p2p_blocks(dst_bids);
-                                        }
-                                    }
-                                } else if !dst_bids.is_empty() {
-                                    if let Some(l) = self.islands.get(island_idx) {
-                                        if let Some(dst) = l.read().as_ref() {
-                                            dst.release_reserved_p2p_blocks(dst_bids);
                                         }
                                     }
                                 }
@@ -862,6 +941,8 @@ impl Sm75Engine {
                                 }
                             }
                         }
+                    } else {
+                        skip_reason = Some("p2p_disabled");
                     }
                     if p2p_migrated == 0 {
                         let rx_opt = self.islands.get(src_id).and_then(|src_lock| {
@@ -870,18 +951,17 @@ impl Sm75Engine {
                                 .as_ref()?
                                 .try_enqueue_export_prefix(hashes, remaining())
                         });
-                        if let Some(rx) = rx_opt {
-                            let exported = rx.recv_timeout(remaining()).unwrap_or(0);
-                            if exported > 0 {
-                                tracing::info!(
-                                    req_id = %req_id,
-                                    src_island = src_id,
-                                    dst_island = island_idx,
-                                    exported_blocks = exported,
-                                    "migrated hot KV prefix via shared CPU pool fallback"
-                                );
-                            }
-                        }
+                        let exported = rx_opt
+                            .and_then(|rx| rx.recv_timeout(remaining()).ok())
+                            .unwrap_or(0);
+                        tracing::info!(
+                            req_id = %req_id,
+                            src_island = src_id,
+                            dst_island = island_idx,
+                            skip_reason = skip_reason.unwrap_or("unknown"),
+                            exported_blocks = exported,
+                            "P2P hot KV migration skipped/failed; CPU fallback result"
+                        );
                     }
                 }
             }
