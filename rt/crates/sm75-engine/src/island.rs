@@ -342,6 +342,7 @@ fn resolve_external_pool3_ready_from_str(
 
 pub(crate) type SharedDiskStore = Arc<Mutex<Option<Arc<DiskKvOffloadStore>>>>;
 pub(crate) type SharedCpuStore = Arc<Mutex<Option<Arc<CpuKvOffloadStore>>>>;
+pub(crate) type SharedPool3Hashes = Arc<Mutex<HashSet<sm75_kvcache::BlockHash>>>;
 
 fn init_cpu_kv_offload_store(
     island_id: usize,
@@ -752,6 +753,7 @@ impl EngineIsland {
         router_hooks: Option<IslandRouterHooks>,
         shared_disk: Option<SharedDiskStore>,
         shared_cpu: Option<SharedCpuStore>,
+        shared_pool3_hashes: Option<SharedPool3Hashes>,
     ) -> Result<Self> {
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -799,6 +801,7 @@ impl EngineIsland {
                     router_hooks,
                     shared_disk,
                     shared_cpu,
+                    shared_pool3_hashes,
                     inbox_clone,
                     kv_cache_clone,
                     exec_plan_clone,
@@ -1153,6 +1156,7 @@ fn island_coordinator_main(
     router_hooks: Option<IslandRouterHooks>,
     shared_disk: Option<SharedDiskStore>,
     shared_cpu: Option<SharedCpuStore>,
+    shared_pool3_hashes: Option<SharedPool3Hashes>,
     inbox: Arc<IslandInbox>,
     kv_stats_cache: Arc<RwLock<KvPoolStats>>,
     last_execution_plan: Arc<RwLock<ExecutionPlan>>,
@@ -1227,6 +1231,9 @@ fn island_coordinator_main(
         // live on per-rank GPU workers; this prevents falling back to synthetic metadata-only
         // `block_id.to_le_bytes()` tags or inflating `gpu_to_cpu_bytes` / `cpu_to_gpu_bytes`!
         let mut kv = KvCacheManager::new_with_shared_offload(plan, offload);
+        if let Some(ref set) = shared_pool3_hashes {
+            kv.attach_shared_pool3_hashes(Arc::clone(set));
+        }
         kv.set_external_gpu_dma(true);
         kv.set_leaf_idle_seconds(leaf_idle_seconds);
         kv.attach_metrics(Arc::clone(&metrics));
@@ -3501,6 +3508,7 @@ mod tests {
             None,
             Arc::clone(&metrics),
             spec_enabled,
+            None,
             None,
             None,
             None,

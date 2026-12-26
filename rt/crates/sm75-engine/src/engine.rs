@@ -10,7 +10,9 @@
 //! (`submit_request`, `submit_generation`, `submit_generation_unbounded`, `abort_request`,
 //! `set_spec_enabled`, `shutdown`) directly compatible with `sm75-server`'s `RequestExecutor`.
 
-use crate::island::{EngineIsland, IslandRouterHooks, SharedCpuStore, SharedDiskStore};
+use crate::island::{
+    EngineIsland, IslandRouterHooks, SharedCpuStore, SharedDiskStore, SharedPool3Hashes,
+};
 use crate::worker::P2pDomainTopology;
 use parking_lot::{Mutex, RwLock};
 use sm75_core::{
@@ -320,6 +322,7 @@ pub struct Sm75Engine {
     real_ple_table: Option<Arc<RealPleDiskTable>>,
     shared_disk: SharedDiskStore,
     shared_cpu: SharedCpuStore,
+    shared_pool3_hashes: SharedPool3Hashes,
     hot_migrate_min_blocks: usize,
     hot_migrate_max_blocks: usize,
     router_hooks: IslandRouterHooks,
@@ -435,6 +438,7 @@ impl Sm75Engine {
 
         let shared_disk: SharedDiskStore = Arc::new(Mutex::new(None));
         let shared_cpu: SharedCpuStore = Arc::new(Mutex::new(None));
+        let shared_pool3_hashes: SharedPool3Hashes = Arc::new(Mutex::new(HashSet::new()));
         let mut islands = Vec::with_capacity(dp);
         for island_plan in &topology_plan.island_plans {
             let island = EngineIsland::start(
@@ -450,6 +454,7 @@ impl Sm75Engine {
                 Some(router_hooks.clone()),
                 Some(Arc::clone(&shared_disk)),
                 Some(Arc::clone(&shared_cpu)),
+                Some(Arc::clone(&shared_pool3_hashes)),
             )?;
             islands.push(RwLock::new(Some(island)));
         }
@@ -492,6 +497,7 @@ impl Sm75Engine {
             real_ple_table,
             shared_disk,
             shared_cpu,
+            shared_pool3_hashes,
             hot_migrate_min_blocks,
             hot_migrate_max_blocks,
             router_hooks,
@@ -1101,6 +1107,7 @@ impl Sm75Engine {
             Some(self.router_hooks.clone()),
             Some(Arc::clone(&self.shared_disk)),
             Some(Arc::clone(&self.shared_cpu)),
+            Some(Arc::clone(&self.shared_pool3_hashes)),
         )?;
         if self.shut_down.load(Ordering::Acquire) {
             island.shutdown();

@@ -39,6 +39,7 @@ pub struct KvCacheManager {
     pool3: Pool3CheckpointStore,
     offload: Option<Arc<CpuKvOffloadStore>>,
     state_tier: Option<PremixStateTierManager>,
+    shared_pool3_hashes: Option<Arc<parking_lot::Mutex<std::collections::HashSet<BlockHash>>>>,
     metrics: Option<Arc<EngineMetrics>>,
     prefix_hit_tokens: u64,
     prefix_query_tokens: u64,
@@ -86,6 +87,7 @@ impl KvCacheManager {
             pool3,
             offload,
             state_tier: None,
+            shared_pool3_hashes: None,
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -127,6 +129,7 @@ impl KvCacheManager {
             pool3,
             offload,
             state_tier: None,
+            shared_pool3_hashes: None,
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -205,6 +208,19 @@ impl KvCacheManager {
         )?;
         self.attach_state_tier(tier);
         Ok(())
+    }
+
+    pub fn attach_shared_pool3_hashes(
+        &mut self,
+        hashes: Arc<parking_lot::Mutex<std::collections::HashSet<BlockHash>>>,
+    ) {
+        self.shared_pool3_hashes = Some(hashes);
+    }
+
+    pub fn shared_pool3_ready(&self, hash: BlockHash) -> bool {
+        self.shared_pool3_hashes
+            .as_ref()
+            .is_some_and(|set| set.lock().contains(&hash))
     }
 
     pub fn state_tier(&self) -> Option<&PremixStateTierManager> {
@@ -591,6 +607,9 @@ impl KvCacheManager {
     pub fn commit_external_pool3_host_spill(&mut self, block_hash: BlockHash) -> bool {
         if block_hash == 0 {
             return false;
+        }
+        if let Some(ref set) = self.shared_pool3_hashes {
+            set.lock().insert(block_hash);
         }
         self.pool3.mark_external_host_payload(block_hash, true)
     }
@@ -1236,7 +1255,7 @@ impl KvCacheManager {
                     .state_tier
                     .as_ref()
                     .is_some_and(|t| t.is_l2_ready(h));
-                if self.pool3.is_restorable_from_cpu(h) || l2_ready {
+                if self.pool3.is_restorable_from_cpu(h) || self.shared_pool3_ready(h) || l2_ready {
                     deepest_ckpt = Some(deepest_ckpt.map_or(idx, |prev| prev.max(idx)));
                 }
             }
@@ -1245,7 +1264,7 @@ impl KvCacheManager {
                     .state_tier
                     .as_ref()
                     .is_some_and(|t| t.is_l2_ready(h));
-                if self.pool3.is_restorable_from_cpu(h) || l2_ready {
+                if self.pool3.is_restorable_from_cpu(h) || self.shared_pool3_ready(h) || l2_ready {
                     deepest_ckpt = Some(m.matched_gpu_blocks + offset);
                 }
             }
