@@ -298,8 +298,8 @@ try {
   assert(tplCalls.at(-1)[0].endsWith('/delete'));
   assert.equal(st.list('template').length, 0);
 
-  // Verify migration upgrades legacy v0.1.8-beta9 -> v0.2.1-rt-ultra: resets stale 5376/1280, 4096 & static 262144 while keeping user seqs, custom k and switching to sm75-rt
-  assert.equal(TEMPLATE_VERSION, 'v0.2.1-rt-ultra');
+  // Verify migration upgrades legacy v0.1.8-beta9 -> v0.2.1-rt-ultra-r1: resets stale 5376/1280, 4096 & static 262144 while keeping user seqs, custom k and switching to sm75-rt
+  assert.equal(TEMPLATE_VERSION, 'v0.2.1-rt-ultra-r1');
   const staleProfile = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', method: 'none', kv: 'fp8', seqs: 4, context: 262144, batch: 5376, threshold: 1280});
   staleProfile.engineRuntime = 'vllm';
   staleProfile.args.push('--hf-overrides', JSON.stringify({text_config: {num_experts_per_tok: 4}}));
@@ -400,7 +400,12 @@ try {
   assert.ok(serverSrc.includes('base.push("--model", rawModel)'), 'plan must safely forward active profile --model');
   assert.ok(serverSrc.includes('base.push("--tensor-parallel-size", rawTp)'), 'plan must safely forward whitelisted --tensor-parallel-size');
   assert.ok(serverSrc.includes('base.push("--vision", "off")'), 'plan must forward --vision off when vision disabled');
-  assert.ok(serverSrc.indexOf('"/api/diagnostics/doctor"') < serverSrc.indexOf('bridge.emit("request"'), 'diagnostics routes must be excluded from harness bridge');
+  assert.ok(serverSrc.includes('"/api/diagnostics/doctor"') && serverSrc.indexOf('"/api/diagnostics/doctor"') < serverSrc.indexOf('bridge.emit("request"'), 'diagnostics routes must be excluded from harness bridge');
+  // Regression guards: Muse dot-IDs (muse-glimmer-1.5-30b-*) accepted by profile/chat routes & telemetry, and runtime synced before refreshProfileCards
+  assert.ok(serverSrc.includes('[a-z0-9][a-z0-9.-]{0,47}') && !serverSrc.includes('([a-z0-9-]+)\\/(.+)$'), 'server.mjs /api/profiles/:id/:action must accept dot-containing IDs such as muse-glimmer-1.5-30b-long');
+  const appSrc = fs.readFileSync(path.join(src, 'app.js'), 'utf8');
+  const refreshFn = appSrc.match(/async function refresh\(\)[\s\S]*?const sys =/)?.[0] || '';
+  assert.ok(refreshFn.indexOf("api('/console-api/runtime')") > 0 && refreshFn.indexOf("api('/console-api/runtime')") < refreshFn.indexOf('refreshProfileCards()'), 'app.js refresh() must sync /console-api/runtime before refreshProfileCards()');
 
   // Verify quick-chat composer HTML aligns with DSH workbench structure
   const htmlSrc = fs.readFileSync(path.join(src, 'index.html'), 'utf8');

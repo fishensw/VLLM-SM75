@@ -19,7 +19,7 @@ export function deletedBootProfile(profiles,store,boot,env={}) {
 }
 
 export async function deleteRuntimeProfile({id,profiles,profilesPath,store,status,locks,write=persistProfiles}) {
-  if(!/^[a-z0-9][a-z0-9-]{0,47}$/.test(id||''))throw Error('配置ID无效');
+  if(!/^[a-z0-9][a-z0-9.-]{0,47}$/.test(id||'')||String(id).includes('..')||String(id).endsWith('.'))throw Error('配置ID无效');
   const p=profiles.find(p=>p.id===id);if(!p)throw Error('配置不存在或已删除');
   if(locks.has(id)||locks.has('model-switch')||locks.has('model-delete'))throw Error('配置操作进行中，请稍后重试');
   locks.add(id);locks.add('model-switch');

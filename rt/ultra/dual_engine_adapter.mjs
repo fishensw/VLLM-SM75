@@ -485,7 +485,7 @@ export function resolveSpecConfig(args, arch = null, env = {}) {
       return {
         method: "dflash2",
         draftModel: draftModel || null,
-        numSpecTokens: numSpec ?? (isMuseDraft ? 15 : 7),
+        numSpecTokens: numSpec ?? 7,
         adaptive: isMuseDraft ? (adaptiveFlag ?? adaptiveEnv ?? true) : false,
       };
     }

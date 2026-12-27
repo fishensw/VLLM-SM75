@@ -579,6 +579,13 @@ describe("Test 4: card-rules.mjs / chat-config.mjs / model-launch.mjs contract",
     assert.equal(identify(MUSE_MULTI_ID), MUSE_MULTI_ID);
     assert.equal(identify({id: "personal-muse", personal: true}), null);
 
+    const museDef = resolveCard(templates, MUSE_LONG_ID);
+    assert.equal(selectionOf(museDef).method, "none", "Muse long card must default to speculative decoding OFF");
+    const museMultiDef = resolveCard(templates, MUSE_MULTI_ID);
+    assert.equal(selectionOf(museMultiDef).method, "none", "Muse multi card must default to speculative decoding OFF");
+    const museDflash = resolveCard(templates, MUSE_LONG_ID, {method: "dflash"});
+    assert.equal(selectionOf(museDflash).draftTokens, 7, "Muse DFlash2 must default to 7 draft tokens when enabled");
+
     const topologies = [
       {cardId: MUSE_MULTI_ID, tp: 2, dp: 1, gpus: "0,1"},
       {cardId: MUSE_LONG_ID, tp: 4, dp: 1, gpus: "0,1,2,3"},
@@ -775,7 +782,7 @@ describe("Test 4: card-rules.mjs / chat-config.mjs / model-launch.mjs contract",
     }
     const q4Tp4 = resolveCard(templates, "qwen4-35b-a3b-multi", {weight: "nvfp4", tp: 4});
     assert.equal(selectionOf(q4Tp4).ep, 4);
-    assert.equal(selectionOf(q4Tp4).kv, "nvfp4");
+    assert.equal(selectionOf(q4Tp4).kv, "fp8");
     const q4Tp8 = resolveCard(templates, "qwen4-35b-a3b-multi", {weight: "fp8", tp: 8});
     assert.equal(selectionOf(q4Tp8).ep, 4);
     assert.equal(selectionOf(q4Tp8).dcp, 4);

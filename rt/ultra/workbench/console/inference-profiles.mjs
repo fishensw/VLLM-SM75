@@ -9,7 +9,7 @@ export function inferenceProfiles() {
 }
 export function inferenceProfile(id, model, settings={cacheRoot:'/data/cache'}) {
   let original=inferenceProfiles().find(p=>p.id===id);
-  if(!original && /^[a-z0-9-]{1,48}$/.test(id)){
+  if(!original && /^[a-z0-9][a-z0-9.-]{0,47}$/.test(id) && !id.includes('..') && !id.endsWith('.')){
     const file=path.join(directory,'..','legacy-profiles',id+'.json');
     if(fs.existsSync(file))original=JSON.parse(fs.readFileSync(file,'utf8'));
   }

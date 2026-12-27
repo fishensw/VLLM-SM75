@@ -102,7 +102,7 @@ export function summarizeV030(m){
 }
 export class Telemetry {
  constructor(root){this.root=root;this.rows=new Map();this.lastSave=new Map();this.failed=new Set();this.flushSeq=0;fs.mkdirSync(root,{recursive:true});}
- file(id){if(!/^[a-z0-9-]+$/.test(id))throw Error('invalid telemetry id');return path.join(this.root,id+'.json');}
+ file(id){if(!/^[a-z0-9][a-z0-9.-]{0,63}$/.test(id)||id.includes('..')||id.endsWith('.'))throw Error('invalid telemetry id');return path.join(this.root,id+'.json');}
  prune(validIds){const allowed=validIds instanceof Set?validIds:new Set(validIds);for(const id of [...this.rows.keys()]){if(!allowed.has(id)){this.rows.delete(id);this.lastSave.delete(id);this.failed.delete(id);}}}
  serialize(id){const rows=this.read(id);if(metrics.pruneHistory)metrics.pruneHistory(rows);let data=JSON.stringify(rows);while(data.length>2_000_000&&rows.length>2){rows.shift();data=JSON.stringify(rows);}return data;}
  read(id){if(!this.rows.has(id)){try{const loaded=JSON.parse(fs.readFileSync(this.file(id)));this.rows.set(id,metrics.pruneHistory?metrics.pruneHistory(loaded):loaded);}catch{this.rows.set(id,[]);}}const rows=this.rows.get(id);while(rows.length&&rows[0].t<Date.now()-900000)rows.shift();return rows;}

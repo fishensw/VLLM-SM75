@@ -11,13 +11,19 @@ export function managedHarnessConfig(profile) {
   const args = profile.args;
   const model = argValue(args, '--served-model-name', args[0]);
   const contextWindow = resolvedWindow(profile) ?? parseTokenCount(argValue(args, '--max-model-len'), {auto: true});
+  const cfg = chatConfig(profile);
+  // DSH 0.2.2-rc.5 llm-pi-ai provider schema accepts only "text" and "image";
+  // keep "video" in Ultra Quick Chat / /console-api/session while keeping DSH schema valid.
+  const dshInput = Array.isArray(cfg.input)
+    ? cfg.input.filter(m => m === 'text' || m === 'image')
+    : ['text'];
   return {
     provider: {
       apiKeyEnv: 'SM75_ENGINE_KEY', api: 'openai-completions', thinkingBudgets,
-      ...(chatConfig(profile).thinkingParser === 'qwen4' ? {reasoning:'high'} : {}),
+      ...(cfg.thinkingParser === 'qwen4' ? {reasoning:'high'} : {}),
       baseURL: `http://127.0.0.1:${profile.port}/v1`,
       compat: {supportsDeveloperRole: false, maxTokensField: 'max_tokens'},
-      models: [{id: model, input: chatConfig(profile).input, ...harnessThinking(profile),
+      models: [{id: model, input: dshInput.length ? dshInput : ['text'], ...harnessThinking(profile),
         ...(contextWindow > 0 ? {contextWindow} : {})}],
     },
     defaultModel: {provider: 'sm75-local', model},

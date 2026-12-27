@@ -68,7 +68,7 @@
     "--limit-mm-per-prompt",
     "{\"image\":32,\"video\":0,\"audio\":0}",
     "--speculative-config",
-    "{\"method\":\"dflash2\",\"num_speculative_tokens\":15,\"model\":\"${DRAFT_MODEL}\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\",\"enable_adaptive_verification\":true}",
+    "{\"method\":\"dflash2\",\"num_speculative_tokens\":7,\"model\":\"${DRAFT_MODEL}\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\",\"enable_adaptive_verification\":true}",
     "--compilation-config",
     "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}"
   ],

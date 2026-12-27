@@ -1298,7 +1298,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
   document.addEventListener("sm75-native-panel", onNativePanel);
   function route(action) {
     if (!active) throw Error("请先选择运行配置");
-    return "/console-api/profiles/" + active + "/" + action;
+    return "/console-api/profiles/" + encodeURIComponent(active) + "/" + action;
   }
   async function page(id, { record = true } = {}) {
     if (id === "overview") id = "monitor";
@@ -1649,16 +1649,16 @@ export function mountConsole(document = globalThis.document, options = {}) {
   let gpuSignature = "", jobsSignature = "", previewSignature = "", actualLaunchText = "";
   async function refresh() {
     if (!active) $("state").textContent = "未选择运行配置";
-    if (current === "monitor" && !$("monitorLiveView").hidden)
-      await refreshHardware();
-    if (current === "profiles") await refreshProfileCards();
-    if (current === "models") await refreshModels();
-    if (current === "tests") await refreshBenchmarks();
     const runtime = await api('/console-api/runtime');
     cardsUI.runtime(runtime);
     if (!chatDefaultsLoaded && (runtime.mediaLimits || runtime.modalities) && (!runtime.profile || runtime.profile === active)) {
       applyChatMediaLimits(runtime, lastModelsPayload);
     }
+    if (current === "monitor" && !$("monitorLiveView").hidden)
+      await refreshHardware();
+    if (current === "profiles") await refreshProfileCards();
+    if (current === "models") await refreshModels();
+    if (current === "tests") await refreshBenchmarks();
     const launch = runtime.launch;
     stopLiveSummary.engine(launch?.startedAt ?? null);
     const nextLaunch = launch ? [
@@ -3465,11 +3465,16 @@ export function mountConsole(document = globalThis.document, options = {}) {
   }
   async function refreshProfileCards() {
     if (!$("profileEditor").hidden && editorOrigin === 'profiles') return;
-    const states = await Promise.all(
+    const settled = await Promise.allSettled(
       profiles.map(async (p) => [
         p.id,
-        await api("/console-api/profiles/" + p.id + "/status"),
+        await api("/console-api/profiles/" + encodeURIComponent(p.id) + "/status"),
       ]),
+    );
+    const states = settled.map((res, idx) =>
+      res.status === "fulfilled"
+        ? res.value
+        : [profiles[idx].id, { running: false, phase: "stopped" }],
     );
     // A user may reopen the editor while the status requests are in flight.
     // Replacing its parent card now would detach the live form.

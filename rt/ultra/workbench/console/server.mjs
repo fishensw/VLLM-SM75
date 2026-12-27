@@ -537,7 +537,7 @@ async function start(p,apply=false) {
       if(!response?.ok)throw Error('无法读取引擎负载，未停止当前模型');
       if (/^vllm:num_requests_(?:running|waiting)(?:\{[^}]*\})?\s+[1-9]/m.test(await response.text()))
         throw Error('当前模型仍有请求，请等待回复结束或取消请求后切换');
-      if (standalone.harness) await standalone.assertHarnessIdle();
+      if (standalone.harness && workbench?.verified === standalone.harness) await standalone.assertHarnessIdle();
     }
     if (standalone) {
       const previous = standalone.engine?.profile;
@@ -1774,8 +1774,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, ledger.list());
     }
     if (u.pathname === "/api/models") return json(res, modelCatalog());
-    const chatPath = u.pathname.match(/^\/api\/chats\/([a-z0-9-]+)$/);
-    if (chatPath) {
+    const chatPath = u.pathname.match(/^\/api\/chats\/([a-z0-9][a-z0-9.-]{0,47})$/);
+    if (chatPath && !chatPath[1].includes("..") && !chatPath[1].endsWith(".")) {
       const p = profile(chatPath[1]),
         dir = path.join(root, "chats");
       fs.mkdirSync(dir, { recursive: true });
@@ -1799,8 +1799,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname === "/api/download" && req.method === "POST")
       return json(res, await launchDownload(b.repo, b.provider));
-    const match = u.pathname.match(/^\/api\/profiles\/([a-z0-9-]+)\/(.+)$/);
-    if (match) {
+    const match = u.pathname.match(/^\/api\/profiles\/([a-z0-9][a-z0-9.-]{0,47})\/(.+)$/);
+    if (match && !match[1].includes("..") && !match[1].endsWith(".")) {
       const p = profile(match[1]),
         action = match[2];
       if (action === "status") return json(res, await status(p));

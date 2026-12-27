@@ -588,6 +588,29 @@ describe("Suite 3: C-107 4 minimal controls contract", () => {
       const nvPlan = adapter.buildSm75RtLaunchPlan(nv, {bin: "/usr/local/bin/sm75-rt"});
       assert.equal(readArg(nvPlan.args, "--kv-cache-dtype"), "nvfp4", `${cardId}: optional nvfp4 KV must emit --kv-cache-dtype nvfp4`);
     }
+    for (const museId of [MUSE_LONG_ID, MUSE_MULTI_ID]) {
+      const mDef = rules.resolveCard(templates, museId);
+      assert.equal(rules.selectionOf(mDef).method, "none", `${museId}: default spec method must be none (OFF)`);
+      const mDflash = rules.resolveCard(templates, museId, {method: "dflash"});
+      assert.equal(rules.selectionOf(mDflash).draftTokens, 7, `${museId}: DFlash2 must default to 7 draft tokens`);
+    }
+    // Telemetry & harness-config regression: dot-IDs (muse-glimmer-1.5-30b-*) valid in Telemetry + DSH input filtered to text/image only
+    const {Telemetry} = await importAbs(TELEMETRY_PATH);
+    const {managedHarnessConfig} = await importAbs(path.join(CONSOLE_DIR, "harness-config.mjs"));
+    const tmpTelDir = fs.mkdtempSync(path.join(os.tmpdir(), "sm75-dotid-tel-"));
+    try {
+      const t = new Telemetry(tmpTelDir);
+      assert.ok(t.file(MUSE_LONG_ID).endsWith(`${MUSE_LONG_ID}.json`));
+      assert.throws(() => t.file("../evil"), /invalid telemetry id/);
+      assert.throws(() => t.file("bad."), /invalid telemetry id/);
+    } finally {
+      fs.rmSync(tmpTelDir, {recursive: true, force: true});
+    }
+    const q4Harness = managedHarnessConfig(rules.resolveCard(templates, Q4_LONG_ID));
+    assert.ok(
+      q4Harness.provider.models[0].input.every((m) => m === "text" || m === "image"),
+      `DSH llm-pi-ai provider input must only contain text/image, got ${JSON.stringify(q4Harness.provider.models[0].input)}`,
+    );
     for (const q38Id of [Q38_LONG_ID, Q38_MULTI_ID]) {
       assert.ok(rules.conflict(q38Id, {kv: "nvfp4"}), `${q38Id}: Qwen3.8 must reject nvfp4 KV`);
       assert.throws(() => rules.resolveCard(templates, q38Id, {kv: "nvfp4"}));

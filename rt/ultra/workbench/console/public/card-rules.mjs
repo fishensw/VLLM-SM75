@@ -358,7 +358,7 @@ export const MODEL_SPECS = Object.freeze({
     maxContext: 1048576,
     defaultContext: 262144,
     defaultParser: "muse_glimmer",
-    dflashDraftTokens: 15,
+    dflashDraftTokens: 7,
     mtpMethod: null,
     mtpDraftTokens: 0,
     defaultVision: "ephemeral",
@@ -558,7 +558,7 @@ export function formatSm75RtPreview(profile) {
   const rawMethod = directMethod || String(spec?.method || "off").toLowerCase();
   const specMethod = rawMethod === "qwen3_5_mtp" ? "mtp" : (rawMethod === "dflash" || rawMethod === "dflash2") ? "dflash2" : (rawMethod === "none" ? "off" : rawMethod);
   const draftModel = directDraft ?? spec?.model ?? null;
-  const numSpecTokens = directNumSpec ?? spec?.num_speculative_tokens ?? (specMethod === "dflash2" && isMuse ? 15 : null);
+  const numSpecTokens = directNumSpec ?? spec?.num_speculative_tokens ?? (specMethod === "dflash2" && isMuse ? 7 : null);
   let hfOv = null;
   try { hfOv = JSON.parse(arg(a, "--hf-overrides") || "null"); } catch {}
   const moeTopK = hfOv?.text_config?.num_experts_per_tok ?? hfOv?.num_experts_per_tok ?? null;
@@ -648,15 +648,15 @@ export const CARDS = Object.freeze([
     scene: "long",
     defaults: Object.freeze({
       weight: "nvfp4",
-      method: "dflash",
+      method: "none",
       kv: "fp8",
       tp: 4,
       dp: 1,
       seqs: 1,
       context: 262144,
-      draftTokens: 15,
+      draftTokens: 7,
       vision: "ephemeral",
-      specAdaptive: true,
+      specAdaptive: false,
     }),
   }),
   Object.freeze({
@@ -667,15 +667,15 @@ export const CARDS = Object.freeze([
     scene: "multi",
     defaults: Object.freeze({
       weight: "nvfp4",
-      method: "dflash",
+      method: "none",
       kv: "fp8",
       tp: 2,
       dp: 2,
       seqs: 4,
       context: 131072,
-      draftTokens: 15,
+      draftTokens: 7,
       vision: "ephemeral",
-      specAdaptive: true,
+      specAdaptive: false,
     }),
   }),
 ]);

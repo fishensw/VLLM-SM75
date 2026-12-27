@@ -13,7 +13,7 @@ export const cardId = id => identify(id) || id;
 const directory = fileURLToPath(new URL('../legacy-profiles/', import.meta.url));
 const copy = structuredClone;
 const key = 'cards-v1';
-export const TEMPLATE_VERSION = 'v0.2.1-rt-ultra';
+export const TEMPLATE_VERSION = 'v0.2.1-rt-ultra-r1';
 
 const LEGACY_BATCH_DEFAULTS = new Set([4096, 5120, 5376, 8192, 9216, 10240]);
 const LEGACY_THRESHOLD_DEFAULTS = new Set([0, 1280, 1920, 2048, 2560]);
@@ -36,6 +36,7 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     const isPreBeta11 = rank < betaRank('v0.1.8-beta11');
     const isPreBeta4 = rank < betaRank('v0.2.1-beta4');
     const isPreFinal021 = rank < betaRank('v0.2.1');
+    const isPre021R1 = isPreFinal021 || !String(fromVersion || '').includes('-r1');
     if (isPreBeta9 && current.id.startsWith('qwen4-') && sel.tp === 4) {
       sel.ep = 4;
     }
@@ -48,6 +49,11 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     }
     if (isPreFinal021 && sel.kv === 'nvfp4') {
       sel.kv = 'fp8';
+    }
+    if (isPre021R1 && current.id.startsWith('muse-glimmer') && sel.method === 'dflash' && Number(sel.draftTokens) === 15) {
+      sel.method = 'none';
+      delete sel.draftTokens;
+      delete sel.draftModel;
     }
     const hasCustomMaxImages = current.maxImagesPerPrompt != null || argValue(current.args || [], '--max-images-per-prompt') != null;
     const hasCustomMaxVideos = current.maxVideosPerPrompt != null || argValue(current.args || [], '--max-videos-per-prompt') != null;

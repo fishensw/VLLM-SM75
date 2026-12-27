@@ -859,8 +859,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
     const toggle=k=>field(k,list(k,[['yes','开启'],['no','关闭']],val(k)?'yes':'no'),Object.hasOwn(manual,k),expertHints[k]||'');
     const advOverrideCount = Object.keys(manual).filter(k => advKeys.has(k) || (k==='cache' && manual.cache!=='native')).length;
 
-    // 1. Compact running summary bar + 6 scenario cards (valid <article> with nested action buttons)
-    let ui='<div class="rc-runbar" data-runbar></div><div class="rc-grid">'+CARDS.map(card=>{
+    // 1. Compact running summary bar + inline error banner + 6 scenario cards (valid <article> with nested action buttons)
+    let ui='<div class="rc-runbar" data-runbar></div>'+(!editorOpen && error ? '<p class="rc-err" role="alert">'+esc(error)+'</p>' : '')+'<div class="rc-grid">'+CARDS.map(card=>{
       const p=profiles.find(p=>p.id===card.id);
       if(!p)return '';
       const s=selectionOf(p);
@@ -1218,28 +1218,31 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
         if(!targetProfile) throw Error('未找到目标场景卡配置');
         if(!canRestart()) throw Error('请先结束当前快速会话。');
         const isSameSelected = !editingTemplate && selected?.id===cardId;
+        let pendingSave = null;
         if(isSameSelected && dirty){
-          if(confirm('当前卡片有未保存的修改。\n点击「确定」：放弃未保存修改并按已保存配置启动；\n点击「取消」：返回继续编辑（可先点击「保存下次启动」）。')){
-            reset(targetProfile);
-          }else{
-            editorOpen=true;render();return;
-          }
+          pendingSave = snapshot();
         }else if(dirty){
           if(!discard())return;
         }
+        const actionDesc = pendingSave ? '保存当前修改并' : '';
         if(runtime.profile && runtime.profile!==cardId){
           const curName=runtime.runningProfile?.name || profiles.find(x=>x.id===runtime.profile)?.name || runtime.profile;
-          if(!confirm('当前正在运行「'+curName+'」。\n确认切换到「'+targetProfile.name+'」并重启引擎？'))return;
+          if(!confirm('当前正在运行「'+curName+'」。\n确认停止原模型，'+actionDesc+'切换到「'+targetProfile.name+'」并启动？'))return;
         }else if(runtime.profile===cardId){
-          if(!confirm('确认重启「'+targetProfile.name+'」？'))return;
+          if(!confirm('确认停止当前实例，'+actionDesc+'重新启动「'+targetProfile.name+'」？'))return;
         }else{
-          if(!confirm('确认启动「'+targetProfile.name+'」？'))return;
+          if(!confirm('确认'+actionDesc+'启动「'+targetProfile.name+'」？'))return;
         }
-        busy=true;root.inert=true;
-        notify('正在切换模型「'+targetProfile.name+'」，请等待引擎就绪…');
+        busy=true;error='';root.inert=true;
+        if(pendingSave){
+          await api('/console-api/profiles/validate',pendingSave);
+          await api('/console-api/profiles',pendingSave);
+          reset(pendingSave);
+        }
+        notify((runtime.profile?'正在停止原模型并切换到「':'正在启动模型「')+targetProfile.name+'」，请等待引擎就绪…');
         await api('/console-api/profiles/'+encodeURIComponent(cardId)+'/apply',{});
         await reload();
-        notify('已提交「'+targetProfile.name+'」启动请求');
+        notify('模型「'+targetProfile.name+'」已就绪');
         return;
       }
       if(button.dataset.card){
@@ -1397,8 +1400,8 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
       const applying=action==='apply';
       if(applying&&!canRestart())throw Error('请先结束当前快速会话。');
       const changes=viewDiff(saved,p);
-      if(!confirm([applying?(runtime.profile?'将保存并重启引擎，请确认。':'将保存并启动引擎，请确认。'):'仅保存下次启动参数，当前服务保持不变。',editingTemplate?editingTemplate.name:p.name,...changes].join('\n')))return;
-      busy=true;root.inert=true;
+      if(!confirm([applying?(runtime.profile?'将停止当前运行模型并按新配置重启，请确认。':'将保存并启动引擎，请确认。'):'仅保存下次启动参数，当前服务保持不变。',editingTemplate?editingTemplate.name:p.name,...changes].join('\n')))return;
+      busy=true;error='';root.inert=true;
       if(editingTemplate){
         const tplProfile = copy(p);
         tplProfile.sourceCardId = selected.id;
@@ -1410,10 +1413,10 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
           reset(updated.profile, updated);
         }
         if(applying){
-          notify('正在按模板切换模型，请等待引擎就绪…');
+          notify((runtime.profile?'正在停止原模型并按模板「':'正在按模板「')+editingTemplate.name+'」启动模型，请等待引擎就绪…');
           await api('/console-api/templates/'+encodeURIComponent(editingTemplate.id)+'/apply', {});
         }
-        await reload();notify(applying?'已提交模板启动请求':'个人模板已保存');return;
+        await reload();notify(applying?'模板模型已就绪':'个人模板已保存');return;
       }
       if(applying)await api('/console-api/profiles/validate',p);
       if(dirty){
@@ -1421,10 +1424,10 @@ export function mountCards(document,{api,reload,openPersonal,guard,notify,canRes
         reset(p);
       }
       if(applying){
-        notify('正在切换模型，请等待引擎就绪…');
+        notify((runtime.profile?'正在停止原模型并按「':'正在按「')+p.name+'」启动模型，请等待引擎就绪…');
         await api(route+'/apply',{});
       }
-      await reload();notify(applying?'已提交模型启动请求':'已保存，当前运行参数未改变');
+      await reload();notify(applying?'模型「'+p.name+'」已就绪':'已保存，当前运行参数未改变');
     }catch(e){error=e.message||String(e);notify(error);}
     finally{busy=false;root.inert=false;render();}
   });
