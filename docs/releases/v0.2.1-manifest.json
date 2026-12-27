@@ -12,7 +12,7 @@
   "version": "0.2.1",
   "source_tag": "v0.2.1",
   "build_date": "2026-12-27",
-  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on X299 PCIe 3.0 x8 with 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
   "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
   "acknowledgements": [
     "https://github.com/ztxz16/fastllm/pull/797 (SM75 prefill optimization inspiration)"

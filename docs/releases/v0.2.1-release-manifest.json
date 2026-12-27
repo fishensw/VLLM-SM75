@@ -12,7 +12,7 @@
   "version": "0.2.1",
   "source_tag": "v0.2.1",
   "build_date": "2026-12-27",
-  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on X299 PCIe 3.0 x8 with 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
   "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
   "acknowledgements": [
     "https://github.com/ztxz16/fastllm/pull/797 (SM75 prefill optimization inspiration)"
@@ -78,7 +78,7 @@
     "standard": [
       "sm75-rt 0.2.1 verified: libvllm_sm75_aot.so 833/833 sm_75-only kernels strictly 0 B LMEM + 0 B STACK (MAX_SMEM = 47,360 B <= 56 KiB); libhumming_sm75_aot.so 629 kernels 0 B LMEM, STACK <= 96 B; offline ffmpeg 6.1.1 bundled; ZERO_PYTHON_OK",
       "534/534 cargo test --workspace --offline across 12 crates, tier0_gate.py --strict 11/11 PASS, byte-identical sm75-rt & libvllm_sm75_aot.so across standard & ultra images",
-      "4x Tesla T10 stock-clock (6300 MHz, non-Switch, default FP8 KV, 100% lossless FP16+FP32, zero lossy AR): Qwen4-NVFP4 flat-curve 4K-131K prefill 7,881 / 8,244 / 8,329 / 8,386 / 7,763 / 7,639 tok/s (+70%-+97% vs v0.2.0.0, 4K/2K=1.018x, 7/7 flat-curve PASS); Qwen4-FP8 4K-131K prefill 7,279 / 7,600 / 7,728 / 7,795 / 7,584 / 7,459 tok/s (+70%-+91%, 4K/2K=1.046x); Plain decode C=1 103-108 / C=4 309-317 tok/s; DFlash2-7 @131K prefill 7,926 tok/s, chunk ITL 20.79 ms; mixed coalescing 0 5xx",
+      "X299 PCIe 3.0 x8, 4x Tesla T10 stock-clock (6300 MHz, non-Switch, default FP8 KV, 100% lossless FP16+FP32, zero lossy AR): Qwen4-NVFP4 flat-curve 4K-131K prefill 7,881 / 8,244 / 8,329 / 8,386 / 7,763 / 7,639 tok/s (+70%-+97% vs v0.2.0.0, 4K/2K=1.018x, 7/7 flat-curve PASS); Qwen4-FP8 4K-131K prefill 7,279 / 7,600 / 7,728 / 7,795 / 7,584 / 7,459 tok/s (+70%-+91%, 4K/2K=1.046x); Plain decode C=1 103-108 / C=4 309-317 tok/s; DFlash2-7 @131K prefill 7,926 tok/s, chunk ITL 20.79 ms; mixed coalescing 0 5xx",
       "Optional L3 V5 O_DIRECT SSD prefix cache (disabled by default; Tier-2 CPU KV offload 16 GiB enabled by default): when enabled, SSD ON vs OFF 4K-131K TTFT delta stays within -3.98% to +1.78% (13/13 gate PASS) with 0% decode stall (131K 106.3 tok/s); cold docker restart Qwen4-NVFP4 4K->1M 24/24 needle recall across 6 tiers, 1M TTFT 17.85 s (56,481 tok/s, 8.4x-9.9x faster, 99.9996% hit, 0 defer timeout, 0 quota skip); Muse-Glimmer 32K 1.21 s (13.3x), 131K 3.03 s (28.5x), 10/10 PASS",
       "Muse-Glimmer-1.5-30B-NVFP4 native support: 39L SWA-2048 ring + 13L Global KV (2.51M pool), Plain C=1 55.2 (SK 58.4) / C=4 158.7 (SK 164.1), DFlash-2 512 C=1 156.3 tok/s, ephemeral ViT + 2 GiB cache 2.0x, 7/7 functional & long-context suites PASS",
       "Native video + configurable 1-128 images: 16/32/64 images linear scaling (16,565 tok, 17.82x cache hit, 2.0 MiB O(1) VRAM delta); 16/32-frame & real H.264 MP4 video inference (2.0 MiB O(1) VRAM delta, 1.44x cache hit, MRoPE decode delta & QSA Indexer compressed-K RoPE fixed, honest HTTP 400 audio probe)",

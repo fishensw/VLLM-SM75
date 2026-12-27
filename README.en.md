@@ -31,9 +31,9 @@
 
 | **+70%–+97%** | **8.4×–9.9× / 28.5×** | **Video + Up to 128 Images** | **FP8 KV + CPU Offload Default** |
 | :---: | :---: | :---: | :---: |
-| Stock-clock flat-curve lossless prefill<br>7,639–8,386 tok/s (zero 4K/64K cliff) | Optional V5 `O_DIRECT` SSD cache<br>1M / 131K restore · 24/24 needle | Native video + configurable image limits<br>O(1) VRAM delta 2.0 MiB | FP8 KV & CPU KV offload on by default<br>NVFP4 KV & SSD cache opt-in |
+| X299 PCIe 3.0 ×8 · 4×T10 stock lossless prefill<br>7,639–8,386 tok/s (zero 4K/64K cliff) | Optional V5 `O_DIRECT` SSD cache<br>1M / 131K restore · 24/24 needle | Native video + configurable image limits<br>O(1) VRAM delta 2.0 MiB | FP8 KV & CPU KV offload on by default<br>NVFP4 KV & SSD cache opt-in |
 
-- **Flat-curve lossless SM75 prefill leap**: Inspired by [`ztxz16/fastllm#797`](https://github.com/ztxz16/fastllm/pull/797), while staying **100% lossless (no lossy compressed AllReduce, FP32 MoE accumulation)** and at **factory stock clocks (no GPU overclocking by default)**, 4×T10 (non-Switch) Qwen4-35B-A3B NVFP4 4K–131K prefill reaches a flat **7,639–8,386 tok/s (+70%–+97%, `4K/2K = 1.018×` — zero 4K or 64K cliff)** and FP8 reaches **7,279–7,795 tok/s (+70%–+91%, `4K/2K = 1.046×`)**. PIX PCIe Switch hosts automatically engage lossless P2P routing past **11,000+ tok/s**.
+- **Flat-curve lossless SM75 prefill leap**: Inspired by [`ztxz16/fastllm#797`](https://github.com/ztxz16/fastllm/pull/797), while staying **100% lossless (no lossy compressed AllReduce, FP32 MoE accumulation)** and at **factory stock clocks (no GPU overclocking by default)**, on **X299 PCIe 3.0 ×8 with 4×T10 (non-Switch)** Qwen4-35B-A3B NVFP4 4K–131K prefill reaches a flat **7,639–8,386 tok/s (+70%–+97%, `4K/2K = 1.018×` — zero 4K or 64K cliff)** and FP8 reaches **7,279–7,795 tok/s (+70%–+91%, `4K/2K = 1.046×`)**. PIX PCIe Switch hosts automatically engage lossless P2P routing past **11,000+ tok/s**.
 - **Zero-TTFT-tax optional V5 SSD cache & Muse-Glimmer**: Tier-2 **CPU KV offload (`16 GiB`) is enabled by default**, while **L3 V5 `O_DIRECT` SSD prefix caching is disabled by default (opt-in)**. When enabled, post-finish async export and lock-free checkpoint snapshots keep 4K–131K first-token TTFT delta within **`≤ 1.78%`** with zero decode stall, cutting cold-restart 1M TTFT from `149.74 s` (`177.01 s` in `v0.2.0.0`) to **17.85 s (8.4×–9.9×, `24/24` needle recall across 4K–1M)** and Muse 131K from `86.28 s` to **3.03 s (28.5×)**; adds native `Muse-Glimmer-1.5-30B` (NVFP4, 2.51M KV pool, `DFlash-2` C=1 `156.3 tok/s`).
 - **Native video understanding & configurable multi-image limits**: Full Qwen4 / Qwen3.8 video inference across OpenAI, Responses, and Anthropic APIs plus workbench video upload (offline `ffmpeg 6.1.1` bundled, `2.0 MiB` O(1) VRAM delta); lifts the 8-image cap with OOM-safe hardware defaults and user-configurable **1–128 images** and **0–8 videos / 4–128 frames**.
 - **FP8 KV default & workbench polish**: All profiles default to **`FP8 KV`** (`NVFP4 KV` optional) with L3 SSD cache disabled by default; preset cards start collapsed with one-click Switch & Edit actions; GPU monitor reports live P8-safe **PCIe RX/TX**; fixes BenchLocal on-demand `ECONNRESET` after image upgrades with clear diagnostics.
@@ -54,9 +54,9 @@
 | Local image size | **1.26 GB** | **4.30 GB** | 28.59 GB (Standard 25.86 GB) |
 
 <a id="results"></a>
-## 4× Tesla T10 Stock-Clock Results (v0.2.0.0 vs v0.2.1)
+## X299 PCIe 3.0 ×8 · 4× Tesla T10 Stock-Clock Results (v0.2.0.0 vs v0.2.1)
 
-> **Note**: This project runs strictly at **factory stock clocks by default and includes no GPU overclocking**. All benchmarks below were measured on 4× NVIDIA Tesla T10 16 GiB (non-Switch dual Root Complex, stock **6300 MHz** memory clock, default `FP8 KV`, 100% lossless).
+> **Testbed Note**: All benchmarks below were measured on **X299 PCIe 3.0 ×8 with 4× NVIDIA Tesla T10 16 GiB** (non-Switch, stock **6300 MHz** memory clock, default `FP8 KV`, 100% lossless). This project runs strictly at **factory stock clocks by default and includes no GPU overclocking**.
 
 | Metric | `v0.2.0.0` (stock) | `v0.2.1` (stock) | Gain |
 | --- | ---: | ---: | ---: |
@@ -120,7 +120,7 @@ python3 docker/v0.1.8/build.py ultra
 
 | Area | Gains and New Capabilities |
 | --- | --- |
-| **Flat-curve lossless SM75 prefill** | Fused FP8/NVFP4 2-CTA FP32 MoE, auto Chunk-12K, GDN 2-CTA, CE-DMA Q-AllGather, local `index_qk_proj` (eliminating 40 AllGathers), 96 MiB single-shot Dense, and Direct BQ=4 sparse QSA deliver **+70%–+97%** flat stock-clock throughput (NVFP4 `7,639–8,386` / FP8 `7,279–7,795 tok/s`, eliminating 4K & 64K cliffs; PIX Switch hosts auto-route lossless P2P past **11K+ tok/s**) |
+| **Flat-curve lossless SM75 prefill** | Fused FP8/NVFP4 2-CTA FP32 MoE, auto Chunk-12K, GDN 2-CTA, CE-DMA Q-AllGather, local `index_qk_proj` (eliminating 40 AllGathers), 96 MiB single-shot Dense, and Direct BQ=4 sparse QSA deliver **+70%–+97%** flat stock-clock throughput on X299 PCIe 3.0 ×8 4×T10 (NVFP4 `7,639–8,386` / FP8 `7,279–7,795 tok/s`, eliminating 4K & 64K cliffs; PIX Switch hosts auto-route lossless P2P past **11K+ tok/s**) |
 | **Zero-TTFT-tax optional V5 SSD & Muse** | Tier-2 CPU KV offload (`16 GiB`) enabled by default, L3 V5 `O_DIRECT` SSD cache disabled by default (opt-in); when enabled, post-finish async export & lock-free snapshots keep TTFT delta **`≤ 1.78%`** with **24/24 needle** across `4K→1M` (**`17.85 s`** 8.4×–9.9× at 1M, **28.5×** on Muse 131K); native `Muse-Glimmer-1.5-30B` (2.51M KV, ephemeral ViT + 2 GiB embed cache `2.0×`) |
 | **Video & configurable images** | Native Qwen4 / Qwen3.8 video across all 3 APIs + workbench frame extraction (offline `ffmpeg 6.1.1`, `2.0 MiB` O(1) VRAM); OOM-safe defaults + customizable **1–128 images** and **0–8 videos / 4–128 frames** |
 | **FP8 KV default & UX** | Unified **`FP8 KV`** default across all profiles (`NVFP4` optional) with SSD cache off by default; collapsed preset cards with in-card quick-switch; live P8-safe **PCIe RX/TX** telemetry; BenchLocal on-demand `ECONNRESET` fix |
