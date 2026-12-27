@@ -11,9 +11,12 @@ pub use dp_router::{
     DpIslandRouter, IslandState, RouteDecision, DEFAULT_MAX_QUEUED_TOKEN_IMBALANCE,
 };
 pub use policy::{
-    AdmissionWatermark, PhaseSchedulerPolicy, PrefixTier, QueueSorter, StepPhase,
-    WaitingCandidate, DEFAULT_AGING_STEP_INTERVAL, DEFAULT_PREFILL_SECONDS_PER_TOKEN,
-    PREFILL_TILE_TOKENS, SJF_FAST_LANE_TOKENS,
+    AdmissionWatermark, PhaseSchedulerPolicy, PrefillCoalesceConfig, PrefillCoalesceDecision,
+    PrefixTier, QueueSorter, StepPhase, WaitingCandidate, DEFAULT_AGING_STEP_INTERVAL,
+    DEFAULT_PACKED_PREFILL_MAX_BATCH, DEFAULT_PACKED_PREFILL_MAX_TOKENS,
+    DEFAULT_PACKED_PREFILL_MIN_DECODE, DEFAULT_PACKED_PREFILL_MIN_LEN,
+    DEFAULT_PACKED_PREFILL_WAIT_MS, DEFAULT_PREFILL_SECONDS_PER_TOKEN, PREFILL_TILE_TOKENS,
+    SJF_FAST_LANE_TOKENS,
 };
 pub use scheduler::{
     compute_mtp_offset_block_hashes, ContinuousBatchScheduler, ExecutionPlan, IncomingRequest,
@@ -1101,12 +1104,13 @@ mod tests {
                     );
 
                     // Warm the 372-token system prefix -> BT=64 checkpoint strictly at 320.
+                    // Radix preserves `cold_bt20`'s canonical first-registered prefix blocks
+                    // (zero overwrite/leak) while attaching the token-320 Pool 3 checkpoint.
                     let mut warm_req = make_req("SYS-WARM", sys_prefix.clone());
                     warm_req.sampling.max_tokens = 1;
                     let id_w = sched.add_request(warm_req).unwrap();
                     let sw = sched.schedule(&mut kv).unwrap();
                     assert_eq!(sw.plan.sequences[0].ckpt_offset, 320);
-                    let wbt = sw.plan.sequences[0].block_table.clone();
                     sched.commit_step_outputs(
                         &mut kv,
                         &[SeqStepOutcome {
@@ -1115,7 +1119,7 @@ mod tests {
                             ..Default::default()
                         }],
                     );
-                    Some(wbt)
+                    Some(cold_bt20)
                 } else {
                     None
                 };
@@ -1246,5 +1250,297 @@ mod tests {
                     .all(|d| d.finished && d.cached_tokens as usize == expected_cached_toks));
             }
         }
+    }
+
+    #[test]
+    fn muse_glimmer_standard_continuous_batching_supports_1m_and_skips_pool3() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_model_len: 1_048_576,
+            max_num_seqs: 4,
+            spec_mode: SpecMode::DFlash2 {
+                draft_model_path: "/models/muse-draft".to_string(),
+                num_spec_tokens: 7,
+                block_size: 8,
+            },
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(plan.pool3_seq_slots, 0);
+        assert_eq!(plan.pool3_ckpt_slots, 0);
+        assert_eq!(plan.pool4_ple_slots, 0);
+        assert!(plan.pool1a_swa_seq_slots == 4 && plan.pool1a_swa_bytes_per_rank > 0);
+        assert!(plan.stats.total_gpu_kv_tokens >= 1_048_576);
+
+        let mut kv = KvCacheManager::new(plan, None);
+        let mut sched = ContinuousBatchScheduler::new(cfg)
+            .with_require_pool3_checkpoint(true)
+            .with_external_pool3_ready(true);
+
+        let seq_id = sched
+            .add_request(make_req("muse-1", (1..=64).collect()))
+            .unwrap();
+        let out = sched.schedule(&mut kv).unwrap();
+        assert_eq!(out.plan.sequences.len(), 1);
+        assert_eq!(out.plan.sequences[0].gdn_state_slot, -1);
+        assert_eq!(out.plan.sequences[0].ckpt_slot, -1);
+        assert!(out.execution_plan.pool3_checkpoints.is_empty());
+
+        sched.commit_step_outputs(
+            &mut kv,
+            &[SeqStepOutcome {
+                seq_id,
+                new_token_ids: vec![42],
+                next_draft_tokens: vec![43, 44, 45, 46, 47, 48, 49],
+                ..Default::default()
+            }],
+        );
+        let dec = sched.schedule(&mut kv).unwrap();
+        assert!(dec.plan.is_pure_decode);
+        assert_eq!(dec.plan.spec_k, 7);
+        assert_eq!(dec.plan.sequences[0].draft_tokens.len(), 7);
+    }
+
+    fn setup_active_decoders(
+        num_decoders: usize,
+        max_num_seqs: u32,
+        coalesce: PrefillCoalesceConfig,
+    ) -> (KvCacheManager, ContinuousBatchScheduler, Vec<u64>) {
+        let mut cfg = Sm75Config {
+            max_num_seqs,
+            max_num_batched_tokens: 5376,
+            long_prefill_token_threshold: 1280,
+            prefill_stall_budget_ms: 150,
+            pure_phase_interleave: true,
+            spec_mode: SpecMode::Mtp { num_spec_tokens: 4 },
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut kv = KvCacheManager::new(plan, None);
+        let mut sched = ContinuousBatchScheduler::new(cfg).with_prefill_coalesce(coalesce);
+
+        let mut dec_ids = Vec::with_capacity(num_decoders);
+        for i in 0..num_decoders {
+            let base = (i as u32 + 1) * 100;
+            let mut req = make_req(&format!("dec-{i}"), (base..base + 32).collect());
+            req.sampling.max_tokens = 64;
+            dec_ids.push(sched.add_request(req).unwrap());
+        }
+        // Finish prefill for all decoders so they sit in active decode.
+        let p = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert_eq!(p.plan.sequences.len(), num_decoders);
+        let outs: Vec<SeqStepOutcome> = dec_ids
+            .iter()
+            .map(|&id| SeqStepOutcome {
+                seq_id: id,
+                new_token_ids: vec![900],
+                next_draft_tokens: vec![901, 902, 903, 904],
+                ..Default::default()
+            })
+            .collect();
+        sched.commit_step_outputs(&mut kv, &outs);
+        // Run one PureSpecDecode step so `last_phase == PureSpecDecode` (ready to alternate).
+        let d = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert!(d.plan.is_pure_decode);
+        let outs2: Vec<SeqStepOutcome> = dec_ids
+            .iter()
+            .map(|&id| SeqStepOutcome {
+                seq_id: id,
+                new_token_ids: vec![910],
+                next_draft_tokens: vec![911, 912, 913, 914],
+                ..Default::default()
+            })
+            .collect();
+        sched.commit_step_outputs(&mut kv, &outs2);
+        (kv, sched, dec_ids)
+    }
+
+    #[test]
+    fn packed_prefill_coalesce_c1_has_zero_ms_holdoff() {
+        let (mut kv, mut sched, dec_ids) =
+            setup_active_decoders(1, 8, PrefillCoalesceConfig::default());
+        let p_id = sched
+            .add_request(make_req("single-p", (10_000..10_512).collect()))
+            .unwrap();
+        // With active_decode = 1 < 4, MUST fire immediately at t = 0 ms!
+        let out = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PurePrefill);
+        assert!(!out.plan.is_pure_decode);
+        assert_eq!(out.plan.sequences.len(), 1);
+        assert_eq!(out.plan.sequences[0].seq_id, p_id);
+        assert_eq!(dec_ids.len(), 1);
+    }
+
+    #[test]
+    fn packed_prefill_coalesce_c4_staggered_arrivals_pack_and_lift_budget() {
+        let (mut kv, mut sched, dec_ids) =
+            setup_active_decoders(4, 8, PrefillCoalesceConfig::default());
+        let commit_decode = |sched: &mut ContinuousBatchScheduler, kv: &mut KvCacheManager| {
+            let outs: Vec<SeqStepOutcome> = dec_ids
+                .iter()
+                .map(|&id| SeqStepOutcome {
+                    seq_id: id,
+                    new_token_ids: vec![920],
+                    next_draft_tokens: vec![921, 922, 923, 924],
+                    ..Default::default()
+                })
+                .collect();
+            sched.commit_step_outputs(kv, &outs);
+        };
+
+        // t = 0 ms: prompt 0 (1024 tok) arrives -> deferred, keeps running PureSpecDecode!
+        let p0 = sched
+            .add_request(make_req("p0", (10_000..11_024).collect()))
+            .unwrap();
+        let s0 = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PureSpecDecode);
+        assert!(s0.plan.is_pure_decode);
+        assert_eq!(s0.plan.spec_k, 4);
+        assert_eq!(sched.num_waiting(), 1);
+        commit_decode(&mut sched, &mut kv);
+
+        // t = 40 ms: prompt 1 (1024 tok) arrives -> still deferred (count=2 < 4, elapsed=40 < 120).
+        let p1 = sched
+            .add_request(make_req("p1", (20_000..21_024).collect()))
+            .unwrap();
+        let s1 = sched.schedule_at_ms(&mut kv, 40).unwrap();
+        assert!(s1.plan.is_pure_decode);
+        assert_eq!(sched.num_waiting(), 2);
+        commit_decode(&mut sched, &mut kv);
+
+        // t = 80 ms: prompt 2 (1024 tok) arrives -> still deferred (count=3 < 4, elapsed=80 < 120).
+        let p2 = sched
+            .add_request(make_req("p2", (30_000..31_024).collect()))
+            .unwrap();
+        let s2 = sched.schedule_at_ms(&mut kv, 80).unwrap();
+        assert!(s2.plan.is_pure_decode);
+        assert_eq!(sched.num_waiting(), 3);
+        commit_decode(&mut sched, &mut kv);
+
+        // t = 100 ms: prompt 3 (1024 tok) arrives -> count=4 == max_batch -> IMMEDIATELY fires 1 packed
+        // PurePrefill of 4096 tokens (lifted past cold-start calibrated_prefill_budget = 1280!).
+        let p3 = sched
+            .add_request(make_req("p3", (40_000..41_024).collect()))
+            .unwrap();
+        let s3 = sched.schedule_at_ms(&mut kv, 100).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PurePrefill);
+        assert!(!s3.plan.is_pure_decode);
+        assert_eq!(s3.plan.sequences.len(), 4);
+        assert_eq!(s3.plan.total_tokens, 4096);
+        let ids: Vec<u64> = s3.plan.sequences.iter().map(|s| s.seq_id).collect();
+        for exp in [p0, p1, p2, p3] {
+            assert!(ids.contains(&exp));
+        }
+    }
+
+    #[test]
+    fn packed_prefill_coalesce_fires_at_hard_deadline_120ms() {
+        let (mut kv, mut sched, dec_ids) =
+            setup_active_decoders(4, 8, PrefillCoalesceConfig::default());
+        let p0 = sched
+            .add_request(make_req("deadline-p0", (50_000..50_512).collect()))
+            .unwrap();
+
+        for t in [0u64, 60, 119] {
+            let s = sched.schedule_at_ms(&mut kv, t).unwrap();
+            assert!(s.plan.is_pure_decode, "expected defer at t={t}ms");
+            assert_eq!(sched.num_waiting(), 1);
+            let outs: Vec<SeqStepOutcome> = dec_ids
+                .iter()
+                .map(|&id| SeqStepOutcome {
+                    seq_id: id,
+                    new_token_ids: vec![930],
+                    ..Default::default()
+                })
+                .collect();
+            sched.commit_step_outputs(&mut kv, &outs);
+        }
+
+        // At t = 120 ms (elapsed == wait_ms), MUST fire immediately (zero starvation!).
+        let fired = sched.schedule_at_ms(&mut kv, 120).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PurePrefill);
+        assert_eq!(fired.plan.sequences.len(), 1);
+        assert_eq!(fired.plan.sequences[0].seq_id, p0);
+        assert_eq!(fired.plan.total_tokens, 512);
+    }
+
+    #[test]
+    fn packed_prefill_coalesce_wait_ms_zero_bypasses_holdoff() {
+        let cfg = PrefillCoalesceConfig {
+            wait_ms: 0,
+            ..Default::default()
+        };
+        let (mut kv, mut sched, _dec_ids) = setup_active_decoders(4, 8, cfg);
+        let p0 = sched
+            .add_request(make_req("bypass-p0", (60_000..60_512).collect()))
+            .unwrap();
+        let out = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PurePrefill);
+        assert_eq!(out.plan.sequences.len(), 1);
+        assert_eq!(out.plan.sequences[0].seq_id, p0);
+    }
+
+    #[test]
+    fn packed_prefill_coalesce_watermark_block_does_not_restart_120ms_holdoff() {
+        let (mut kv, mut sched, dec_ids) =
+            setup_active_decoders(4, 8, PrefillCoalesceConfig::default());
+        let p0 = sched
+            .add_request(make_req("wm-blocked-p0", (70_000..70_512).collect()))
+            .unwrap();
+
+        // t = 0 ms: prompt arrives -> deferred, timer armed at Some(0).
+        let s0 = sched.schedule_at_ms(&mut kv, 0).unwrap();
+        assert!(s0.plan.is_pure_decode);
+        assert_eq!(sched.policy().first_waiting_fresh_prefill_ms(), Some(0));
+        let outs: Vec<SeqStepOutcome> = dec_ids
+            .iter()
+            .map(|&id| SeqStepOutcome {
+                seq_id: id,
+                new_token_ids: vec![940],
+                ..Default::default()
+            })
+            .collect();
+        sched.commit_step_outputs(&mut kv, &outs);
+
+        // Temporarily exhaust free KV blocks so AdmissionWatermark blocks `p0` on deadline step.
+        let mut held_blocks = Vec::new();
+        while let Ok(bid) = kv.allocator_mut().alloc_kv_block() {
+            held_blocks.push(bid);
+        }
+        assert_eq!(kv.allocator().free_kv_blocks(), 0);
+
+        // t = 120 ms: FirePacked fires, AdmissionWatermark admits 0 -> timer MUST stay armed at Some(0)!
+        let s_blocked = sched.schedule_at_ms(&mut kv, 120).unwrap();
+        assert!(s_blocked.plan.is_pure_decode);
+        assert_eq!(sched.num_waiting(), 1);
+        assert_eq!(sched.policy().first_waiting_fresh_prefill_ms(), Some(0));
+        let outs2: Vec<SeqStepOutcome> = dec_ids
+            .iter()
+            .map(|&id| SeqStepOutcome {
+                seq_id: id,
+                new_token_ids: vec![941],
+                ..Default::default()
+            })
+            .collect();
+        sched.commit_step_outputs(&mut kv, &outs2);
+
+        // Release held KV blocks; at t = 121 ms (1 ms later), `p0` MUST admit & fire immediately
+        // instead of stalling another 120 ms!
+        for bid in held_blocks {
+            kv.allocator_mut().free_kv_block(bid);
+        }
+        let s_fired = sched.schedule_at_ms(&mut kv, 121).unwrap();
+        assert_eq!(sched.last_step_phase(), StepPhase::PurePrefill);
+        assert_eq!(s_fired.plan.sequences.len(), 1);
+        assert_eq!(s_fired.plan.sequences[0].seq_id, p0);
+        assert_eq!(s_fired.plan.total_tokens, 512);
+        assert_eq!(sched.policy().first_waiting_fresh_prefill_ms(), None);
     }
 }

@@ -1,6 +1,10 @@
 use crate::anthropic::{anthropic_count_tokens_handler, anthropic_messages_handler};
 use crate::auth::{bearer_auth_middleware, check_spec_monitor_auth, unauthorized_response};
-use crate::executor::{CancelOnDrop, DpTelemetrySummary, ExecutionRequest, RequestExecutor};
+use crate::executor::{
+    classify_execution_error, handle_submit_error, log_unsupported_additive_penalties,
+    CancelOnDrop, DpTelemetrySummary, ExecutionErrorDisposition, ExecutionRequest,
+    RequestExecutor, SsdKvTelemetrySnapshot, VideoInputSource,
+};
 use crate::grammar::{
     resolve_request_constraints_for_parser, CompiledGrammarConstraint, GrammarCompiler,
     PreparedRequestConstraints, ToolChoiceSpec,
@@ -13,12 +17,13 @@ use crate::openai_stream::{
 };
 pub use crate::protocol::DefaultGenerationParams;
 use crate::protocol::{
-    try_resolve_effective_max_tokens, ApiChatMessage, ApiErrorBody, ApiErrorResponse,
-    ApiFunctionCall, ApiFunctionCallDelta, ApiMessageContent, ApiToolCall, ApiToolCallChunk,
-    ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatLogprobs,
-    ChatMessageOut, ChatTokenLogprob, ChatTopLogprob, CompletionChoice, CompletionRequest,
-    CompletionResponse, HealthResponse, ModelCard, ModelsListResponse, PromptTokensDetails,
-    SpecDecodeResponse, SpecDecodeToggleRequest, UsageInfo,
+    try_resolve_effective_max_tokens, ApiChatMessage, ApiContentPart, ApiErrorBody,
+    ApiErrorResponse, ApiFunctionCall, ApiFunctionCallDelta, ApiMessageContent, ApiToolCall,
+    ApiToolCallChunk, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatDelta,
+    ChatLogprobs, ChatMessageOut, ChatTokenLogprob, ChatTopLogprob, CompletionChoice,
+    CompletionRequest, CompletionResponse, HealthResponse, ModelCard, ModelsListResponse,
+    PromptTokensDetails, SpecDecodeResponse, SpecDecodeToggleRequest, UsageInfo, VideoPayload,
+    VideoUrl,
 };
 use crate::responses::{create_response_handler, delete_response_handler, get_response_handler};
 use crate::responses_store::ResponsesStore;
@@ -30,19 +35,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sm75_core::metrics::{
     duration_to_ceil_us, escape_prom_label, DpMetricsSummaryView, MetricsRenderContext,
     PstateMetricsView,
 };
+use sm75_core::step::MediaInput;
 use sm75_core::{
-    EngineMetrics, KvPoolStats, ModelArch, QuantScheme, Result, SamplingParams, Sm75Error,
-    SpecMode, TokenDelta, TokenLogprobEntry,
+    DecodedImage, EngineMetrics, KvPoolStats, ModelArch, QuantScheme, Result, SamplingParams,
+    Sm75Error, SpecMode, TokenDelta, TokenLogprobEntry,
 };
 use sm75_engine::ENGINE_RUNTIME_NAME;
 use sm75_tokenizer::{
-    ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart, EncodedChatPrompt, ParsedDelta,
-    ParserKind, Qwen38ChatTemplate, Qwen4ChatEncoder, Sm75Tokenizer, SpecialTokens,
-    StreamOutputParser, ToolDefinition, MAX_IMAGES_PER_PROMPT,
+    ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart, EncodedChatPrompt,
+    MuseGlimmerChatTemplate, ParsedDelta, ParserKind, Qwen38ChatTemplate, Qwen4ChatEncoder,
+    Sm75Tokenizer, SpecialTokens, StreamOutputParser, ToolDefinition, MAX_IMAGES_PER_PROMPT,
 };
 use std::convert::Infallible;
 use std::io::Read as _;
@@ -158,6 +165,22 @@ pub(crate) fn error_response_with_code(
         .into_response()
 }
 
+pub(crate) fn capacity_unavailable_response(
+    msg: impl Into<String>,
+    retry_after_secs: u64,
+) -> Response {
+    let mut resp = error_response_with_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capacity_unavailable",
+        "capacity_unavailable",
+        msg,
+    );
+    if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 pub(crate) fn resolved_max_model_len(state: &ServerState) -> u32 {
     let cfg = state.executor.config();
     let kv = state.executor.kv_stats();
@@ -179,6 +202,11 @@ pub(crate) fn resolved_max_model_len(state: &ServerState) -> u32 {
 /// `tokenizer.json` (e.g. Qwen3.8-27B-NVFP4) are still detected accurately.
 pub(crate) fn prompt_tail_opened_think(token_ids: &[u32], tokenizer: &Sm75Tokenizer) -> bool {
     let sp = tokenizer.special_tokens();
+    // Muse-Glimmer generation prompts end with `<|start|>assistant` (or ` to=user<|message|>`)
+    // and never pre-open Qwen `<think>` tags.
+    if sp.is_muse_glimmer() {
+        return false;
+    }
     let think_start_ok = sp.str_of(sp.think_start) == Some(sm75_tokenizer::TOK_THINK_START);
     let think_end_ok = sp.str_of(sp.think_end) == Some(sm75_tokenizer::TOK_THINK_END);
     let mut turn_start: Option<usize> = None;
@@ -220,7 +248,36 @@ pub(crate) fn prompt_tail_opened_think(token_ids: &[u32], tokenizer: &Sm75Tokeni
 /// Notice `<think>`, `</think>`, `<tool_call>`, and `</tool_call>` are intentionally NOT
 /// stripped here so the streaming state-machine parser receives exact tag boundaries whether
 /// they were emitted as special token IDs or ordinary byte tokens.
+/// Return `true` iff `arch == ModelArch::MuseGlimmer15_30B` and the encoded prompt ends with
+/// `<|message|>` (`sp.msg_sep`), meaning the template prefilled `<|start|>assistant to=user<|message|>`
+/// (skip-thinking direct content mode) so output starting with `"to="` is plain content.
+pub(crate) fn prompt_tail_is_muse_content(
+    arch: ModelArch,
+    token_ids: &[u32],
+    tokenizer: &Sm75Tokenizer,
+) -> bool {
+    if arch != ModelArch::MuseGlimmer15_30B {
+        return false;
+    }
+    let Some(msg_sep) = tokenizer.special_tokens().msg_sep else {
+        return false;
+    };
+    token_ids.last().copied() == Some(msg_sep)
+}
+
 pub(crate) fn is_stripped_control_token(sp: &SpecialTokens, id: u32) -> bool {
+    if sp.is_muse_glimmer() {
+        // Keep `<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, and `<|end_of_text|>` so
+        // `StreamOutputParser(ParserKind::MuseGlimmer)` receives exact ATEM turn boundaries,
+        // and never strip token ID 0 (placeholder sentinel in `im_start`/`vision_start`/`vision_end`).
+        return sp.bos == Some(id)
+            || sp.pad == Some(id)
+            || sp.image_start == Some(id)
+            || sp.image_end == Some(id)
+            || sp.image_patch == Some(id)
+            || sp.video_token == Some(id)
+            || sp.dflash_mask == Some(id);
+    }
     id == sp.im_start
         || id == sp.im_end
         || id == sp.endoftext
@@ -298,33 +355,416 @@ pub(crate) fn build_chat_token_logprobs(
 
 pub(crate) const DEFAULT_IMAGE_TOKENS_FALLBACK: usize = 64;
 
-fn collect_image_sources(api_msgs: &[ApiChatMessage], max_images: usize) -> Result<Vec<String>> {
-    let limit = max_images.min(MAX_IMAGES_PER_PROMPT);
-    let mut sources = Vec::new();
+/// Honest HTTP 400 error message returned when audio input is submitted to a vision-only model.
+pub(crate) const AUDIO_UNSUPPORTED_MESSAGE: &str =
+    "Audio input is not supported by this model checkpoint (vision-only; no audio_tower weights loaded). Load an audio-capable Omni checkpoint for native audio inference.";
+
+/// Ordered multimodal item collected during request parsing (preserves exact reading order).
+#[derive(Debug, Clone)]
+pub(crate) enum CollectedMediaItem {
+    Image(String),
+    Video {
+        source: VideoInputSource,
+        fps: Option<f32>,
+        max_frames: Option<u32>,
+    },
+}
+
+/// Decoded multimodal bundle shared by OpenAI Chat, OpenAI Responses, and Anthropic gateways.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DecodedMediaBundle {
+    pub images: Vec<DecodedImage>,
+    pub media: Vec<MediaInput>,
+    pub mm_block_hashes: Vec<[u8; 32]>,
+    pub image_token_counts: Vec<usize>,
+    pub video_frame_token_counts: Vec<Vec<(f32, usize)>>,
+}
+
+fn validate_video_override_params(fps: Option<f32>, max_frames: Option<u32>) -> Result<()> {
+    if let Some(f) = fps {
+        if !f.is_finite() || f <= 0.0 || f > 60.0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "video fps={f} must be finite and in (0.0, 60.0]"
+            )));
+        }
+    }
+    if let Some(mf) = max_frames {
+        let cap = sm75_core::config::MAX_CONFIG_VIDEO_FRAMES;
+        if mf == 0 || mf > cap {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "video max_frames={mf} must be in [1, {cap}]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn derive_video_slice_hash(video_hash: &[u8; 32], slice_idx: usize) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sm75-video-slice-hash-v1:");
+    hasher.update(video_hash);
+    hasher.update((slice_idx as u64).to_le_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// Validate audio capability, enforce image/video limits & SSRF policies, decode all images and
+/// videos on `MediaDecodePool`, and reassemble `MediaInput` + `mm_block_hashes` in exact reading order.
+pub(crate) async fn decode_collected_media(
+    state: &Arc<ServerState>,
+    items: Vec<CollectedMediaItem>,
+    audio_count: usize,
+    req_fps_override: Option<f32>,
+    req_max_frames_override: Option<u32>,
+) -> Result<DecodedMediaBundle> {
+    let cfg = state.executor.config();
+    if audio_count > 0 {
+        if !state.executor.has_audio_tower() {
+            return Err(Sm75Error::InvalidConfig(
+                AUDIO_UNSUPPORTED_MESSAGE.to_string(),
+            ));
+        }
+        let max_audios = cfg.max_audios_per_prompt as usize;
+        if audio_count > max_audios {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "request contains {audio_count} audio inputs, exceeding max_audios_per_prompt={max_audios}"
+            )));
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(DecodedMediaBundle::default());
+    }
+
+    validate_video_override_params(req_fps_override, req_max_frames_override)?;
+
+    let (max_images_cfg, max_videos_cfg, _, _) = state.executor.media_limits();
+    let max_images = (max_images_cfg as usize).min(MAX_IMAGES_PER_PROMPT);
+    let max_videos =
+        (max_videos_cfg as usize).min(sm75_core::config::MAX_CONFIG_VIDEOS_PER_PROMPT as usize);
+
+    enum OrderSlot {
+        Image(usize),
+        Video(usize),
+    }
+
+    let mut image_sources: Vec<String> = Vec::new();
+    let mut video_specs: Vec<(VideoInputSource, Option<f32>, Option<u32>)> = Vec::new();
+    let mut order: Vec<OrderSlot> = Vec::with_capacity(items.len());
+
+    for item in items {
+        match item {
+            CollectedMediaItem::Image(src) => {
+                if image_sources.len() >= max_images {
+                    return Err(Sm75Error::InvalidConfig(format!(
+                        "request exceeds max_images_per_prompt={max_images}"
+                    )));
+                }
+                let idx = image_sources.len();
+                image_sources.push(src);
+                order.push(OrderSlot::Image(idx));
+            }
+            CollectedMediaItem::Video {
+                source,
+                fps,
+                max_frames,
+            } => {
+                if max_videos == 0 {
+                    return Err(Sm75Error::InvalidConfig(
+                        "video input is disabled (max_videos_per_prompt=0)".to_string(),
+                    ));
+                }
+                if video_specs.len() >= max_videos {
+                    return Err(Sm75Error::InvalidConfig(format!(
+                        "request exceeds max_videos_per_prompt={max_videos}"
+                    )));
+                }
+                let eff_fps = fps.or(req_fps_override);
+                let eff_mf = max_frames.or(req_max_frames_override);
+                validate_video_override_params(eff_fps, eff_mf)?;
+                let idx = video_specs.len();
+                video_specs.push((source, eff_fps, eff_mf));
+                order.push(OrderSlot::Video(idx));
+            }
+        }
+    }
+
+    // Fast synchronous SSRF & URL scheme validation before acquiring blocking decode permits.
+    for (idx, src) in image_sources.iter().enumerate() {
+        state
+            .media_pool
+            .validate_source_policy(src)
+            .map_err(|e| Sm75Error::Vision(format!("image[{idx}]: {e}")))?;
+    }
+    for (idx, (src, _, _)) in video_specs.iter().enumerate() {
+        match src {
+            VideoInputSource::DataUrlOrPath(raw) => {
+                state
+                    .media_pool
+                    .validate_video_source_policy(raw)
+                    .map_err(|e| Sm75Error::Vision(format!("video[{idx}]: {e}")))?;
+            }
+            VideoInputSource::FrameList(frames) => {
+                state
+                    .media_pool
+                    .validate_video_frame_list_policy(frames)
+                    .map_err(|e| Sm75Error::Vision(format!("video[{idx}]: {e}")))?;
+            }
+        }
+    }
+
+    let permits = image_sources.len().saturating_add(video_specs.len()).max(1);
+    let executor = Arc::clone(&state.executor);
+    let media_pool = Arc::clone(&state.media_pool);
+
+    media_pool
+        .run_blocking_with_permits(permits, move || -> Result<DecodedMediaBundle> {
+            let (images, img_hashes, image_token_counts) = if image_sources.is_empty() {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                let refs: Vec<&str> = image_sources.iter().map(String::as_str).collect();
+                let (imgs, hashes) = match executor.decode_images_from_sources(&refs, max_images)? {
+                    Some(pair) => pair,
+                    None => decode_fallback_image_sources(&refs, max_images)?,
+                };
+                let counts =
+                    executor.estimate_image_token_counts(&imgs, DEFAULT_IMAGE_TOKENS_FALLBACK)?;
+                (imgs, hashes, counts)
+            };
+
+            let (decoded_videos, video_frame_token_counts) = if video_specs.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let first_ov = (video_specs[0].1, video_specs[0].2);
+                let uniform_overrides = video_specs
+                    .iter()
+                    .all(|(_, f, m)| (*f, *m) == first_ov);
+                let vids = if uniform_overrides {
+                    let sources: Vec<VideoInputSource> =
+                        video_specs.into_iter().map(|(s, _, _)| s).collect();
+                    executor.decode_videos_from_sources(&sources, first_ov.0, first_ov.1)?
+                } else {
+                    let mut acc = Vec::with_capacity(video_specs.len());
+                    for (src, v_fps, v_mf) in video_specs {
+                        let mut one = executor.decode_videos_from_sources(
+                            std::slice::from_ref(&src),
+                            v_fps,
+                            v_mf,
+                        )?;
+                        if let Some(v) = one.pop() {
+                            acc.push(v);
+                        }
+                    }
+                    acc
+                };
+                let frame_counts = executor.estimate_video_frame_token_counts(&vids)?;
+                (vids, frame_counts)
+            };
+
+            let mut media = Vec::with_capacity(order.len());
+            let mut mm_block_hashes = Vec::new();
+            let mut vid_slots: Vec<Option<sm75_core::step::DecodedVideo>> =
+                decoded_videos.into_iter().map(Some).collect();
+
+            for slot in order {
+                match slot {
+                    OrderSlot::Image(i) => {
+                        if let Some(img) = images.get(i) {
+                            media.push(MediaInput::Image(img.clone()));
+                        }
+                        if let Some(&h) = img_hashes.get(i) {
+                            mm_block_hashes.push(h);
+                        }
+                    }
+                    OrderSlot::Video(v) => {
+                        if let Some(vid) = vid_slots.get_mut(v).and_then(Option::take) {
+                            let slice_count = video_frame_token_counts
+                                .get(v)
+                                .map(|s| s.len())
+                                .unwrap_or(0)
+                                .max(1);
+                            for slice_idx in 0..slice_count {
+                                mm_block_hashes
+                                    .push(derive_video_slice_hash(&vid.content_hash, slice_idx));
+                            }
+                            media.push(MediaInput::Video(vid));
+                        }
+                    }
+                }
+            }
+
+            Ok(DecodedMediaBundle {
+                images,
+                media,
+                mm_block_hashes,
+                image_token_counts,
+                video_frame_token_counts,
+            })
+        })
+        .await
+}
+
+fn extract_video_payload(
+    payload: &VideoPayload,
+    outer_fps: Option<f32>,
+    outer_max_frames: Option<u32>,
+) -> Result<(VideoInputSource, Option<f32>, Option<u32>)> {
+    match payload {
+        VideoPayload::Frames(list) => Ok((
+            VideoInputSource::FrameList(list.clone()),
+            outer_fps,
+            outer_max_frames,
+        )),
+        VideoPayload::Url(u) => {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                return Err(Sm75Error::InvalidConfig("empty video URL".to_string()));
+            }
+            Ok((
+                VideoInputSource::DataUrlOrPath(trimmed.to_string()),
+                outer_fps,
+                outer_max_frames,
+            ))
+        }
+        VideoPayload::Object {
+            url,
+            frames,
+            fps,
+            max_frames,
+        } => {
+            let eff_fps = outer_fps.or(*fps);
+            let eff_mf = outer_max_frames.or(*max_frames);
+            if let Some(f) = frames {
+                Ok((VideoInputSource::FrameList(f.clone()), eff_fps, eff_mf))
+            } else if let Some(u) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Ok((
+                    VideoInputSource::DataUrlOrPath(u.to_string()),
+                    eff_fps,
+                    eff_mf,
+                ))
+            } else {
+                Err(Sm75Error::InvalidConfig(
+                    "video object must specify non-empty 'url' or 'frames'".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn extract_video_url_part(
+    video_url: &VideoUrl,
+    outer_fps: Option<f32>,
+    outer_max_frames: Option<u32>,
+) -> Result<(VideoInputSource, Option<f32>, Option<u32>)> {
+    let trimmed = video_url.url().trim();
+    if trimmed.is_empty() {
+        return Err(Sm75Error::InvalidConfig("empty video_url".to_string()));
+    }
+    Ok((
+        VideoInputSource::DataUrlOrPath(trimmed.to_string()),
+        outer_fps.or_else(|| video_url.fps()),
+        outer_max_frames.or_else(|| video_url.max_frames()),
+    ))
+}
+
+fn collect_chat_media_items(
+    api_msgs: &[ApiChatMessage],
+) -> Result<(Vec<CollectedMediaItem>, usize)> {
+    let mut items = Vec::new();
+    let mut audio_count = 0usize;
     for m in api_msgs {
         if let Some(ApiMessageContent::Parts(arr)) = &m.content {
             for part in arr {
-                if let crate::protocol::ApiContentPart::ImageUrl { image_url } = part {
-                    if sources.len() >= limit {
-                        return Err(Sm75Error::InvalidConfig(format!(
-                            "request exceeds max_images_per_prompt={limit}"
-                        )));
+                match part {
+                    ApiContentPart::Text { .. } => {}
+                    ApiContentPart::ImageUrl { image_url } => {
+                        items.push(CollectedMediaItem::Image(image_url.url().to_string()));
                     }
-                    sources.push(image_url.url().to_string());
+                    ApiContentPart::VideoUrl {
+                        video_url,
+                        fps,
+                        max_frames,
+                    } => {
+                        let (source, eff_fps, eff_mf) =
+                            extract_video_url_part(video_url, *fps, *max_frames)?;
+                        items.push(CollectedMediaItem::Video {
+                            source,
+                            fps: eff_fps,
+                            max_frames: eff_mf,
+                        });
+                    }
+                    ApiContentPart::Video {
+                        video,
+                        fps,
+                        max_frames,
+                    } => {
+                        let (source, eff_fps, eff_mf) =
+                            extract_video_payload(video, *fps, *max_frames)?;
+                        items.push(CollectedMediaItem::Video {
+                            source,
+                            fps: eff_fps,
+                            max_frames: eff_mf,
+                        });
+                    }
+                    ApiContentPart::InputVideo {
+                        video_url,
+                        video,
+                        input_video,
+                        url,
+                        frames,
+                        fps,
+                        max_frames,
+                    } => {
+                        let (source, eff_fps, eff_mf) = if let Some(vu) = video_url {
+                            extract_video_url_part(vu, *fps, *max_frames)?
+                        } else if let Some(v) = video {
+                            extract_video_payload(v, *fps, *max_frames)?
+                        } else if let Some(iv) = input_video {
+                            extract_video_payload(iv, *fps, *max_frames)?
+                        } else if let Some(f) = frames {
+                            (VideoInputSource::FrameList(f.clone()), *fps, *max_frames)
+                        } else if let Some(u) =
+                            url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            (
+                                VideoInputSource::DataUrlOrPath(u.to_string()),
+                                *fps,
+                                *max_frames,
+                            )
+                        } else {
+                            return Err(Sm75Error::InvalidConfig(
+                                "input_video requires 'video_url', 'video', 'url', or 'frames'"
+                                    .to_string(),
+                            ));
+                        };
+                        items.push(CollectedMediaItem::Video {
+                            source,
+                            fps: eff_fps,
+                            max_frames: eff_mf,
+                        });
+                    }
+                    ApiContentPart::InputAudio { .. }
+                    | ApiContentPart::AudioUrl { .. }
+                    | ApiContentPart::Audio { .. } => {
+                        audio_count += 1;
+                    }
                 }
             }
         }
     }
-    Ok(sources)
+    Ok((items, audio_count))
 }
 
 fn build_chat_messages(
     api_msgs: &[ApiChatMessage],
     image_token_counts: &[usize],
+    video_frame_token_counts: &[Vec<(f32, usize)>],
     default_image_tokens: usize,
 ) -> Vec<ChatMessage> {
     let mut out_msgs = Vec::with_capacity(api_msgs.len());
     let mut img_idx = 0usize;
+    let mut vid_idx = 0usize;
 
     for m in api_msgs {
         let mut parts = Vec::new();
@@ -336,10 +776,10 @@ fn build_chat_messages(
                 ApiMessageContent::Parts(arr) => {
                     for part in arr {
                         match part {
-                            crate::protocol::ApiContentPart::Text { text } => {
+                            ApiContentPart::Text { text } => {
                                 parts.push(ContentPart::Text(text.clone()));
                             }
-                            crate::protocol::ApiContentPart::ImageUrl { .. } => {
+                            ApiContentPart::ImageUrl { .. } => {
                                 let num_visual_tokens = image_token_counts
                                     .get(img_idx)
                                     .copied()
@@ -347,6 +787,23 @@ fn build_chat_messages(
                                     .unwrap_or(default_image_tokens);
                                 img_idx += 1;
                                 parts.push(ContentPart::Image { num_visual_tokens });
+                            }
+                            ApiContentPart::VideoUrl { .. }
+                            | ApiContentPart::Video { .. }
+                            | ApiContentPart::InputVideo { .. } => {
+                                let frame_tokens = video_frame_token_counts
+                                    .get(vid_idx)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                vid_idx += 1;
+                                parts.push(ContentPart::Video { frame_tokens });
+                            }
+                            ApiContentPart::InputAudio { .. }
+                            | ApiContentPart::AudioUrl { .. }
+                            | ApiContentPart::Audio { .. } => {
+                                parts.push(ContentPart::Audio {
+                                    num_audio_tokens: 1,
+                                });
                             }
                         }
                     }
@@ -389,6 +846,7 @@ fn arch_label(arch: ModelArch) -> &'static str {
     match arch {
         ModelArch::Qwen4Moe35BA3B => "qwen4_moe_35b_a3b",
         ModelArch::Qwen38Dense27B => "qwen38_dense_27b",
+        ModelArch::MuseGlimmer15_30B => "muse_glimmer_1_5_30b",
     }
 }
 
@@ -555,11 +1013,58 @@ impl Drop for RequestTelemetryObserver {
     }
 }
 
+fn has_prom_type_header(prom: &str, metric_name: &str) -> bool {
+    let needle = format!("# TYPE {metric_name} ");
+    prom.lines().any(|line| line.starts_with(&needle))
+}
+
+fn push_prom_u64_if_absent(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    model_escaped: &str,
+    value: u64,
+) {
+    if has_prom_type_header(out, name) {
+        return;
+    }
+    out.push_str(&format!(
+        "# HELP {name} {help}\n\
+         # TYPE {name} {kind}\n\
+         {name}{{engine=\"0\",model_name=\"{model_escaped}\"}} {value}\n"
+    ));
+}
+
+fn push_prom_f64_if_absent(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    model_escaped: &str,
+    value: f64,
+) {
+    if has_prom_type_header(out, name) {
+        return;
+    }
+    let clean = if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "# HELP {name} {help}\n\
+         # TYPE {name} {kind}\n\
+         {name}{{engine=\"0\",model_name=\"{model_escaped}\"}} {clean:.3}\n"
+    ));
+}
+
 fn append_extra_prometheus_metrics(
     out: &mut String,
     model_name: &str,
     metrics: &EngineMetrics,
     kv: &KvPoolStats,
+    ssd: &SsdKvTelemetrySnapshot,
     dp: Option<&DpTelemetrySummary>,
     default_dp_islands: usize,
     ready: bool,
@@ -599,6 +1104,65 @@ fn append_extra_prometheus_metrics(
         prefix_hit,
         prefix_query,
     ));
+
+    // Contract C-107: export all 7 L3 V5 SSD Prometheus metrics without duplicating headers
+    // if `sm75-core/src/metrics.rs` already emitted them inside `render_prometheus_v3`.
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_used_bytes",
+        "gauge",
+        "Current disk usage of the L3 V5 SSD prefix cache in bytes.",
+        &m,
+        ssd.used_bytes,
+    );
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_quota_bytes",
+        "gauge",
+        "Configured disk quota of the L3 V5 SSD prefix cache in bytes.",
+        &m,
+        ssd.quota_bytes,
+    );
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_restore_bytes_total",
+        "counter",
+        "Total KV bytes restored from the L3 V5 SSD prefix cache.",
+        &m,
+        ssd.restore_bytes_total,
+    );
+    push_prom_f64_if_absent(
+        out,
+        "sm75_ssd_kv_restore_mib_per_s",
+        "gauge",
+        "Most recent L3 V5 SSD prefix cache restore throughput in MiB/s.",
+        &m,
+        ssd.last_restore_mib_per_s,
+    );
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_hit_tokens_total",
+        "counter",
+        "Total prompt tokens served from the L3 V5 SSD prefix cache.",
+        &m,
+        ssd.hit_tokens_total,
+    );
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_skipped_quota_total",
+        "counter",
+        "Total L3 V5 SSD prefix cache writes skipped due to quota exhaustion.",
+        &m,
+        ssd.skipped_quota_total,
+    );
+    push_prom_u64_if_absent(
+        out,
+        "sm75_ssd_kv_d2_defer_timeouts_total",
+        "counter",
+        "Total D2 write coordinator defer timeouts on the L3 V5 SSD prefix cache.",
+        &m,
+        ssd.d2_defer_timeouts_total,
+    );
 
     if let Some(dp) = dp {
         out.push_str(&format!(
@@ -736,7 +1300,7 @@ fn build_spec_payload(state: &ServerState) -> SpecDecodeEndpointPayload {
     }
 }
 
-const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 const MIN_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 fn resolved_max_body_bytes() -> usize {
@@ -848,6 +1412,7 @@ pub async fn serve(state: Arc<ServerState>, addr: SocketAddr) -> Result<()> {
 }
 
 async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
+    let cfg = state.executor.config();
     let ready = state.executor.is_ready();
     let kv = state.executor.kv_stats();
     let m = state.executor.metrics();
@@ -869,6 +1434,7 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
             cpu_to_gpu_bytes: Some(kv.cpu_to_gpu_bytes),
             prefix_cache_hits_total: Some(m.prefix_cache_hits_total.load(Ordering::Relaxed)),
             prefix_cache_queries_total: Some(m.prefix_cache_queries_total.load(Ordering::Relaxed)),
+            ssd_cache_enabled: Some(cfg.ssd_cache.is_enabled()),
         }),
     )
         .into_response()
@@ -877,6 +1443,18 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
 async fn models_handler(State(state): State<Arc<ServerState>>) -> Response {
     let cfg = state.executor.config();
     let dp = state.executor.dp_telemetry();
+    let has_audio = state.executor.has_audio_tower();
+    let (max_images, max_videos, video_fps, video_max_frames) = state.executor.media_limits();
+    let mut modalities = vec!["text".to_string()];
+    if cfg.vision_enabled {
+        modalities.push("image".to_string());
+        if max_videos > 0 {
+            modalities.push("video".to_string());
+        }
+    }
+    if has_audio {
+        modalities.push("audio".to_string());
+    }
     let card = ModelCard {
         id: cfg.served_model_name.clone(),
         object: "model".to_string(),
@@ -887,7 +1465,11 @@ async fn models_handler(State(state): State<Arc<ServerState>>) -> Response {
         root: cfg.model_path.clone(),
         arch: Some(arch_label(cfg.arch).to_string()),
         quant: Some(quant_label(cfg.quant).to_string()),
-        max_images_per_prompt: Some(cfg.max_images_per_prompt),
+        modalities,
+        max_images_per_prompt: Some(max_images),
+        max_videos_per_prompt: Some(max_videos),
+        video_fps: Some(video_fps),
+        video_max_frames: Some(video_max_frames),
         dp_islands: dp.as_ref().map(|d| d.num_islands),
         spec_method: Some(cfg.spec_mode.method_name().to_string()),
     };
@@ -905,12 +1487,48 @@ async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Response {
     let cfg = state.executor.config();
     let metrics = state.executor.metrics();
     let (ctx, kv, dp) = build_metrics_render_context(&state);
+    // Sync live executor SSD telemetry into `EngineMetrics` BEFORE `render_prometheus_v3`
+    // renders all 7 `sm75_ssd_kv_*` families from those atomics (prevents zeroed scrapes).
+    let ssd = if let Some(snap) = state.executor.ssd_kv_telemetry() {
+        metrics.record_ssd_kv_metrics(&sm75_core::metrics::SsdKvMetricsSnapshot {
+            used_bytes: snap.used_bytes,
+            quota_bytes: snap.quota_bytes,
+            restore_bytes_total: snap.restore_bytes_total,
+            last_restore_mib_per_s: snap.last_restore_mib_per_s,
+            hit_tokens_total: snap.hit_tokens_total,
+            skipped_quota_total: snap.skipped_quota_total,
+            d2_defer_timeouts_total: snap.d2_defer_timeouts_total,
+        });
+        snap
+    } else {
+        let existing = metrics.ssd_kv_metrics();
+        let quota_bytes = if cfg.ssd_cache.is_enabled() && existing.quota_bytes == 0 {
+            let q = cfg.ssd_cache.quota_bytes();
+            metrics.record_ssd_kv_metrics(&sm75_core::metrics::SsdKvMetricsSnapshot {
+                quota_bytes: q,
+                ..existing
+            });
+            q
+        } else {
+            existing.quota_bytes
+        };
+        SsdKvTelemetrySnapshot {
+            used_bytes: existing.used_bytes,
+            quota_bytes,
+            restore_bytes_total: existing.restore_bytes_total,
+            last_restore_mib_per_s: existing.last_restore_mib_per_s,
+            hit_tokens_total: existing.hit_tokens_total,
+            skipped_quota_total: existing.skipped_quota_total,
+            d2_defer_timeouts_total: existing.d2_defer_timeouts_total,
+        }
+    };
     let mut body = metrics.render_prometheus_v3(&cfg.served_model_name, &ctx);
     append_extra_prometheus_metrics(
         &mut body,
         &cfg.served_model_name,
         &metrics,
         &kv,
+        &ssd,
         dp.as_ref(),
         cfg.topology.dp.max(1) as usize,
         ctx.ready,
@@ -1064,6 +1682,16 @@ pub(crate) async fn encode_chat_prompt(
     messages: Vec<ChatMessage>,
     enc_opts: ChatEncodingOptions,
 ) -> Result<EncodedChatPrompt> {
+    encode_chat_prompt_with_response_format(state, arch, messages, enc_opts, None).await
+}
+
+pub(crate) async fn encode_chat_prompt_with_response_format(
+    state: &Arc<ServerState>,
+    arch: ModelArch,
+    messages: Vec<ChatMessage>,
+    enc_opts: ChatEncodingOptions,
+    response_format: Option<serde_json::Value>,
+) -> Result<EncodedChatPrompt> {
     if estimate_chat_prompt_bytes(&messages, &enc_opts.tools) < BLOCKING_ENCODE_THRESHOLD_BYTES {
         return match arch {
             ModelArch::Qwen4Moe35BA3B => {
@@ -1072,6 +1700,9 @@ pub(crate) async fn encode_chat_prompt(
             ModelArch::Qwen38Dense27B => {
                 state.template.encode(&state.tokenizer, &messages, &enc_opts)
             }
+            ModelArch::MuseGlimmer15_30B => MuseGlimmerChatTemplate::new()
+                .with_response_format(response_format)
+                .encode(&state.tokenizer, &messages, &enc_opts),
         };
     }
     let tokenizer = Arc::clone(&state.tokenizer);
@@ -1084,6 +1715,9 @@ pub(crate) async fn encode_chat_prompt(
             let tpl = template.expect("Qwen38 template cloned for blocking encode");
             tpl.encode(&tokenizer, &messages, &enc_opts)
         }
+        ModelArch::MuseGlimmer15_30B => MuseGlimmerChatTemplate::new()
+            .with_response_format(response_format)
+            .encode(&tokenizer, &messages, &enc_opts),
     })
     .await
     .map_err(|e| Sm75Error::Internal(format!("chat tokenization task failed: {e}")))?
@@ -1100,72 +1734,66 @@ async fn chat_completions_handler(
             "messages must not be empty",
         );
     }
+    if let Err(msg) = req.validate_penalties() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
 
     let cfg = state.executor.config();
     let max_images = (cfg.max_images_per_prompt as usize).min(MAX_IMAGES_PER_PROMPT);
-    let image_sources = match collect_image_sources(&req.messages, max_images) {
-        Ok(list) => list,
+    let (collected_media, audio_count) = match collect_chat_media_items(&req.messages) {
+        Ok(pair) => pair,
         Err(e) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 e.to_string(),
-            )
+            );
         }
     };
 
-    let (images, mm_block_hashes, image_token_counts) = if image_sources.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        for (idx, src) in image_sources.iter().enumerate() {
-            if let Err(e) = state.media_pool.validate_source_policy(src) {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!("image[{idx}]: {e}"),
-                );
-            }
-        }
-        let executor = Arc::clone(&state.executor);
-        let media_pool = Arc::clone(&state.media_pool);
-        let permits = image_sources.len();
-        let decoded_res = media_pool
-            .run_blocking_with_permits(permits, move || -> Result<_> {
-                let refs: Vec<&str> = image_sources.iter().map(String::as_str).collect();
-                let (imgs, hashes) = match executor.decode_images_from_sources(&refs, max_images)? {
-                    Some(pair) => pair,
-                    None => decode_fallback_image_sources(&refs, max_images)?,
-                };
-                let counts = executor
-                    .estimate_image_token_counts(&imgs, DEFAULT_IMAGE_TOKENS_FALLBACK)?;
-                Ok((imgs, hashes, counts))
-            })
-            .await;
-        match decoded_res {
-            Ok(triple) => triple,
-            Err(Sm75Error::Internal(msg)) => {
+    let decoded_media = match decode_collected_media(
+        &state,
+        collected_media,
+        audio_count,
+        req.effective_video_fps_override(),
+        req.effective_video_max_frames_override(),
+    )
+    .await
+    {
+        Ok(bundle) => bundle,
+        Err(e) => match classify_execution_error(e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::Internal(msg) => {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
             }
-            Err(e) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    e.to_string(),
-                )
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
             }
-        }
+        },
     };
+    let DecodedMediaBundle {
+        images,
+        media,
+        mm_block_hashes,
+        image_token_counts,
+        video_frame_token_counts,
+    } = decoded_media;
 
     let messages = build_chat_messages(
         &req.messages,
         &image_token_counts,
+        &video_frame_token_counts,
         DEFAULT_IMAGE_TOKENS_FALLBACK,
     );
 
+    let arch = cfg.arch;
     let enable_thinking = req.effective_enable_thinking();
     let preserve_thinking = req.effective_preserve_thinking();
     let thinking_budget = req.effective_thinking_budget();
-    let reasoning_effort = req.effective_reasoning_effort();
+    let reasoning_effort = req.effective_reasoning_effort_for_arch(arch);
     let tools: Vec<ToolDefinition> = req.tools.clone().unwrap_or_default();
     let tool_choice = match ToolChoiceSpec::from_openai(req.tool_choice.as_ref()) {
         Ok(tc) => tc,
@@ -1196,19 +1824,30 @@ async fn chat_completions_handler(
         default_image_tokens: DEFAULT_IMAGE_TOKENS_FALLBACK,
     };
 
-    let arch = cfg.arch;
-    let encoded = match encode_chat_prompt(&state, arch, messages, enc_opts).await {
+    let response_format_json = if arch == ModelArch::MuseGlimmer15_30B {
+        req.response_format
+            .as_ref()
+            .and_then(|rf| serde_json::to_value(rf).ok())
+    } else {
+        None
+    };
+    let encoded =
+        match encode_chat_prompt_with_response_format(&state, arch, messages, enc_opts, response_format_json)
+            .await
+        {
         Ok(e) => e,
-        Err(Sm75Error::Internal(msg)) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
-        }
-        Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                e.to_string(),
-            )
-        }
+        Err(e) => match classify_execution_error(e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::Internal(msg) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
+            }
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+            }
+        },
     };
 
     let stop_strings = req
@@ -1220,7 +1859,14 @@ async fn chat_completions_handler(
     // Determine whether the final generation-prompt turn left `<think>` unclosed (works for
     // both Qwen4's `<think>` tail and Qwen3.8 HF `chat_template.jinja` templates, including
     // checkpoints where `<think>`/`</think>` have `"special": false` in `tokenizer.json`).
-    let prompt_opened_think = prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer);
+    // Muse-Glimmer prompts end at `<|start|>assistant` and never pre-open `<think>`.
+    let prompt_opened_think = if arch == ModelArch::MuseGlimmer15_30B {
+        false
+    } else {
+        prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer)
+    };
+    let initial_muse_content =
+        prompt_tail_is_muse_content(arch, &encoded.token_ids, &state.tokenizer);
 
     let prepared_constraints = match resolve_request_constraints_for_parser(
         req.response_format.as_ref(),
@@ -1299,6 +1945,11 @@ async fn chat_completions_handler(
     let short_id = Uuid::new_v4().simple().to_string();
     let completion_id = format!("chatcmpl-{}", &short_id[..24]);
     let call_prefix = format!("call_{}", &short_id[..8]);
+    log_unsupported_additive_penalties(
+        &completion_id,
+        req.frequency_penalty,
+        req.presence_penalty,
+    );
     let model_name = req
         .model
         .clone()
@@ -1318,6 +1969,7 @@ async fn chat_completions_handler(
         prompt_token_ids: encoded.token_ids,
         sampling,
         images,
+        media,
         mm_block_hashes,
         vision_token_positions: encoded.vision_token_positions,
         enable_thinking,
@@ -1331,13 +1983,18 @@ async fn chat_completions_handler(
         .submit_with_grammar(exec_req, compiled_grammar)
     {
         Ok(rx) => rx,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                e.to_string(),
-            )
-        }
+        Err(e) => match handle_submit_error(&completion_id, e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+            }
+            ExecutionErrorDisposition::Internal(msg) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
+            }
+        },
     };
     let mut telemetry = RequestTelemetryObserver::with_submitted_at(
         state.executor.metrics(),
@@ -1357,6 +2014,7 @@ async fn chat_completions_handler(
             include_usage,
             want_logprobs,
             prompt_opened_think,
+            initial_muse_content,
             stop_strings,
             tools,
             has_tools,
@@ -1383,6 +2041,9 @@ async fn chat_completions_handler(
         .with_tool_parsing(has_tools)
         .with_initial_thinking(prompt_opened_think)
         .with_call_id_prefix(call_prefix);
+    if initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls_out: Vec<ApiToolCall> = Vec::new();
@@ -1562,6 +2223,9 @@ async fn completions_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
+    if let Err(msg) = req.validate_penalties() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
     let cfg = state.executor.config();
     let prompt_str = req.prompt.into_string();
     let prompt_token_ids = if prompt_str.len() < BLOCKING_ENCODE_THRESHOLD_BYTES {
@@ -1611,6 +2275,11 @@ async fn completions_handler(
 
     let short_id = Uuid::new_v4().simple().to_string();
     let completion_id = format!("cmpl-{}", &short_id[..24]);
+    log_unsupported_additive_penalties(
+        &completion_id,
+        req.frequency_penalty,
+        req.presence_penalty,
+    );
     let model_name = req
         .model
         .filter(|m| !m.is_empty())
@@ -1629,6 +2298,7 @@ async fn completions_handler(
         prompt_token_ids,
         sampling,
         images: Vec::new(),
+        media: Vec::new(),
         mm_block_hashes: Vec::new(),
         vision_token_positions: Vec::new(),
         enable_thinking: false,
@@ -1639,13 +2309,18 @@ async fn completions_handler(
     let submitted_at = Instant::now();
     let mut token_rx = match state.executor.submit(exec_req) {
         Ok(rx) => rx,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                e.to_string(),
-            )
-        }
+        Err(e) => match handle_submit_error(&completion_id, e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+            }
+            ExecutionErrorDisposition::Internal(msg) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
+            }
+        },
     };
     let mut telemetry = RequestTelemetryObserver::with_submitted_at(
         state.executor.metrics(),
@@ -1815,7 +2490,11 @@ mod tests {
         let large_text = "large prompt segment 中文 🚀 ".repeat(250);
         let large_msgs = vec![ChatMessage::user(large_text)];
         assert!(estimate_chat_prompt_bytes(&large_msgs, &[]) >= BLOCKING_ENCODE_THRESHOLD_BYTES);
-        for arch in [ModelArch::Qwen4Moe35BA3B, ModelArch::Qwen38Dense27B] {
+        for arch in [
+            ModelArch::Qwen4Moe35BA3B,
+            ModelArch::Qwen38Dense27B,
+            ModelArch::MuseGlimmer15_30B,
+        ] {
             let got = encode_chat_prompt(&state, arch, large_msgs.clone(), opts.clone())
                 .await
                 .unwrap();
@@ -1824,10 +2503,109 @@ mod tests {
                     Qwen4ChatEncoder::new(&tok).encode(&large_msgs, &opts).unwrap()
                 }
                 ModelArch::Qwen38Dense27B => state.template.encode(&tok, &large_msgs, &opts).unwrap(),
+                ModelArch::MuseGlimmer15_30B => MuseGlimmerChatTemplate::new()
+                    .encode(&tok, &large_msgs, &opts)
+                    .unwrap(),
             };
             assert_eq!(got.token_ids, exp.token_ids);
             assert_eq!(got.vision_token_positions, exp.vision_token_positions);
         }
+
+        // Verify Muse response_format JSON schema injection, <think> guard, arch label, and control stripping.
+        assert_eq!(arch_label(ModelArch::MuseGlimmer15_30B), "muse_glimmer_1_5_30b");
+        let muse_tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let muse_sp = muse_tok.special_tokens();
+        assert!(!is_stripped_control_token(muse_sp, 0));
+        assert!(!is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_EOT_ID));
+        assert!(!is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_ATEM_EOT_ID));
+        assert!(is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_BOS_ID));
+        assert!(is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_IMAGE_START_ID));
+        assert!(is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_IMAGE_END_ID));
+        assert!(is_stripped_control_token(muse_sp, sm75_tokenizer::MUSE_IMAGE_ID));
+        assert_eq!(
+            muse_sp.default_stop_token_ids(),
+            vec![sm75_tokenizer::MUSE_EOT_ID, sm75_tokenizer::MUSE_ATEM_EOT_ID]
+        );
+
+        // Verify prompt_tail_is_muse_content detects trailing `<|message|>` (sp.msg_sep) only for Muse.
+        let hf_msg_sep_json = r#"{
+            "added_tokens": [
+                {"id": 200000, "content": "<|begin_of_text|>", "special": true},
+                {"id": 200001, "content": "<|eot|>", "special": true},
+                {"id": 200002, "content": "<|start|>", "special": true},
+                {"id": 200003, "content": "<|message|>", "special": true},
+                {"id": 200008, "content": "<|end_of_text|>", "special": true},
+                {"id": 200080, "content": "<|image_start|>", "special": true},
+                {"id": 200081, "content": "<|image_end|>", "special": true},
+                {"id": 200092, "content": "<|patch|>", "special": true}
+            ],
+            "model": {"vocab": {"a": 1}, "merges": []}
+        }"#;
+        let muse_sp_tok = Sm75Tokenizer::from_tokenizer_json_str(hf_msg_sep_json).unwrap();
+        assert_eq!(muse_sp_tok.special_tokens().msg_sep, Some(200_003));
+        assert!(prompt_tail_is_muse_content(
+            ModelArch::MuseGlimmer15_30B,
+            &[200_002, 1, 200_003],
+            &muse_sp_tok
+        ));
+        assert!(!prompt_tail_is_muse_content(
+            ModelArch::MuseGlimmer15_30B,
+            &[200_002, 1],
+            &muse_sp_tok
+        ));
+        assert!(!prompt_tail_is_muse_content(
+            ModelArch::Qwen4Moe35BA3B,
+            &[200_002, 1, 200_003],
+            &muse_sp_tok
+        ));
+
+        let muse_cfg = sm75_core::Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            ..Default::default()
+        };
+        let muse_exec = Arc::new(crate::executor::EchoMockExecutor::new(
+            muse_cfg,
+            Arc::clone(&muse_tok),
+        ));
+        let muse_state = Arc::new(ServerState::new(muse_exec, Arc::clone(&muse_tok)));
+        assert_eq!(muse_state.parser_kind, ParserKind::MuseGlimmer);
+
+        let rf_json = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "out",
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+            }
+        });
+        let muse_opts = ChatEncodingOptions {
+            reasoning_effort: Some("medium".to_string()),
+            ..Default::default()
+        };
+        let mm_msgs = vec![ChatMessage::user_parts(vec![
+            ContentPart::Text("describe".to_string()),
+            ContentPart::Image {
+                num_visual_tokens: 3,
+            },
+        ])];
+        let muse_enc = encode_chat_prompt_with_response_format(
+            &muse_state,
+            ModelArch::MuseGlimmer15_30B,
+            mm_msgs,
+            muse_opts,
+            Some(rf_json),
+        )
+        .await
+        .unwrap();
+        assert!(!prompt_tail_opened_think(&muse_enc.token_ids, &muse_tok));
+        assert_eq!(muse_enc.image_count, 1);
+        assert_eq!(muse_enc.vision_token_positions.len(), 3);
+        for &pos in &muse_enc.vision_token_positions {
+            assert_eq!(muse_enc.token_ids[pos as usize], sm75_tokenizer::MUSE_IMAGE_ID);
+        }
+        let muse_decoded = muse_tok.decode(&muse_enc.token_ids, false);
+        assert!(muse_decoded.contains("Reasoning strength: 32."));
+        assert!(muse_decoded.contains("adhere to the following json schema"));
+        assert!(muse_decoded.ends_with("<|start|>assistant"));
     }
 
     #[test]
@@ -2784,5 +3562,197 @@ mod tests {
         assert_eq!(parsed.choices[0].text, "hello ");
         assert_eq!(parsed.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(*cancelled.lock().unwrap(), vec![parsed.id]);
+    }
+
+    #[tokio::test]
+    async fn c107_health_ssd_flag_7_ssd_metrics_dedup_capacity_503_and_penalties() {
+        use sm75_core::{EngineHandle, Sm75Config};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        struct C107SpyExecutor {
+            inner: crate::executor::EchoMockExecutor,
+            ssd: SsdKvTelemetrySnapshot,
+            fail_capacity: bool,
+            captured: Mutex<Vec<SamplingParams>>,
+        }
+
+        impl EngineHandle for C107SpyExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.inner.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.inner.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.inner.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        impl RequestExecutor for C107SpyExecutor {
+            fn submit(
+                &self,
+                req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                if self.fail_capacity {
+                    return Err(Sm75Error::CapacityUnavailable(
+                        "SSD staging full".to_string(),
+                    ));
+                }
+                self.captured.lock().unwrap().push(req.sampling.clone());
+                self.inner.submit(req)
+            }
+            fn ssd_kv_telemetry(&self) -> Option<SsdKvTelemetrySnapshot> {
+                Some(self.ssd)
+            }
+        }
+
+        let mut cfg = Sm75Config::default();
+        cfg.served_model_name = "Qwen4-SSD-Test".to_string();
+        cfg.api_key = None;
+        cfg.ssd_cache.ssd_cache_dir = Some("/tmp/sm75-ssd-v5-test".to_string());
+        cfg.ssd_cache.ssd_cache_max_gb = 128;
+        cfg.normalize_and_validate().unwrap();
+
+        let ssd = SsdKvTelemetrySnapshot {
+            used_bytes: 1_073_741_824,
+            quota_bytes: 137_438_953_472,
+            restore_bytes_total: 536_870_912,
+            last_restore_mib_per_s: 2134.5,
+            hit_tokens_total: 131_072,
+            skipped_quota_total: 2,
+            d2_defer_timeouts_total: 1,
+        };
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(C107SpyExecutor {
+            inner: crate::executor::EchoMockExecutor::new(cfg.clone(), Arc::clone(&tok))
+                .with_scripted_output("ok"),
+            ssd,
+            fail_capacity: false,
+            captured: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ServerState::new(exec.clone(), Arc::clone(&tok)));
+        let addr = spawn_routes_test_server(state).await;
+
+        // 1. /health surfaces ssd_cache_enabled = true.
+        let (st_h, _, body_h) = http_call(addr, "GET", "/health", &[], None).await;
+        assert_eq!(st_h, 200);
+        let h: HealthResponse = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(h.ssd_cache_enabled, Some(true));
+
+        // 2. /metrics exports all 7 L3 V5 SSD metrics with zero duplicate # TYPE headers.
+        let (st_m, _, body_m) = http_call(addr, "GET", "/metrics", &[], None).await;
+        assert_eq!(st_m, 200);
+        let mut seen_types = HashSet::new();
+        for line in body_m.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(seen_types.insert(name), "duplicate # TYPE header: {name}");
+            }
+        }
+        for (metric_name, expected_val) in [
+            ("sm75_ssd_kv_used_bytes", "1073741824"),
+            ("sm75_ssd_kv_quota_bytes", "137438953472"),
+            ("sm75_ssd_kv_restore_bytes_total", "536870912"),
+            ("sm75_ssd_kv_restore_mib_per_s", "2134.500"),
+            ("sm75_ssd_kv_hit_tokens_total", "131072"),
+            ("sm75_ssd_kv_skipped_quota_total", "2"),
+            ("sm75_ssd_kv_d2_defer_timeouts_total", "1"),
+        ] {
+            let line = format!(
+                "{metric_name}{{engine=\"0\",model_name=\"Qwen4-SSD-Test\"}} {expected_val}"
+            );
+            assert!(
+                body_m.contains(&line),
+                "missing expected SSD metric line {line:?}"
+            );
+        }
+
+        // Verify duplicate-header guard skips re-emission when # TYPE already exists.
+        let mut pre_seeded = "# TYPE sm75_ssd_kv_used_bytes gauge\n".to_string();
+        push_prom_u64_if_absent(
+            &mut pre_seeded,
+            "sm75_ssd_kv_used_bytes",
+            "gauge",
+            "dup check",
+            "Qwen4-SSD-Test",
+            999,
+        );
+        assert_eq!(pre_seeded.matches("# TYPE sm75_ssd_kv_used_bytes ").count(), 1);
+
+        // 3. Valid additive penalties return 200 and never pollute repetition_penalty; invalid -> 400.
+        let valid_pen = serde_json::json!({
+            "model": "Qwen4-SSD-Test",
+            "stream": false,
+            "frequency_penalty": 0.6,
+            "presence_penalty": -0.4,
+            "repetition_penalty": 1.12,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st_vp, _, _) =
+            http_call(addr, "POST", "/v1/chat/completions", &[], Some(&valid_pen)).await;
+        assert_eq!(st_vp, 200);
+        assert_eq!(exec.captured.lock().unwrap()[0].repetition_penalty, 1.12);
+
+        let bad_pen = serde_json::json!({
+            "model": "Qwen4-SSD-Test",
+            "stream": false,
+            "frequency_penalty": 3.0,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st_bp, _, body_bp) =
+            http_call(addr, "POST", "/v1/chat/completions", &[], Some(&bad_pen)).await;
+        assert_eq!(st_bp, 400);
+        assert!(body_bp.contains("frequency_penalty"));
+
+        let bad_cmpl_pen = serde_json::json!({
+            "model": "Qwen4-SSD-Test",
+            "prompt": "hi",
+            "presence_penalty": -2.5
+        })
+        .to_string();
+        let (st_bcp, _, body_bcp) =
+            http_call(addr, "POST", "/v1/completions", &[], Some(&bad_cmpl_pen)).await;
+        assert_eq!(st_bcp, 400);
+        assert!(body_bcp.contains("presence_penalty"));
+
+        // 4. CapacityUnavailable surfaces HTTP 503 + Retry-After header (never 500).
+        let cap_exec = Arc::new(C107SpyExecutor {
+            inner: crate::executor::EchoMockExecutor::new(cfg, Arc::clone(&tok)),
+            ssd,
+            fail_capacity: true,
+            captured: Mutex::new(Vec::new()),
+        });
+        let cap_state = Arc::new(ServerState::new(cap_exec, tok));
+        let cap_addr = spawn_routes_test_server(cap_state).await;
+
+        let ok_chat = serde_json::json!({
+            "model": "Qwen4-SSD-Test",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st_c1, head_c1, body_c1) =
+            http_call(cap_addr, "POST", "/v1/chat/completions", &[], Some(&ok_chat)).await;
+        assert_eq!(st_c1, 503, "body: {body_c1}");
+        assert!(head_c1.to_ascii_lowercase().contains("retry-after: 1"));
+        assert!(body_c1.contains("capacity_unavailable"));
+
+        let ok_cmpl = serde_json::json!({
+            "model": "Qwen4-SSD-Test",
+            "prompt": "hi",
+            "stream": false
+        })
+        .to_string();
+        let (st_c2, head_c2, body_c2) =
+            http_call(cap_addr, "POST", "/v1/completions", &[], Some(&ok_cmpl)).await;
+        assert_eq!(st_c2, 503, "body: {body_c2}");
+        assert!(head_c2.to_ascii_lowercase().contains("retry-after: 1"));
+        assert!(body_c2.contains("capacity_unavailable"));
     }
 }

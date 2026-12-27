@@ -9,8 +9,8 @@ const {readTemplates,readyTemplates,canonical}=await load('card-store.mjs');
 const {validateProfile}=await load('config.mjs');
 const {CARDS,selectionOf,resolveCard}=await load('public/card-rules.mjs');
 const templates=readTemplates(), visible=readyTemplates();
-assert.equal(templates.length,14);
-assert.equal(new Set(visible.map(p=>p.id)).size,4);
+assert.equal(templates.length,16);
+assert.equal(new Set(visible.map(p=>p.id)).size,6);
 for(const p of templates){
   const c = canonical(p);
   validateProfile(c);
@@ -21,8 +21,10 @@ for(const p of visible){
   validateProfile(p);
   assert(CARDS.some(c=>c.id===p.id));
   assert.equal(p.engineRuntime,'sm75-rt');
-  assert.equal(selectionOf(p).denseQuant,'int8-group128');
-  assert.equal(selectionOf(p).lmHeadQuant,'w8a16');
+  if (!p.id.startsWith('muse-glimmer-')) {
+    assert.equal(selectionOf(p).denseQuant,'int8-group128');
+    assert.equal(selectionOf(p).lmHeadQuant,'w8a16');
+  }
   const row=structuredClone(p);
   row.args=row.args.map((a,i)=>!i?'${MODEL}':row.defaultDraftModel?
      a.replaceAll(row.defaultDraftModel,'${DRAFT_MODEL}'):a);
@@ -37,4 +39,11 @@ for(const kv of ['fp8','nvfp4']) {
   assert.equal(p.engineRuntime,'sm75-rt');
   assert.equal(selectionOf(p).context,-1);
 }
-console.log('Pure-RT Ultra: four sm75-rt runtime cards, 14 legacy profiles and two independent four-client profiles OK');
+for (const museId of ['muse-glimmer-1.5-30b-long', 'muse-glimmer-1.5-30b-multi']) {
+  const mp = resolveCard(templates, museId);
+  validateProfile(mp);
+  assert.equal(mp.engineRuntime, 'sm75-rt');
+  assert.equal(selectionOf(mp).dcp, 1);
+  assert.equal(mp.env.SM75_VISION, 'ephemeral');
+}
+console.log('Pure-RT Ultra: six sm75-rt runtime cards (4 Qwen + 2 Muse-Glimmer), 16 template profiles OK');

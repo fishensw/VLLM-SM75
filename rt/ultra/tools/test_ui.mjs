@@ -8,12 +8,17 @@ import {pathToFileURL, fileURLToPath} from 'node:url';
 const consoleRoot=path.resolve(process.argv[2]);
 const src=path.resolve(consoleRoot,'public');
 const {mountCards, choose, makeDraft, materialize, referenceWindow, nativeLimit}=await import(pathToFileURL(path.join(src,'card-ui.js')));
-const {CARDS,resolveCard,identify,selectionOf,formatSm75RtPreview}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
+const {CARDS,resolveCard,identify,selectionOf,formatSm75RtPreview,ensureSm75Optimizations}=await import(pathToFileURL(path.join(src,'card-rules.mjs')));
 const {Store}=await import(pathToFileURL(path.join(consoleRoot,'store.mjs')));
 const {migrateCards, getRuntime, chooseDefault, syncBootPin, getPin, TEMPLATE_VERSION}=await import(pathToFileURL(path.join(consoleRoot,'card-store.mjs')));
 const {buildSm75RtLaunchPlan, validateDualEngineProfile, apiKeyHashHeader, startSm75RtEngine, tagBenchmarkMetadata}=await import(pathToFileURL(path.join(consoleRoot,'dual_engine_adapter.mjs')));
 const {mountApiAccess}=await import(pathToFileURL(path.join(src,'api-access-ui.js')));
 const {inferenceProfile}=await import(pathToFileURL(path.join(consoleRoot,'inference-profiles.mjs')));
+const {Attachments}=await import(pathToFileURL(path.join(consoleRoot,'attachments.mjs')));
+const {readHardware}=await import(pathToFileURL(path.join(consoleRoot,'hardware.mjs')));
+const FORBIDDEN_UI_COPY=['Pure-Rust','纯 Rust','Pure-RT','Rust + AOT CUDA','SM75 全栈性能优化已默认开启','C-107','v0.2.2.0','v0.2.0.0','v0.2.1-beta3','v0.2.1-beta4'];
+const isPanelCollapsed=(html)=>/class="[^"]*\brc-panel\b[^"]*"[^>]*\bhidden\b/.test(html);
+const isPanelOpen=(html)=>{const m=html.match(/<div\b[^>]*class="[^"]*\brc-panel\b[^"]*"[^>]*>/);return !!m && !/\bhidden\b/.test(m[0]);};
 const dir=process.argv[3] ?? fileURLToPath(new URL('../profiles/',import.meta.url));
 const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
   const p=JSON.parse(fs.readFileSync(path.join(dir,f)));
@@ -21,7 +26,7 @@ const templates=fs.readdirSync(dir).filter(f=>f.endsWith('.json')).map(f=>{
   return p;
 });
 const base=CARDS.map(c=>resolveCard(templates,c.id));
-assert.equal(templates.length,14);
+assert.equal(templates.length,16);
 for(const p of templates){
   const card=CARDS.find(c=>c.id===identify(p)),s=makeDraft(templates,card,p);
   const x=materialize(templates,card,p,s);
@@ -29,13 +34,16 @@ for(const p of templates){
 }
 const c=CARDS[1], f=base[1];
 for (const [count,ref] of [[1,'1,048,576'],[2,'942,080'],[4,'436,480']]) {
-  const data=resolveCard(templates,CARDS[count===1?0:1].id,{weight:'nvfp4',seqs:count});
+  const data=resolveCard(templates,CARDS[count===1?0:1].id,{weight:'nvfp4',kv:'nvfp4',seqs:count});
   assert.equal(nativeLimit(data),1048576);
   assert(referenceWindow(data,templates).includes(ref));
   assert.equal(referenceWindow(data,templates,[{path:data.args[0],context:{maxModelLen:65536}}]),'');
   data.args[data.args.indexOf('--gpu-memory-utilization')+1]='0.80';
   assert.equal(referenceWindow(data,templates),'');
 }
+const defaultQ4MultiNv=resolveCard(templates,CARDS[1].id,{weight:'nvfp4',seqs:4});
+assert.equal(selectionOf(defaultQ4MultiNv).kv,'fp8');
+assert(referenceWindow(defaultQ4MultiNv,templates).includes('240,640'));
 for (const card of CARDS) {
   const orig=base.find(p=>p.id===card.id);
   let edit=makeDraft(templates,card,orig);
@@ -122,21 +130,58 @@ const api=async(url,data)=>{
 const doc={getElementById(){return root;}};
 const settings={defaultProfile:f.id,autoStart:true};
 const ui=mountCards(doc,{api,notify(){},guard:async()=>true,canRestart:()=>true,reload:async()=>ui.sync(base,[],settings)});
-const action=async(doIt)=>handlers.click({target:{closest:()=>({dataset:{do:doIt}})}});
+const action=async(doIt,extra={})=>handlers.click({target:{closest:()=>({dataset:{do:doIt,...extra}})}});
 const change=(field,value)=>handlers.change({target:{dataset:{field},value}});
 globalThis.confirm=()=>true;
 await ui.sync(base,[],settings);
 assert(!root.innerHTML.includes('data-field="moeCalib"'));
-assert(root.innerHTML.includes('SM75 全栈性能优化已默认开启'));
+for (const banned of FORBIDDEN_UI_COPY) {
+  assert(!root.innerHTML.includes(banned), 'collapsed card UI must not contain forbidden copy: ' + banned);
+}
+// C-303: 6 <article class="rc-card..." data-card="..."> cards with card-apply + card-edit, zero inputs/selects on face, and .rc-panel default collapsed!
+assert.equal((root.innerHTML.match(/<article\b[^>]*class="[^"]*\brc-card\b[^"]*"[^>]*\bdata-card=/g)||[]).length,6,'expected 6 <article class="rc-card"> scenario cards');
+const collapsedPanelIdx=root.innerHTML.indexOf('<div class="rc-panel');
+assert(collapsedPanelIdx>0,'expected .rc-panel container');
+assert(isPanelCollapsed(root.innerHTML),'.rc-panel must be collapsed (hidden) on initial ui.sync');
+const initialCardFace=root.innerHTML.slice(0,collapsedPanelIdx);
+assert.equal((initialCardFace.match(/data-do="card-apply"/g)||[]).length,6,'each scenario card must contain data-do="card-apply"');
+assert.equal((initialCardFace.match(/data-do="card-edit"/g)||[]).length,6,'each scenario card must contain data-do="card-edit"');
+assert(!initialCardFace.includes('<input'),'card face must contain zero <input>');
+assert(!initialCardFace.includes('<select'),'card face must contain zero <select>');
+// Clicking card-apply directly triggers /console-api/profiles/:id/apply without opening the editor.
+await action('card-apply',{cardId:CARDS[0].id});
+assert.equal(calls.at(-1),'/console-api/profiles/'+encodeURIComponent(CARDS[0].id)+'/apply','card-apply must call /console-api/profiles/:id/apply directly');
+assert(isPanelCollapsed(root.innerHTML),'card-apply must not open .rc-panel editor');
+calls.length=0;
+// Clicking card-edit opens .rc-panel (removes hidden) and reveals parameter editors; panel-close collapses it again; background sync keeps open editor open!
+await action('card-edit',{cardId:CARDS[1].id});
+assert(isPanelOpen(root.innerHTML),'card-edit must open .rc-panel (remove hidden)');
+assert(root.innerHTML.includes('data-do="panel-close"'),'opened .rc-panel must expose data-do="panel-close"');
+for (const mmField of ['maxImagesMode','maxImagesPerPrompt','maxVideosMode','videoFps','videoMaxFrames']) {
+  assert(root.innerHTML.includes('data-field="'+mmField+'"'),'opened .rc-panel must reveal multimodal editor field '+mmField);
+}
+await ui.sync(base,[],settings);
+assert(isPanelOpen(root.innerHTML),'background ui.sync must NOT collapse an open editor');
+await action('panel-close');
+assert(isPanelCollapsed(root.innerHTML),'panel-close must collapse .rc-panel');
+await action('card-edit',{cardId:CARDS[1].id});
+assert(isPanelOpen(root.innerHTML),'card-edit must reopen .rc-panel');
+for (const banned of FORBIDDEN_UI_COPY) {
+  assert(!root.innerHTML.includes(banned), 'opened card editor must not contain forbidden copy: ' + banned);
+}
 assert(root.innerHTML.includes('原生 8 专家（默认，无需范数校准）'));
 assert(root.innerHTML.includes('rc-badge-ok">EP4<'));
 ui.runtime({profile:f.id,phase:'ready',runningProfile:f,maxModelLen:262144,kvPoolTokens:393000});
-assert.equal(root.innerHTML.match(/ data-card=/g).length,4);
+assert.equal(root.innerHTML.match(/ data-card=/g).length,6);
 const old=live.innerHTML;
 assert(old.includes('393,000'));
 change('weight','nvfp4');
 assert(!live.innerHTML.includes('393,000'));
+assert(root.innerHTML.includes('240,640'));
+change('kv','nvfp4');
 assert(root.innerHTML.includes('436,480'));
+change('kv','fp8');
+assert(root.innerHTML.includes('240,640'));
 assert(!root.innerHTML.includes('value="streaming"'));
 assert(root.innerHTML.includes('单步最大处理 token 数'));
 await action('save');
@@ -146,21 +191,22 @@ ui.runtime({profile:f.id,phase:'ready',runningProfile:base[1],maxModelLen:401920
 assert(live.innerHTML.includes('401,920') && live.innerHTML.includes('1,609,024'));
 await action('pin');assert(calls.at(-1).endsWith('/default'));
 await action('apply');assert(calls.at(-1).endsWith('/apply'));
-await handlers.click({target:{closest:()=>({dataset:{card:CARDS[0].id}})}});
+await action('card-edit',{cardId:CARDS[0].id});
+assert(isPanelOpen(root.innerHTML));
 assert(root.innerHTML.includes('data-field="seqs"'));
 assert(root.innerHTML.includes('data-seqs="4"'));
 assert.equal(selectionOf(base[0]).seqs,1);
-await handlers.click({target:{closest:()=>({dataset:{do:'seq',seqs:'2'}})}});
-assert(root.innerHTML.includes('942,080'));
+await action('seq',{seqs:'2'});
 await action('save');
 assert.equal(selectionOf(base[0]).seqs,2);
+assert.equal(selectionOf(base[0]).kv,'fp8');
 assert.equal(selectionOf(base[0]).threshold,2560);
-await handlers.click({target:{closest:()=>({dataset:{do:'seq',seqs:'4'}})}});
-assert(root.innerHTML.includes('436,480'));
+await action('seq',{seqs:'4'});
+assert(root.innerHTML.includes('240,640'));
 await action('save');
 assert.equal(selectionOf(base[0]).seqs,4);
 assert.equal(selectionOf(base[0]).threshold,1920);
-await handlers.click({target:{closest:()=>({dataset:{do:'restore',key:'seqs'}})}});
+await action('restore',{key:'seqs'});
 await action('save');
 assert.equal(selectionOf(base[0]).seqs,1);
 assert.equal(selectionOf(base[0]).threshold,0);
@@ -227,6 +273,7 @@ try {
     reload: async()=>tplUi.sync(base, tplList, settings),
   });
   await tplUi.sync(base, tplList, settings);
+  assert(isPanelCollapsed(tplRoot.innerHTML), 'template view .rc-panel must start collapsed');
   assert(tplRoot.innerHTML.includes('data-do="tpl-edit"'));
   assert(tplRoot.innerHTML.includes('data-do="tpl-rename"'));
   assert(tplRoot.innerHTML.includes('data-do="tpl-apply"'));
@@ -237,16 +284,22 @@ try {
   assert(tplCalls.at(-1)[0].endsWith('/update') && tplCalls.at(-1)[1].name === 'Qwen4-新名称');
   assert(tplRoot.innerHTML.includes('Qwen4-新名称'));
   await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-edit', tplId: renamedTpl.id}})}});
+  assert(isPanelOpen(tplRoot.innerHTML), 'tpl-edit must open .rc-panel');
   assert(tplRoot.innerHTML.includes('个人模板'));
   assert(tplRoot.innerHTML.includes('data-do="tpl-save"'));
+  await tplUi.sync(base, tplList, settings);
+  assert(isPanelOpen(tplRoot.innerHTML), 'background ui.sync must NOT collapse an open template editor');
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-close'}})}});
+  assert(isPanelCollapsed(tplRoot.innerHTML), 'tpl-close must collapse .rc-panel');
+  await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-edit', tplId: renamedTpl.id}})}});
   await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-apply', tplId: renamedTpl.id}})}});
   assert(tplCalls.at(-1)[0].endsWith('/apply'));
   await tplHandlers.click({target:{closest:()=>({dataset:{do:'tpl-delete', tplId: renamedTpl.id}})}});
   assert(tplCalls.at(-1)[0].endsWith('/delete'));
   assert.equal(st.list('template').length, 0);
 
-  // Verify migration upgrades legacy v0.1.8-beta9 -> v0.2.0.0-rt-ultra: resets stale 5376/1280, 4096 & static 262144 while keeping user seqs, custom k and switching to sm75-rt
-  assert.equal(TEMPLATE_VERSION, 'v0.2.0.0-rt-ultra');
+  // Verify migration upgrades legacy v0.1.8-beta9 -> v0.2.1-rt-ultra: resets stale 5376/1280, 4096 & static 262144 while keeping user seqs, custom k and switching to sm75-rt
+  assert.equal(TEMPLATE_VERSION, 'v0.2.1-rt-ultra');
   const staleProfile = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', method: 'none', kv: 'fp8', seqs: 4, context: 262144, batch: 5376, threshold: 1280});
   staleProfile.engineRuntime = 'vllm';
   staleProfile.args.push('--hf-overrides', JSON.stringify({text_config: {num_experts_per_tok: 4}}));
@@ -269,20 +322,22 @@ try {
   assert.equal(freshDraft.manual.context, undefined);
   assert.equal(mLong.engineRuntime, 'sm75-rt');
 
-  // Verify migration upgrades stale vllm cards and boot pin snapshots to pure-RT sm75-rt
-  const rtMigRow = resolveCard(templates, CARDS[0].id, {engineRuntime: 'sm75-rt'});
+  // Verify migration upgrades stale vllm cards and boot pin snapshots to sm75-rt, and beta4 nvfp4 KV -> fp8 default
+  const rtMigRow = resolveCard(templates, CARDS[0].id, {weight: 'nvfp4', kv: 'nvfp4', engineRuntime: 'sm75-rt'});
   const staleVllmPin = {...resolveCard(templates, CARDS[0].id, {method: 'none', kv: 'fp8'}), engineRuntime: 'vllm'};
   const rtMigFile = path.join(tmpRoot, 'profiles-rt.json');
   const rtMigRows = [rtMigRow, base[1], base[2], base[3]];
   fs.writeFileSync(rtMigFile, JSON.stringify(rtMigRows));
   st.saveSettings({defaultProfile: CARDS[0].id, autoStart: true}, rtMigRows);
   st.put('cards-v1', 'boot', {id: CARDS[0].id, snapshot: staleVllmPin, envId: ''});
-  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.1.8-beta13', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
+  st.put('cards-v1', 'migration', {version: 2, templateVersion: 'v0.2.1-beta4-rt-ultra', delta: {}, retained: [], legacyIds: [], createdAt: Date.now()});
   const rtMigrated = migrateCards({file: rtMigFile, store: st, base: templates, rows: rtMigRows});
   assert.equal(rtMigrated.profiles.find(p => p.id === CARDS[0].id).engineRuntime, 'sm75-rt');
+  assert.equal(selectionOf(rtMigrated.profiles.find(p => p.id === CARDS[0].id)).kv, 'fp8', 'beta4 -> v0.2.1 upgrade must reset built-in default KV to fp8');
   assert.equal(rtMigrated.profiles.find(p => p.id === CARDS[1].id).engineRuntime, 'sm75-rt');
   const refreshedPin = getPin(st, rtMigrated.profiles, {}, rtMigrated.alias);
   assert.equal(refreshedPin?.engineRuntime, 'sm75-rt', 'legacy -> v0.2.1-rt-ultra upgrade must refresh stale vllm boot pin snapshot');
+  assert.equal(selectionOf(refreshedPin).kv, 'fp8', 'refreshed boot pin must use fp8 KV');
 
   // Verify syncBootPin keeps cards-v1/boot synchronized on Apply/Start while preserving unapplied-draft & fresh-env invariants
   const pinStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm75-pin-test-'));
@@ -325,9 +380,9 @@ try {
   assert.ok(profFn.includes('profiles.find'), 'profile(id) must look up saved profiles');
   assert.ok(profFn.indexOf('profiles.find') < profFn.indexOf('standalone?.engine?.id'), 'saved profiles[] must take precedence over stale standalone.engine.profile');
   assert.ok(serverSrc.includes('syncBootPin(store, target, process.env, {create: apply});'), 'server.mjs must sync boot pin after ready launch');
-  assert.ok(!serverSrc.includes('forceVllm'), 'Pure-RT Ultra server.mjs must not contain vLLM fallback');
-  assert.ok(serverSrc.includes('benchmark-runner.mjs'), 'Pure-RT Ultra must use pure Node benchmark-runner.mjs');
-  assert.ok(serverSrc.includes('hardware.mjs'), 'Pure-RT Ultra must use pure Node hardware.mjs');
+  assert.ok(!serverSrc.includes('forceVllm'), 'SM75-RT Ultra server.mjs must not contain vLLM fallback');
+  assert.ok(serverSrc.includes('benchmark-runner.mjs'), 'SM75-RT Ultra must use pure Node benchmark-runner.mjs');
+  assert.ok(serverSrc.includes('hardware.mjs'), 'SM75-RT Ultra must use pure Node hardware.mjs');
   assert.ok(serverSrc.includes('"/api/diagnostics/doctor"'), 'server.mjs must expose /api/diagnostics/doctor');
   assert.ok(serverSrc.includes('"/api/diagnostics/plan"'), 'server.mjs must expose /api/diagnostics/plan');
   assert.ok(serverSrc.includes('"/api/monitor/summary"'), 'server.mjs must expose /api/monitor/summary');
@@ -429,7 +484,7 @@ tpState = choose(tpState, 'tp', '4');
 assert.equal(selectionOf(materialize(templates, c, f, tpState)).tp, 4);
 assert.equal(selectionOf(materialize(templates, c, f, tpState)).seqs, 4);
 
-// Pure-RT UI checks: always sm75-rt, no vLLM fallback selector/banner, editable denseQuant/lmHeadQuant, direct CLI preview
+// SM75-RT UI checks: always sm75-rt, no vLLM fallback selector/banner, editable denseQuant/lmHeadQuant, direct CLI preview
 let rtDraft = makeDraft(templates, c, f);
 rtDraft = choose(rtDraft, 'denseQuant', 'w8a16');
 rtDraft = choose(rtDraft, 'lmHeadQuant', 'fp16');
@@ -441,11 +496,12 @@ assert.equal(selectionOf(rtOut).lmHeadQuant, 'fp16');
 const rtRound = makeDraft(templates, c, rtOut);
 assert.equal(rtRound.manual.denseQuant, 'w8a16');
 assert.equal(rtRound.manual.lmHeadQuant, 'fp16');
-assert.throws(() => choose(rtRound, 'engineRuntime', 'vllm'), /Pure-RT Ultra/);
+assert.throws(() => choose(rtRound, 'engineRuntime', 'vllm'), /仅支持 sm75-rt/);
 
 // Verify SM75-RT badge, quant controls, CLI preview, and absence of vLLM fallback text
 globalThis.confirm = () => true;
-assert(root.innerHTML.includes('推理引擎　SM75-RT（Rust + AOT CUDA）'));
+assert(root.innerHTML.includes('推理引擎　SM75-RT'));
+assert(!root.innerHTML.includes('Rust + AOT CUDA'));
 assert(root.innerHTML.includes('rc-badge-info">SM75-RT<'));
 assert(root.innerHTML.includes('data-field="denseQuant"'));
 assert(root.innerHTML.includes('data-field="lmHeadQuant"'));
@@ -484,7 +540,7 @@ for (const [cardIdx, weight, specMethod, expectedArch] of [
   assert.equal(flagOf(plan.args, '--dense-quant'), 'int8-group128');
   assert.equal(flagOf(plan.args, '--lm-head-quant'), 'w8a16');
   assert.equal(flagOf(plan.args, '--max-model-len'), '-1');
-  for (const key of ['--served-model-name', '--dense-quant', '--lm-head-quant', '--max-images-per-prompt', '--parser', '--host', '--port', '--ep', '--cpu-kv-offload-gib']) {
+  for (const key of ['--served-model-name', '--dense-quant', '--lm-head-quant', '--max-images-per-prompt', '--max-videos-per-prompt', '--video-fps', '--video-max-frames', '--parser', '--host', '--port', '--ep', '--cpu-kv-offload-gib']) {
     assert.equal(flagOf(preview, key), flagOf(plan.args, key), `preview mismatch for ${key}`);
   }
   assert.equal(plan.env.VLLM_API_KEY, 'secret-token-xyz');
@@ -504,7 +560,7 @@ assert.equal(flagOf(planQ4.args, '--tp'), '4');
 assert.equal(flagOf(planQ4.args, '--ep'), '4');
 assert.equal(flagOf(planQ4.args, '--dcp'), '2');
 assert.equal(flagOf(planQ4.args, '--spec-method'), 'dflash2');
-assert.equal(flagOf(planQ4.args, '--max-num-batched-tokens'), '5120');
+assert.notEqual(flagOf(planQ4.args, '--max-num-batched-tokens'), '5120', 'Qwen4 TP4 auto Chunk-12K default must omit --max-num-batched-tokens 5120');
 assert.equal(flagOf(planQ4.args, '--moe-top-k'), '4');
 assert.equal(planQ4.metadata.watchYourNorms, true);
 assert.equal(planQ4.env.CUDA_VISIBLE_DEVICES, '0,1,2,3');
@@ -563,9 +619,11 @@ await assert.rejects(
 );
 assert.equal(stoppedChild?.pid, 202);
 
-// Verify the 4 built-in scenario preset card faces have ZERO new elements (no vision toggle/badge/button).
+// Verify the 6 built-in scenario preset card faces have ZERO new elements (no vision toggle/badge/button/input/select).
 const cardFaceHtml = root.innerHTML.slice(0, root.innerHTML.indexOf('<div class="rc-panel'));
-assert.equal((cardFaceHtml.match(/<button type="button" data-card=/g) || []).length, 4);
+assert.equal((cardFaceHtml.match(/<article\b[^>]*class="[^"]*\brc-card\b[^"]*"[^>]*\bdata-card=/g) || []).length, 6);
+assert.equal((cardFaceHtml.match(/data-do="card-apply"/g) || []).length, 6);
+assert.equal((cardFaceHtml.match(/data-do="card-edit"/g) || []).length, 6);
 assert(!cardFaceHtml.includes('disableVision'));
 assert(!cardFaceHtml.includes('SM75_VISION'));
 assert(!cardFaceHtml.includes('视觉塔'));
@@ -592,14 +650,16 @@ assert.equal(visOffProfile.env.SM75_VISION, '0');
 const visRound = makeDraft(templates, c, visOffProfile);
 assert.equal(visRound.manual.disableVision, true);
 const visBackOn = materialize(templates, c, visOffProfile, choose(visRound, 'disableVision', false));
-assert.equal(visBackOn.env.SM75_VISION, undefined);
+assert.ok(visBackOn.env.SM75_VISION === 'ephemeral' || visBackOn.env.SM75_VISION === undefined);
+const visBackOnPlan = buildSm75RtLaunchPlan(visBackOn, { bin: '/usr/local/bin/sm75-rt' });
+assert.equal(visBackOnPlan.env.SM75_VISION, 'ephemeral');
 const visPlanOff = buildSm75RtLaunchPlan(visOffProfile, { bin: '/usr/local/bin/sm75-rt' });
 assert.equal(flagOf(visPlanOff.args, '--vision'), 'off');
 assert.equal(visPlanOff.env.SM75_VISION, '0');
 assert.equal(visPlanOff.metadata.visionEnabled, false);
 const visPlanDefault = buildSm75RtLaunchPlan(f, { bin: '/usr/local/bin/sm75-rt' });
 assert.equal(flagOf(visPlanDefault.args, '--vision'), null);
-assert.equal(visPlanDefault.env.SM75_VISION, undefined);
+assert.equal(visPlanDefault.env.SM75_VISION, 'ephemeral');
 assert.equal(visPlanDefault.metadata.visionEnabled, true);
 // Checkbox DOM toggle emits SM75_VISION=0 hint text and flips back cleanly.
 handlers.change({ target: { tagName: 'INPUT', type: 'checkbox', dataset: { field: 'disableVision' }, checked: true } });
@@ -766,4 +826,418 @@ apiUi.clear();
 assert.equal(byApiValue('anthropic-url').value, '');
 assert.equal(byApiValue('claude-code-env').value, '');
 
-console.log('PASS Pure-RT Ultra: 14 inputs, selection, conflict, LMCache rejection, dense/lm_head quant, 4 cards unchanged, Anthropic /v1/messages + Claude Code snippet, SM75_VISION=0 toggle & adapter parity, diagnostics guards, TP8 auto-adapt, sm75-rt only launch & no Python fallback, save/default/apply');
+// Storage, prefill chunk & vision UI controls round-trip, adapter parity & no-clutter guard
+const storageVisionControls = ['ssdCacheDir', 'ssdCacheMaxGb', 'pleRamMode', 'prefillChunkMode', 'visionResidencyMode', 'imageEmbedCacheMb'];
+for (const ctrl of storageVisionControls) {
+  assert(!cardFaceHtml.includes(ctrl), `card face must stay clean without ${ctrl}`);
+  assert(advHtml.includes(`data-field="${ctrl}"`), `advanced drawer .rc-adv must expose ${ctrl}`);
+}
+for (const clutter of ['PAIR_SPLIT_KV', 'zstd', 'pinned_slots', 'read_threads']) {
+  const re = new RegExp(clutter, 'i');
+  assert(!re.test(cardFaceHtml), `card face must not expose ${clutter}`);
+  assert(!re.test(advHtml), `advanced drawer must not expose ${clutter}`);
+}
+
+let c107Draft = makeDraft(templates, c, f);
+c107Draft = choose(c107Draft, 'ssdCacheDir', '/var/cache/sm75-ssd');
+c107Draft = choose(c107Draft, 'ssdCacheMaxGb', '256');
+c107Draft = choose(c107Draft, 'pleRamMode', 'disk');
+c107Draft = choose(c107Draft, 'prefillChunkMode', '12288');
+c107Draft = choose(c107Draft, 'visionResidencyMode', 'resident');
+c107Draft = choose(c107Draft, 'imageEmbedCacheMb', '4096');
+const c107Profile = materialize(templates, c, f, c107Draft);
+const c107Plan = buildSm75RtLaunchPlan(c107Profile, { bin: '/usr/local/bin/sm75-rt' });
+const c107Preview = formatSm75RtPreview(c107Profile);
+assert.equal(flagOf(c107Plan.args, '--ssd-cache-dir'), '/var/cache/sm75-ssd');
+assert.equal(flagOf(c107Plan.args, '--ssd-cache-max-gb'), '256');
+assert.equal(c107Plan.env.SM75_SSD_CACHE_DIR, '/var/cache/sm75-ssd');
+assert.equal(c107Plan.env.SM75_PLE_RAM_MODE, 'mmap');
+assert.ok(c107Plan.args.includes('--prefill-chunk-12k') || c107Plan.args.some(t => String(t).startsWith('--prefill-chunk-12k=')));
+assert.equal(flagOf(c107Plan.args, '--max-num-batched-tokens'), '12288');
+assert.equal(c107Plan.env.SM75_VISION, 'resident');
+assert.equal(flagOf(c107Plan.args, '--image-embed-cache-mb'), '4096');
+assert.equal(flagOf(c107Preview, '--ssd-cache-dir'), flagOf(c107Plan.args, '--ssd-cache-dir'));
+assert.equal(flagOf(c107Preview, '--ssd-cache-max-gb'), flagOf(c107Plan.args, '--ssd-cache-max-gb'));
+assert.equal(flagOf(c107Preview, '--image-embed-cache-mb'), flagOf(c107Plan.args, '--image-embed-cache-mb'));
+
+const c107Round = makeDraft(templates, c, c107Profile);
+assert.equal(selectionOf(materialize(templates, c, c107Profile, c107Round)).ssdCacheDir, '/var/cache/sm75-ssd');
+assert.equal(selectionOf(materialize(templates, c, c107Profile, c107Round)).pleRamMode, 'disk');
+assert.equal(selectionOf(materialize(templates, c, c107Profile, c107Round)).visionResidencyMode, 'resident');
+assert.equal(selectionOf(materialize(templates, c, c107Profile, c107Round)).imageEmbedCacheMb, 4096);
+
+const c107Off = materialize(templates, c, c107Profile, choose(c107Round, 'ssdCacheDir', ''));
+const c107OffPlan = buildSm75RtLaunchPlan(c107Off, { bin: '/usr/local/bin/sm75-rt' });
+assert.equal(flagOf(c107OffPlan.args, '--ssd-cache-dir'), null);
+assert.equal(c107OffPlan.env.SM75_SSD_CACHE_DIR, undefined);
+
+const museCard = CARDS.find(x => x.id === 'muse-glimmer-1.5-30b-long');
+const museBase = base.find(x => x.id === museCard.id);
+const musePlan = buildSm75RtLaunchPlan(museBase, { bin: '/usr/local/bin/sm75-rt' });
+assert.equal(flagOf(musePlan.args, '--max-num-batched-tokens'), '2048');
+assert.ok(!musePlan.args.includes('--prefill-chunk-12k'));
+assert.equal(musePlan.env.SM75_VISION, 'ephemeral');
+assert.equal(flagOf(musePlan.args, '--image-embed-cache-mb'), '2048');
+
+const indexHtml = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
+assert.ok(indexHtml.includes('id="sm75VersionBadge"'), 'header must display prominent version badge');
+assert.ok(indexHtml.includes('class="brand-version"'), 'header version badge must have brand-version class');
+assert.ok(indexHtml.includes('RT v0.2.1'), 'header version badge must display RT v0.2.1');
+assert.ok(indexHtml.includes('v0.2.1-ultra'), 'header version badge title must display v0.2.1-ultra');
+for (const banned of FORBIDDEN_UI_COPY) {
+  assert.ok(!indexHtml.includes(banned), `index.html must not contain stale copy: ${banned}`);
+}
+const liveSummarySrc = fs.readFileSync(path.join(src, 'live-summary.js'), 'utf8');
+for (const banned of FORBIDDEN_UI_COPY) {
+  assert.ok(!liveSummarySrc.includes(banned), `live-summary.js must not contain stale copy: ${banned}`);
+}
+const styleCss = fs.readFileSync(path.join(src, 'style.css'), 'utf8');
+assert.ok(styleCss.includes('.brand-version'), 'style.css must define .brand-version badge style');
+
+// hardware.mjs PCIe RX/TX unit tests via injectable execImpl
+const makeGpuCsv = (pstate = 'P8') => [
+  `0, GPU-0, Tesla T10, 1200, 16384, 0, 32, 10.5, ${pstate}, 0000:01:00.0, 300, 405, 3, 3, 16, 16`,
+  `1, GPU-1, Tesla T10, 1200, 16384, 0, 33, 11.2, ${pstate}, 0000:02:00.0, 300, 405, 3, 3, 16, 16`,
+  `2, GPU-2, Tesla T10, 1200, 16384, 0, 31, 10.1, ${pstate}, 0000:03:00.0, 300, 405, 3, 3, 16, 16`,
+  `3, GPU-3, Tesla T10, 1200, 16384, 0, 34, 12.0, ${pstate}, 0000:04:00.0, 300, 405, 3, 3, 16, 16`,
+].join('\n');
+
+// 1. Primary sm75-rt pcie-throughput --json (P8 idle)
+const p8Calls = [];
+const hwP8 = await readHardware({
+  execImpl: async (cmd, args) => {
+    p8Calls.push([cmd, ...args]);
+    if (cmd === 'nvidia-smi' && args[0]?.startsWith('--query-gpu=')) return { stdout: makeGpuCsv('P8') };
+    if (args[0] === 'pcie-throughput' && args[1] === '--json') {
+      return {
+        stdout: JSON.stringify([
+          { index: 0, rxKBps: 488, txKBps: 2734 },
+          { index: 1, rxKBps: 0, txKBps: 12 },
+          { index: 2, rxKBps: 341, txKBps: 512 },
+          { index: 3, rxKBps: 1024, txKBps: 2048 },
+        ]),
+      };
+    }
+    throw new Error('unexpected command: ' + cmd + ' ' + args.join(' '));
+  },
+});
+assert.equal(hwP8.available, true);
+assert.equal(hwP8.gpus.length, 4);
+assert.ok(hwP8.pcieSampling.includes('NVML'), `expected NVML sampling label, got ${hwP8.pcieSampling}`);
+assert.deepEqual(hwP8.gpus.map(g => [g.pstate, g.rxKBps, g.txKBps]), [
+  ['P8', 488, 2734],
+  ['P8', 0, 12],
+  ['P8', 341, 512],
+  ['P8', 1024, 2048],
+]);
+assert.ok(!p8Calls.some(c => c[0] === 'nvidia-smi' && c[1] === 'dmon'), 'must not call dmon when NVML succeeds');
+
+// 2. Primary sm75-rt pcie-throughput --json (P0 active)
+const hwP0 = await readHardware({
+  execImpl: async (cmd, args) => {
+    if (cmd === 'nvidia-smi' && args[0]?.startsWith('--query-gpu=')) return { stdout: makeGpuCsv('P0') };
+    if (args[0] === 'pcie-throughput' && args[1] === '--json') {
+      return {
+        stdout: JSON.stringify([
+          { index: 0, rxKBps: 5242880, txKBps: 3145728 },
+          { index: 1, rxKBps: 4194304, txKBps: 2097152 },
+          { index: 2, rxKBps: 6291456, txKBps: 1048576 },
+          { index: 3, rxKBps: 2097152, txKBps: 4194304 },
+        ]),
+      };
+    }
+    throw new Error('unexpected command: ' + cmd);
+  },
+});
+assert.ok(hwP0.pcieSampling.includes('NVML'));
+assert.deepEqual(hwP0.gpus.map(g => [g.pstate, g.rxKBps, g.txKBps]), [
+  ['P0', 5242880, 3145728],
+  ['P0', 4194304, 2097152],
+  ['P0', 6291456, 1048576],
+  ['P0', 2097152, 4194304],
+]);
+
+// 3. Fallback nvidia-smi dmon -s t -c 1: MB/s (*1024), KB/s (*1), GB/s (*1048576), and '-' / 'N/A' -> null
+for (const [dmonText, expected] of [
+  [
+    '# gpu  rxpci  txpci\n# Idx  MB/s   MB/s\n0  5  10\n1  -  N/A\n2  0  3\n3  2  4\n',
+    [[5120, 10240], [null, null], [0, 3072], [2048, 4096]],
+  ],
+  [
+    '# gpu  rxpci  txpci\n# Idx  KB/s   KB/s\n0  488  2734\n1  16  -\n2  N/A  32\n3  0  0\n',
+    [[488, 2734], [16, null], [null, 32], [0, 0]],
+  ],
+  [
+    '# gpu  rxpci  txpci\n# Idx  GB/s   GB/s\n0  2  3\n1  -  1\n2  0.5  N/A\n3  4  2\n',
+    [[2097152, 3145728], [null, 1048576], [524288, null], [4194304, 2097152]],
+  ],
+  [
+    '# gpu  rxpci  txpci\n# Idx  KB/s   GB/s\n0  256  1\n1  512  2\n2  -  -\n3  0  0\n',
+    [[256, 1048576], [512, 2097152], [null, null], [0, 0]],
+  ],
+]) {
+  const hwDmon = await readHardware({
+    execImpl: async (cmd, args) => {
+      if (cmd === 'nvidia-smi' && args[0]?.startsWith('--query-gpu=')) return { stdout: makeGpuCsv('P8') };
+      if (args[0] === 'pcie-throughput') throw new Error('ENOENT');
+      if (cmd === 'nvidia-smi' && args[0] === 'dmon') return { stdout: dmonText };
+      throw new Error('unexpected command: ' + cmd);
+    },
+  });
+  assert.ok(hwDmon.pcieSampling.includes('dmon'), `expected dmon sampling label, got ${hwDmon.pcieSampling}`);
+  assert.deepEqual(hwDmon.gpus.map(g => [g.rxKBps, g.txKBps]), expected);
+}
+
+// 4. Both failing -> fail-soft null without throwing
+const hwFailSoft = await readHardware({
+  execImpl: async (cmd, args) => {
+    if (cmd === 'nvidia-smi' && args[0]?.startsWith('--query-gpu=')) return { stdout: makeGpuCsv('P8') };
+    throw new Error('sampling unavailable');
+  },
+});
+assert.equal(hwFailSoft.available, true);
+assert.deepEqual(hwFailSoft.gpus.map(g => [g.rxKBps, g.txKBps]), [
+  [null, null],
+  [null, null],
+  [null, null],
+  [null, null],
+]);
+assert.ok(hwFailSoft.pcieSampling.includes('unavailable'));
+
+// Dynamic multimodal attachments (images + maxImages enforcement + video_frames + raw mp4 video + allowVideo=false rejection)
+const attRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sm75-att-64-'));
+try {
+  const att = new Attachments(attRoot);
+  const png1x1 = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex',
+  );
+  const meta = await att.upload((async function* () { yield png1x1; })(), 'qwen4-mm-test');
+  const ok65Parts = [
+    { type: 'text', text: 'compare 64 images' },
+    ...Array.from({ length: 64 }, () => ({ type: 'image', attachmentId: meta.id })),
+  ];
+  assert.doesNotThrow(
+    () => att.validate([{ role: 'user', content: ok65Parts }], 'qwen4-mm-test'),
+    'attachments.mjs must allow 64 images (65 content parts)',
+  );
+  const bad66Parts = [...ok65Parts, { type: 'image', attachmentId: meta.id }];
+  assert.throws(
+    () => att.validate([{ role: 'user', content: bad66Parts }], 'qwen4-mm-test'),
+    'attachments.mjs must reject >64 images by default',
+  );
+
+  // Dynamic maxImages: 16 enforcement
+  const ok16Parts = [
+    { type: 'text', text: 'compare 16 images' },
+    ...Array.from({ length: 16 }, () => ({ type: 'image', attachmentId: meta.id })),
+  ];
+  assert.doesNotThrow(
+    () => att.validate([{ role: 'user', content: ok16Parts }], 'qwen4-mm-test', { maxImages: 16 }),
+    'attachments.mjs must allow 16 images when maxImages=16',
+  );
+  assert.throws(
+    () => att.validate([{ role: 'user', content: [...ok16Parts, { type: 'image', attachmentId: meta.id }] }], 'qwen4-mm-test', { maxImages: 16 }),
+    'attachments.mjs must reject 17 images when maxImages=16',
+  );
+
+  // video_frames expansion when allowVideo=true, rejection when allowVideo=false or > videoMaxFrames or maxVideos=0
+  const vfMsg = [{
+    role: 'user',
+    content: [
+      { type: 'text', text: 'describe motion' },
+      { type: 'video_frames', frames: [meta.id, meta.id], fps: 2 },
+    ],
+  }];
+  const vfExpanded = att.expand(vfMsg, 'qwen4-mm-test', true, true, { maxVideos: 2, videoMaxFrames: 32 });
+  assert.equal(vfExpanded[0].content[1].type, 'video');
+  assert.equal(vfExpanded[0].content[1].video.length, 2);
+  assert.ok(vfExpanded[0].content[1].video.every(u => u.startsWith('data:image/png;base64,')));
+  assert.equal(vfExpanded[0].content[1].fps, 2);
+  assert.throws(
+    () => att.expand(vfMsg, 'qwen4-mm-test', true, false, { maxVideos: 2, videoMaxFrames: 32 }),
+    'video_frames must be rejected when allowVideo=false',
+  );
+  assert.throws(
+    () => att.validate(vfMsg, 'qwen4-mm-test', { maxVideos: 0 }),
+    'video_frames must be rejected when maxVideos=0',
+  );
+  assert.throws(
+    () => att.validate([{
+      role: 'user',
+      content: [{ type: 'video_frames', frames: [meta.id, meta.id, meta.id], fps: 2 }],
+    }], 'qwen4-mm-test', { maxVideos: 2, videoMaxFrames: 2 }),
+    'video_frames exceeding videoMaxFrames must be rejected',
+  );
+
+  // Raw MP4 video upload & expand to video_url when allowVideo=true, rejection when allowVideo=false
+  const miniMp4 = Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size=24, 'ftyp'
+    0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00, // 'isom', minor
+    0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31, // compatible brands
+  ]);
+  const vidMeta = att.save(miniMp4, { profile: 'qwen4-mm-test', kind: 'video' });
+  assert.equal(vidMeta.mime, 'video/mp4');
+  const rawVidMsg = [{ role: 'user', content: [{ type: 'video', attachmentId: vidMeta.id }] }];
+  const rawVidExpanded = att.expand(rawVidMsg, 'qwen4-mm-test', true, true, { maxVideos: 1 });
+  assert.equal(rawVidExpanded[0].content[0].type, 'video_url');
+  assert.ok(rawVidExpanded[0].content[0].video_url.url.startsWith('data:video/mp4;base64,'));
+  assert.throws(
+    () => att.expand(rawVidMsg, 'qwen4-mm-test', true, false, { maxVideos: 1 }),
+    'raw mp4 video must be rejected when allowVideo=false',
+  );
+  assert.throws(
+    () => att.validate(rawVidMsg, 'qwen4-mm-test', { maxVideos: 0 }),
+    'raw mp4 video must be rejected when maxVideos=0',
+  );
+} finally {
+  fs.rmSync(attRoot, { recursive: true, force: true });
+}
+const hasFlagPair = (argv, flag, val) => argv.some((tok, i) => tok === flag && String(argv[i + 1]) === String(val));
+const q4AutoDef = resolveCard(templates, CARDS[1].id, { weight: 'nvfp4', tp: 4 });
+const q4AutoPreview = formatSm75RtPreview(q4AutoDef);
+const q4AutoPlan = buildSm75RtLaunchPlan(q4AutoDef, { bin: '/usr/local/bin/sm75-rt' });
+assert.equal(flagOf(q4AutoPreview, '--max-images-per-prompt'), '32', 'card-rules.mjs preview must emit --max-images-per-prompt 32 for Qwen4 TP4 seqs=4');
+assert.equal(flagOf(q4AutoPlan.args, '--max-images-per-prompt'), '32', 'dual_engine_adapter.mjs must emit --max-images-per-prompt 32 for Qwen4 TP4 seqs=4');
+assert.equal(flagOf(q4AutoPreview, '--max-videos-per-prompt'), '2');
+assert.equal(flagOf(q4AutoPlan.args, '--max-videos-per-prompt'), '2');
+assert.equal(flagOf(q4AutoPreview, '--video-fps'), '2');
+assert.equal(flagOf(q4AutoPlan.args, '--video-fps'), '2');
+assert.equal(flagOf(q4AutoPreview, '--video-max-frames'), '16');
+assert.equal(flagOf(q4AutoPlan.args, '--video-max-frames'), '16');
+const q4LongDef = resolveCard(templates, CARDS[0].id, { weight: 'nvfp4', tp: 4 });
+assert.equal(flagOf(formatSm75RtPreview(q4LongDef), '--max-images-per-prompt'), '64');
+assert.equal(flagOf(buildSm75RtLaunchPlan(q4LongDef, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-images-per-prompt'), '64');
+assert.equal(flagOf(buildSm75RtLaunchPlan(q4LongDef, { bin: '/usr/local/bin/sm75-rt' }).args, '--video-max-frames'), '32');
+assert.ok(!hasFlagPair(q4AutoPreview, '--max-num-batched-tokens', '5120'), 'card-rules.mjs preview must omit --max-num-batched-tokens 5120 on Qwen4 TP4 auto default');
+assert.ok(!hasFlagPair(q4AutoPlan.args, '--max-num-batched-tokens', '5120'), 'dual_engine_adapter.mjs must omit --max-num-batched-tokens 5120 on Qwen4 TP4 auto default');
+
+// Gate 1.5 QA-N regressions (4 P1 fixes):
+// 1. Qwen4 TP8 (9216/10240) & 24G (6400/11520) default batches omitted under auto, upgraded to 12288 under '12288'.
+for (const [cardIdx, sel, label] of [
+  [1, { weight: 'fp8', method: 'dflash', tp: 8 }, 'TP8 FP8 9216'],
+  [0, { weight: 'nvfp4', method: 'none', kv: 'nvfp4', tp: 8 }, 'TP8 NVFP4 10240'],
+  [1, { weight: 'fp8', method: 'dflash', tp: 4, totalMiB: 24576 }, '24G TP4 FP8 6400'],
+  [0, { weight: 'nvfp4', method: 'none', kv: 'nvfp4', tp: 8, totalMiB: 24576 }, '24G TP8 NVFP4 11520'],
+]) {
+  const autoProf = resolveCard(templates, CARDS[cardIdx].id, sel);
+  assert.equal(flagOf(formatSm75RtPreview(autoProf), '--max-num-batched-tokens'), null, `${label} preview must omit default batch under auto`);
+  assert.equal(flagOf(buildSm75RtLaunchPlan(autoProf, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-num-batched-tokens'), null, `${label} adapter must omit default batch under auto`);
+  const chunk12kProf = structuredClone(autoProf);
+  delete chunk12kProf.cardEditor;
+  chunk12kProf.prefillChunkMode = '12288';
+  assert.equal(flagOf(formatSm75RtPreview(chunk12kProf), '--max-num-batched-tokens'), '12288', `${label} preview must upgrade to 12288 under prefillChunkMode=12288`);
+  assert.equal(flagOf(buildSm75RtLaunchPlan(chunk12kProf, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-num-batched-tokens'), '12288', `${label} adapter must upgrade to 12288 under prefillChunkMode=12288`);
+}
+
+// 2. Switching prefillChunkMode (12288 -> auto | 5120) clears manual.batch & cardEditor strip does not auto-pin manual.batch=12288.
+let swDraft = choose(makeDraft(templates, c, f), 'prefillChunkMode', '12288');
+swDraft = choose(swDraft, 'batch', '12288');
+const swToAuto = choose(swDraft, 'prefillChunkMode', 'auto');
+const swTo5k = choose(swDraft, 'prefillChunkMode', '5120');
+assert.equal(swToAuto.manual.batch, undefined, 'switching prefillChunkMode 12288 -> auto must clear manual.batch');
+assert.equal(swTo5k.manual.batch, undefined, 'switching prefillChunkMode 12288 -> 5120 must clear manual.batch');
+const swToAutoMat = materialize(templates, c, f, swToAuto);
+assert.equal(flagOf(buildSm75RtLaunchPlan(swToAutoMat, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-num-batched-tokens'), null);
+const chunk12kNoEd = structuredClone(materialize(templates, c, f, choose(makeDraft(templates, c, f), 'prefillChunkMode', '12288')));
+delete chunk12kNoEd.cardEditor;
+const chunk12kRound = makeDraft(templates, c, chunk12kNoEd);
+assert.equal(chunk12kRound.manual.prefillChunkMode, '12288');
+assert.equal(chunk12kRound.manual.batch, undefined, 'makeDraft after cardEditor strip must not auto-pin manual.batch=12288');
+
+// 3. --limit-mm-per-prompt '{"image":0}' enables --vision off with Option A recommended --max-images-per-prompt (32 for seqs=4); values > 128 clamp to 128.
+const makeMmProf = (imageCount) => {
+  const p = structuredClone(q4AutoDef);
+  delete p.disableVision;
+  delete p.visionResidencyMode;
+  delete p.maxImagesPerPrompt;
+  if (p.env) delete p.env.SM75_VISION;
+  p.args = p.args.filter((tok, idx, arr) => {
+    if (tok === '--max-images-per-prompt' || tok === '--max-videos-per-prompt' || tok === '--video-fps' || tok === '--video-max-frames' || tok === '--vision' || tok === '--limit-mm-per-prompt') return false;
+    if (idx > 0 && (arr[idx - 1] === '--max-images-per-prompt' || arr[idx - 1] === '--max-videos-per-prompt' || arr[idx - 1] === '--video-fps' || arr[idx - 1] === '--video-max-frames' || arr[idx - 1] === '--vision' || arr[idx - 1] === '--limit-mm-per-prompt')) return false;
+    return true;
+  });
+  p.args.push('--limit-mm-per-prompt', JSON.stringify({ image: imageCount }));
+  return p;
+};
+const mmZero = makeMmProf(0);
+const mmZeroPrev = formatSm75RtPreview(mmZero);
+const mmZeroPlan = buildSm75RtLaunchPlan(mmZero, { bin: '/usr/local/bin/sm75-rt' });
+assert.equal(flagOf(mmZeroPrev, '--vision'), 'off', 'preview must enable --vision off for image:0');
+assert.equal(flagOf(mmZeroPlan.args, '--vision'), 'off', 'adapter must enable --vision off for image:0');
+assert.equal(flagOf(mmZeroPrev, '--max-images-per-prompt'), '32', 'preview must keep --max-images-per-prompt 32 for seqs=4 image:0');
+assert.equal(flagOf(mmZeroPlan.args, '--max-images-per-prompt'), '32', 'adapter must keep --max-images-per-prompt 32 for seqs=4 image:0');
+assert.equal(flagOf(mmZeroPrev, '--max-videos-per-prompt'), '0', 'preview must emit --max-videos-per-prompt 0 for image:0');
+assert.equal(flagOf(mmZeroPlan.args, '--max-videos-per-prompt'), '0', 'adapter must emit --max-videos-per-prompt 0 for image:0');
+assert.equal(flagOf(mmZeroPrev, '--video-fps'), null, 'preview must omit --video-fps for image:0');
+assert.equal(flagOf(mmZeroPlan.args, '--video-fps'), null, 'adapter must omit --video-fps for image:0');
+assert.equal(flagOf(mmZeroPrev, '--video-max-frames'), null, 'preview must omit --video-max-frames for image:0');
+assert.equal(flagOf(mmZeroPlan.args, '--video-max-frames'), null, 'adapter must omit --video-max-frames for image:0');
+const mmClamp = makeMmProf(256);
+assert.equal(flagOf(formatSm75RtPreview(mmClamp), '--max-images-per-prompt'), '128', 'preview must clamp image > 128 to 128');
+assert.equal(flagOf(buildSm75RtLaunchPlan(mmClamp, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-images-per-prompt'), '128', 'adapter must clamp image > 128 to 128');
+
+// 4. ensureSm75Optimizations(..., {upgradeDefaults: true}) upgrades legacy --limit-mm-per-prompt image: 8 / 16 to Option A default (64 for seqs=1, 32 for seqs=4).
+for (const legacyImg of [8, 16]) {
+  const up = ensureSm75Optimizations({
+    id: `personal-mm-${legacyImg}`,
+    personal: true,
+    format: 'nvfp4',
+    args: ['/models/Qwen4-35B-A3B-NVFP4', '--dtype', 'half', '--tensor-parallel-size', '4', '--limit-mm-per-prompt', JSON.stringify({ image: legacyImg })],
+    env: {},
+  }, { upgradeDefaults: true });
+  assert.equal(JSON.parse(flagOf(up.args, '--limit-mm-per-prompt')).image, 64, `upgradeDefaults must raise legacy image:${legacyImg} (seqs=1) to 64`);
+}
+
+// Contract C-405: Qwen4 auto Chunk-12K omits --max-num-batched-tokens and passes --kv-cache-dtype fp8 by default,
+// while --ssd-cache-dir /var/cache/sm75-ssd maps cleanly with zero forbidden clutter or LAN IP leaks.
+const c405LanIpRe = new RegExp('\\b10\\.76\\.6\\.\\d+\\b');
+const c405ClutterRe = new RegExp([
+  'PAIR_SPLIT_KV', 'zstd', 'pinned_slots', 'read_threads',
+  '/mnt/' + 'cache', 'vllm-' + '7200', 't10-' + 'oc',
+  'Pure-' + 'Rust', '纯 ' + 'Rust',
+].join('|'), 'i');
+for (const [cardIdx, cardLabel] of [[0, 'qwen4-long'], [1, 'qwen4-multi']]) {
+  const qCard = CARDS[cardIdx];
+  const qBase = base[cardIdx];
+  for (const weight of ['fp8', 'nvfp4']) {
+    let qDraft = makeDraft(templates, qCard, qBase);
+    qDraft = choose(qDraft, 'weight', weight);
+    qDraft = choose(qDraft, 'prefillChunkMode', 'auto');
+    const qAutoProf = materialize(templates, qCard, qBase, qDraft);
+    const qAutoPrev = formatSm75RtPreview(qAutoProf);
+    const qAutoPlan = buildSm75RtLaunchPlan(qAutoProf, { bin: '/usr/local/bin/sm75-rt' });
+    assert.equal(selectionOf(qAutoProf).kv, 'fp8', `${cardLabel}/${weight} must default to FP8 KV`);
+    assert.equal(flagOf(qAutoPrev, '--max-num-batched-tokens'), null, `${cardLabel}/${weight} preview auto Chunk-12K must omit --max-num-batched-tokens`);
+    assert.equal(flagOf(qAutoPlan.args, '--max-num-batched-tokens'), null, `${cardLabel}/${weight} plan auto Chunk-12K must omit --max-num-batched-tokens`);
+    assert.equal(flagOf(qAutoPrev, '--kv-cache-dtype'), 'fp8', `${cardLabel}/${weight} preview must pass --kv-cache-dtype fp8`);
+    assert.equal(flagOf(qAutoPlan.args, '--kv-cache-dtype'), 'fp8', `${cardLabel}/${weight} plan must pass --kv-cache-dtype fp8`);
+
+    const qNvOptProf = materialize(templates, qCard, qBase, choose(qDraft, 'kv', 'nvfp4'));
+    assert.equal(flagOf(buildSm75RtLaunchPlan(qNvOptProf, { bin: '/usr/local/bin/sm75-rt' }).args, '--kv-cache-dtype'), 'nvfp4');
+    assert.equal(flagOf(buildSm75RtLaunchPlan(qNvOptProf, { bin: '/usr/local/bin/sm75-rt' }).args, '--max-num-batched-tokens'), null);
+
+    let qSsdDraft = choose(qDraft, 'ssdCacheDir', '/var/cache/sm75-ssd');
+    qSsdDraft = choose(qSsdDraft, 'ssdCacheMaxGb', '256');
+    const qSsdProf = materialize(templates, qCard, qBase, qSsdDraft);
+    const qSsdPrev = formatSm75RtPreview(qSsdProf);
+    const qSsdPlan = buildSm75RtLaunchPlan(qSsdProf, { bin: '/usr/local/bin/sm75-rt' });
+    assert.equal(flagOf(qSsdPrev, '--max-num-batched-tokens'), null, `${cardLabel}/${weight}+SSD preview must omit --max-num-batched-tokens`);
+    assert.equal(flagOf(qSsdPlan.args, '--max-num-batched-tokens'), null, `${cardLabel}/${weight}+SSD plan must omit --max-num-batched-tokens`);
+    assert.equal(flagOf(qSsdPrev, '--kv-cache-dtype'), 'fp8');
+    assert.equal(flagOf(qSsdPlan.args, '--kv-cache-dtype'), 'fp8');
+    assert.equal(flagOf(qSsdPrev, '--ssd-cache-dir'), '/var/cache/sm75-ssd');
+    assert.equal(flagOf(qSsdPlan.args, '--ssd-cache-dir'), '/var/cache/sm75-ssd');
+    assert.equal(qSsdPlan.env.SM75_SSD_CACHE_DIR, '/var/cache/sm75-ssd');
+    for (const blob of [qSsdPrev.join(' '), qSsdPlan.args.join(' '), JSON.stringify(qSsdPlan.env), JSON.stringify(qSsdPlan.displayCommand)]) {
+      assert.ok(!c405ClutterRe.test(blob), `${cardLabel}/${weight}+SSD leaked forbidden clutter: ${blob}`);
+      assert.ok(!c405LanIpRe.test(blob), `${cardLabel}/${weight}+SSD leaked LAN IP: ${blob}`);
+    }
+  }
+}
+for (const [uiName, uiBlob] of [['cardFaceHtml', cardFaceHtml], ['advHtml', advHtml], ['indexHtml', indexHtml], ['liveSummarySrc', liveSummarySrc]]) {
+  assert.ok(!c405LanIpRe.test(uiBlob), `${uiName} must not leak LAN IP`);
+  assert.ok(!c405ClutterRe.test(uiBlob), `${uiName} must not contain forbidden clutter`);
+}
+
+console.log('PASS SM75-RT Ultra v0.2.1: collapsed cards & quick-switch (card-apply/card-edit/panel-close/tpl-edit/tpl-close), hardware.mjs PCIe RX/TX (NVML + dmon fallback + fail-soft), attachments dynamic limits & video_frames/mp4, Option A image/video defaults & custom controls, UI copy hygiene, Qwen4 TP4/TP8/24G auto Chunk-12K default & QA-N regressions, C-405 auto Chunk-12K/FP8 KV/SSD hygiene, SM75_VISION ephemeral/resident/off & adapter parity, header version badge, diagnostics guards, TP8 auto-adapt, sm75-rt only launch & no Python fallback, save/default/apply');

@@ -68,7 +68,7 @@
     "--reasoning-parser",
     "qwen4",
     "--limit-mm-per-prompt",
-    "{\"image\":8,\"video\":0,\"audio\":0}",
+    "{\"image\":32,\"video\":2,\"audio\":0}",
     "--speculative-config",
     "{\"method\":\"dflash\",\"num_speculative_tokens\":7,\"model\":\"${DRAFT_MODEL}\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\"}",
     "--compilation-config",

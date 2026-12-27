@@ -72,7 +72,12 @@ impl Sm75TokEnv {
             }
         }
 
-        let eos_id = if (sp.im_end as usize) < vocab_size {
+        let eos_id = if sp.is_muse_glimmer() {
+            sp.eot
+                .filter(|&id| (id as usize) < vocab_size)
+                .or_else(|| sp.atem_eot.filter(|&id| (id as usize) < vocab_size))
+                .unwrap_or(0)
+        } else if (sp.im_end as usize) < vocab_size {
             sp.im_end
         } else if (sp.endoftext as usize) < vocab_size {
             sp.endoftext
@@ -279,6 +284,21 @@ pub fn resolve_request_constraints_for_parser(
             })
         }
     };
+
+    // Muse ATEM streams are framed with ` to=self|commentary|user|<tool><|message|>` and use
+    // non-strict-XML `<atem:function_calls>` blocks, so neither Qwen XML/forbid grammars, nor
+    // bare position-0 JSON masks, nor Qwen `</tool_call>` SingleToolStopMask may be applied.
+    // Request validation above still rejects missing schemas or unknown forced tool names.
+    if parser_kind == ParserKind::MuseGlimmer {
+        return Ok(PreparedRequestConstraints {
+            grammar_spec: None,
+            tool_choice: tool_choice.clone(),
+            parallel_tool_calls,
+            single_tool_stop: false,
+            prompt_opened_think: false,
+            vocab_size,
+        });
+    }
 
     // Explicit forced tool calls take precedence over response_format; `forbid_tool_calls`
     // only applies when no stricter JSON response_format is active.
@@ -810,5 +830,28 @@ mod tests {
             let compiled = compiler.compile_prepared(&prep).unwrap();
             assert!(compiled.is_some());
         }
+
+        // Muse ATEM validates schema/tool_choice but skips Qwen XML and `</tool_call>` masks.
+        let rf = ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaConfig {
+                name: Some("ans".to_string()),
+                schema: Some(json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})),
+                ..Default::default()
+            },
+        };
+        let muse_prep = resolve_request_constraints_for_parser(
+            Some(&rf),
+            &tools,
+            &ToolChoiceSpec::Function("read_file".to_string()),
+            Some(false),
+            true,
+            202_048,
+            ParserKind::MuseGlimmer,
+        )
+        .unwrap();
+        assert!(!muse_prep.is_active());
+        assert!(muse_prep.grammar_spec.is_none());
+        assert!(!muse_prep.single_tool_stop);
+        assert!(!muse_prep.prompt_opened_think);
     }
 }

@@ -103,6 +103,8 @@ pub(crate) fn sanitize_turns_for_storage(turns: &[ChatMessage]) -> Vec<ChatMessa
                 .map(|part| match part {
                     ContentPart::Text(t) => ContentPart::Text(t.clone()),
                     ContentPart::Image { .. } => ContentPart::Text("[image]".to_string()),
+                    ContentPart::Video { .. } => ContentPart::Text("[video]".to_string()),
+                    ContentPart::Audio { .. } => ContentPart::Text("[audio]".to_string()),
                 })
                 .collect();
             ChatMessage {
@@ -139,7 +141,9 @@ pub(crate) fn estimate_stored_bytes(response: &Value, turns: &[ChatMessage]) -> 
         for part in &msg.content {
             match part {
                 ContentPart::Text(t) => bytes = bytes.saturating_add(t.len()),
-                ContentPart::Image { .. } => bytes = bytes.saturating_add(8),
+                ContentPart::Image { .. }
+                | ContentPart::Video { .. }
+                | ContentPart::Audio { .. } => bytes = bytes.saturating_add(8),
             }
         }
         for tc in &msg.tool_calls {
@@ -373,11 +377,15 @@ mod tests {
         let img_turn = ChatMessage::user_parts(vec![
             ContentPart::Text("describe".to_string()),
             ContentPart::Image { num_visual_tokens: 64 },
+            ContentPart::Video {
+                frame_tokens: vec![(0.5, 32), (1.5, 32)],
+            },
+            ContentPart::Audio { num_audio_tokens: 16 },
         ]);
         assert!(store.insert("img".to_string(), json!({"id": "img"}), vec![img_turn]));
         let hist = store.get_history("img").unwrap();
         assert_eq!(hist[0].image_count(), 0);
-        assert_eq!(hist[0].plain_text(), "describe[image]");
+        assert_eq!(hist[0].plain_text(), "describe[image][video][audio]");
 
         assert!(store.delete("img"));
         assert!(!store.delete("img"));

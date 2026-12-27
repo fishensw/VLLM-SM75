@@ -1162,4 +1162,28 @@ mod tests {
             LayerPrecision::Fp32
         );
     }
+
+    #[test]
+    fn muse_glimmer_recipe_and_pack_arch_tag() {
+        let recipe = ModeloptMixedRecipe::default_for_checkpoint(CheckpointKind::MuseGlimmerNvfp4);
+        assert_eq!(recipe.quant_method, "modelopt_fp4");
+        assert_eq!(recipe.nvfp4_group_size, 16);
+        assert_eq!(recipe.default_quant_precision, LayerPrecision::Nvfp4);
+        assert_eq!(
+            recipe.precision_for_tensor("model.layers.0.mlp.down_proj.weight"),
+            LayerPrecision::Nvfp4
+        );
+        assert_eq!(
+            recipe.precision_for_tensor("lm_head.weight"),
+            LayerPrecision::Fp16
+        );
+        assert_eq!(
+            recipe.precision_for_tensor("model.layers.0.post_attention_layernorm.weight"),
+            LayerPrecision::Fp16
+        );
+        assert_eq!(
+            recipe.precision_for_tensor("vision_tower.blocks.0.attn.qkv.weight"),
+            LayerPrecision::Fp16
+        );
+    }
 }

@@ -564,44 +564,51 @@ static_assert(WyBvTraits<24>::kSmemBytes == 47360 && WyBvTraits<24>::kSmemBytes 
 static_assert(WyBvTraits<16>::kSmemBytes == 39168 && WyBvTraits<16>::kSmemBytes <= 56 * 1024,
               "BV=16 SMEM must be 39,168 B <= 56 KiB");
 
-// Helper: execute 16-wide K-step MMA acc[BV/8][4] += A(a0..a3) * B(sB[ks..ks+15][0..BV-1]).
+// Helper: 8-warp 2D-tiled 16-wide K-step MMA for Phases 1, 2, 4:
+// wm in 0..3 owns 16 rows of T=64; wn in 0..1 splits BV columns across 2 warps:
+//   BV=32 -> 16+16 (2+2 n8-tiles), BV=24 -> 16+8 (2+1 n8-tiles), BV=16 -> 8+8 (1+1 n8-tiles).
+template <int BV>
+struct WyWarpSlice {
+    static constexpr int kWarpNTiles = (BV == 16) ? 1 : 2;
+};
+
 template <int BV, int B_STRIDE>
-__device__ __forceinline__ void mma_k16_by_bv(
-    float (&acc)[BV / 8][4],
+__device__ __forceinline__ void mma_k16_warp_slice(
+    float (&acc)[WyWarpSlice<BV>::kWarpNTiles][4],
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     const half (*sB)[B_STRIDE],
-    int ks, int i, int j) {
-    constexpr int kNPairs = WyBvTraits<BV>::kNPairs;
-    uint32_t b[kNPairs][4];
-#pragma unroll
-    for (int np = 0; np < kNPairs; ++np) {
-        ldsm_x4_t(b[np][0], b[np][1], b[np][2], b[np][3],
-                  &sB[ks + (j & 1) * 8 + i][np * 16 + (j >> 1) * 8]);
-    }
-    uint32_t bt0 = 0u, bt1 = 0u;
-    if constexpr (WyBvTraits<BV>::kHasTailN8) {
-        ldsm_x2_t(bt0, bt1, &sB[ks + (j & 1) * 8 + i][kNPairs * 16]);
-    }
-#pragma unroll
-    for (int np = 0; np < kNPairs; ++np) {
-        mma1688_f16(acc[np * 2 + 0], a0, a1, b[np][0]);
-        mma1688_f16(acc[np * 2 + 1], a0, a1, b[np][2]);
-    }
-    if constexpr (WyBvTraits<BV>::kHasTailN8) {
-        mma1688_f16(acc[kNPairs * 2], a0, a1, bt0);
-    }
-#pragma unroll
-    for (int np = 0; np < kNPairs; ++np) {
-        mma1688_f16(acc[np * 2 + 0], a2, a3, b[np][1]);
-        mma1688_f16(acc[np * 2 + 1], a2, a3, b[np][3]);
-    }
-    if constexpr (WyBvTraits<BV>::kHasTailN8) {
-        mma1688_f16(acc[kNPairs * 2], a2, a3, bt1);
+    int ks, int wn, int i, int j) {
+    if constexpr (BV == 32) {
+        uint32_t b0, b1, b2, b3;
+        ldsm_x4_t(b0, b1, b2, b3, &sB[ks + (j & 1) * 8 + i][wn * 16 + (j >> 1) * 8]);
+        mma1688_f16(acc[0], a0, a1, b0);
+        mma1688_f16(acc[1], a0, a1, b2);
+        mma1688_f16(acc[0], a2, a3, b1);
+        mma1688_f16(acc[1], a2, a3, b3);
+    } else if constexpr (BV == 16) {
+        uint32_t b0, b1;
+        ldsm_x2_t(b0, b1, &sB[ks + (j & 1) * 8 + i][wn * 8]);
+        mma1688_f16(acc[0], a0, a1, b0);
+        mma1688_f16(acc[0], a2, a3, b1);
+    } else {
+        if (wn == 0) {
+            uint32_t b0, b1, b2, b3;
+            ldsm_x4_t(b0, b1, b2, b3, &sB[ks + (j & 1) * 8 + i][(j >> 1) * 8]);
+            mma1688_f16(acc[0], a0, a1, b0);
+            mma1688_f16(acc[1], a0, a1, b2);
+            mma1688_f16(acc[0], a2, a3, b1);
+            mma1688_f16(acc[1], a2, a3, b3);
+        } else {
+            uint32_t b0, b1;
+            ldsm_x2_t(b0, b1, &sB[ks + (j & 1) * 8 + i][16]);
+            mma1688_f16(acc[0], a0, a1, b0);
+            mma1688_f16(acc[0], a2, a3, b1);
+        }
     }
 }
 
 template <int BV>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(256, 1)
 gdn_wy_recurrent_o_sm75_kernel(
     const half* __restrict__ q,
     const half* __restrict__ k,
@@ -626,6 +633,7 @@ gdn_wy_recurrent_o_sm75_kernel(
     constexpr int kNTiles = WyBvTraits<BV>::kNTiles;
     constexpr int kNPairs = WyBvTraits<BV>::kNPairs;
     constexpr int kPad = WyBvTraits<BV>::kPad;
+    constexpr int kWarpNTiles = WyWarpSlice<BV>::kWarpNTiles;
 
     __shared__ __align__(16) half sKQ[kBT][kKD + kPadH];
     __shared__ __align__(16) half sS[kKD][kPad];
@@ -636,7 +644,9 @@ gdn_wy_recurrent_o_sm75_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
-    const int wp = tid >> 5;
+    const int wp = tid >> 5;   // 0..7 (8 warps/CTA -> 8 warps/SM, halves S register pressure!)
+    const int wm = wp >> 1;    // 0..3 (16-row T tile in Phases 1/2/4)
+    const int wn = wp & 1;     // 0..1 (V-column half in Phases 1/2/4)
     const int gq = lane >> 2;
     const int tq = lane & 3;
     const int j = lane >> 3;
@@ -676,34 +686,32 @@ gdn_wy_recurrent_o_sm75_kernel(
     }
 
     // State S[k][v] (128 x BV) in FP32 MMA accumulators:
-    // warp wp owns k in [32*wp, 32*wp + 32) (2 m16-tiles), all kNTiles n8-tiles of v.
+    // 8 warps partition K=128 -> warp wp owns k in [16*wp, 16*wp + 16) (1 m16-tile, 16 FP32 regs @ BV=32!).
     const int64_t state_head_base =
         static_cast<int64_t>(slot) * state_stride_seq +
         static_cast<int64_t>(hh) * static_cast<int64_t>(V) * kKD;
 
-    float S[2][kNTiles][4];
+    float S[kNTiles][4];
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                float val = 0.0f;
-                if (h_state_in != nullptr) {
-                    const int kk = wp * 32 + mt * 16 + gq + (e >> 1) * 8;
-                    const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
-                    if (vv < V) {
-                        val = h_state_in[state_head_base + static_cast<int64_t>(vv) * kKD + kk];
-                    }
+        for (int e = 0; e < 4; ++e) {
+            float val = 0.0f;
+            if (h_state_in != nullptr) {
+                const int kk = wp * 16 + gq + (e >> 1) * 8;
+                const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
+                if (vv < V) {
+                    val = h_state_in[state_head_base + static_cast<int64_t>(vv) * kKD + kk];
                 }
-                S[mt][nt][e] = val;
             }
+            S[nt][e] = val;
         }
     }
 
     const int64_t qk_ld = static_cast<int64_t>(Hg) * kKD;
     const int64_t vo_ld = static_cast<int64_t>(H) * V;
-    const int mrow = wp * 16;
+    const int mrow = wm * 16;
+    const int col_tile0 = (BV == 16) ? wn : (wn * 2);
 
     for (int32_t it = 0; it < ntn; ++it) {
         const int32_t t0 = it * kBT;
@@ -715,16 +723,13 @@ gdn_wy_recurrent_o_sm75_kernel(
             float* cp = ckpt_state +
                         (static_cast<int64_t>(i_nh) * static_cast<int64_t>(V)) * kKD;
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-                for (int nt = 0; nt < kNTiles; ++nt) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const int kk = wp * 32 + mt * 16 + gq + (e >> 1) * 8;
-                        const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
-                        if (vv < V) {
-                            cp[static_cast<int64_t>(vv) * kKD + kk] = S[mt][nt][e];
-                        }
+                for (int e = 0; e < 4; ++e) {
+                    const int kk = wp * 16 + gq + (e >> 1) * 8;
+                    const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
+                    if (vv < V) {
+                        cp[static_cast<int64_t>(vv) * kKD + kk] = S[nt][e];
                     }
                 }
             }
@@ -732,24 +737,19 @@ gdn_wy_recurrent_o_sm75_kernel(
 
         // Phase 0: Stage S -> sS[128][kPad] FP16, load K -> sKQ, A_bar -> sAP, V -> sV, g -> sG.
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-            for (int nt = 0; nt < kNTiles; ++nt) {
-                const int kk = wp * 32 + mt * 16 + gq;
-                const int vv = nt * 8 + tq * 2;
-                *reinterpret_cast<half2*>(&sS[kk][vv]) =
-                    __floats2half2_rn(S[mt][nt][0], S[mt][nt][1]);
-                *reinterpret_cast<half2*>(&sS[kk + 8][vv]) =
-                    __floats2half2_rn(S[mt][nt][2], S[mt][nt][3]);
-            }
+        for (int nt = 0; nt < kNTiles; ++nt) {
+            const int kk = wp * 16 + gq;
+            const int vv = nt * 8 + tq * 2;
+            *reinterpret_cast<half2*>(&sS[kk][vv]) = __floats2half2_rn(S[nt][0], S[nt][1]);
+            *reinterpret_cast<half2*>(&sS[kk + 8][vv]) = __floats2half2_rn(S[nt][2], S[nt][3]);
         }
-        load_kd_tile<128>(&sKQ[0][0], k + (tok0 * Hg + hk) * kKD, qk_ld, nval, tid);
-        load_ap_tile<128>(
+        load_kd_tile<256>(&sKQ[0][0], k + (tok0 * Hg + hk) * kKD, qk_ld, nval, tid);
+        load_ap_tile<256>(
             &sAP[0][0], a_bar + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT, nval, tid);
         {
-            constexpr int kVChunks = BV / 8;  // 2 (BV=16), 3 (BV=24), 4 (BV=32)
+            constexpr int kVChunks = BV / 8;
 #pragma unroll
-            for (int idx = tid; idx < kBT * kVChunks; idx += 128) {
+            for (int idx = tid; idx < kBT * kVChunks; idx += 256) {
                 const int r = idx / kVChunks;
                 const int c = (idx % kVChunks) * 8;
                 uint4 raw = make_uint4(0u, 0u, 0u, 0u);
@@ -766,9 +766,9 @@ gdn_wy_recurrent_o_sm75_kernel(
         __syncthreads();
 
         // Phase 1: KS = K @ S (64x128 @ 128xBV -> 64xBV), then v_eff = V - exp(g) * KS -> sV.
-        float acc[kNTiles][4];
+        float acc[kWarpNTiles][4];
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 acc[nt][e] = 0.0f;
@@ -778,14 +778,15 @@ gdn_wy_recurrent_o_sm75_kernel(
         for (int ks = 0; ks < kKD; ks += 16) {
             uint32_t a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sKQ[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            mma_k16_by_bv<BV, kPad>(acc, a0, a1, a2, a3, sS, ks, i, j);
+            mma_k16_warp_slice<BV, kPad>(acc, a0, a1, a2, a3, sS, ks, wn, i, j);
         }
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
+            if (BV == 24 && wn == 1 && nt > 0) continue;
 #pragma unroll
             for (int half_ = 0; half_ < 2; ++half_) {
                 const int t = mrow + gq + half_ * 8;
-                const int vv = nt * 8 + tq * 2;
+                const int vv = (col_tile0 + nt) * 8 + tq * 2;
                 float x0 = 0.0f;
                 float x1 = 0.0f;
                 if (t < nval && (v0 + vv) < V) {
@@ -801,7 +802,7 @@ gdn_wy_recurrent_o_sm75_kernel(
 
         // Phase 2: v_new = A_bar @ v_eff (lower triangular: ks <= mrow).
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 acc[nt][e] = 0.0f;
@@ -810,17 +811,18 @@ gdn_wy_recurrent_o_sm75_kernel(
         for (int ks = 0; ks <= mrow; ks += 16) {
             uint32_t a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sAP[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            mma_k16_by_bv<BV, kPad>(acc, a0, a1, a2, a3, sV, ks, i, j);
+            mma_k16_warp_slice<BV, kPad>(acc, a0, a1, a2, a3, sV, ks, wn, i, j);
         }
         __syncthreads();  // all warps finished reading sV (v_eff); safe to write sVn and sV (v_new_gated)
 
         const float gl = sG[nval - 1];
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
+            if (BV == 24 && wn == 1 && nt > 0) continue;
 #pragma unroll
             for (int half_ = 0; half_ < 2; ++half_) {
                 const int t = mrow + gq + half_ * 8;
-                const int vv = nt * 8 + tq * 2;
+                const int vv = (col_tile0 + nt) * 8 + tq * 2;
                 float u0 = 0.0f, u1 = 0.0f;
                 float g0 = 0.0f, g1 = 0.0f;
                 if (t < nval && (v0 + vv) < V) {
@@ -839,23 +841,16 @@ gdn_wy_recurrent_o_sm75_kernel(
         // Phase 3: State Recurrence S = S * exp(gl) + K^T @ v_new_gated (128x64 @ 64xBV -> 128xBV).
         const float egl = ptx_exp_f32(gl);
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
+        for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-            for (int nt = 0; nt < kNTiles; ++nt) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    S[mt][nt][e] *= egl;
-                }
+            for (int e = 0; e < 4; ++e) {
+                S[nt][e] *= egl;
             }
         }
 #pragma unroll
         for (int ts = 0; ts < kBT; ts += 16) {
-            uint32_t a[2][4];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                ldsm_x4_t(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
-                          &sKQ[ts + (j >> 1) * 8 + i][wp * 32 + mt * 16 + (j & 1) * 8]);
-            }
+            uint32_t a0, a1, a2, a3;
+            ldsm_x4_t(a0, a1, a2, a3, &sKQ[ts + (j >> 1) * 8 + i][wp * 16 + (j & 1) * 8]);
             uint32_t b[kNPairs][4];
 #pragma unroll
             for (int np = 0; np < kNPairs; ++np) {
@@ -867,38 +862,32 @@ gdn_wy_recurrent_o_sm75_kernel(
                 ldsm_x2_t(bt0, bt1, &sV[ts + (j & 1) * 8 + i][kNPairs * 16]);
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-                for (int np = 0; np < kNPairs; ++np) {
-                    mma1688_f16(S[mt][np * 2 + 0], a[mt][0], a[mt][1], b[np][0]);
-                    mma1688_f16(S[mt][np * 2 + 1], a[mt][0], a[mt][1], b[np][2]);
-                }
-                if constexpr (WyBvTraits<BV>::kHasTailN8) {
-                    mma1688_f16(S[mt][kNPairs * 2], a[mt][0], a[mt][1], bt0);
-                }
+            for (int np = 0; np < kNPairs; ++np) {
+                mma1688_f16(S[np * 2 + 0], a0, a1, b[np][0]);
+                mma1688_f16(S[np * 2 + 1], a0, a1, b[np][2]);
+            }
+            if constexpr (WyBvTraits<BV>::kHasTailN8) {
+                mma1688_f16(S[kNPairs * 2], a0, a1, bt0);
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-                for (int np = 0; np < kNPairs; ++np) {
-                    mma1688_f16(S[mt][np * 2 + 0], a[mt][2], a[mt][3], b[np][1]);
-                    mma1688_f16(S[mt][np * 2 + 1], a[mt][2], a[mt][3], b[np][3]);
-                }
-                if constexpr (WyBvTraits<BV>::kHasTailN8) {
-                    mma1688_f16(S[mt][kNPairs * 2], a[mt][2], a[mt][3], bt1);
-                }
+            for (int np = 0; np < kNPairs; ++np) {
+                mma1688_f16(S[np * 2 + 0], a2, a3, b[np][1]);
+                mma1688_f16(S[np * 2 + 1], a2, a3, b[np][3]);
+            }
+            if constexpr (WyBvTraits<BV>::kHasTailN8) {
+                mma1688_f16(S[kNPairs * 2], a2, a3, bt1);
             }
         }
         __syncthreads();  // sKQ (K) and sAP (A_bar) are done; overlay with Q and P
 
         // Phase 4: Fused Output O = (exp(g) * (Q @ sS) + P @ sVn) * scale -> HBM.
-        load_kd_tile<128>(&sKQ[0][0], q + (tok0 * Hg + hk) * kKD, qk_ld, nval, tid);
-        load_ap_tile<128>(
+        load_kd_tile<256>(&sKQ[0][0], q + (tok0 * Hg + hk) * kKD, qk_ld, nval, tid);
+        load_ap_tile<256>(
             &sAP[0][0], p_mat + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT, nval, tid);
         __syncthreads();
 
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 acc[nt][e] = 0.0f;
@@ -908,10 +897,11 @@ gdn_wy_recurrent_o_sm75_kernel(
         for (int ks = 0; ks < kKD; ks += 16) {
             uint32_t a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sKQ[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            mma_k16_by_bv<BV, kPad>(acc, a0, a1, a2, a3, sS, ks, i, j);
+            mma_k16_warp_slice<BV, kPad>(acc, a0, a1, a2, a3, sS, ks, wn, i, j);
         }
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
+            if (BV == 24 && wn == 1 && nt > 0) continue;
 #pragma unroll
             for (int half_ = 0; half_ < 2; ++half_) {
                 const int t = mrow + gq + half_ * 8;
@@ -923,14 +913,15 @@ gdn_wy_recurrent_o_sm75_kernel(
         for (int ss = 0; ss <= mrow; ss += 16) {
             uint32_t a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sAP[mrow + i + (j & 1) * 8][ss + (j >> 1) * 8]);
-            mma_k16_by_bv<BV, kPad>(acc, a0, a1, a2, a3, sVn, ss, i, j);
+            mma_k16_warp_slice<BV, kPad>(acc, a0, a1, a2, a3, sVn, ss, wn, i, j);
         }
 #pragma unroll
-        for (int nt = 0; nt < kNTiles; ++nt) {
+        for (int nt = 0; nt < kWarpNTiles; ++nt) {
+            if (BV == 24 && wn == 1 && nt > 0) continue;
 #pragma unroll
             for (int half_ = 0; half_ < 2; ++half_) {
                 const int t = mrow + gq + half_ * 8;
-                const int vv = v0 + nt * 8 + tq * 2;
+                const int vv = v0 + (col_tile0 + nt) * 8 + tq * 2;
                 if (t < nval && vv < V) {
                     const int64_t off = (tok0 + t) * vo_ld + static_cast<int64_t>(hh) * V + vv;
                     *reinterpret_cast<half2*>(out + off) = __floats2half2_rn(
@@ -945,20 +936,222 @@ gdn_wy_recurrent_o_sm75_kernel(
     // Epilogue: Write final FP32 state S -> h_state_out[slot, hh, v, k].
     if (h_state_out != nullptr) {
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
+        for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-            for (int nt = 0; nt < kNTiles; ++nt) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int kk = wp * 32 + mt * 16 + gq + (e >> 1) * 8;
-                    const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
-                    if (vv < V) {
-                        h_state_out[state_head_base + static_cast<int64_t>(vv) * kKD + kk] =
-                            S[mt][nt][e];
-                    }
+            for (int e = 0; e < 4; ++e) {
+                const int kk = wp * 16 + gq + (e >> 1) * 8;
+                const int vv = v0 + nt * 8 + tq * 2 + (e & 1);
+                if (vv < V) {
+                    h_state_out[state_head_base + static_cast<int64_t>(vv) * kKD + kk] = S[nt][e];
                 }
             }
         }
+    }
+}
+
+// =========================================================================
+// Kernel 3: sm75_gdn_conv1d_split_l2norm_fp16 (Fused Causal Conv1d + SiLU +
+// Split Q/K/V + Q/K L2Norm, eliminating d_conv_qkv HBM round-trip, 0 B LMEM).
+// =========================================================================
+__device__ __forceinline__ float gdn_warp_sum_f32(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ half2 gdn_u32_to_half2(uint32_t u) {
+    __half2_raw raw{static_cast<unsigned short>(u & 0xffffu), static_cast<unsigned short>(u >> 16)};
+    return half2(raw);
+}
+
+__device__ __forceinline__ float gdn_silu_f16_f32(float x) {
+    const float y = x * __frcp_rn(1.0f + ptx_exp_f32(-x));
+    return __half2float(__float2half_rn(y));
+}
+
+__device__ __forceinline__ void gdn_find_seq_bounds(
+    const int32_t* __restrict__ cu_seqlens, int32_t num_seqs, int32_t t_fixed, int32_t t,
+    int32_t& seq, int32_t& seq_start) {
+    if (cu_seqlens == nullptr) {
+        seq = (t_fixed > 0) ? (t / t_fixed) : 0;
+        seq_start = seq * t_fixed;
+        return;
+    }
+    int32_t lo = 0, hi = num_seqs - 1;
+    while (lo < hi) {
+        const int32_t mid = (lo + hi + 1) >> 1;
+        if (cu_seqlens[mid] <= t) lo = mid; else hi = mid - 1;
+    }
+    seq = lo;
+    seq_start = cu_seqlens[lo];
+}
+
+__global__ void __launch_bounds__(128, 4)
+gdn_conv1d_split_l2norm_d128_k4_kernel(
+    const half* __restrict__ x_qkv, const half* __restrict__ conv_w,
+    const half* __restrict__ conv_b, const half* __restrict__ conv_state,
+    const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ state_indices,
+    half* __restrict__ out_q, half* __restrict__ out_k, half* __restrict__ out_v,
+    int32_t num_seqs, int32_t total_tokens, int32_t t_fixed,
+    int32_t q_heads, int32_t v_heads, float l2_eps) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t total_heads = 2 * q_heads + v_heads;
+    const int32_t h_slot = static_cast<int32_t>(blockIdx.y) * 4 + warp;
+    if (t >= total_tokens || h_slot >= total_heads) return;
+
+    int32_t seq = 0, seq_start = 0;
+    gdn_find_seq_bounds(cu_seqlens, num_seqs, t_fixed, t, seq, seq_start);
+    const int32_t j = t - seq_start;
+    const int32_t slot = (state_indices != nullptr) ? state_indices[seq] : seq;
+    const bool has_state = (conv_state != nullptr) && (slot >= 0);
+    const int32_t channels = total_heads * 128;
+    const int32_t c0 = h_slot * 128 + lane * 4;
+    const half* st_base = has_state ? (conv_state + static_cast<int64_t>(slot) * 3 * channels + c0) : nullptr;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if (conv_b != nullptr) {
+        const uint2 b_raw = *reinterpret_cast<const uint2*>(conv_b + c0);
+        const float2 b01 = __half22float2(gdn_u32_to_half2(b_raw.x));
+        const float2 b23 = __half22float2(gdn_u32_to_half2(b_raw.y));
+        a0 = b01.x; a1 = b01.y; a2 = b23.x; a3 = b23.y;
+    }
+
+    const uint4 w01_u = *reinterpret_cast<const uint4*>(conv_w + static_cast<int64_t>(c0) * 4);
+    const uint4 w23_u = *reinterpret_cast<const uint4*>(conv_w + static_cast<int64_t>(c0 + 2) * 4);
+    const float2 w0_01 = __half22float2(gdn_u32_to_half2(w01_u.x));
+    const float2 w0_23 = __half22float2(gdn_u32_to_half2(w01_u.y));
+    const float2 w1_01 = __half22float2(gdn_u32_to_half2(w01_u.z));
+    const float2 w1_23 = __half22float2(gdn_u32_to_half2(w01_u.w));
+    const float2 w2_01 = __half22float2(gdn_u32_to_half2(w23_u.x));
+    const float2 w2_23 = __half22float2(gdn_u32_to_half2(w23_u.y));
+    const float2 w3_01 = __half22float2(gdn_u32_to_half2(w23_u.z));
+    const float2 w3_23 = __half22float2(gdn_u32_to_half2(w23_u.w));
+
+    auto load_tap = [&](int32_t k_idx) -> uint2 {
+        const int32_t h = j + k_idx;
+        if (h < 3) {
+            return has_state ? *reinterpret_cast<const uint2*>(st_base + static_cast<int64_t>(h) * channels)
+                             : make_uint2(0u, 0u);
+        }
+        const int32_t src_t = seq_start + (h - 3);
+        return *reinterpret_cast<const uint2*>(x_qkv + static_cast<int64_t>(src_t) * channels + c0);
+    };
+
+    const uint2 t0 = load_tap(0), t1 = load_tap(1), t2 = load_tap(2), t3 = load_tap(3);
+    const float2 x0_01 = __half22float2(gdn_u32_to_half2(t0.x)), x0_23 = __half22float2(gdn_u32_to_half2(t0.y));
+    const float2 x1_01 = __half22float2(gdn_u32_to_half2(t1.x)), x1_23 = __half22float2(gdn_u32_to_half2(t1.y));
+    const float2 x2_01 = __half22float2(gdn_u32_to_half2(t2.x)), x2_23 = __half22float2(gdn_u32_to_half2(t2.y));
+    const float2 x3_01 = __half22float2(gdn_u32_to_half2(t3.x)), x3_23 = __half22float2(gdn_u32_to_half2(t3.y));
+
+    a0 = fmaf(x3_01.x, w0_23.y, fmaf(x2_01.x, w0_23.x, fmaf(x1_01.x, w0_01.y, fmaf(x0_01.x, w0_01.x, a0))));
+    a1 = fmaf(x3_01.y, w1_23.y, fmaf(x2_01.y, w1_23.x, fmaf(x1_01.y, w1_01.y, fmaf(x0_01.y, w1_01.x, a1))));
+    a2 = fmaf(x3_23.x, w2_23.y, fmaf(x2_23.x, w2_23.x, fmaf(x1_23.x, w2_01.y, fmaf(x0_23.x, w2_01.x, a2))));
+    a3 = fmaf(x3_23.y, w3_23.y, fmaf(x2_23.y, w3_23.x, fmaf(x1_23.y, w3_01.y, fmaf(x0_23.y, w3_01.x, a3))));
+
+    const float y0 = gdn_silu_f16_f32(a0), y1 = gdn_silu_f16_f32(a1);
+    const float y2 = gdn_silu_f16_f32(a2), y3 = gdn_silu_f16_f32(a3);
+
+    if (h_slot >= 2 * q_heads) {
+        const int32_t vh = h_slot - 2 * q_heads;
+        uint2* v_dst = reinterpret_cast<uint2*>(out_v) + (static_cast<int64_t>(t) * v_heads + vh) * 32 + lane;
+        *v_dst = make_uint2(half2_to_u32(__floats2half2_rn(y0, y1)), half2_to_u32(__floats2half2_rn(y2, y3)));
+        return;
+    }
+
+    const float sq = y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3;
+    const float inv = rsqrtf(gdn_warp_sum_f32(sq) + l2_eps);
+    const uint2 res = make_uint2(
+        half2_to_u32(__floats2half2_rn(y0 * inv, y1 * inv)),
+        half2_to_u32(__floats2half2_rn(y2 * inv, y3 * inv)));
+    if (h_slot < q_heads) {
+        reinterpret_cast<uint2*>(out_q)[(static_cast<int64_t>(t) * q_heads + h_slot) * 32 + lane] = res;
+    } else {
+        reinterpret_cast<uint2*>(out_k)[(static_cast<int64_t>(t) * q_heads + (h_slot - q_heads)) * 32 + lane] = res;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+gdn_conv1d_split_l2norm_gen_kernel(
+    const half* __restrict__ x_qkv, const half* __restrict__ conv_w,
+    const half* __restrict__ conv_b, const half* __restrict__ conv_state,
+    const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ state_indices,
+    half* __restrict__ out_q, half* __restrict__ out_k, half* __restrict__ out_v,
+    int32_t num_seqs, int32_t total_tokens, int32_t t_fixed,
+    int32_t q_heads, int32_t v_heads, int32_t head_dim, int32_t kernel_size, float l2_eps) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t total_heads = 2 * q_heads + v_heads;
+    const int32_t h_slot = static_cast<int32_t>(blockIdx.y) * 4 + warp;
+    if (t >= total_tokens || h_slot >= total_heads) return;
+
+    int32_t seq = 0, seq_start = 0;
+    gdn_find_seq_bounds(cu_seqlens, num_seqs, t_fixed, t, seq, seq_start);
+    const int32_t j = t - seq_start;
+    const int32_t state_len = kernel_size - 1;
+    const int32_t slot = (state_indices != nullptr) ? state_indices[seq] : seq;
+    const bool has_state = (conv_state != nullptr) && (slot >= 0) && (state_len > 0);
+    const int32_t channels = total_heads * head_dim;
+    const half* st_base = has_state ? (conv_state + static_cast<int64_t>(slot) * state_len * channels) : nullptr;
+    half* dst = (h_slot < q_heads)
+                    ? (out_q + (static_cast<int64_t>(t) * q_heads + h_slot) * head_dim)
+                    : ((h_slot < 2 * q_heads)
+                           ? (out_k + (static_cast<int64_t>(t) * q_heads + (h_slot - q_heads)) * head_dim)
+                           : (out_v + (static_cast<int64_t>(t) * v_heads + (h_slot - 2 * q_heads)) * head_dim));
+
+    float sq = 0.0f;
+    for (int32_t d = lane; d < head_dim; d += 32) {
+        const int32_t c = h_slot * head_dim + d;
+        const half* w_row = conv_w + static_cast<int64_t>(c) * kernel_size;
+        float acc = (conv_b != nullptr) ? __half2float(conv_b[c]) : 0.0f;
+        for (int32_t k = 0; k < kernel_size; ++k) {
+            const int32_t h = j + k;
+            float tap = 0.0f;
+            if (h < state_len) {
+                if (has_state) tap = __half2float(st_base[static_cast<int64_t>(h) * channels + c]);
+            } else {
+                tap = __half2float(x_qkv[static_cast<int64_t>(seq_start + h - state_len) * channels + c]);
+            }
+            acc = fmaf(tap, __half2float(w_row[k]), acc);
+        }
+        const float y = gdn_silu_f16_f32(acc);
+        dst[d] = __float2half_rn(y);
+        sq += y * y;
+    }
+    if (h_slot < 2 * q_heads) {
+        const float inv = rsqrtf(gdn_warp_sum_f32(sq) + l2_eps);
+        for (int32_t d = lane; d < head_dim; d += 32) {
+            dst[d] = __float2half_rn(__half2float(dst[d]) * inv);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gdn_conv1d_state_update_seqs_kernel(
+    const half* __restrict__ x_qkv, half* __restrict__ conv_state,
+    const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ state_indices,
+    int32_t num_seqs, int32_t t_fixed, int32_t channels, int32_t state_len) {
+    const int32_t seq = static_cast<int32_t>(blockIdx.x);
+    const int32_t c = static_cast<int32_t>(blockIdx.y) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (seq >= num_seqs || c >= channels) return;
+    const int32_t slot = (state_indices != nullptr) ? state_indices[seq] : seq;
+    if (slot < 0) return;
+    const int32_t seq_start = (cu_seqlens != nullptr) ? cu_seqlens[seq] : (seq * t_fixed);
+    const int32_t seq_end = (cu_seqlens != nullptr) ? cu_seqlens[seq + 1] : (seq_start + t_fixed);
+    const int32_t seq_len = seq_end - seq_start;
+    if (seq_len <= 0) return;
+    half* slot_state = conv_state + static_cast<int64_t>(slot) * state_len * channels;
+    for (int32_t i = 0; i < state_len; ++i) {
+        const int32_t m = i + seq_len;
+        const half val = (m < state_len)
+                             ? slot_state[static_cast<int64_t>(m) * channels + c]
+                             : x_qkv[static_cast<int64_t>(seq_start + (m - state_len)) * channels + c];
+        slot_state[static_cast<int64_t>(i) * channels + c] = val;
     }
 }
 
@@ -1135,71 +1328,100 @@ extern "C" Sm75Status sm75_gdn_wy_recurrent_o_fp16(
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
 
     if (bv == 32) {
-        gdn_wy_recurrent_o_sm75_kernel<32><<<grid, 128, 0, cu_stream>>>(
-            static_cast<const half*>(q),
-            static_cast<const half*>(k),
-            static_cast<const half*>(v),
-            static_cast<const half*>(a_bar),
-            static_cast<const half*>(p_mat),
-            g_cumsum,
-            h_state_in,
-            static_cast<half*>(out),
-            h_state_out,
-            cu_seqlens,
-            state_indices,
-            ckpt_state,
-            ckpt_offsets,
-            eff_state_stride,
-            eff_scale,
-            total_tokens,
-            t_fixed,
-            H,
-            Hg,
-            V);
+        gdn_wy_recurrent_o_sm75_kernel<32><<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(q), static_cast<const half*>(k),
+            static_cast<const half*>(v), static_cast<const half*>(a_bar),
+            static_cast<const half*>(p_mat), g_cumsum, h_state_in,
+            static_cast<half*>(out), h_state_out, cu_seqlens, state_indices,
+            ckpt_state, ckpt_offsets, eff_state_stride, eff_scale,
+            total_tokens, t_fixed, H, Hg, V);
     } else if (bv == 24) {
-        gdn_wy_recurrent_o_sm75_kernel<24><<<grid, 128, 0, cu_stream>>>(
-            static_cast<const half*>(q),
-            static_cast<const half*>(k),
-            static_cast<const half*>(v),
-            static_cast<const half*>(a_bar),
-            static_cast<const half*>(p_mat),
-            g_cumsum,
-            h_state_in,
-            static_cast<half*>(out),
-            h_state_out,
-            cu_seqlens,
-            state_indices,
-            ckpt_state,
-            ckpt_offsets,
-            eff_state_stride,
-            eff_scale,
-            total_tokens,
-            t_fixed,
-            H,
-            Hg,
-            V);
+        gdn_wy_recurrent_o_sm75_kernel<24><<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(q), static_cast<const half*>(k),
+            static_cast<const half*>(v), static_cast<const half*>(a_bar),
+            static_cast<const half*>(p_mat), g_cumsum, h_state_in,
+            static_cast<half*>(out), h_state_out, cu_seqlens, state_indices,
+            ckpt_state, ckpt_offsets, eff_state_stride, eff_scale,
+            total_tokens, t_fixed, H, Hg, V);
     } else {
-        gdn_wy_recurrent_o_sm75_kernel<16><<<grid, 128, 0, cu_stream>>>(
-            static_cast<const half*>(q),
-            static_cast<const half*>(k),
-            static_cast<const half*>(v),
-            static_cast<const half*>(a_bar),
-            static_cast<const half*>(p_mat),
-            g_cumsum,
-            h_state_in,
-            static_cast<half*>(out),
-            h_state_out,
-            cu_seqlens,
-            state_indices,
-            ckpt_state,
-            ckpt_offsets,
-            eff_state_stride,
-            eff_scale,
-            total_tokens,
-            t_fixed,
-            H,
-            Hg,
-            V);
+        gdn_wy_recurrent_o_sm75_kernel<16><<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(q), static_cast<const half*>(k),
+            static_cast<const half*>(v), static_cast<const half*>(a_bar),
+            static_cast<const half*>(p_mat), g_cumsum, h_state_in,
+            static_cast<half*>(out), h_state_out, cu_seqlens, state_indices,
+            ckpt_state, ckpt_offsets, eff_state_stride, eff_scale,
+            total_tokens, t_fixed, H, Hg, V);
+    }
+    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
+}
+
+extern "C" Sm75Status sm75_gdn_conv1d_split_l2norm_fp16(
+    const void* x_qkv_fp16,
+    const void* conv_w_fp16,
+    const void* conv_b_fp16,
+    void* conv_state_fp16,
+    const int32_t* cu_seqlens,
+    const int32_t* state_indices,
+    void* out_q_fp16,
+    void* out_k_fp16,
+    void* out_v_fp16,
+    int32_t num_seqs,
+    int32_t total_tokens,
+    int32_t q_heads,
+    int32_t v_heads,
+    int32_t head_dim,
+    int32_t kernel_size,
+    float l2_eps,
+    Sm75Stream stream) {
+    if (num_seqs <= 0 || total_tokens < 0 || q_heads <= 0 || v_heads <= 0 ||
+        head_dim <= 0 || kernel_size <= 0 || kernel_size > 8) {
+        return SM75_ERR_INVALID_ARG;
+    }
+    if (total_tokens == 0) return SM75_OK;
+    if (!x_qkv_fp16 || !conv_w_fp16 || !out_q_fp16 || !out_k_fp16 || !out_v_fp16) {
+        return SM75_ERR_INVALID_ARG;
+    }
+    int32_t t_fixed = 0;
+    if (cu_seqlens == nullptr) {
+        if ((total_tokens % num_seqs) != 0) return SM75_ERR_INVALID_ARG;
+        t_fixed = total_tokens / num_seqs;
+    }
+    const int32_t total_heads = 2 * q_heads + v_heads;
+    const int32_t channels = total_heads * head_dim;
+    const float eps = (l2_eps > 0.0f) ? l2_eps : 1.0e-6f;
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 fwd_grid(static_cast<unsigned int>(total_tokens),
+                        static_cast<unsigned int>((total_heads + 3) / 4));
+    const bool fast_d128_k4 = (head_dim == 128) && (kernel_size == 4) &&
+        ((reinterpret_cast<uintptr_t>(x_qkv_fp16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(conv_w_fp16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_q_fp16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_k_fp16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_v_fp16) & 7u) == 0u) &&
+        (conv_b_fp16 == nullptr || ((reinterpret_cast<uintptr_t>(conv_b_fp16) & 7u) == 0u)) &&
+        (conv_state_fp16 == nullptr || ((reinterpret_cast<uintptr_t>(conv_state_fp16) & 7u) == 0u));
+    if (fast_d128_k4) {
+        gdn_conv1d_split_l2norm_d128_k4_kernel<<<fwd_grid, 128, 0, cu_stream>>>(
+            static_cast<const half*>(x_qkv_fp16), static_cast<const half*>(conv_w_fp16),
+            static_cast<const half*>(conv_b_fp16), static_cast<const half*>(conv_state_fp16),
+            cu_seqlens, state_indices,
+            static_cast<half*>(out_q_fp16), static_cast<half*>(out_k_fp16), static_cast<half*>(out_v_fp16),
+            num_seqs, total_tokens, t_fixed, q_heads, v_heads, eps);
+    } else {
+        gdn_conv1d_split_l2norm_gen_kernel<<<fwd_grid, 128, 0, cu_stream>>>(
+            static_cast<const half*>(x_qkv_fp16), static_cast<const half*>(conv_w_fp16),
+            static_cast<const half*>(conv_b_fp16), static_cast<const half*>(conv_state_fp16),
+            cu_seqlens, state_indices,
+            static_cast<half*>(out_q_fp16), static_cast<half*>(out_k_fp16), static_cast<half*>(out_v_fp16),
+            num_seqs, total_tokens, t_fixed, q_heads, v_heads, head_dim, kernel_size, eps);
+    }
+    if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
+    if (conv_state_fp16 != nullptr && kernel_size > 1) {
+        const dim3 st_grid(static_cast<unsigned int>(num_seqs),
+                           static_cast<unsigned int>((channels + 255) / 256));
+        gdn_conv1d_state_update_seqs_kernel<<<st_grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(x_qkv_fp16), static_cast<half*>(conv_state_fp16),
+            cu_seqlens, state_indices, num_seqs, t_fixed, channels, kernel_size - 1);
     }
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }

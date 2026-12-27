@@ -5,6 +5,7 @@
 pub mod arena;
 pub mod ffi;
 pub mod graph;
+pub mod nvml;
 pub mod p2p;
 pub mod pinned;
 pub mod runtime;
@@ -17,6 +18,7 @@ pub use graph::{
     assert_nccl_forbidden_during_capture, is_thread_local_capture_active,
     nccl_capture_rejection_count, CaptureGuard, ThreadLocalCudaGraph, DEFAULT_DECODE_BUCKETS,
 };
+pub use nvml::{format_pcie_samples_json, sample_all_pcie_throughput, GpuPcieSample};
 pub use p2p::P2pTopologyMatrix;
 pub use pinned::{PinnedBuffer, PinnedRing};
 pub use runtime::{

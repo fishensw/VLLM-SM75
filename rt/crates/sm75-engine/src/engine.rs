@@ -13,20 +13,29 @@
 use crate::island::{EngineIsland, IslandRouterHooks};
 use crate::worker::P2pDomainTopology;
 use parking_lot::Mutex;
+use sm75_core::config::DEFAULT_IMAGE_EMBED_CACHE_MB;
+use sm75_core::metrics::SsdKvMetricsSnapshot as CoreSsdKvMetricsSnapshot;
 use sm75_core::{
-    EngineHandle, EngineMetrics, KvPoolStats, ModelArch, RequestId, Result, SamplingParams,
-    Sm75Config, Sm75Error, SpecMode, TokenDelta, VisionBatch,
+    DecodedImage, EngineHandle, EngineMetrics, KvPoolStats, ModelArch, RequestId, Result,
+    SamplingParams, Sm75Config, Sm75Error, SpecMode, TokenDelta, VisionBatch,
 };
 use sm75_cuda::{CudaRuntime, DEFAULT_MOCK_T10_MEM_BYTES};
+use sm75_kvcache::disk_v5_coord::default_ssd_staging_budget_bytes;
 use sm75_kvcache::{
-    compute_auto_capacity, estimate_available_kv_bytes_per_rank, DEFAULT_PAGE_SIZE,
+    compute_auto_capacity, estimate_available_kv_bytes_per_rank, SsdKvMetricsSnapshot,
+    V5DiskPrefixStore, V5WriteCoordinator, DEFAULT_PAGE_SIZE,
 };
 use sm75_loader::PinnedEngramTable;
 use sm75_models::{
     is_real_safetensors_dir, try_load_aot_library, RealPleDiskTable, Sm75AotLibrary,
 };
 use sm75_scheduler::dp_router::DpRouterSnapshot;
-use sm75_scheduler::{DpIslandRouter, IncomingRequest, RouteDecision};
+use sm75_scheduler::{DpIslandRouter, IncomingRequest, PrefillCoalesceConfig, RouteDecision};
+use sm75_vision::{
+    mm_disk_cache_dir, parse_vision_residency_mode_env, spawn_preencode_vision,
+    Qwen3VisionTransformer, VisionEmbedCache, VisionPreencodeHandle, VisionResidencyMode,
+    ENV_IMAGE_EMBED_CACHE_MB,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -313,12 +322,43 @@ pub struct Sm75Engine {
     runtime: Arc<CudaRuntime>,
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
+    ssd_coord: Option<Arc<V5WriteCoordinator>>,
+    ssd_drained_ok: AtomicBool,
+    vision_embed_cache: Arc<VisionEmbedCache>,
     islands: Vec<EngineIsland>,
     router: Arc<Mutex<DpIslandRouter>>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
     last_route_decision: Mutex<Option<RouteDecision>>,
     ready: AtomicBool,
     shut_down: AtomicBool,
+}
+
+fn convert_ssd_kv_snapshot(snap: SsdKvMetricsSnapshot) -> CoreSsdKvMetricsSnapshot {
+    CoreSsdKvMetricsSnapshot {
+        used_bytes: snap.used_bytes,
+        quota_bytes: snap.quota_bytes,
+        restore_bytes_total: snap.restore_bytes_total,
+        last_restore_mib_per_s: snap.last_restore_mib_per_s,
+        hit_tokens_total: snap.hit_tokens_total,
+        skipped_quota_total: snap.skipped_quota_total,
+        d2_defer_timeouts_total: snap.d2_defer_timeouts_total,
+    }
+}
+
+fn build_vision_embed_cache(
+    cfg: &Sm75Config,
+    ssd_dir: Option<&std::path::Path>,
+) -> VisionEmbedCache {
+    if std::env::var_os(ENV_IMAGE_EMBED_CACHE_MB).is_some()
+        || cfg.image_embed_cache_mb == DEFAULT_IMAGE_EMBED_CACHE_MB
+    {
+        return VisionEmbedCache::from_env_with_ssd_dir(ssd_dir, None);
+    }
+    let cache = VisionEmbedCache::new(cfg.image_embed_cache_mb.saturating_mul(1024 * 1024));
+    match ssd_dir {
+        Some(dir) if cache.is_enabled() => cache.with_disk_dir(mm_disk_cache_dir(dir), None),
+        _ => cache,
+    }
 }
 
 impl std::fmt::Debug for Sm75Engine {
@@ -424,9 +464,81 @@ impl Sm75Engine {
             None
         };
 
+        // Open shared L3 V5 O_DIRECT SSD prefix store & write coordinator when configured.
+        // Shared across ALL DP islands to preserve a single pinned staging pool, host ledger,
+        // durable writer thread, and coherent Prometheus telemetry.
+        let ssd_dir_opt = cfg
+            .ssd_cache
+            .ssd_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let shared_ssd: Option<(Arc<V5DiskPrefixStore>, Arc<V5WriteCoordinator>)> =
+            if let Some(ref dir) = ssd_dir_opt {
+                let staging_budget_bytes = default_ssd_staging_budget_bytes(&cfg.ssd_cache);
+                match V5DiskPrefixStore::open_shared(dir, &cfg.ssd_cache).and_then(|store| {
+                    let coord = Arc::new(V5WriteCoordinator::new(
+                        Some(Arc::clone(&store)),
+                        &cfg.ssd_cache,
+                        staging_budget_bytes,
+                    )?);
+                    Ok((store, coord))
+                }) {
+                    Ok((store, coord)) => {
+                        tracing::info!(
+                            dir = %dir,
+                            max_gb = cfg.ssd_cache.ssd_cache_max_gb,
+                            staging_budget_bytes,
+                            direct_io = cfg.ssd_cache.ssd_cache_direct_io,
+                            read_threads = cfg.ssd_cache.ssd_cache_read_threads,
+                            pinned_slots = cfg.ssd_cache.ssd_cache_pinned_slots,
+                            interval_tokens = cfg.ssd_cache.ssd_cache_interval_tokens,
+                            drain_timeout_ms = cfg.ssd_cache.ssd_cache_drain_timeout_ms,
+                            "enabled L3 V5 SSD prefix cache"
+                        );
+                        metrics.record_ssd_kv_metrics(&convert_ssd_kv_snapshot(
+                            coord.metrics_snapshot(),
+                        ));
+                        Some((store, coord))
+                    }
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            dir = %dir,
+                            error = %msg,
+                            "L3 V5 SSD prefix cache unavailable (CapacityUnavailable); continuing without SSD cache"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            dir = %dir,
+                            error = %err,
+                            "failed to open L3 V5 SSD prefix cache; continuing without SSD cache"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        let ssd_coord = shared_ssd.as_ref().map(|(_, coord)| Arc::clone(coord));
+
+        // Initialize shared multimodal VisionEmbedCache (RAM LRU + optional `<ssd_dir>/v5/mm`).
+        let vision_embed_cache = Arc::new(build_vision_embed_cache(
+            &cfg,
+            ssd_dir_opt.as_deref().map(std::path::Path::new),
+        ));
+        let prefill_coalesce = PrefillCoalesceConfig::from_env();
+        let vision_residency_mode = if cfg.vision_enabled {
+            parse_vision_residency_mode_env()
+        } else {
+            VisionResidencyMode::Disabled
+        };
+
         let mut islands = Vec::with_capacity(dp);
         for island_plan in &topology_plan.island_plans {
-            let island = EngineIsland::start(
+            let island = EngineIsland::start_with_resources(
                 island_plan.island_id,
                 cfg.clone(),
                 island_plan.device_ids.clone(),
@@ -437,6 +549,8 @@ impl Sm75Engine {
                 Arc::clone(&metrics),
                 Arc::clone(&spec_enabled),
                 Some(router_hooks.clone()),
+                shared_ssd.clone(),
+                Some(Arc::clone(&vision_embed_cache)),
             )?;
             islands.push(island);
         }
@@ -460,6 +574,9 @@ impl Sm75Engine {
             runtime,
             metrics,
             spec_enabled,
+            ssd_coord,
+            ssd_drained_ok: AtomicBool::new(true),
+            vision_embed_cache,
             islands,
             router,
             request_routing,
@@ -493,6 +610,9 @@ impl Sm75Engine {
             dcp_qsa_packed_m = engine.topology_plan.dcp_qsa_packed_m,
             local_experts_per_rank = engine.topology_plan.local_experts_per_rank,
             dual_root_complex = engine.topology_plan.dual_root_complex,
+            prefill_coalesce_wait_ms = prefill_coalesce.wait_ms,
+            vision_residency_mode = vision_residency_mode.as_str(),
+            image_embed_cache_mib = engine.vision_embed_cache.max_bytes() / (1024 * 1024),
             islands = engine.islands.len(),
             island_devices = ?island_devices,
             "Sm75Engine started and ready"
@@ -873,10 +993,42 @@ impl Sm75Engine {
         out
     }
 
-    /// Cleanly shut down all DP islands and join every GPU worker thread.
-    pub fn shutdown(&self) {
+    /// Shared multimodal `VisionEmbedCache` used across Rank-0 ViT pre-encoding and callers.
+    pub fn vision_embed_cache(&self) -> Arc<VisionEmbedCache> {
+        Arc::clone(&self.vision_embed_cache)
+    }
+
+    /// Active Vision residency mode (`Ephemeral`, `Resident`, or `Disabled`).
+    pub fn vision_residency_mode(&self) -> VisionResidencyMode {
+        if !self.config.vision_enabled {
+            VisionResidencyMode::Disabled
+        } else {
+            parse_vision_residency_mode_env()
+        }
+    }
+
+    /// Spawn non-blocking Rank-0 ViT pre-encoding backed by the engine's shared `VisionEmbedCache`.
+    pub fn spawn_preencode_vision(
+        &self,
+        encoder: Arc<Qwen3VisionTransformer>,
+        images: Vec<DecodedImage>,
+    ) -> VisionPreencodeHandle {
+        spawn_preencode_vision(encoder, images, Some(Arc::clone(&self.vision_embed_cache)))
+    }
+
+    /// Synchronize live L3 V5 SSD prefix cache metrics into `EngineMetrics`.
+    pub fn sync_ssd_kv_metrics(&self) {
+        if let Some(ref coord) = self.ssd_coord {
+            self.metrics
+                .record_ssd_kv_metrics(&convert_ssd_kv_snapshot(coord.metrics_snapshot()));
+        }
+    }
+
+    /// Gracefully stop all DP islands, drain pending L3 V5 SSD prefix cache writes within
+    /// `config.ssd_cache.ssd_cache_drain_timeout_ms`, and sync final SSD telemetry.
+    pub fn shutdown_drain(&self) -> bool {
         if self.shut_down.swap(true, Ordering::AcqRel) {
-            return;
+            return self.ssd_drained_ok.load(Ordering::Acquire);
         }
         self.ready.store(false, Ordering::Release);
         {
@@ -885,14 +1037,39 @@ impl Sm75Engine {
                 router.set_island_healthy(id, false);
             }
         }
+        let mut all_drained = true;
         for island in &self.islands {
-            island.shutdown();
+            if !island.shutdown_drain() {
+                all_drained = false;
+            }
         }
+        if let Some(ref coord) = self.ssd_coord {
+            let timeout_ms = self.config.ssd_cache.ssd_cache_drain_timeout_ms;
+            let coord_drained = coord.shutdown_drain(timeout_ms);
+            self.metrics
+                .record_ssd_kv_metrics(&convert_ssd_kv_snapshot(coord.metrics_snapshot()));
+            if !coord_drained {
+                tracing::warn!(
+                    timeout_ms,
+                    "L3 V5 SSD write coordinator drain timed out or reported write failures"
+                );
+            }
+            all_drained &= coord_drained;
+        }
+        self.ssd_drained_ok.store(all_drained, Ordering::Release);
         tracing::info!(
             model = %self.config.served_model_name,
             islands = self.islands.len(),
+            ssd_drained = all_drained,
+            drain_timeout_ms = self.config.ssd_cache.ssd_cache_drain_timeout_ms,
             "Sm75Engine shut down cleanly"
         );
+        all_drained
+    }
+
+    /// Cleanly shut down all DP islands, drain SSD writes, and join every GPU worker thread.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_drain();
     }
 }
 

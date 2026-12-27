@@ -3,6 +3,8 @@
 //! and `/dev/shm`-free 16 GiB pinned CPU KV offload store.
 
 pub mod capacity;
+pub mod disk_v5;
+pub mod disk_v5_coord;
 pub mod manager;
 pub mod offload;
 pub mod pools;
@@ -14,6 +16,21 @@ pub use capacity::{
     DEFAULT_PAGE_SIZE, VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16,
     VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
 };
+pub use disk_v5::{
+    crc32c_hw, crc32c_soft, sha256_hex, AlignedBuf, BlobReadRequest, BlobRef, CommitOutcome,
+    DiskCheckpointManifest, ModelPayloadManifest, MuseGlimmerPayloadManifest, OwnedBlobRead,
+    Qwen4PayloadManifest, StreamBatchTelemetry, V5CheckpointRow, V5DiskPrefixStore, V5Pin,
+    V5StoreProfile, V5StreamSession, K_BLOCK, K_CHUNK_MAGIC, K_FORMAT_TEXT, K_FORMAT_VERSION,
+    K_HEADER_BYTES, K_HEADER_MAGIC, K_SLOT_BASE,
+};
+pub use disk_v5_coord::{
+    default_ssd_staging_budget_bytes, may_consume, AdmitOutcome, BudgetLedger, D2Stream,
+    D2StreamStats, DedupRegistration, DedupRegistry, HashPackPool, HashedChunk, PinnedSlotPool,
+    SsdKvMetrics, SsdKvMetricsSnapshot, Terminal, TicketId, TicketState, V5WriteCoordinator,
+    DEFAULT_BASE_WINDOW_BYTES, DEFAULT_DEFER_WAIT_MS, DEFAULT_HASH_WORKERS,
+    DEFAULT_LATENCY_HIGH_WATERMARK_US_PER_MIB, DEFAULT_MAX_SUBMIT_DEFERS,
+    DEFAULT_MAX_TERMINAL_RECORDS, DEFAULT_PINNED_SLOTS, DEFAULT_SLOT_BYTES,
+};
 pub use manager::{KvCacheManager, PrefixRestoreResult};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
@@ -21,9 +38,9 @@ pub use offload::{
     KvRestoreBatchItem, KvTransferDirection, OFFLOAD_QOS_STREAMS,
 };
 pub use pools::{
-    periodic_reserve_quota, DecoupledKvAllocator, KvBlockDeviceSlice, Pool3BlockCheckpoint,
-    Pool3CheckpointKey, Pool3CheckpointOp, Pool3CheckpointStore, Pool3LayerCheckpoint,
-    Pool3StateKind, Pool3WindowMatch, DEFAULT_SESSION_SOFT_PROTECT_TURNS,
+    periodic_reserve_quota, BlockId, DecoupledKvAllocator, KvBlockDeviceSlice,
+    Pool3BlockCheckpoint, Pool3CheckpointKey, Pool3CheckpointOp, Pool3CheckpointStore,
+    Pool3LayerCheckpoint, Pool3StateKind, Pool3WindowMatch, DEFAULT_SESSION_SOFT_PROTECT_TURNS,
     POOL3_PERIODIC_RESERVE_DENOMINATOR, POOL3_PERIODIC_RESERVE_MIN_CAPACITY,
     POOL3_PERIODIC_RESERVE_NUMERATOR,
 };

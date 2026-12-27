@@ -15,7 +15,7 @@ Covers all 11 §11r C-ABI symbols (Contract C-V030-W2):
  10. sm75_qsa_union_page_verify_m2_8         (#2040 QSA SMEM bitmap union-page verify M=1..8)
  11. sm75_qsa_scorer_hmma_m16n8k8            (#2040 QSA HMMA m16n8k8 compressed-4 scorer)
 
-Usage (on SM75 Tesla T10 host):
+Usage (on 4x Tesla T10 host):
   python3 -B rt/tests/test_v030_kernels_parity.py [/work] [--so PATH] [--skip-bench] [--json-out PATH]
 """
 from __future__ import annotations

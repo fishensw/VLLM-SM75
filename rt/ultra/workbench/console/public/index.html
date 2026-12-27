@@ -3,15 +3,24 @@
   <meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
-  /><title>VLLM-SM75 工作台</title
+  /><title>VLLM-SM75-RT v0.2.1 工作台</title
   ><link rel="icon" href="/brand/favicon.svg" /><link
     rel="manifest"
     href="/brand/manifest.webmanifest"
-  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.1.8-beta9" />
+  /><script src="/appearance-bootstrap.js"></script><link rel="stylesheet" href="/style.css?v=sm75-v0.2.1" />
   <body>
     <aside id="consoleSidebar" hidden>
       <h2 class="brand">
-        <img src="/brand/favicon.svg" width="34" height="34" alt="" />VLLM-SM75
+        <img src="/brand/favicon.svg" width="34" height="34" alt="" />
+        <span class="brand-lockup"
+          ><span class="brand-name">VLLM-SM75</span
+          ><span
+            id="sm75VersionBadge"
+            class="brand-version"
+            title="VLLM-SM75-RT v0.2.1-ultra"
+            >RT v0.2.1</span
+          ></span
+        >
       </h2>
       <div id="sidebarActiveProfile"></div>
       <nav id="nav">
@@ -27,7 +36,9 @@
       </nav>
       <div id="workspaceSidebar" class="dsh-surface" hidden></div>
       <div id="sidebarHeaderActions"></div>
-      <small class="sidebar-foot">本地模型工作台</small>
+      <small class="sidebar-foot"
+        >本地模型工作台 · <span id="sm75FootVersion">RT v0.2.1</span></small
+      >
     </aside>
     <div id="nativeOverlays" class="dsh-surface"></div>
     <main data-auth="checking">
@@ -67,7 +78,10 @@
           width="72"
           height="72"
           alt="VLLM-SM75"
-        /><span class="eyebrow">LOCAL MODEL WORKBENCH</span>
+        /><span class="eyebrow"
+          >LOCAL MODEL WORKBENCH ·
+          <span id="sm75LoginVersion">RT v0.2.1</span></span
+        >
         <h2>登录模型工作台</h2>
         <p>在局域网中管理模型、对话与性能。</p>
         <label id="loginUsernameLabel" for="loginUsername" hidden>管理员账号</label>
@@ -546,28 +560,31 @@
         <div class="chat-bottom dsh-surface">
           <div class="chat-hero" id="chatHero">
             <h2 id="chatHeroTitle">快速会话</h2>
-            <p class="chat-hero-sub">直连当前本地推理引擎 · 支持流式思考、多图粘贴拖拽与生成参数微调</p>
+            <p class="chat-hero-sub">直连当前本地推理引擎 · 支持流式思考、多图与视频抽帧粘贴拖拽及生成参数微调</p>
           </div>
           <form id="chatForm" class="chat-composer">
             <input id="chatImages" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+            <input id="chatVideos" type="file" accept="video/mp4,video/webm,video/quicktime,video/x-matroska" hidden />
             <div id="chatImageList" class="chat-attachment-rail" hidden></div>
             <div class="chat-composer-scroll">
               <textarea
                 id="prompt"
                 rows="1"
-                placeholder="输入消息…（Enter 发送，Shift + Enter 换行，支持粘贴或拖入图片）"
+                placeholder="输入消息…（Enter 发送，Shift + Enter 换行，支持粘贴或拖入图片/视频）"
                 aria-label="输入消息"
               ></textarea>
             </div>
             <div class="chat-composer-row">
               <div class="chat-composer-tools">
-                <button type="button" id="pickChatImages" class="chat-circle-btn" title="添加图片（最多 8 张，支持粘贴/拖拽）" aria-label="添加图片">
+                <button type="button" id="pickChatImages" class="chat-circle-btn" title="添加图片（最多 64 张，支持粘贴/拖拽）" aria-label="添加图片">
                   <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2.5"/>
                     <circle cx="7.2" cy="8.1" r="1.25" fill="currentColor" stroke="none"/>
                     <path d="M3.5 14l4.1-4.1a1 1 0 0 1 1.4 0l2.2 2.2 1.8-1.8a1 1 0 0 1 1.4 0L16.8 13"/>
                   </svg>
                 </button>
+                <button type="button" id="pickChatVideos" class="ghost" title="添加视频" aria-label="添加视频">视频</button>
+                <span id="chatModalityInfo" class="chat-modality-pill" aria-live="polite">图像 ≤64 · 视频 ≤2 (≤32帧) · 音频(当前模型无音频塔)</span>
                 <button type="button" id="clearChat" class="chat-circle-btn" title="开始新会话" aria-label="开始新会话">
                   <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
                     <path d="M8 3v10M3 8h10"/>
@@ -704,7 +721,7 @@
               <span id="hardwareStamp"></span>
             </div>
             <div id="hardwareCards" class="gpu-grid"></div>
-            <div id="v030MonitorCard" class="v030-monitor-card" aria-label="SM75-RT v0.2.0.0 状态与诊断"></div>
+            <div id="v030MonitorCard" class="v030-monitor-card" aria-label="SM75-RT 状态与诊断"></div>
             <div id="gpu" hidden></div>
             <details>
               <summary>启动与缓存详情</summary>
@@ -999,6 +1016,6 @@
         <pre id="logs"></pre>
       </dialog>
     </main>
-    <script type="module" src="/app.js?v=sm75-v0.1.8-beta9"></script>
+    <script type="module" src="/app.js?v=sm75-v0.2.1"></script>
   </body>
 </html>

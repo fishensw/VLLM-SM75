@@ -1726,6 +1726,552 @@ Sm75Status sm75_lm_head_hot_vocab_nvfp4(
     int32_t        w_is_vec4,         /* 1 -> VEC4 repacked layout, 0 -> row-major NVFP4 */
     Sm75Stream     stream);
 
+/* ========================================================================= */
+/* 12. v0.2.1.0 (Contracts C-001 / C-002 / C-003):                           */
+/*     100% Lossless FP16 P2P, QSA Causal Indexer, Muse-Glimmer FA2 D=128    */
+/* ========================================================================= */
+
+/* 12a. Contract C-001: 100% Lossless FP16 Cross-GPU Collectives (ZERO FP8/INT8 AR) */
+Sm75Status sm75_p2p_tp4_direct_rs_push4_fp16(
+    void* const* peer_ptrs,      /* HOST (or device) [world_size] UVA FP16 buffers (>= num_elems FP16) */
+    void*        local_buf,      /* FP16 [num_elems] in-place partial in / reduced out */
+    void*        scratch_fp16,   /* FP16 [>= ceil(num_elems/world_size) aligned-8] local RS scratch */
+    int32_t      rank,
+    int32_t      world_size,     /* 1, 2, 4, or 8 */
+    int64_t      num_elems,
+    Sm75Stream   stream);
+
+Sm75Status sm75_p2p_hier_pix_node_ar_fp16(
+    void* const* peer_ptrs,        /* HOST (enables CE-DMA cross-RC) or device [world_size] UVA FP16 bufs */
+    void*        local_buf,        /* FP16 [num_elems] in-place partial in / reduced out */
+    void*        stage_buf,        /* FP16 [num_elems] local staging scratch */
+    int32_t      rank,
+    int32_t      world_size,       /* 1, 2, 4, or 8 */
+    int32_t      intra_group_size, /* PIX group size (e.g. 2 on 4xT10 Dual-RC, 4/2 on 8xT10 Dual-RC) */
+    int64_t      num_elems,
+    Sm75Stream   stream);
+
+Sm75Status sm75_p2p_ar_postnorm_res_prenorm_fp16(
+    void* const* peer_ptrs,          /* HOST (or device) [world_size] UVA FP16 staging (>= rows*hidden) */
+    const void*  partial_in,         /* FP16 [rows, hidden_size] local partial input */
+    void*        residual_inout,     /* FP16 [rows, hidden_size] updated in-place: res += postnorm(ar) */
+    const void*  post_w_fp32,        /* FP32 [hidden_size] post-norm weight */
+    const void*  pre_w_fp32_or_null, /* optional FP32 [hidden_size] next-block pre-norm weight */
+    void*        pre_out_or_null,    /* optional FP16 [rows, hidden_size] next-block pre-norm output */
+    int32_t      rank,
+    int32_t      world_size,         /* 1, 2, 4, or 8 */
+    int32_t      rows,
+    int32_t      hidden_size,
+    float        post_eps,           /* 1e-8f for Muse-Glimmer post-norms */
+    float        pre_eps,            /* 1e-5f for Muse-Glimmer pre-norms */
+    int32_t      add_one_offset,     /* 1 -> Gemma (1.0f + w), 0 -> plain w */
+    Sm75Stream   stream);
+
+/* 12b. Contract C-002: QSA Causal Lower-Triangular Indexer Scorer (50% FLOPs skip) */
+Sm75Status sm75_qsa_indexer_causal_scores_fp16(
+    const void*  q_idx,          /* FP16 [num_q, num_heads, head_dim] */
+    const void*  k_idx,          /* FP16 [num_k, head_dim] (1-head MQA indexer K) */
+    const float* weights,        /* optional FP32 [num_q, num_heads] (NULL -> 1.0f per head) */
+    float*       scores_out,     /* FP32 [num_q, num_k], -INF for k_pos > max_k_blk */
+    int32_t      num_q,
+    int32_t      num_k,
+    int32_t      head_dim,
+    int32_t      num_heads,
+    int32_t      q_start_pos,    /* starting token position of q_idx[0] */
+    int32_t      compress_ratio, /* <=1: k_pos <= q_start_pos+qi; >1: k_pos <= (q_start_pos+qi)/compress_ratio */
+    Sm75Stream   stream);
+
+/* 12c. Contract C-003: Muse-Glimmer-1.5-30B-NVFP4 Native SM75 FA2 D=128 & Ops */
+/* kv_dtype: 0 = FP16, 1 = FP8_E4M3, 2 = NVFP4_UNIT_1X16 (72 B/head-tok: 64B nibbles + 8B E4M3 scales)
+ * is_swa_ring != 0: direct ring indexing (ring_seq * swa_ring_cap + (pos % swa_ring_cap)),
+ *   where ring_seq = (block_table != NULL && max_blocks_per_seq == 1) ? block_table[seq_id] : seq_id.
+ * window_left >= 0: sliding window [q_pos - window_left, q_pos] (e.g. 2047 for SWA-2048); <0: full causal.
+ * lse_opt: optional FP32 [total_q_tokens, num_q_heads] natural-log (ln) LSE for DCP2. */
+Sm75Status sm75_fa2_d128_paged_prefill_fp16(
+    const void*    q,                  /* FP16 [total_q_tokens, num_q_heads, 128] */
+    const void*    k_cache,            /* paged [num_blocks, page_size, num_kv_heads, ...] or SWA ring */
+    const void*    v_cache,            /* paged or SWA ring V cache */
+    const int32_t* block_table,        /* paged: I32 [num_seqs, max_blocks_per_seq]; SWA ring: optional [num_seqs] */
+    const int32_t* seq_lens,           /* I32 [num_seqs] total KV length per sequence */
+    const int32_t* q_cu_seqlens,       /* optional I32 [num_seqs + 1] (NULL -> uniform max_q_len) */
+    void*          out,                /* FP16 [total_q_tokens, num_q_heads, 128] */
+    float*         lse_opt,            /* optional FP32 [total_q_tokens, num_q_heads] (natural log) */
+    int32_t        num_seqs,
+    int32_t        max_q_len,
+    int32_t        num_q_heads,
+    int32_t        num_kv_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        window_left,
+    int32_t        kv_dtype,
+    int32_t        is_swa_ring,
+    int32_t        swa_ring_cap,
+    float          softmax_scale,
+    Sm75Stream     stream);
+
+/* split_scratch: optional FP32 scratch for Split-KV (size >= num_seqs*num_q_heads*max_splits*129*4 B,
+ *   16B aligned). Low 8b of max_splits supports 1..128 (56/112 wave-snapped for 56-SM T10).
+ *   When max_splits <= 1 or split_scratch == NULL, runs single-launch non-split Decode. */
+Sm75Status sm75_fa2_d128_decode_fp16(
+    const void*    q,                  /* FP16 [num_seqs, num_q_heads, 128] */
+    const void*    k_cache,            /* paged or SWA ring K cache */
+    const void*    v_cache,            /* paged or SWA ring V cache */
+    const int32_t* block_table,        /* paged: I32 [num_seqs, max_blocks_per_seq]; SWA ring: optional [num_seqs] */
+    const int32_t* seq_lens,           /* I32 [num_seqs] total KV length per sequence */
+    void*          out,                /* FP16 [num_seqs, num_q_heads, 128] */
+    float*         lse_opt,            /* optional FP32 [num_seqs, num_q_heads] (natural log) */
+    void*          split_scratch,      /* optional Split-KV scratch workspace */
+    int32_t        num_seqs,
+    int32_t        num_q_heads,
+    int32_t        num_kv_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        window_left,
+    int32_t        kv_dtype,
+    int32_t        is_swa_ring,
+    int32_t        swa_ring_cap,
+    float          softmax_scale,
+    int32_t        max_splits,
+    Sm75Stream     stream);
+
+Sm75Status sm75_nvfp4_embedding_lookup_fp16(
+    const int32_t* token_ids,          /* I32 [num_tokens] (<0 -> zero row) */
+    const void*    w_packed,           /* U8 [V, hidden_size / 2] E2M1 packed nibbles */
+    const void*    w_scale_fp8,        /* U8 [V, hidden_size / 16] FP8 E4M3fn group scales */
+    float          w_scale2,           /* FP32 global tensor scale2 */
+    void*          out_fp16,           /* FP16 [num_tokens, hidden_size] */
+    int32_t        num_tokens,
+    int32_t        hidden_size,        /* hidden_size % 16 == 0 */
+    int32_t        apply_unit_rmsnorm, /* !=0 -> fused RMSNorm(gamma=1.0, rms_eps) */
+    float          rms_eps,
+    Sm75Stream     stream);
+
+Sm75Status sm75_muse_qknorm_rope_kv_store_fp16(
+    void*          qkv_gate_buf,       /* FP16 [num_tokens, qkv_gate_stride]: [Q | K | V | Gate] */
+    int32_t        qkv_gate_stride,    /* >= (num_q_heads + 2 * num_kv_heads) * head_dim */
+    const int32_t* positions,          /* I32 [num_tokens] */
+    const int32_t* slot_indices,       /* paged: flat KV slot; SWA ring: optional seq_slot (NULL -> 0) */
+    void*          k_cache,            /* optional K cache (FP16 / FP8_E4M3 / NVFP4_UNIT_1X16) */
+    void*          v_cache,            /* optional V cache (FP16 / FP8_E4M3 / NVFP4_UNIT_1X16) */
+    int32_t        num_tokens,
+    int32_t        num_q_heads,
+    int32_t        num_kv_heads,
+    int32_t        head_dim,
+    float          qk_scale_factor,    /* 3.87f for Muse-Glimmer Q */
+    float          rope_theta,         /* 500000.0f for local SWA layers */
+    int32_t        apply_rope,         /* 1 -> HF rotate-half RoPE, 0 -> strict NoPE */
+    float          rms_eps,            /* 1e-5f */
+    int32_t        kv_dtype,           /* 0=FP16, 1=FP8_E4M3, 2=NVFP4_UNIT_1X16 */
+    int32_t        is_swa_ring,        /* 1 -> (seq_slot * swa_ring_cap + pos % swa_ring_cap) */
+    int32_t        swa_ring_cap,
+    Sm75Stream     stream);
+
+Sm75Status sm75_muse_sigmoid_gate_mul_strided_fp16(
+    void*       attn_out,      /* FP16 [rows, cols] in-place *= sigmoid(gate) */
+    const void* qkv_gate_buf,  /* FP16 [rows, gate_stride] */
+    int32_t     rows,
+    int32_t     cols,
+    int32_t     gate_stride,
+    int32_t     gate_offset,
+    Sm75Stream  stream);
+
+Sm75Status sm75_muse_postnorm_res_prenorm_fp16(
+    const void* proj_in,            /* FP16 [rows, hidden_size] */
+    void*       residual_inout,     /* FP16 [rows, hidden_size] updated in-place */
+    const void* post_w_fp32,        /* FP32 [hidden_size] */
+    const void* pre_w_fp32_or_null, /* optional FP32 [hidden_size] */
+    void*       pre_out_or_null,    /* optional FP16 [rows, hidden_size] */
+    int32_t     rows,
+    int32_t     hidden_size,
+    float       post_eps,
+    float       pre_eps,
+    int32_t     add_one_offset,     /* 1 -> Gemma (1.0f + w), 0 -> plain w */
+    Sm75Stream  stream);
+
+Sm75Status sm75_softcap_logits_fp32(
+    float*     logits,            /* FP32 [num_elems] in-place */
+    int64_t    num_elems,
+    float      output_multiplier, /* 0.19611613513818404f for Muse-Glimmer */
+    float      softcap,           /* 20.0f for Muse-Glimmer (<=0 disables tanh cap) */
+    Sm75Stream stream);
+
+/* ========================================================================= */
+/* 13. v0.2.2.0 (Contracts C-101 & C-102): Native SM75 Prefill QSA/GDN/HC/   */
+/*     Fused MoE Prefill, Lossless PIX P2P Push4 & DFlash Peer Sum           */
+/* ========================================================================= */
+
+/* 13a. Contract C-101: QSA BQ=4 Sparse Prefill, Indexer, TopK-512, DCP2 & GDN Conv1D */
+Sm75Status sm75_qsa_plan_direct_bq4_dcp2(
+    const int32_t* sorted_block_indices,
+    const int32_t* query_positions,
+    int32_t        num_queries,
+    int32_t        top_k_blocks,
+    int32_t        dcp_rank,
+    int32_t*       plan_blocks,
+    uint8_t*       plan_masks8,
+    int32_t*       plan_counts,
+    int32_t        max_union_blocks,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_flash_bq4_g8_bn32_ptx(
+    const void*    q_fp16,
+    const void*    k_cache_fp8,
+    const void*    v_cache_fp8,
+    const float*   k_scales,
+    const float*   v_scales,
+    const int32_t* block_table,
+    const int32_t* plan_blocks,
+    const uint8_t* plan_masks8,
+    const int32_t* plan_counts,
+    void*          local_o_fp16,
+    float*         local_lse_f32_2,
+    int32_t        num_queries,
+    int32_t        num_q_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        max_union_blocks,
+    int32_t        group_offset,
+    int32_t        group_count,
+    float          softmax_scale,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_indexer_causal_smem_fp16out(
+    const void*    q_idx_fp16,
+    const void*    k_idx_cache,
+    const int32_t* block_table,
+    const float*   head_weights_fp32,
+    uint16_t*      scores_ord15_u16,
+    int32_t        row_start,
+    int32_t        num_rows,
+    int32_t        seq_start_pos,
+    int32_t        total_vis_blocks,
+    int32_t        page_size,
+    int32_t        kv_dtype,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_topk512_2pass_sorted(
+    const uint16_t* scores_ord15_u16,
+    const int32_t*  vis_block_counts,
+    int32_t*        out_sorted_blocks,
+    int32_t         num_rows,
+    int32_t         score_stride,
+    int32_t         k_select,
+    Sm75Stream      stream);
+
+Sm75Status sm75_dcp2_a2a_lse_reduce_fp16_gated(
+    void* const*  peer_o_fp16,
+    float* const* peer_lse_f32_2,
+    const void*   gate_fp16,
+    void*         out_fp16,
+    int32_t       dcp_rank,
+    int32_t       num_queries,
+    int32_t       num_q_heads,
+    int32_t       head_dim,
+    int32_t       group_offset,
+    int32_t       group_count,
+    Sm75Stream    stream);
+
+Sm75Status sm75_gdn_conv1d_split_l2norm_fp16(
+    const void*    x_qkv_fp16,
+    const void*    conv_w_fp16,
+    const void*    conv_b_fp16,
+    void*          conv_state_fp16,
+    const int32_t* cu_seqlens,
+    const int32_t* state_indices,
+    void*          out_q_fp16,
+    void*          out_k_fp16,
+    void*          out_v_fp16,
+    int32_t        num_seqs,
+    int32_t        total_tokens,
+    int32_t        q_heads,
+    int32_t        v_heads,
+    int32_t        head_dim,
+    int32_t        kernel_size,
+    float          l2_eps,
+    Sm75Stream     stream);
+
+/* 13b. Contract C-102: Fused HC INT8 IMMA, 3-Stage Fused MoE Prefill,
+ *      100% Lossless PIX P2P Push4 & DFlash Vectorized Peer Sum */
+/* Note: norm_w_fp32 consumes Qwen4 hc_norm FP16 [4 * hidden_dim] with (1.0f + w) offset. */
+Sm75Status sm75_hc_stage1_norm_int8_inj_sm75(
+    void*       hc_streams_fp16,
+    const void* block_out_fp16,
+    const void* norm_w_fp32,
+    const void* w_inj_fp16,
+    int8_t*     out_q_int8,
+    float*      out_s_fp32,
+    float*      out_rrms_fp32,
+    void*       out_inj_fp16,
+    int32_t     rows,
+    int32_t     hidden_dim,
+    float       eps,
+    Sm75Stream  stream);
+
+Sm75Status sm75_hc_stage2_up_imma_gate_mix_sm75(
+    const int8_t* down_q_int8,
+    const float*  down_s_fp32,
+    const int8_t* w_up_int8,
+    const float*  w_up_s_fp32,
+    const void*   hc_streams_fp16,
+    const float*  rrms_fp32,
+    const void*   norm_w_fp32,
+    const void*   inj_fp16,
+    void*         out_block_in_fp16,
+    int32_t       rows,
+    int32_t       hidden_dim,
+    int32_t       bottleneck_dim,
+    Sm75Stream    stream);
+
+/* quant_kind: 0=NVFP4_HUMMING_1x16, 1=FP8_E4M3_BLOCK_128
+ * accum_mode: 0=FP32_EXACT (default), 1=FP16_PRESCALED (1/128 prescaled 2x HMMA)
+ * down_band_n_tiles: L2-banding N-tile width (default 2 when <= 0). */
+Sm75Status sm75_moe_prefill_fused_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const float*   topk_weights,
+    const void*    w13_packed,
+    const void*    w13_scales,
+    const float*   w13_gscales,
+    const void*    w2_packed,
+    const void*    w2_scales,
+    const float*   w2_gscales,
+    void*          out_with_shared_fp16,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    int32_t        quant_kind,
+    int32_t        accum_mode,
+    int32_t        down_band_n_tiles,
+    Sm75Stream     stream);
+
+Sm75Status sm75_p2p_push_reducescatter4_fp16(
+    void* const*     peer_stage_ptrs,
+    const void*      local_in_fp16,
+    void*            local_shard_out_fp16,
+    uint32_t* const* peer_signal_ptrs,
+    uint32_t*        local_signal_ptr,
+    uint32_t         step_seq,
+    int32_t          rank,
+    int32_t          world_size,
+    int64_t          total_elems,
+    Sm75Stream       stream);
+
+Sm75Status sm75_p2p_push_allgather4_fp16(
+    void* const*     peer_out_ptrs,
+    const void*      local_shard_in_fp16,
+    void*            local_out_fp16,
+    uint32_t* const* peer_signal_ptrs,
+    uint32_t*        local_signal_ptr,
+    uint32_t         step_seq,
+    int32_t          rank,
+    int32_t          world_size,
+    int64_t          shard_elems,
+    Sm75Stream       stream);
+
+Sm75Status sm75_dflash_sum_peer_fp16(
+    const void* const* peer_ptrs,
+    void*              out_fp16,
+    int32_t            num_peers,
+    int64_t            num_elems,
+    Sm75Stream         stream);
+
+/* ========================================================================= */
+/* 14. v0.2.1-beta3 (Contracts C-201 & C-202):                               */
+/*     INT8-g128 Fused MoE & Dense Prefill, GDN 2-CTA/SM, Pair P2P & DCP2    */
+/* ========================================================================= */
+
+/* 14a. Contract C-201.1: 3-Stage Fused Prefill MoE for Int8Group128
+ * accum_mode: 0=FP32_EXACT (Humming 8x8 scales, default),
+ *             1=FP16_PRESCALED (Humming 8x8 scales),
+ *             2=FP32_EXACT (raw scales), 3=FP16_PRESCALED (raw scales).
+ * down_band_n_tiles: L2-banding N-tile width (default 2 when <= 0). */
+Sm75Status sm75_moe_prefill_fused_int8_g128_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const float*   topk_weights,
+    const int8_t*  w13_int8,
+    const float*   w13_scales_f32,
+    const int8_t*  w2_int8,
+    const float*   w2_scales_f32,
+    void*          out_with_shared_fp16,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    int32_t        accum_mode,
+    int32_t        down_band_n_tiles,
+    Sm75Stream     stream);
+
+/* 14b. Contract C-201.2: GDN 2-CTA/SM Fused WY Prefill (2-phase KD=64, BV=16, SMEM <= 28 KiB) */
+Sm75Status sm75_gdn_wy_prep_ap_2cta_sm75(
+    const void*    q,
+    const void*    k,
+    const float*   beta,
+    const float*   g_in,
+    float*         g_cumsum_out,
+    void*          a_bar_out,
+    void*          p_out,
+    const int32_t* cu_seqlens,
+    const int32_t* chunk_indices,
+    int32_t        total_tokens,
+    int32_t        num_seqs,
+    int32_t        nt_total,
+    int32_t        H,
+    int32_t        Hg,
+    Sm75Stream     stream);
+
+Sm75Status sm75_gdn_wy_recurrent_o_2cta_sm75(
+    const void*    q,
+    const void*    k,
+    const void*    v,
+    const void*    a_bar,
+    const void*    p_mat,
+    const float*   g_cumsum,
+    const float*   h_state_in,
+    void*          out,
+    float*         h_state_out,
+    const int32_t* cu_seqlens,
+    const int32_t* state_indices,
+    float*         ckpt_state,
+    const int32_t* ckpt_offsets,
+    int64_t        state_stride_seq,
+    float          scale,
+    int32_t        total_tokens,
+    int32_t        num_seqs,
+    int32_t        H,
+    int32_t        Hg,
+    int32_t        V,
+    int32_t        bv_hint,
+    Sm75Stream     stream);
+
+/* 14c. Contract C-201.3: Fused Dense Prefill INT8 Group128 -> FP16 (zero d_c_i32 HBM bounce) */
+Sm75Status sm75_dense_prefill_int8_g128_fp16out_sm75(
+    const void*   x_fp16,
+    const int8_t* w_int8,
+    const float*  w_scales_f32,
+    void*         out_fp16,
+    int32_t       m,
+    int32_t       n,
+    int32_t       k,
+    int32_t       accum_mode,
+    Sm75Stream    stream);
+
+/* 14d. Contract C-202: 100% Lossless FP16+FP32 Pair P2P & Pair DCP2 Gated LSE Reduce */
+Sm75Status sm75_p2p_pair_reduce_fp16(
+    void*       local_dst_fp16,
+    const void* peer_src_fp16,
+    int64_t     count,
+    Sm75Stream  stream);
+
+Sm75Status sm75_p2p_pair_copy_fp16(
+    void*       peer_dst_fp16,
+    const void* local_src_fp16,
+    int64_t     count,
+    Sm75Stream  stream);
+
+Sm75Status sm75_dcp2_pair_p2p_lse_fp16_gated(
+    const void*  local_o_fp16,
+    const float* local_lse_f32_2,
+    const void*  peer_o_fp16,
+    const float* peer_lse_f32_2,
+    const void*  gate_fp16,
+    void*        out_fp16,
+    int32_t      num_queries,
+    int32_t      num_q_heads,
+    int32_t      head_dim,
+    int32_t      group_offset,
+    int32_t      group_count,
+    Sm75Stream   stream);
+
+/* ========================================================================= */
+/* 15. v0.2.1 (Contract C-403): Flat-Curve Lossless Prefill Optimization     */
+/*     QSA Bq=2 Union Planner + Flash PTX & 2-CTA/SM FP32_EXACT NVFP4 MoE    */
+/* ========================================================================= */
+
+/* 15a. Contract C-403.1: QSA Bq=2 Union Planner (2 queries/group) + Flash PTX */
+Sm75Status sm75_qsa_plan_bq2_union_blocks(
+    const int32_t* sorted_block_indices,
+    const int32_t* query_positions,
+    int32_t        num_queries,
+    int32_t        top_k_blocks,
+    int32_t        dcp_rank,
+    int32_t*       plan_blocks,
+    uint8_t*       plan_masks8,
+    int32_t*       plan_counts,
+    int32_t        max_union_blocks,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_flash_bq2_g8_bn32_ptx(
+    const void*    q_fp16,
+    const void*    k_cache_fp8,
+    const void*    v_cache_fp8,
+    const float*   k_scales,
+    const float*   v_scales,
+    const int32_t* block_table,
+    const int32_t* plan_blocks,
+    const uint8_t* plan_masks8,
+    const int32_t* plan_counts,
+    void*          local_o_fp16,
+    float*         local_lse_f32_2,
+    int32_t        num_queries,
+    int32_t        num_q_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        max_union_blocks,
+    int32_t        group_offset,
+    int32_t        group_count,
+    float          softmax_scale,
+    Sm75Stream     stream);
+
+/* 15b. Contract C-403.2: 2-CTA/SM Lossless FP32_EXACT NVFP4 Prefill MoE (BM=64) */
+Sm75Status sm75_moe_nvfp4_gateup_bm64_fp32_2cta(
+    const void*    x_fp16,
+    const void*    w13_packed,
+    const void*    w13_scales,
+    const float*   w13_gscales,
+    void*          out_act_sorted_fp16,
+    const int32_t* sorted_tasks,
+    const int32_t* tile_experts_64,
+    const int32_t* tile_starts_64,
+    const int32_t* tile_lens_64,
+    const int32_t* num_tiles_64_ptr,
+    int32_t*       work_counter,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        top_k,
+    Sm75Stream     stream);
+
+Sm75Status sm75_moe_nvfp4_prefill_2cta_fp32_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const float*   topk_weights,
+    const void*    w13_packed,
+    const void*    w13_scales,
+    const float*   w13_gscales,
+    const void*    w2_packed,
+    const void*    w2_scales,
+    const float*   w2_gscales,
+    void*          out_with_shared_fp16,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    int32_t        down_band_n_tiles,
+    Sm75Stream     stream);
+
 #ifdef __cplusplus
 }
 #endif

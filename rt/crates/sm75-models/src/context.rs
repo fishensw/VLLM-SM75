@@ -9,6 +9,7 @@ use sm75_core::{
     KvPoolKind, ModelArch, QuantScheme, Result, SamplingParams, SeqId, SequenceStep, Sm75Config,
     Sm75Error, StepPlan,
 };
+use sm75_cuda::p2p::P2pDmaMode;
 use sm75_cuda::{
     is_thread_local_capture_active, CudaBackend, CudaRuntime, CudaStream, DeviceBuffer, NcclComm,
     StaticArena,
@@ -19,18 +20,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
-/// Parse `SM75_ENABLE_P2P_DMA` (`1` enables lazy 40 MiB/GPU prefill Copy-Engine DMA staging;
-/// defaults to `false`, saving 40 MiB/GPU VRAM on 11GB 2080Ti / standard TP hosts).
+/// Parse `SM75_ENABLE_P2P_DMA` aligned with `sm75_cuda::p2p::P2pDmaMode::from_env()`
+/// (v0.2.1.0 Contract C-002: `"auto"` default and `"1"`/`"true"`/`"on"` enable prefill
+/// Copy-Engine DMA staging on multi-GPU TP; `"0"`/`"false"`/`"off"`/`"disabled"` disable it).
 #[inline]
 pub fn env_enable_p2p_dma() -> bool {
-    std::env::var("SM75_ENABLE_P2P_DMA")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    P2pDmaMode::from_env().is_enabled_or_auto()
 }
 
 /// Minimum batch size `M` for `transposed_tc_gemm_int8_g128_m2_8` when `decode_w8a8 == false`
@@ -683,13 +678,15 @@ impl TpSyncState {
     }
 }
 
-/// Raw GPU addresses (stored as `usize` for safe `Send + Sync`) of the 4 decoupled KV pools.
+/// Raw GPU addresses (stored as `usize` for safe `Send + Sync`) of the 5 decoupled KV pools
+/// (including Pool 1A `SwaRing` for Muse-Glimmer 39-layer SWA-2048).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KvPoolAddrs {
     pub main_attention: usize,
     pub qsa_indexer: usize,
     pub gdn_recurrent: usize,
     pub aux_state_and_draft: usize,
+    pub swa_ring: usize,
 }
 
 impl KvPoolAddrs {
@@ -699,6 +696,7 @@ impl KvPoolAddrs {
             KvPoolKind::QsaIndexer => self.qsa_indexer as *mut c_void,
             KvPoolKind::GdnRecurrent => self.gdn_recurrent as *mut c_void,
             KvPoolKind::AuxStateAndDraft => self.aux_state_and_draft as *mut c_void,
+            KvPoolKind::SwaRing => self.swa_ring as *mut c_void,
         }
     }
 }
@@ -710,6 +708,7 @@ pub struct P2pScratchBuffers {
     pub local_flags: DeviceBuffer,
     pub epoch: DeviceBuffer,
     pub peer_buf_ptrs: DeviceBuffer,
+    pub peer_buf_ptrs_host: Vec<u64>,
     pub peer_flag_ptrs: DeviceBuffer,
     pub world_size: u32,
     pub rank: u32,
@@ -718,8 +717,9 @@ pub struct P2pScratchBuffers {
     pub peers_initialized: bool,
     /// True when intra-PIX DCP group UVA peers are initialized (decoupled from global TP `peers_initialized`, G03).
     pub dcp_peers_initialized: bool,
-    // Dedicated 40 MiB/GPU double-buffered staging for eager prefill HC-SP DMA collectives
-    // (allocated lazily ONLY when `SM75_ENABLE_P2P_DMA=1`; otherwise 16B dummy with `prefill_slot_elems = 0`).
+    // Dedicated 40 MiB/GPU double-buffered staging for eager prefill DMA collectives
+    // (allocated on multi-GPU TP when `SM75_ENABLE_P2P_DMA` is `"auto"` or `"1"`;
+    // 16B dummy with `prefill_slot_elems = 0` when explicitly disabled via `"0"` or TP==1).
     pub prefill_staging: DeviceBuffer,
     pub prefill_flags: DeviceBuffer,
     pub prefill_peer_buf_ptrs_host: Vec<u64>,
@@ -786,9 +786,9 @@ impl P2pScratchBuffers {
         peer_buf_ptrs.copy_from_host(bytemuck::cast_slice(&zero_ptrs))?;
         peer_flag_ptrs.copy_from_host(bytemuck::cast_slice(&zero_ptrs))?;
 
-        // Dedicated 40 MiB/GPU double-buffered prefill DMA staging is allocated LAZILY only when
-        // `SM75_ENABLE_P2P_DMA=1` (G03: saves 40 MiB/GPU on 11GB 2080Ti & standard TP hosts).
-        let (prefill_staging, prefill_slot_elems) = if env_enable_p2p_dma() {
+        // Dedicated 40 MiB/GPU double-buffered prefill DMA staging follows `P2pDmaMode::from_env()`
+        // (`auto` default & `1` allocate on multi-GPU TP; explicit `0`/`off`/`false` keeps 16B dummy).
+        let (prefill_staging, prefill_slot_elems) = if ws > 1 && env_enable_p2p_dma() {
             let prefill_target_bytes = 40 * 1024 * 1024usize;
             let prefill_cap_slot = (prefill_target_bytes / (2 * ws * 2)) & !7usize;
             let slot_elems = if elems >= 65_536 {
@@ -810,6 +810,7 @@ impl P2pScratchBuffers {
             local_flags,
             epoch,
             peer_buf_ptrs,
+            peer_buf_ptrs_host: zero_ptrs.clone(),
             peer_flag_ptrs,
             world_size: world_size.max(1),
             rank,
@@ -839,6 +840,7 @@ impl P2pScratchBuffers {
         }
         self.peer_buf_ptrs
             .copy_from_host(bytemuck::cast_slice(buf_addrs))?;
+        self.peer_buf_ptrs_host = buf_addrs.to_vec();
         self.peer_flag_ptrs
             .copy_from_host(bytemuck::cast_slice(flag_addrs))?;
         self.peers_initialized = buf_addrs.iter().all(|&a| a != 0)
@@ -872,6 +874,16 @@ impl P2pScratchBuffers {
     #[inline]
     pub fn next_prefill_epoch(&self) -> u64 {
         self.prefill_epoch.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Return the `[world_size]` host UVA staging pointers (`*mut c_void`) for v0.2.1.0
+    /// 100% lossless FP16 P2P collectives (`p2p_ar_postnorm_res_prenorm_fp16`,
+    /// `p2p_tp4_direct_rs_push4_fp16`, `p2p_hier_pix_node_ar_fp16`).
+    pub fn peer_buf_host_void_ptrs(&self) -> Vec<*mut c_void> {
+        self.peer_buf_ptrs_host
+            .iter()
+            .map(|&addr| addr as *mut c_void)
+            .collect()
     }
 
     /// Construct `Sm75P2pAllReduceArgs` for a decode-graph-safe Direct UVA P2P AllReduce.
@@ -1158,6 +1170,8 @@ pub struct ModelExecutionContext {
     /// `p2p_buffers` is `None` or `!peers_initialized`, e.g., 8-GPU dual-RC `[0..4]|[4..8]`, G03).
     pub dcp_peers_initialized: bool,
     pub kv_pools: KvPoolAddrs,
+    /// Optional per-sequence Pool 1A SWA ring slot mapping passthrough (`MuseGlimmerGpuRunner`).
+    pub swa_ring_slots: Vec<i32>,
     pub pix_group_size: u32,
     pub node_group_id: usize,
     pub node_group_count: usize,
@@ -1261,6 +1275,7 @@ impl ModelExecutionContext {
             p2p_buffers,
             dcp_peers_initialized: false,
             kv_pools: KvPoolAddrs::default(),
+            swa_ring_slots: Vec::new(),
             pix_group_size,
             node_group_id: 0,
             node_group_count: 1,
@@ -1349,6 +1364,21 @@ impl ModelExecutionContext {
     pub fn with_kv_pools(mut self, pools: KvPoolAddrs) -> Self {
         self.kv_pools = pools;
         self
+    }
+
+    pub fn with_swa_ring_pool(mut self, swa_ring_addr: usize) -> Self {
+        self.kv_pools.swa_ring = swa_ring_addr;
+        self
+    }
+
+    pub fn with_swa_ring_slots(mut self, slots: Vec<i32>) -> Self {
+        self.swa_ring_slots = slots;
+        self
+    }
+
+    #[inline]
+    pub fn swa_ring_pool_ptr(&self) -> *mut c_void {
+        self.kv_pools.ptr_for(KvPoolKind::SwaRing)
     }
 
     pub fn with_weights(mut self, weights: HashMap<String, LoadedGpuTensor>) -> Self {
@@ -1569,6 +1599,7 @@ pub fn mock_predict_next_token(
     let arch_tag: u64 = match arch {
         ModelArch::Qwen4Moe35BA3B => 0x5157_454E_3400_0001,
         ModelArch::Qwen38Dense27B => 0x5157_454E_3338_0002,
+        ModelArch::MuseGlimmer15_30B => 0x4D55_5345_3135_0003,
     };
     let seed_mix = sampling.seed.unwrap_or(0);
     let h = splitmix64(
@@ -1935,16 +1966,22 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 2. When p2p_all_pairs_ok == true and SM75_ENABLE_P2P_DMA is unset, prefill_staging is lazy (16 B),
+        // 2. When p2p_all_pairs_ok == true, prefill_staging aligns with `P2pDmaMode::from_env()`
+        //    (`auto`/unset or `1` allocates staging on multi-GPU TP; explicit `0` keeps 16 B dummy),
         //    and P1-03 per-token arena sizes match `kPerTokMaxTokens = 64` (67 epochs, 132*ws flags).
         assert_eq!(P2P_PER_TOK_MAX_TOKENS, 64);
         assert_eq!(P2P_PER_TOK_ARENA_SLOT_ELEMS, 64 * 2048 + 64);
         assert_eq!(P2P_EPOCH_SLOTS, 67);
-        if !env_enable_p2p_dma() {
+        {
             let ctx_p2p = ModelExecutionContext::new_with_p2p_options(cfg, 0, 0, rt.clone(), None, true).unwrap();
             let p2p = ctx_p2p.p2p_buffers.as_ref().unwrap();
-            assert_eq!(p2p.prefill_slot_elems, 0);
-            assert_eq!(p2p.prefill_staging.len(), 16);
+            if env_enable_p2p_dma() {
+                assert!(p2p.prefill_slot_elems > 0);
+                assert!(p2p.prefill_staging.len() > 16);
+            } else {
+                assert_eq!(p2p.prefill_slot_elems, 0);
+                assert_eq!(p2p.prefill_staging.len(), 16);
+            }
             assert_eq!(p2p.epoch.len(), P2P_EPOCH_SLOTS * std::mem::size_of::<u64>());
             assert_eq!(
                 p2p.local_flags.len(),

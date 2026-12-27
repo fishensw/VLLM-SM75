@@ -50,7 +50,7 @@ impl Default for SamplingParams {
     }
 }
 
-/// Pure-Rust decoded RGB image input (up to 8 images per request).
+/// Decoded RGB8 image input (configurable multi-image limit per request).
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
@@ -61,13 +61,29 @@ pub struct DecodedImage {
     pub content_hash: [u8; 32],
 }
 
-/// Output of `VisionEncoder::encode_images` consumed by `ModelForward`.
+/// Decoded multi-frame RGB8 video input sampled at `fps` with per-frame timestamps.
+#[derive(Debug, Clone)]
+pub struct DecodedVideo {
+    pub frames: Vec<DecodedImage>,
+    pub timestamps_sec: Vec<f32>,
+    pub fps: f32,
+    pub content_hash: [u8; 32],
+}
+
+/// Ordered multimodal media item (still image or decoded multi-frame video).
+#[derive(Debug, Clone)]
+pub enum MediaInput {
+    Image(DecodedImage),
+    Video(DecodedVideo),
+}
+
+/// Output of `VisionEncoder::encode_images` / `encode_media` consumed by `ModelForward`.
 #[derive(Debug, Clone, Default)]
 pub struct VisionBatch {
     pub num_images: u32,
-    /// Number of merged visual tokens per image.
+    /// Number of merged visual tokens per image or video temporal slice.
     pub tokens_per_image: Vec<u32>,
-    /// Grid `(T, H, W)` before spatial merge for each image.
+    /// Grid `(T, H, W)` before spatial merge for each image or video temporal slice.
     pub grid_thw: Vec<[u32; 3]>,
     /// Merged visual embeddings in FP16 bits (`[total_visual_tokens * hidden_size]`) or GPU ptr handle.
     pub patch_embeds_f16: Vec<u16>,
@@ -75,7 +91,9 @@ pub struct VisionBatch {
     pub deepstack_embeds: Vec<(u32, Vec<u16>)>,
     /// 3D Interleaved-MRoPE position IDs `[3][total_seq_tokens]` (T, H, W).
     pub mrope_pos_ids: [Vec<i32>; 3],
-    /// Per-image content hashes injected into Radix prefix cache keys.
+    /// Autoregressive decode 3D MRoPE offset (`max(pos_ids) + 1 - seq_len`, default `0`).
+    pub mrope_position_delta: i32,
+    /// Per-image / per-video-slice content hashes injected into Radix prefix cache keys.
     pub mm_block_hashes: Vec<[u8; 32]>,
 }
 
@@ -94,6 +112,8 @@ pub struct SequenceStep {
     pub block_table: Vec<i32>,
     pub slot_mapping: Vec<i64>,
     pub gdn_state_slot: i32,
+    /// Pool 1A fixed FP16 sliding-window attention ring slot (`-1` when unused).
+    pub swa_ring_slot: i32,
     pub ckpt_offset: i32,
     pub ckpt_slot: i32,
     /// Committed speculative state slot index (`0` after prefill; `0..=K` during spec decode).
@@ -105,6 +125,8 @@ pub struct SequenceStep {
     pub draft_tokens: Vec<u32>,
     pub sampling: SamplingParams,
     pub vision_token_positions: Vec<u32>,
+    /// Autoregressive decode 3D MRoPE offset (`max(pos_ids) + 1 - seq_len`, default `0`).
+    pub mrope_position_delta: i32,
 }
 
 impl Default for SequenceStep {
@@ -118,6 +140,7 @@ impl Default for SequenceStep {
             block_table: Vec::new(),
             slot_mapping: Vec::new(),
             gdn_state_slot: -1,
+            swa_ring_slot: -1,
             ckpt_offset: -1,
             ckpt_slot: -1,
             prev_accepted_slot_idx: 0,
@@ -126,6 +149,7 @@ impl Default for SequenceStep {
             draft_tokens: Vec::new(),
             sampling: SamplingParams::default(),
             vision_token_positions: Vec::new(),
+            mrope_position_delta: 0,
         }
     }
 }
@@ -361,5 +385,29 @@ mod tests {
         assert_eq!(hook.apply_to_logits(1, &mut trunc_logits), 63);
         assert_eq!(trunc_logits[0], 1.0);
         assert_eq!(trunc_logits[32], f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn media_input_and_mrope_position_delta_defaults() {
+        let vb = VisionBatch::default();
+        assert_eq!(vb.mrope_position_delta, 0);
+        let step = SequenceStep::default();
+        assert_eq!(step.mrope_position_delta, 0);
+
+        let img = DecodedImage {
+            width: 2,
+            height: 2,
+            rgb_bytes: vec![0u8; 12],
+            content_hash: [1u8; 32],
+        };
+        let vid = DecodedVideo {
+            frames: vec![img.clone()],
+            timestamps_sec: vec![0.0],
+            fps: 2.0,
+            content_hash: [2u8; 32],
+        };
+        let items = [MediaInput::Image(img), MediaInput::Video(vid)];
+        assert!(matches!(items[0], MediaInput::Image(_)));
+        assert!(matches!(items[1], MediaInput::Video(_)));
     }
 }

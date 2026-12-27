@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure C-ABI SM75 (Turing / Tesla T10) Skinny NVFP4 MoE (M <= 8) Kernels:
+// Pure C-ABI SM75 (Turing / Tesla T10) Skinny NVFP4 MoE (M <= 16, 56-SM SPLIT_U=3) Kernels:
 //   1. sm75_nvfp4_repack_vec4                  : One-time row-major NVFP4 + FP8 E4M3 scale -> VEC4 layout
 //                                                (0% memory overhead, Gate+Up interleaving supported)
-//   2. sm75_skinny_moe_nvfp4_w13_swiglu        : Transposed m16n8k8 (16N x <=8M) W13 + fused SwiGLU (8.25 KiB SMEM)
-//   3. sm75_skinny_moe_nvfp4_w2_shared_reduce  : Transposed m16n8k8 (32N x <=8M) W2 + router weight reduce
-//                                                + optional gated shared expert residual (8.47 KiB SMEM)
+//   2. sm75_skinny_moe_nvfp4_w13_swiglu        : Transposed m16n8k8 (16N x <=16M) W13 + fused SwiGLU (8.38 KiB SMEM)
+//   3. sm75_skinny_moe_nvfp4_w2_shared_reduce  : Transposed m16n8k8 (32N x <=16M) W2 + SPLIT_U=3 56-SM 1-wave
+//                                                (192 CTAs @ 4 CTAs/SM) + __threadfence() + ld.global.cg.f32
+//                                                last-CTA reduction + optional gated shared expert (<=12.8 KiB SMEM)
 //
 // SM75 Hard Invariants:
 //   - Strictly sm_75 PTX (mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32, ex2.approx.ftz.f32)
 //   - Strictly 0 B LMEM + 0 B STACK (no dynamically indexed local arrays, no libdevice transcendental calls)
-//   - SMEM <= 12 KiB (8.25 / 8.47 KiB -> 4+ CTAs/SM on Tesla T10 64 KiB SMEM)
+//   - SMEM <= 14 KiB (8.38 / 12.76 KiB -> 4+ CTAs/SM on Tesla T10 64 KiB SMEM)
 //   - Bit-exact re-biased NVFP4 E2M1*2^8 x FP8_E4M3FN*2^-8 dequantization (0 ULP vs Humming NVFP4)
-//   - 100% CUDA Graph capture/replay safe (zero host sync, zero alloc, zero blocking queries)
+//   - 100% CUDA Graph capture/replay safe (zero host sync, zero capture-time alloc, self-resetting split counter)
 
 #include "sm75_aot.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mutex>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,7 +26,109 @@ namespace {
 
 constexpr int kMoeThreads = 128;  // 4 warps/CTA
 constexpr int kMoeWarps = kMoeThreads / 32;
+constexpr int kSkinnyMaxRows = 16;      // W13 & W2 activation chunk height (bm = 16)
+constexpr int kSkinnyW2MaxTokens = 32;  // W2 accepts up to 32 tokens (e.g. C=4 + DFlash2-7 verify)
+constexpr int kW2SplitU = 3;            // 64 N-tiles x 3 = 192 CTAs = 1 full wave @ 4 CTAs/SM on 56 SMs!
+constexpr int kW2MaxStreamSlots = 8;    // Fixed (device, stream) slots; overflow falls back cleanly to SPLIT_U=1.
 constexpr float kLog2E = 1.44269504088896340736f;
+
+struct W2Split3Scratch {
+    cudaStream_t stream;
+    bool occupied;
+    float* partial_buf;
+    int32_t* tile_done;
+    int32_t cap_n_tiles;
+};
+
+std::mutex g_w2_scratch_mu;
+W2Split3Scratch g_w2_scratch[64][kW2MaxStreamSlots] = {};
+
+// Lazy per-(device, stream) 1.5 MiB SPLIT_U=3 reduction scratch. Never allocates during CUDA Graph
+// capture, and never aliases buffers across distinct streams (falls back cleanly to SPLIT_U=1 when
+// all 8 stream slots on a device are occupied or capture-time allocation would be required).
+inline bool acquire_w2_split3_scratch(
+    cudaStream_t cu_stream, int32_t req_n_tiles, float** out_partial, int32_t** out_done) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return false;
+    }
+    const int dev_slot = dev & 63;
+    {
+        std::lock_guard<std::mutex> lk(g_w2_scratch_mu);
+        for (int s = 0; s < kW2MaxStreamSlots; ++s) {
+            W2Split3Scratch& e = g_w2_scratch[dev_slot][s];
+            if (e.occupied && e.stream == cu_stream) {
+                if (e.partial_buf != nullptr && e.tile_done != nullptr && e.cap_n_tiles >= req_n_tiles) {
+                    *out_partial = e.partial_buf;
+                    *out_done = e.tile_done;
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cu_stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_w2_scratch_mu);
+    int target_idx = -1;
+    for (int s = 0; s < kW2MaxStreamSlots; ++s) {
+        W2Split3Scratch& e = g_w2_scratch[dev_slot][s];
+        if (e.occupied && e.stream == cu_stream) {
+            if (e.partial_buf != nullptr && e.tile_done != nullptr && e.cap_n_tiles >= req_n_tiles) {
+                *out_partial = e.partial_buf;
+                *out_done = e.tile_done;
+                return true;
+            }
+            target_idx = s;
+            break;
+        }
+        if (!e.occupied && target_idx < 0) {
+            target_idx = s;
+        }
+    }
+    if (target_idx < 0) {
+        return false;  // All 8 stream slots occupied by other streams -> safe SPLIT_U=1 fallback.
+    }
+    const int32_t new_cap = (req_n_tiles > 256) ? req_n_tiles : 256;
+    const size_t partial_bytes =
+        static_cast<size_t>(new_cap) * kW2SplitU * kSkinnyW2MaxTokens * 32u * sizeof(float);
+    const size_t done_bytes = static_cast<size_t>(new_cap) * sizeof(int32_t);
+    float* new_partial = nullptr;
+    int32_t* new_done = nullptr;
+    if (cudaMalloc(&new_partial, partial_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaMalloc(&new_done, done_bytes) != cudaSuccess) {
+        (void)cudaFree(new_partial);
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaMemset(new_done, 0, done_bytes) != cudaSuccess) {
+        (void)cudaFree(new_partial);
+        (void)cudaFree(new_done);
+        (void)cudaGetLastError();
+        return false;
+    }
+    // Keep any prior allocation alive if a larger hidden_size ever triggers growth (no UAF on in-flight work).
+    W2Split3Scratch& dst = g_w2_scratch[dev_slot][target_idx];
+    dst.stream = cu_stream;
+    dst.occupied = true;
+    dst.partial_buf = new_partial;
+    dst.tile_done = new_done;
+    dst.cap_n_tiles = new_cap;
+    *out_partial = new_partial;
+    *out_done = new_done;
+    return true;
+}
+
+__device__ __forceinline__ float ldcg_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+}
 
 __host__ __forceinline__ bool is_aligned_4(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u;
@@ -238,9 +342,9 @@ void nvfp4_repack_vec4_kernel(
 }
 
 // =========================================================================
-// 2. Skinny MoE NVFP4 W13 + Fused SwiGLU Kernel (M <= 8 per active expert)
-//    SMEM: union(s_a[8][65] uint4 = 8,320 B, s_red[4][8][32] float = 4,096 B)
-//          + s_cid[8] (32 B) + s_src[8] (32 B) + s_mcnt (4 B) = 8,388 B (8.19 KiB)
+// 2. Skinny MoE NVFP4 W13 + Fused SwiGLU Kernel (M <= 16 per chunk; shares 1 W read across 16 rows!)
+//    SMEM: union(s_a[16][33] uint4 = 8,448 B, s_red[4][16][32] float = 8,192 B)
+//          + s_cid[16] (64 B) + s_src[16] (64 B) + s_mcnt (4 B) = 8,580 B (8.38 KiB)
 //    0 B LMEM, 0 B STACK, 4+ CTAs/SM occupancy on Tesla T10.
 // =========================================================================
 __global__ __launch_bounds__(kMoeThreads, 4)
@@ -260,16 +364,16 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
     int32_t num_local_experts,
     int32_t inter_size,
     int32_t hidden_size) {
-    // K_TILE = 512 FP16 = 64 uint4 (+1 uint4 pad for conflict-reduced LDS.128) = 8,320 B.
-    constexpr int kTileK = 512;
-    constexpr int kTileU4 = kTileK / 8;  // 64
+    // K_TILE = 256 FP16 = 32 uint4 (+1 uint4 pad for conflict-reduced LDS.128) = 8,448 B for 16 rows.
+    constexpr int kTileK = 256;
+    constexpr int kTileU4 = kTileK / 8;  // 32
     union SharedBuf {
-        uint4 s_a[8][kTileU4 + 1];        // 8 * 65 * 16 = 8,320 B
-        float s_red[kMoeWarps][8][32];    // 4 * 8 * 32 * 4 = 4,096 B
+        uint4 s_a[kSkinnyMaxRows][kTileU4 + 1];        // 16 * 33 * 16 = 8,448 B
+        float s_red[kMoeWarps][kSkinnyMaxRows][32];    // 4 * 16 * 32 * 4 = 8,192 B
     };
     __shared__ __align__(16) SharedBuf smem;
-    __shared__ uint32_t s_cid[8];
-    __shared__ int32_t s_src[8];
+    __shared__ uint32_t s_cid[kSkinnyMaxRows];
+    __shared__ int32_t s_src[kSkinnyMaxRows];
     __shared__ int32_t s_mcnt;
 
     const int32_t tile_n = static_cast<int32_t>(blockIdx.x);
@@ -303,8 +407,8 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
     const int32_t s_lane_off = ((t >> 1) << 3) | g;
     const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
 
-    for (int32_t s_base = 0; s_base < block_size; s_base += 8) {
-        if (tid < 8) {
+    for (int32_t s_base = 0; s_base < block_size; s_base += kSkinnyMaxRows) {
+        if (tid < kSkinnyMaxRows) {
             const int32_t slot = s_base + tid;
             uint32_t cid = static_cast<uint32_t>(compact_cap);
             int32_t src_row = -1;
@@ -319,7 +423,7 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
             s_cid[tid] = cid;
             s_src[tid] = src_row;
             const bool valid = (cid < static_cast<uint32_t>(compact_cap)) && (src_row >= 0);
-            const uint32_t mask = __ballot_sync(0x000000ffu, valid);
+            const uint32_t mask = __ballot_sync(0x0000ffffu, valid);
             if (tid == 0) {
                 s_mcnt = (mask == 0u) ? 0 : (32 - __clz(mask));
             }
@@ -330,9 +434,12 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
         if (m_chunk <= 0) {
             break;
         }
+        const bool has_hi8 = (m_chunk > 8);
 
         float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
         float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+        float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
 
         for (int32_t k_base = 0; k_base < hidden_size; k_base += kTileK) {
             const int32_t k_rem_u4 = k_u4_total - (k_base >> 3);
@@ -342,9 +449,9 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
 
             // Load [m_chunk, tile_u4_cnt] activations into SMEM (512 uint4 / 128 threads = 4 loads/thread).
 #pragma unroll
-            for (int32_t idx = tid; idx < 8 * kTileU4; idx += kMoeThreads) {
-                const int32_t lm = idx >> 6;
-                const int32_t ku = idx & 63;
+            for (int32_t idx = tid; idx < kSkinnyMaxRows * kTileU4; idx += kMoeThreads) {
+                const int32_t lm = idx >> 5;
+                const int32_t ku = idx & 31;
                 uint4 v = zero_u4;
                 if (lm < m_chunk && ku < tile_u4_cnt) {
                     const int32_t src_row = s_src[lm];
@@ -360,15 +467,20 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
                 const int32_t kt = k_tile_start + kt_loc;
                 const uint4 w = ldcs_u4(w_tile_base + static_cast<int64_t>(kt) * 32 + lane);
                 const uint32_t sc4 = ldcs_u32(s_tile_base + static_cast<int64_t>(kt) * 16 + s_lane_off);
-                const uint4 x = smem.s_a[g][kt_loc * 4 + t];
 
                 const __half2 sc_g0 = fp8_e4m3_to_h2_div256((sc4 >> 0) & 0xffu);
                 const __half2 sc_g1 = fp8_e4m3_to_h2_div256((sc4 >> 8) & 0xffu);
                 const __half2 sc_u0 = fp8_e4m3_to_h2_div256((sc4 >> 16) & 0xffu);
                 const __half2 sc_u1 = fp8_e4m3_to_h2_div256((sc4 >> 24) & 0xffu);
 
-                nvfp4_mma_16x8x32(g0, g1, g2, g3, w.x, w.y, sc_g0, sc_g1, x);
-                nvfp4_mma_16x8x32(u0, u1, u2, u3, w.z, w.w, sc_u0, sc_u1, x);
+                const uint4 x_lo = smem.s_a[g][kt_loc * 4 + t];
+                nvfp4_mma_16x8x32(g0, g1, g2, g3, w.x, w.y, sc_g0, sc_g1, x_lo);
+                nvfp4_mma_16x8x32(u0, u1, u2, u3, w.z, w.w, sc_u0, sc_u1, x_lo);
+                if (has_hi8) {
+                    const uint4 x_hi = smem.s_a[8 + g][kt_loc * 4 + t];
+                    nvfp4_mma_16x8x32(g4, g5, g6, g7, w.x, w.y, sc_g0, sc_g1, x_hi);
+                    nvfp4_mma_16x8x32(u4, u5, u6, u7, w.z, w.w, sc_u0, sc_u1, x_hi);
+                }
             }
             __syncthreads();
         }
@@ -384,24 +496,37 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
         smem.s_red[warp][m1][16 + g] = u1;
         smem.s_red[warp][m0][24 + g] = u2;
         smem.s_red[warp][m1][24 + g] = u3;
+        if (has_hi8) {
+            smem.s_red[warp][8 + m0][g]      = g4;
+            smem.s_red[warp][8 + m1][g]      = g5;
+            smem.s_red[warp][8 + m0][g + 8]  = g6;
+            smem.s_red[warp][8 + m1][g + 8]  = g7;
+            smem.s_red[warp][8 + m0][16 + g] = u4;
+            smem.s_red[warp][8 + m1][16 + g] = u5;
+            smem.s_red[warp][8 + m0][24 + g] = u6;
+            smem.s_red[warp][8 + m1][24 + g] = u7;
+        }
         __syncthreads();
 
-        // 128 threads = 8 tokens x 16 intermediate channels -> 100% coalesced FP16 stores.
-        const int lm = tid >> 4;
+        const int base_lm = tid >> 4;
         const int lc = tid & 15;
-        if (lm < m_chunk) {
-            const uint32_t cid = s_cid[lm];
-            if (cid < static_cast<uint32_t>(compact_cap)) {
-                const float g_sum = ((smem.s_red[0][lm][lc] + smem.s_red[1][lm][lc]) +
-                                     (smem.s_red[2][lm][lc] + smem.s_red[3][lm][lc])) * scale2;
-                const float u_sum = ((smem.s_red[0][lm][16 + lc] + smem.s_red[1][lm][16 + lc]) +
-                                     (smem.s_red[2][lm][16 + lc] + smem.s_red[3][lm][16 + lc])) * scale2;
-                const float y = fast_silu_f32(g_sum) * u_sum;
-                out_act_fp16[static_cast<int64_t>(cid) * inter_size + tile_n * 16 + lc] = __float2half_rn(y);
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int lm = base_lm + pass * 8;
+            if (lm < m_chunk) {
+                const uint32_t cid = s_cid[lm];
+                if (cid < static_cast<uint32_t>(compact_cap)) {
+                    const float g_sum = ((smem.s_red[0][lm][lc] + smem.s_red[1][lm][lc]) +
+                                         (smem.s_red[2][lm][lc] + smem.s_red[3][lm][lc])) * scale2;
+                    const float u_sum = ((smem.s_red[0][lm][16 + lc] + smem.s_red[1][lm][16 + lc]) +
+                                         (smem.s_red[2][lm][16 + lc] + smem.s_red[3][lm][16 + lc])) * scale2;
+                    const float y = fast_silu_f32(g_sum) * u_sum;
+                    out_act_fp16[static_cast<int64_t>(cid) * inter_size + tile_n * 16 + lc] = __float2half_rn(y);
+                }
             }
         }
 
-        if (m_chunk < 8 || s_base + 8 >= block_size) {
+        if (m_chunk < kSkinnyMaxRows || s_base + kSkinnyMaxRows >= block_size) {
             break;
         }
         __syncthreads();
@@ -409,14 +534,15 @@ void skinny_moe_nvfp4_w13_swiglu_kernel(
 }
 
 // =========================================================================
-// 3. Skinny MoE NVFP4 W2 + Router-Weight Reduce + Optional Shared Expert Residual
-//    Output-stationary: 1 CTA owns 32 hidden cols across ALL M <= 8 tokens.
-//    Zero cross-CTA races, zero intermediate w2 DRAM buffer, zero extra launches.
-//    SMEM: s_a[8][33] uint4 (4,224 B) + s_warp_out[4][8][33] float (4,224 B)
-//          + s_cid[8] (32 B) + s_src[8] (32 B) + s_rw[8] (32 B) + s_sg[8] (32 B)
-//          + s_mcnt (4 B) = 8,580 B (8.38 KiB)
-//    0 B LMEM, 0 B STACK, 4+ CTAs/SM occupancy on Tesla T10.
+// 3. Skinny MoE NVFP4 W2 + SPLIT_U=3 56-SM 1-Wave Reduce + Optional Shared Expert
+//    - MAX_R=8  : bm=8,  kTileK=256, 4 warp slices, SMEM =  8,584 B ( 8.38 KiB) -> 4+ CTAs/SM
+//    - MAX_R=16 : bm=16, kTileK=128, 4 warp slices, SMEM = 13,064 B (12.76 KiB) -> 4 CTAs/SM
+//    - MAX_R=32 : bm=16, kTileK=128, 1 shared slice, SMEM =  8,904 B ( 8.70 KiB) -> 4+ CTAs/SM (192 CTAs = 1 wave!)
+//    - SPLIT_U=3: __threadfence() + atomicAdd last-CTA + ld.global.cg.f32 coherent reduce + self-reset.
+//    - SPLIT_U=1: zero-scratch fallback when scratch unavailable or max_blocks < 3.
+//    Strictly 0 B LMEM, 0 B STACK.
 // =========================================================================
+template <int MAX_R, int SPLIT_U>
 __global__ __launch_bounds__(kMoeThreads, 4)
 void skinny_moe_nvfp4_w2_shared_reduce_kernel(
     const uint4* __restrict__ act_u4,
@@ -431,6 +557,8 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
     const __half* __restrict__ shared_out_fp16,
     const __half* __restrict__ shared_gate_logit,
     __half* __restrict__ out_hidden_fp16,
+    float* __restrict__ partial_buf,
+    int32_t* __restrict__ tile_done,
     int32_t num_tokens,
     int32_t max_blocks,
     int32_t block_size,
@@ -438,31 +566,36 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
     int32_t num_local_experts,
     int32_t hidden_size,
     int32_t inter_size) {
-    // K_TILE = 256 FP16 = 32 uint4 (+1 uint4 pad) = 4,224 B. Covers full Qwen4 EP4 local_inter=128 in 1 pass!
-    constexpr int kTileK = 256;
-    constexpr int kTileU4 = kTileK / 8;  // 32
-    __shared__ __align__(16) uint4 s_a[8][kTileU4 + 1];        // 4,224 B
-    __shared__ __align__(16) float s_warp_out[kMoeWarps][8][33];  // 4,224 B
-    __shared__ uint32_t s_cid[8];
-    __shared__ int32_t s_src[8];
-    __shared__ float s_rw[8];
-    __shared__ float s_sg[8];
+    constexpr int kChunkM = (MAX_R <= 8) ? 8 : 16;
+    constexpr int kOutSlices = (MAX_R <= 16) ? kMoeWarps : 1;
+    constexpr int kTileK = (kChunkM <= 8) ? 256 : 128;
+    constexpr int kTileU4 = kTileK / 8;  // 32 for kChunkM=8, 16 for kChunkM=16
+    constexpr int kU4Shift = (kChunkM <= 8) ? 5 : 4;
+    constexpr int kU4Mask = kTileU4 - 1;
+    __shared__ __align__(16) uint4 s_a[kChunkM][kTileU4 + 1];
+    __shared__ __align__(16) float s_warp_out[kOutSlices][MAX_R][33];
+    __shared__ uint32_t s_cid[kChunkM];
+    __shared__ int32_t s_src[kChunkM];
+    __shared__ float s_rw[kChunkM];
+    __shared__ float s_sg[MAX_R];
     __shared__ int32_t s_mcnt;
+    __shared__ int32_t s_is_last;
 
     const int32_t tile_n = static_cast<int32_t>(blockIdx.x);
+    const int32_t split_u = (SPLIT_U > 1) ? static_cast<int32_t>(blockIdx.y) : 0;
     const int32_t n_base = tile_n * 32;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
+    const int out_slice = (kOutSlices == 1) ? 0 : warp;
     const int lane = tid & 31;
     const int g = lane >> 2;  // 0..7
     const int t = lane & 3;   // 0..3
 
-    // Zero per-warp output accumulators (4 * 8 * 33 = 1,056 floats).
     float* s_out_flat = &s_warp_out[0][0][0];
-    for (int i = tid; i < kMoeWarps * 8 * 33; i += kMoeThreads) {
+    for (int i = tid; i < kOutSlices * MAX_R * 33; i += kMoeThreads) {
         s_out_flat[i] = 0.0f;
     }
-    if (tid < 8) {
+    if (tid < MAX_R) {
         float sg = 0.0f;
         if (tid < num_tokens && shared_out_fp16 != nullptr) {
             sg = (shared_gate_logit != nullptr)
@@ -479,13 +612,14 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
         active_blocks = max_blocks;
     }
 
-    const int32_t num_n_tiles = hidden_size >> 5;  // 32 hidden cols per tile
-    const int32_t k_tiles = inter_size >> 5;       // 32 inter cols per step
+    const int32_t num_n_tiles = hidden_size >> 5;
+    const int32_t k_tiles = inter_size >> 5;
     const int32_t k_u4_total = inter_size >> 3;
     const int32_t s_lane_off = ((t >> 1) << 3) | g;
     const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+    constexpr uint32_t kChunkBallotMask = (kChunkM == 8) ? 0x000000ffu : 0x0000ffffu;
 
-    for (int32_t blk = 0; blk < active_blocks; ++blk) {
+    for (int32_t blk = split_u; blk < active_blocks; blk += SPLIT_U) {
         const uint32_t le_u = expert_ids[blk];
         if (le_u >= static_cast<uint32_t>(num_local_experts)) {
             continue;
@@ -497,8 +631,8 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
         const uint4* w_tile_base = w2_vec4 + tile_base * 32;
         const uint32_t* s_tile_base = w2_scale_vec4 + tile_base * 16;
 
-        for (int32_t s_base = 0; s_base < block_size; s_base += 8) {
-            if (tid < 8) {
+        for (int32_t s_base = 0; s_base < block_size; s_base += kChunkM) {
+            if (tid < kChunkM) {
                 const int32_t slot = s_base + tid;
                 uint32_t cid = static_cast<uint32_t>(compact_cap);
                 int32_t src_tok = -1;
@@ -515,7 +649,7 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
                 s_rw[tid] = rw * scale2;
                 const bool valid =
                     (cid < static_cast<uint32_t>(compact_cap)) && (src_tok >= 0) && (src_tok < num_tokens);
-                const uint32_t mask = __ballot_sync(0x000000ffu, valid);
+                const uint32_t mask = __ballot_sync(kChunkBallotMask, valid);
                 if (tid == 0) {
                     s_mcnt = (mask == 0u) ? 0 : (32 - __clz(mask));
                 }
@@ -526,9 +660,12 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
             if (m_chunk <= 0) {
                 break;
             }
+            const bool has_hi8 = (kChunkM > 8) && (m_chunk > 8);
 
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
 
             for (int32_t k_base = 0; k_base < inter_size; k_base += kTileK) {
                 const int32_t k_rem_u4 = k_u4_total - (k_base >> 3);
@@ -536,11 +673,10 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
                 const int32_t k_tile_start = k_base >> 5;
                 const int32_t tile_kt_cnt = tile_u4_cnt >> 2;
 
-                // Load [m_chunk, tile_u4_cnt] intermediate activations (256 uint4 / 128 threads = 2 loads/thread).
 #pragma unroll
-                for (int32_t idx = tid; idx < 8 * kTileU4; idx += kMoeThreads) {
-                    const int32_t lm = idx >> 5;
-                    const int32_t ku = idx & 31;
+                for (int32_t idx = tid; idx < kChunkM * kTileU4; idx += kMoeThreads) {
+                    const int32_t lm = idx >> kU4Shift;
+                    const int32_t ku = idx & kU4Mask;
                     uint4 v = zero_u4;
                     if (lm < m_chunk && ku < tile_u4_cnt) {
                         const uint32_t cid = s_cid[lm];
@@ -556,44 +692,76 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
                     const int32_t kt = k_tile_start + kt_loc;
                     const uint4 w = ldcs_u4(w_tile_base + static_cast<int64_t>(kt) * 32 + lane);
                     const uint32_t sc4 = ldcs_u32(s_tile_base + static_cast<int64_t>(kt) * 16 + s_lane_off);
-                    const uint4 x = s_a[g][kt_loc * 4 + t];
 
                     const __half2 sc_a0 = fp8_e4m3_to_h2_div256((sc4 >> 0) & 0xffu);
                     const __half2 sc_a1 = fp8_e4m3_to_h2_div256((sc4 >> 8) & 0xffu);
                     const __half2 sc_b0 = fp8_e4m3_to_h2_div256((sc4 >> 16) & 0xffu);
                     const __half2 sc_b1 = fp8_e4m3_to_h2_div256((sc4 >> 24) & 0xffu);
 
-                    nvfp4_mma_16x8x32(a0, a1, a2, a3, w.x, w.y, sc_a0, sc_a1, x);
-                    nvfp4_mma_16x8x32(b0, b1, b2, b3, w.z, w.w, sc_b0, sc_b1, x);
+                    const uint4 x_lo = s_a[g][kt_loc * 4 + t];
+                    nvfp4_mma_16x8x32(a0, a1, a2, a3, w.x, w.y, sc_a0, sc_a1, x_lo);
+                    nvfp4_mma_16x8x32(b0, b1, b2, b3, w.z, w.w, sc_b0, sc_b1, x_lo);
+                    if constexpr (kChunkM > 8) {
+                        if (has_hi8) {
+                            const uint4 x_hi = s_a[8 + g][kt_loc * 4 + t];
+                            nvfp4_mma_16x8x32(a4, a5, a6, a7, w.x, w.y, sc_a0, sc_a1, x_hi);
+                            nvfp4_mma_16x8x32(b4, b5, b6, b7, w.z, w.w, sc_b0, sc_b1, x_hi);
+                        }
+                    }
                 }
                 __syncthreads();
             }
 
-            // Accumulate weighted expert contribution into this warp's private SMEM output slice.
             const int m0 = t * 2;
             const int m1 = m0 + 1;
             if (m0 < m_chunk) {
                 const int32_t tok0 = s_src[m0];
                 if (tok0 >= 0 && tok0 < num_tokens) {
                     const float rw0 = s_rw[m0];
-                    atomicAdd(&s_warp_out[warp][tok0][g],      a0 * rw0);
-                    atomicAdd(&s_warp_out[warp][tok0][g + 8],  a2 * rw0);
-                    atomicAdd(&s_warp_out[warp][tok0][g + 16], b0 * rw0);
-                    atomicAdd(&s_warp_out[warp][tok0][g + 24], b2 * rw0);
+                    atomicAdd(&s_warp_out[out_slice][tok0][g],      a0 * rw0);
+                    atomicAdd(&s_warp_out[out_slice][tok0][g + 8],  a2 * rw0);
+                    atomicAdd(&s_warp_out[out_slice][tok0][g + 16], b0 * rw0);
+                    atomicAdd(&s_warp_out[out_slice][tok0][g + 24], b2 * rw0);
                 }
             }
             if (m1 < m_chunk) {
                 const int32_t tok1 = s_src[m1];
                 if (tok1 >= 0 && tok1 < num_tokens) {
                     const float rw1 = s_rw[m1];
-                    atomicAdd(&s_warp_out[warp][tok1][g],      a1 * rw1);
-                    atomicAdd(&s_warp_out[warp][tok1][g + 8],  a3 * rw1);
-                    atomicAdd(&s_warp_out[warp][tok1][g + 16], b1 * rw1);
-                    atomicAdd(&s_warp_out[warp][tok1][g + 24], b3 * rw1);
+                    atomicAdd(&s_warp_out[out_slice][tok1][g],      a1 * rw1);
+                    atomicAdd(&s_warp_out[out_slice][tok1][g + 8],  a3 * rw1);
+                    atomicAdd(&s_warp_out[out_slice][tok1][g + 16], b1 * rw1);
+                    atomicAdd(&s_warp_out[out_slice][tok1][g + 24], b3 * rw1);
+                }
+            }
+            if constexpr (kChunkM > 8) {
+                if (has_hi8) {
+                    const int m2 = 8 + m0;
+                    const int m3 = 8 + m1;
+                    if (m2 < m_chunk) {
+                        const int32_t tok2 = s_src[m2];
+                        if (tok2 >= 0 && tok2 < num_tokens) {
+                            const float rw2 = s_rw[m2];
+                            atomicAdd(&s_warp_out[out_slice][tok2][g],      a4 * rw2);
+                            atomicAdd(&s_warp_out[out_slice][tok2][g + 8],  a6 * rw2);
+                            atomicAdd(&s_warp_out[out_slice][tok2][g + 16], b4 * rw2);
+                            atomicAdd(&s_warp_out[out_slice][tok2][g + 24], b6 * rw2);
+                        }
+                    }
+                    if (m3 < m_chunk) {
+                        const int32_t tok3 = s_src[m3];
+                        if (tok3 >= 0 && tok3 < num_tokens) {
+                            const float rw3 = s_rw[m3];
+                            atomicAdd(&s_warp_out[out_slice][tok3][g],      a5 * rw3);
+                            atomicAdd(&s_warp_out[out_slice][tok3][g + 8],  a7 * rw3);
+                            atomicAdd(&s_warp_out[out_slice][tok3][g + 16], b5 * rw3);
+                            atomicAdd(&s_warp_out[out_slice][tok3][g + 24], b7 * rw3);
+                        }
+                    }
                 }
             }
 
-            if (m_chunk < 8 || s_base + 8 >= block_size) {
+            if (m_chunk < kChunkM || s_base + kChunkM >= block_size) {
                 break;
             }
             __syncthreads();
@@ -601,22 +769,77 @@ void skinny_moe_nvfp4_w2_shared_reduce_kernel(
         __syncthreads();
     }
 
-    // Final epilogue: reduce across 4 Split-K warps, fuse optional gated shared expert, store FP16.
-    const int ln = tid & 31;  // 0..31 contiguous hidden col
+    const int ln = tid & 31;      // 0..31 contiguous hidden col
     const int base_m = tid >> 5;  // 0..3
     const int32_t col = n_base + ln;
+    constexpr int kEpiPasses = MAX_R / 4;
+
+    if constexpr (SPLIT_U == 1) {
 #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int m = base_m + pass * 4;
-        if (m < num_tokens && col < hidden_size) {
-            float sum = (s_warp_out[0][m][ln] + s_warp_out[1][m][ln]) +
-                        (s_warp_out[2][m][ln] + s_warp_out[3][m][ln]);
-            if (shared_out_fp16 != nullptr) {
-                const float sh = __half2float(__ldg(
-                    shared_out_fp16 + static_cast<int64_t>(m) * hidden_size + col));
-                sum = fmaf(s_sg[m], sh, sum);
+        for (int pass = 0; pass < kEpiPasses; ++pass) {
+            const int m = base_m + pass * 4;
+            if (m < num_tokens && col < hidden_size) {
+                float sum = s_warp_out[0][m][ln];
+                if constexpr (kOutSlices == 4) {
+                    sum = (sum + s_warp_out[1][m][ln]) +
+                          (s_warp_out[2][m][ln] + s_warp_out[3][m][ln]);
+                }
+                if (shared_out_fp16 != nullptr) {
+                    const float sh = __half2float(__ldg(
+                        shared_out_fp16 + static_cast<int64_t>(m) * hidden_size + col));
+                    sum = fmaf(s_sg[m], sh, sum);
+                }
+                out_hidden_fp16[static_cast<int64_t>(m) * hidden_size + col] = __float2half_rn(sum);
             }
-            out_hidden_fp16[static_cast<int64_t>(m) * hidden_size + col] = __float2half_rn(sum);
+        }
+    } else {
+        const int64_t tile_partial_base = static_cast<int64_t>(tile_n) * SPLIT_U * MAX_R * 32;
+        const int64_t my_split_base = tile_partial_base + static_cast<int64_t>(split_u) * MAX_R * 32;
+#pragma unroll
+        for (int pass = 0; pass < kEpiPasses; ++pass) {
+            const int m = base_m + pass * 4;
+            if (m < num_tokens) {
+                float sum = s_warp_out[0][m][ln];
+                if constexpr (kOutSlices == 4) {
+                    sum = (sum + s_warp_out[1][m][ln]) +
+                          (s_warp_out[2][m][ln] + s_warp_out[3][m][ln]);
+                }
+                partial_buf[my_split_base + static_cast<int64_t>(m) * 32 + ln] = sum;
+            }
+        }
+        __threadfence();
+        __syncthreads();
+
+        if (tid == 0) {
+            const int32_t prev = atomicAdd(&tile_done[tile_n], 1);
+            const bool last = (prev == SPLIT_U - 1);
+            s_is_last = last ? 1 : 0;
+            if (last) {
+                atomicExch(&tile_done[tile_n], 0);
+            }
+        }
+        __syncthreads();
+
+        if (s_is_last != 0) {
+#pragma unroll
+            for (int pass = 0; pass < kEpiPasses; ++pass) {
+                const int m = base_m + pass * 4;
+                if (m < num_tokens && col < hidden_size) {
+                    float total = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < SPLIT_U; ++u) {
+                        total += ldcg_f32(
+                            partial_buf + tile_partial_base +
+                            (static_cast<int64_t>(u) * MAX_R + m) * 32 + ln);
+                    }
+                    if (shared_out_fp16 != nullptr) {
+                        const float sh = __half2float(__ldg(
+                            shared_out_fp16 + static_cast<int64_t>(m) * hidden_size + col));
+                        total = fmaf(s_sg[m], sh, total);
+                    }
+                    out_hidden_fp16[static_cast<int64_t>(m) * hidden_size + col] = __float2half_rn(total);
+                }
+            }
         }
     }
 }
@@ -784,7 +1007,7 @@ extern "C" Sm75Status sm75_skinny_moe_nvfp4_w2_shared_reduce(
     if (num_tokens == 0) {
         return SM75_OK;
     }
-    if (num_tokens > 8) {
+    if (num_tokens > kSkinnyW2MaxTokens) {
         return SM75_ERR_UNSUPPORTED;
     }
     if (!is_aligned_16(act_fp16) || !is_aligned_16(w2_vec4) || !is_aligned_4(w2_scale_vec4)) {
@@ -792,28 +1015,58 @@ extern "C" Sm75Status sm75_skinny_moe_nvfp4_w2_shared_reduce(
     }
 
     const int32_t num_n_tiles = hidden_size >> 5;
-    const dim3 grid(static_cast<unsigned int>(num_n_tiles));
     cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    float* partial_buf = nullptr;
+    int32_t* tile_done = nullptr;
+    const bool use_split3 =
+        (max_blocks >= kW2SplitU) &&
+        acquire_w2_split3_scratch(cu_stream, num_n_tiles, &partial_buf, &tile_done);
 
-    skinny_moe_nvfp4_w2_shared_reduce_kernel<<<grid, kMoeThreads, 0, cu_stream>>>(
-        static_cast<const uint4*>(act_fp16),
-        static_cast<const uint4*>(w2_vec4),
-        static_cast<const uint32_t*>(w2_scale_vec4),
-        w2_scale2,
-        sorted_ids,
-        expert_ids,
-        num_tokens_padded,
-        compact_src_tokens,
-        compact_weights,
-        static_cast<const __half*>(shared_out_fp16),
-        static_cast<const __half*>(shared_gate_logit),
-        static_cast<__half*>(out_hidden_fp16),
-        num_tokens,
-        max_blocks,
-        block_size,
-        compact_cap,
-        num_local_experts,
-        hidden_size,
-        inter_size);
+#define LAUNCH_W2(MAX_R, SPL)                                                                     \
+    skinny_moe_nvfp4_w2_shared_reduce_kernel<MAX_R, SPL>                                          \
+        <<<dim3(static_cast<unsigned int>(num_n_tiles), static_cast<unsigned int>(SPL)),          \
+           kMoeThreads, 0, cu_stream>>>(                                                          \
+            static_cast<const uint4*>(act_fp16),                                                  \
+            static_cast<const uint4*>(w2_vec4),                                                   \
+            static_cast<const uint32_t*>(w2_scale_vec4),                                          \
+            w2_scale2,                                                                            \
+            sorted_ids,                                                                           \
+            expert_ids,                                                                           \
+            num_tokens_padded,                                                                    \
+            compact_src_tokens,                                                                   \
+            compact_weights,                                                                      \
+            static_cast<const __half*>(shared_out_fp16),                                          \
+            static_cast<const __half*>(shared_gate_logit),                                        \
+            static_cast<__half*>(out_hidden_fp16),                                                \
+            partial_buf,                                                                          \
+            tile_done,                                                                            \
+            num_tokens,                                                                           \
+            max_blocks,                                                                           \
+            block_size,                                                                           \
+            compact_cap,                                                                          \
+            num_local_experts,                                                                    \
+            hidden_size,                                                                          \
+            inter_size)
+
+    if (num_tokens <= 8) {
+        if (use_split3) {
+            LAUNCH_W2(8, kW2SplitU);
+        } else {
+            LAUNCH_W2(8, 1);
+        }
+    } else if (num_tokens <= 16) {
+        if (use_split3) {
+            LAUNCH_W2(16, kW2SplitU);
+        } else {
+            LAUNCH_W2(16, 1);
+        }
+    } else {
+        if (use_split3) {
+            LAUNCH_W2(32, kW2SplitU);
+        } else {
+            LAUNCH_W2(32, 1);
+        }
+    }
+#undef LAUNCH_W2
     return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
 }

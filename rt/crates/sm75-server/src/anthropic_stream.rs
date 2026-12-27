@@ -172,6 +172,7 @@ pub(crate) struct AnthropicSseStreamCtx {
     pub model_name: String,
     pub prompt_tokens_est: u32,
     pub prompt_opened_think: bool,
+    pub initial_muse_content: bool,
     pub stop_sequences: Vec<String>,
     pub tools: Vec<ToolDefinition>,
     pub has_tools: bool,
@@ -194,6 +195,9 @@ pub(crate) async fn drive_anthropic_messages_sse(
         .with_tool_parsing(ctx.has_tools)
         .with_initial_thinking(ctx.prompt_opened_think)
         .with_call_id_prefix(ctx.call_prefix);
+    if ctx.initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
 
     let mut sent_message_start = false;
     let mut open_block: Option<OpenBlock> = None;
@@ -525,6 +529,7 @@ mod tests {
             model_name: "Qwen4".to_string(),
             prompt_tokens_est: 12,
             prompt_opened_think,
+            initial_muse_content: false,
             stop_sequences: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
@@ -776,6 +781,7 @@ mod tests {
             model_name: "Qwen4".to_string(),
             prompt_tokens_est: 1024,
             prompt_opened_think: false,
+            initial_muse_content: false,
             stop_sequences: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
@@ -794,5 +800,83 @@ mod tests {
             .expect("anthropic SSE driver must exit immediately on disconnect")
             .unwrap();
         assert_eq!(*cancelled.lock().unwrap(), vec!["msg_hangup".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_streams_muse_glimmer_thinking_text_and_tool_use() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let cfg = Sm75Config {
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            ..Default::default()
+        };
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let telemetry =
+            RequestTelemetryObserver::with_submitted_at(exec.metrics(), Instant::now(), 10);
+        let ctx = AnthropicSseStreamCtx {
+            message_id: "msg_muse".to_string(),
+            call_prefix: "toolu_muse".to_string(),
+            model_name: "Muse-Glimmer-1.5-30B".to_string(),
+            prompt_tokens_est: 10,
+            prompt_opened_think: false,
+            initial_muse_content: false,
+            stop_sequences: Vec::new(),
+            tools: vec![ToolDefinition::function(
+                "read_file",
+                "Read a file",
+                json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+            )],
+            has_tools: true,
+            parser_kind: ParserKind::MuseGlimmer,
+            tokenizer: Arc::clone(&tok),
+            executor: exec,
+            deadline: None,
+        };
+        let payload = concat!(
+            " to=self<|message|>Need file contents.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Reading now.<|eom|>",
+            "<|start|>assistant to=read_file<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"read_file\">\n",
+            "<atem:parameter name=\"path\">Cargo.toml</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|end_of_text|>"
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "msg_muse".to_string(),
+            token_ids: tok.encode(payload, true),
+            finished: true,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: 10,
+            completion_tokens: 32,
+            cached_tokens: 0,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        drop(tx);
+
+        drive_anthropic_messages_sse(ctx, rx, sse_tx, telemetry).await;
+        let dumped = drain_events(sse_rx).await;
+        for needle in [
+            "message_start",
+            "thinking_delta",
+            "Need file contents.",
+            "text_delta",
+            "Reading now.",
+            "tool_use",
+            "read_file",
+            "input_json_delta",
+            "Cargo.toml",
+            "message_delta",
+            "message_stop",
+        ] {
+            assert!(dumped.contains(needle), "missing {needle}: {dumped}");
+        }
+        assert!(!dumped.contains("<|end_of_text|>"), "leaked <|end_of_text|>: {dumped}");
+        assert!(!dumped.contains("<|message|>"), "leaked <|message|>: {dumped}");
     }
 }

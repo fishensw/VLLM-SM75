@@ -22,7 +22,13 @@ impl DefaultGenerationParams {
                 top_k: 20,
                 repetition_penalty: 1.0,
             },
-            _ => Self {
+            ModelArch::MuseGlimmer15_30B => Self {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 64,
+                repetition_penalty: 1.0,
+            },
+            ModelArch::Qwen38Dense27B => Self {
                 temperature: 0.6,
                 top_p: 0.95,
                 top_k: 20,
@@ -128,6 +134,8 @@ pub struct HealthResponse {
     pub prefix_cache_hits_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_queries_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssd_cache_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,8 +151,16 @@ pub struct ModelCard {
     pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
+    #[serde(default)]
+    pub modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_images_per_prompt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_videos_per_prompt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_max_frames: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dp_islands: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,10 +279,122 @@ impl ApiImageUrl {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum VideoUrl {
+    Object {
+        url: String,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+    Plain(String),
+}
+
+impl VideoUrl {
+    pub fn url(&self) -> &str {
+        match self {
+            VideoUrl::Object { url, .. } => url.as_str(),
+            VideoUrl::Plain(u) => u.as_str(),
+        }
+    }
+
+    pub fn fps(&self) -> Option<f32> {
+        match self {
+            VideoUrl::Object { fps, .. } => *fps,
+            VideoUrl::Plain(_) => None,
+        }
+    }
+
+    pub fn max_frames(&self) -> Option<u32> {
+        match self {
+            VideoUrl::Object { max_frames, .. } => *max_frames,
+            VideoUrl::Plain(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum VideoPayload {
+    Frames(Vec<String>),
+    Url(String),
+    Object {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        frames: Option<Vec<String>>,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MmProcessorKwargs {
+    #[serde(default)]
+    pub fps: Option<f32>,
+    #[serde(default)]
+    pub max_frames: Option<u32>,
+    #[serde(default)]
+    pub num_frames: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ApiImageUrl },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ApiImageUrl,
+    },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+    Video {
+        video: VideoPayload,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+    InputVideo {
+        #[serde(default)]
+        video_url: Option<VideoUrl>,
+        #[serde(default)]
+        video: Option<VideoPayload>,
+        #[serde(default)]
+        input_video: Option<VideoPayload>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        frames: Option<Vec<String>>,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+    InputAudio {
+        #[serde(default)]
+        #[allow(dead_code)]
+        input_audio: serde_json::Value,
+    },
+    AudioUrl {
+        #[serde(default)]
+        #[allow(dead_code)]
+        audio_url: serde_json::Value,
+    },
+    Audio {
+        #[serde(default)]
+        #[allow(dead_code)]
+        audio: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -345,6 +473,19 @@ pub enum OpenAiToolChoice {
     },
 }
 
+/// Validate an OpenAI additive penalty field (`frequency_penalty` / `presence_penalty`)
+/// against the OpenAI API range `[-2.0, 2.0]`.
+pub fn validate_openai_penalty(name: &str, value: Option<f32>) -> std::result::Result<(), String> {
+    if let Some(v) = value {
+        if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+            return Err(format!(
+                "{name} must be a finite number in [-2.0, 2.0], got {v}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     #[serde(default)]
@@ -369,6 +510,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
     #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
@@ -382,6 +527,8 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    pub mm_processor_kwargs: Option<MmProcessorKwargs>,
     #[serde(default)]
     pub preserve_thinking: Option<bool>,
     #[serde(default)]
@@ -397,6 +544,14 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
+    /// Validate OpenAI additive penalty parameters (`[-2.0, 2.0]`) without mis-mapping them
+    /// onto multiplicative `repetition_penalty`.
+    pub fn validate_penalties(&self) -> std::result::Result<(), String> {
+        validate_openai_penalty("frequency_penalty", self.frequency_penalty)?;
+        validate_openai_penalty("presence_penalty", self.presence_penalty)?;
+        Ok(())
+    }
+
     pub fn requested_max_tokens(&self) -> Option<u32> {
         self.max_tokens.or(self.max_completion_tokens)
     }
@@ -443,6 +598,43 @@ impl ChatCompletionRequest {
             .as_ref()
             .and_then(|k| k.reasoning_effort.clone())
             .or_else(|| self.reasoning_effort.clone())
+    }
+
+    pub fn effective_video_fps_override(&self) -> Option<f32> {
+        self.mm_processor_kwargs.as_ref().and_then(|k| k.fps)
+    }
+
+    pub fn effective_video_max_frames_override(&self) -> Option<u32> {
+        self.mm_processor_kwargs
+            .as_ref()
+            .and_then(|k| k.max_frames.or(k.num_frames))
+    }
+
+    /// Resolve `reasoning_effort` with architecture-specific defaults.
+    ///
+    /// For `ModelArch::MuseGlimmer15_30B`, forwards `low` / `medium` / `high` / `xhigh` / `none`
+    /// (case-insensitive normalized), defaulting to `"xhigh"` when omitted and thinking is enabled.
+    pub fn effective_reasoning_effort_for_arch(&self, arch: ModelArch) -> Option<String> {
+        let raw = self
+            .effective_reasoning_effort()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match arch {
+            ModelArch::MuseGlimmer15_30B => match raw {
+                Some(eff) => {
+                    let lower = eff.to_ascii_lowercase();
+                    match lower.as_str() {
+                        "low" | "medium" | "high" | "xhigh" | "none" | "off" => Some(lower),
+                        _ => Some(eff),
+                    }
+                }
+                None if self.effective_enable_thinking() => Some("xhigh".to_string()),
+                None => Some("none".to_string()),
+            },
+            ModelArch::Qwen4Moe35BA3B | ModelArch::Qwen38Dense27B => {
+                self.effective_reasoning_effort()
+            }
+        }
     }
 }
 
@@ -590,6 +782,10 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
     #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub stop: Option<StopSequence>,
@@ -599,6 +795,16 @@ pub struct CompletionRequest {
     pub stream: Option<bool>,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
+}
+
+impl CompletionRequest {
+    /// Validate OpenAI additive penalty parameters (`[-2.0, 2.0]`) without mis-mapping them
+    /// onto multiplicative `repetition_penalty`.
+    pub fn validate_penalties(&self) -> std::result::Result<(), String> {
+        validate_openai_penalty("frequency_penalty", self.frequency_penalty)?;
+        validate_openai_penalty("presence_penalty", self.presence_penalty)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,6 +926,15 @@ mod tests {
         assert_eq!(q38_fallback.top_k, 20);
         assert_eq!(q38_fallback.repetition_penalty, 1.0);
 
+        let muse_fallback = DefaultGenerationParams::from_model_dir(
+            Path::new("/nonexistent/sm75-muse-dir"),
+            ModelArch::MuseGlimmer15_30B,
+        );
+        assert_eq!(muse_fallback.temperature, 1.0);
+        assert_eq!(muse_fallback.top_p, 0.95);
+        assert_eq!(muse_fallback.top_k, 64);
+        assert_eq!(muse_fallback.repetition_penalty, 1.0);
+
         let dir = std::env::temp_dir().join(format!(
             "sm75_gen_cfg_test_{}",
             std::process::id()
@@ -817,5 +1032,140 @@ mod tests {
             tools[0].extra.get("cache_control"),
             Some(&serde_json::json!({"type": "ephemeral"}))
         );
+    }
+
+    #[test]
+    fn muse_reasoning_effort_passthrough_and_default_xhigh() {
+        let req_default: ChatCompletionRequest = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+        assert_eq!(
+            req_default.effective_reasoning_effort_for_arch(ModelArch::MuseGlimmer15_30B),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(
+            req_default.effective_reasoning_effort_for_arch(ModelArch::Qwen4Moe35BA3B),
+            None
+        );
+
+        let req_no_think: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[],"chat_template_kwargs":{"enable_thinking":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req_no_think.effective_reasoning_effort_for_arch(ModelArch::MuseGlimmer15_30B),
+            Some("none".to_string())
+        );
+
+        for (raw, expected) in [
+            ("low", "low"),
+            ("MEDIUM", "medium"),
+            (" high ", "high"),
+            ("XHIGH", "xhigh"),
+            ("none", "none"),
+        ] {
+            let payload = format!(r#"{{"messages":[],"reasoning_effort":"{raw}"}}"#);
+            let req: ChatCompletionRequest = serde_json::from_str(&payload).unwrap();
+            assert_eq!(
+                req.effective_reasoning_effort_for_arch(ModelArch::MuseGlimmer15_30B),
+                Some(expected.to_string())
+            );
+            assert_eq!(req.effective_enable_thinking(), expected != "none");
+        }
+    }
+
+    #[test]
+    fn chat_and_completion_requests_validate_additive_penalties_without_polluting_repetition() {
+        let omitted: ChatCompletionRequest = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+        assert_eq!(omitted.frequency_penalty, None);
+        assert_eq!(omitted.presence_penalty, None);
+        assert_eq!(omitted.repetition_penalty, None);
+        assert!(omitted.validate_penalties().is_ok());
+
+        for (fp, pp) in [(-2.0f32, -2.0f32), (0.0, 0.0), (0.35, -0.75), (2.0, 2.0)] {
+            let payload = format!(
+                r#"{{"messages":[],"frequency_penalty":{fp},"presence_penalty":{pp},"repetition_penalty":1.08}}"#
+            );
+            let req: ChatCompletionRequest = serde_json::from_str(&payload).unwrap();
+            assert_eq!(req.frequency_penalty, Some(fp));
+            assert_eq!(req.presence_penalty, Some(pp));
+            assert_eq!(req.repetition_penalty, Some(1.08));
+            assert!(req.validate_penalties().is_ok());
+
+            let cmpl_payload = format!(
+                r#"{{"prompt":"hi","frequency_penalty":{fp},"presence_penalty":{pp}}}"#
+            );
+            let creq: CompletionRequest = serde_json::from_str(&cmpl_payload).unwrap();
+            assert_eq!(creq.frequency_penalty, Some(fp));
+            assert_eq!(creq.presence_penalty, Some(pp));
+            assert_eq!(creq.repetition_penalty, None);
+            assert!(creq.validate_penalties().is_ok());
+        }
+
+        // Range violations rejected cleanly with offending field name.
+        let mut bad_freq: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[],"frequency_penalty":2.01}"#).unwrap();
+        assert!(bad_freq.validate_penalties().unwrap_err().contains("frequency_penalty"));
+        bad_freq.frequency_penalty = Some(f32::NAN);
+        assert!(bad_freq.validate_penalties().unwrap_err().contains("frequency_penalty"));
+        bad_freq.frequency_penalty = Some(f32::NEG_INFINITY);
+        assert!(bad_freq.validate_penalties().unwrap_err().contains("frequency_penalty"));
+
+        let mut bad_pres: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":"hi","presence_penalty":-2.5}"#).unwrap();
+        assert!(bad_pres.validate_penalties().unwrap_err().contains("presence_penalty"));
+        bad_pres.presence_penalty = Some(f32::INFINITY);
+        assert!(bad_pres.validate_penalties().unwrap_err().contains("presence_penalty"));
+    }
+
+    #[test]
+    fn health_response_serde_handles_ssd_cache_enabled_backcompat() {
+        let legacy: HealthResponse = serde_json::from_str(
+            r#"{"status":"ok","engine_runtime":"sm75-rt","ready":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.ssd_cache_enabled, None);
+        let serialized_none = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_none.contains("ssd_cache_enabled"));
+
+        let mut enabled = legacy;
+        enabled.ssd_cache_enabled = Some(true);
+        let serialized_some = serde_json::to_string(&enabled).unwrap();
+        assert!(serialized_some.contains("\"ssd_cache_enabled\":true"));
+    }
+
+    #[test]
+    fn chat_request_parses_video_audio_parts_and_mm_processor_kwargs() {
+        let req: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect all media"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA", "fps": 1.5, "max_frames": 12}},
+                        {"type": "video", "video": ["data:image/png;base64,AA==", "data:image/png;base64,BB=="], "fps": 2.0},
+                        {"type": "input_video", "video_url": "data:video/webm;base64,CCCC"},
+                        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAAA"}}
+                    ]
+                }],
+                "mm_processor_kwargs": {"fps": 3.0, "max_frames": 16}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(req.effective_video_fps_override(), Some(3.0));
+        assert_eq!(req.effective_video_max_frames_override(), Some(16));
+        match req.messages[0].content.as_ref().unwrap() {
+            ApiMessageContent::Parts(parts) => {
+                assert_eq!(parts.len(), 7);
+                assert!(matches!(parts[0], ApiContentPart::Text { .. }));
+                assert!(matches!(parts[1], ApiContentPart::ImageUrl { .. }));
+                assert!(matches!(parts[2], ApiContentPart::VideoUrl { .. }));
+                assert!(matches!(parts[3], ApiContentPart::Video { .. }));
+                assert!(matches!(parts[4], ApiContentPart::InputVideo { .. }));
+                assert!(matches!(parts[5], ApiContentPart::InputAudio { .. }));
+                assert!(matches!(parts[6], ApiContentPart::AudioUrl { .. }));
+            }
+            other => panic!("expected Parts, got {other:?}"),
+        }
     }
 }

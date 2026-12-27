@@ -34,7 +34,7 @@ import (
 const maxFrame = 24 << 20
 const labelOwner = "io.sm75.benchlocal.owner"
 const workerPath = "/opt/sm75-workbench/benchlocal-verifiers/ondemand-gateway.mjs"
-const defaultPureRTExecutorImage = "vllm-sm75-rt:v0.2.0.0-ultra"
+const defaultPureRTExecutorImage = "vllm-sm75-rt:v0.2.1-ultra"
 const runtimeModePureRT = "sm75-rt"
 const defaultPstateStatePath = "/tmp/pstate-state.json"
 const defaultPstatePidPath = "/tmp/pstate-supervisor.pid"
@@ -990,6 +990,14 @@ func (b *Broker) command(w *Wire, f Frame) error {
 }
 func (b *Broker) handle(c net.Conn) {
 	if e := b.authenticate(c); e != nil {
+		log.Printf("BenchLocal controller peer rejected (%s): %v", b.cfg.Controller, e)
+		_ = c.SetWriteDeadline(time.Now().Add(1 * time.Second))
+		if raw, merr := json.Marshal(map[string]any{
+			"type":  "fatal",
+			"error": fmt.Sprintf("%v (host launcher expects %s; re-bind host-broker after container/image upgrade)", e, b.cfg.Controller),
+		}); merr == nil {
+			_, _ = c.Write(append(raw, '\n'))
+		}
 		_ = c.Close()
 		return
 	}

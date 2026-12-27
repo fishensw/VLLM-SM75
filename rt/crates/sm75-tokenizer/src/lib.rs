@@ -11,15 +11,17 @@ pub use bpe::{
 };
 pub use chat::{
     to_python_json_string, ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart,
-    EncodedChatPrompt, Qwen38ChatTemplate, Qwen4ChatEncoder, ToolDefinition, ToolFunctionSpec,
-    DEFAULT_QWEN38_TEMPLATE, MAX_IMAGES_PER_PROMPT,
+    EncodedChatPrompt, MuseGlimmerChatTemplate, Qwen38ChatTemplate, Qwen4ChatEncoder,
+    ToolDefinition, ToolFunctionSpec, DEFAULT_QWEN38_TEMPLATE, MAX_IMAGES_PER_PROMPT,
 };
 pub use parser::{
     coerce_xml_param_value, ParsedDelta, ParserKind, StreamOutputParser, ToolCallDelta,
 };
 pub use special::{
-    SpecialTokens, TOK_ENDOFTEXT, TOK_FIM_MIDDLE, TOK_FIM_PREFIX, TOK_FIM_SUFFIX, TOK_IMAGE_PAD,
-    TOK_IM_END, TOK_IM_START, TOK_MASK, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END,
+    SpecialTokens, MUSE_ATEM_EOT_ID, MUSE_BOS_ID, MUSE_EOT_ID, MUSE_IMAGE_END_ID, MUSE_IMAGE_ID,
+    MUSE_IMAGE_START_ID, MUSE_VIDEO_ID, TOK_AUDIO_END, TOK_AUDIO_PAD, TOK_AUDIO_START,
+    TOK_ENDOFTEXT, TOK_FIM_MIDDLE, TOK_FIM_PREFIX, TOK_FIM_SUFFIX, TOK_IMAGE_PAD, TOK_IM_END,
+    TOK_IM_START, TOK_MASK, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END,
     TOK_TOOL_CALL_START, TOK_TOOL_RESPONSE_END, TOK_TOOL_RESPONSE_START, TOK_VIDEO_PAD,
     TOK_VISION_END, TOK_VISION_START,
 };
@@ -395,11 +397,14 @@ mod tests {
     }
 
     #[test]
-    fn eight_image_placeholder_expansion_and_limit() {
+    fn multi_image_placeholder_expansion_and_configurable_limit() {
+        assert_eq!(MAX_IMAGES_PER_PROMPT, 128);
+        assert_eq!(ChatEncodingOptions::default().max_images_per_prompt, 64);
+
         let tok = Sm75Tokenizer::fallback_byte();
         let sp = tok.special_tokens();
         let mut parts = Vec::new();
-        for i in 0..8 {
+        for i in 0..64 {
             parts.push(ContentPart::Image {
                 num_visual_tokens: 4,
             });
@@ -407,12 +412,12 @@ mod tests {
         }
         let msgs = vec![ChatMessage::user_parts(parts)];
 
-        // 1. Qwen4 token-space encoder
+        // 1. Qwen4 token-space encoder accepts default 64 images
         let encoded = Qwen4ChatEncoder::new(&tok)
             .encode(&msgs, &ChatEncodingOptions::default())
             .unwrap();
-        assert_eq!(encoded.image_count, 8);
-        assert_eq!(encoded.vision_token_positions.len(), 32);
+        assert_eq!(encoded.image_count, 64);
+        assert_eq!(encoded.vision_token_positions.len(), 256);
         for &pos in &encoded.vision_token_positions {
             assert_eq!(encoded.token_ids[pos as usize], sp.image_pad);
         }
@@ -422,7 +427,7 @@ mod tests {
                 .iter()
                 .filter(|&&id| id == sp.vision_start)
                 .count(),
-            8
+            64
         );
         assert_eq!(
             encoded
@@ -430,10 +435,10 @@ mod tests {
                 .iter()
                 .filter(|&&id| id == sp.vision_end)
                 .count(),
-            8
+            64
         );
 
-        // 2. Qwen3.8 minijinja template with enable_thinking=false + thinking_token_budget
+        // 2. Qwen3.8 minijinja template accepts default 64 images with enable_thinking=false + budget
         let tpl = Qwen38ChatTemplate::default();
         let opts = ChatEncodingOptions {
             enable_thinking: false,
@@ -449,21 +454,74 @@ mod tests {
         assert!(rendered.contains("Keep your internal reasoning within 2048 tokens."));
         assert!(rendered.contains("<tools>"));
         assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        assert_eq!(rendered.matches(TOK_IMAGE_PAD).count(), 32);
+        assert_eq!(rendered.matches(TOK_IMAGE_PAD).count(), 256);
 
         let encoded38 = tpl.encode(&tok, &msgs, &opts).unwrap();
-        assert_eq!(encoded38.vision_token_positions.len(), 32);
+        assert_eq!(encoded38.vision_token_positions.len(), 256);
 
-        // 3. 9 images must be rejected!
-        let too_many: Vec<ContentPart> = (0..9)
+        // 3. Default limit (64) rejects 65 images
+        let parts_65: Vec<ContentPart> = (0..65)
             .map(|_| ContentPart::Image {
                 num_visual_tokens: 2,
             })
             .collect();
-        let err = Qwen4ChatEncoder::new(&tok)
-            .encode(&[ChatMessage::user_parts(too_many)], &ChatEncodingOptions::default())
+        let err65 = Qwen4ChatEncoder::new(&tok)
+            .encode(
+                &[ChatMessage::user_parts(parts_65)],
+                &ChatEncodingOptions::default(),
+            )
             .unwrap_err();
-        assert!(err.to_string().contains("exceeding max_images_per_prompt"));
+        assert!(err65.to_string().contains("exceeding max_images_per_prompt=64"));
+
+        // 4. Custom limit (8) is honored across Qwen4, Qwen3.8, and Muse
+        let opts_8 = ChatEncodingOptions {
+            max_images_per_prompt: 8,
+            ..Default::default()
+        };
+        let parts_9: Vec<ContentPart> = (0..9)
+            .map(|_| ContentPart::Image {
+                num_visual_tokens: 2,
+            })
+            .collect();
+        let msgs_9 = [ChatMessage::user_parts(parts_9)];
+        let err_q4 = Qwen4ChatEncoder::new(&tok).encode(&msgs_9, &opts_8).unwrap_err();
+        assert!(err_q4.to_string().contains("exceeding max_images_per_prompt=8"));
+        let err_q38 = tpl.encode(&tok, &msgs_9, &opts_8).unwrap_err();
+        assert!(err_q38.to_string().contains("exceeding max_images_per_prompt=8"));
+        let muse_tpl = MuseGlimmerChatTemplate::default();
+        let muse_tok = Sm75Tokenizer::fallback_muse();
+        let err_muse = muse_tpl.encode(&muse_tok, &msgs_9, &opts_8).unwrap_err();
+        assert!(err_muse.to_string().contains("exceeding max_images_per_prompt=8"));
+
+        // 5. Hard ceiling (128) allows 128 and rejects 129 (even if caller passes > 128)
+        let opts_128 = ChatEncodingOptions {
+            max_images_per_prompt: 128,
+            ..Default::default()
+        };
+        let parts_128: Vec<ContentPart> = (0..128)
+            .map(|_| ContentPart::Image {
+                num_visual_tokens: 2,
+            })
+            .collect();
+        let enc_128 = Qwen4ChatEncoder::new(&tok)
+            .encode(&[ChatMessage::user_parts(parts_128)], &opts_128)
+            .unwrap();
+        assert_eq!(enc_128.image_count, 128);
+        assert_eq!(enc_128.vision_token_positions.len(), 256);
+
+        let parts_129: Vec<ContentPart> = (0..129)
+            .map(|_| ContentPart::Image {
+                num_visual_tokens: 2,
+            })
+            .collect();
+        let opts_over = ChatEncodingOptions {
+            max_images_per_prompt: 200,
+            ..Default::default()
+        };
+        let err_129 = Qwen4ChatEncoder::new(&tok)
+            .encode(&[ChatMessage::user_parts(parts_129)], &opts_over)
+            .unwrap_err();
+        assert!(err_129.to_string().contains("exceeding max_images_per_prompt=128"));
     }
 
     #[test]
@@ -639,13 +697,13 @@ mod tests {
     }
 
     #[test]
-    fn qwen38_multimodal_8_images_exact_placeholders_and_reject_9() {
+    fn qwen38_multimodal_64_and_128_images_exact_placeholders_and_reject_129() {
         let tok = Sm75Tokenizer::fallback_byte();
         let sp = tok.special_tokens();
         let tpl = Qwen38ChatTemplate::default();
 
         let mut parts = Vec::new();
-        for i in 0..8 {
+        for i in 0..64 {
             parts.push(ContentPart::Image {
                 num_visual_tokens: 4,
             });
@@ -653,29 +711,33 @@ mod tests {
         }
         let msgs = vec![ChatMessage::user_parts(parts)];
         let enc = tpl.encode(&tok, &msgs, &ChatEncodingOptions::default()).unwrap();
-        assert_eq!(enc.image_count, 8);
-        assert_eq!(enc.vision_token_positions.len(), 32);
+        assert_eq!(enc.image_count, 64);
+        assert_eq!(enc.vision_token_positions.len(), 256);
         assert_eq!(
             enc.token_ids.iter().filter(|&&id| id == sp.vision_start).count(),
-            8
+            64
         );
         assert_eq!(
             enc.token_ids.iter().filter(|&&id| id == sp.vision_end).count(),
-            8
+            64
         );
         for &pos in &enc.vision_token_positions {
             assert_eq!(enc.token_ids[pos as usize], sp.image_pad);
         }
 
-        let nine_parts: Vec<ContentPart> = (0..9)
+        let parts_129: Vec<ContentPart> = (0..129)
             .map(|_| ContentPart::Image {
                 num_visual_tokens: 4,
             })
             .collect();
+        let opts_128 = ChatEncodingOptions {
+            max_images_per_prompt: 128,
+            ..Default::default()
+        };
         let err = tpl
-            .encode(&tok, &[ChatMessage::user_parts(nine_parts)], &ChatEncodingOptions::default())
+            .encode(&tok, &[ChatMessage::user_parts(parts_129)], &opts_128)
             .unwrap_err();
-        assert!(err.to_string().contains("exceeding max_images_per_prompt"));
+        assert!(err.to_string().contains("exceeding max_images_per_prompt=128"));
     }
 
     #[test]
@@ -715,5 +777,301 @@ mod tests {
         assert_eq!(tok.special_tokens().think_start, 248_068);
         assert_eq!(tok.special_tokens().think_end, 248_069);
         assert!(!tok.special_tokens().is_special(151_655));
+    }
+
+    #[test]
+    fn qwen4_video_pad_and_audio_special_tokens_resolve_from_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm75_tok_qwen4_video_audio_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Qwen4 tokenizer.json with <|video_pad|> = 248057 and no audio tokens -> audio_* None
+        let hf_qwen4 = r#"{
+            "added_tokens": [
+                {"id": 248044, "content": "<|endoftext|>", "special": true},
+                {"id": 248045, "content": "<|im_start|>", "special": true},
+                {"id": 248046, "content": "<|im_end|>", "special": true},
+                {"id": 248053, "content": "<|vision_start|>", "special": true},
+                {"id": 248054, "content": "<|vision_end|>", "special": true},
+                {"id": 248056, "content": "<|image_pad|>", "special": true},
+                {"id": 248057, "content": "<|video_pad|>", "special": true}
+            ],
+            "model": {
+                "vocab": {"a": 1, "b": 2},
+                "merges": []
+            }
+        }"#;
+        std::fs::write(dir.join("tokenizer.json"), hf_qwen4).unwrap();
+        let tok_q4 = Sm75Tokenizer::from_dir(&dir).unwrap();
+        assert_eq!(tok_q4.special_tokens().video_pad, 248_057);
+        assert_eq!(tok_q4.special_tokens().audio_start, None);
+        assert_eq!(tok_q4.special_tokens().audio_end, None);
+        assert_eq!(tok_q4.special_tokens().audio_pad, None);
+
+        // 2. tokenizer_config.json with audio special tokens populates audio_start/end/pad
+        let cfg_omni = r#"{
+            "added_tokens_decoder": {
+                "248044": {"content": "<|endoftext|>", "special": true},
+                "248045": {"content": "<|im_start|>", "special": true},
+                "248046": {"content": "<|im_end|>", "special": true},
+                "248053": {"content": "<|vision_start|>", "special": true},
+                "248054": {"content": "<|vision_end|>", "special": true},
+                "248056": {"content": "<|image_pad|>", "special": true},
+                "248057": {"content": "<|video_pad|>", "special": true},
+                "248058": {"content": "<|audio_start|>", "special": true},
+                "248059": {"content": "<|audio_end|>", "special": true},
+                "248060": {"content": "<|audio_pad|>", "special": true}
+            }
+        }"#;
+        std::fs::write(dir.join("tokenizer_config.json"), cfg_omni).unwrap();
+        let tok_omni = Sm75Tokenizer::from_dir(&dir).unwrap();
+        assert_eq!(tok_omni.special_tokens().video_pad, 248_057);
+        assert_eq!(tok_omni.special_tokens().audio_start, Some(248_058));
+        assert_eq!(tok_omni.special_tokens().audio_end, Some(248_059));
+        assert_eq!(tok_omni.special_tokens().audio_pad, Some(248_060));
+
+        // 3. Fallback video_pad remains 151_656 when absent from tokenizer.json,
+        //    and encoding ContentPart::Video rejects missing <|video_pad|> cleanly (no stale 151_656 injection).
+        let hf_minimal = r#"{
+            "added_tokens": [
+                {"id": 248045, "content": "<|im_start|>", "special": true},
+                {"id": 248046, "content": "<|im_end|>", "special": true}
+            ],
+            "model": {
+                "vocab": {"a": 1},
+                "merges": []
+            }
+        }"#;
+        let tok_min = Sm75Tokenizer::from_tokenizer_json_str(hf_minimal).unwrap();
+        assert_eq!(tok_min.special_tokens().video_pad, 151_656);
+        assert_eq!(tok_min.special_tokens().id_of(TOK_VIDEO_PAD), None);
+        assert_eq!(tok_min.special_tokens().audio_pad, None);
+
+        let vid_only = [ChatMessage::user_parts(vec![ContentPart::Video {
+            frame_tokens: vec![(0.5, 2)],
+        }])];
+        let err_q4 = Qwen4ChatEncoder::new(&tok_min)
+            .encode(&vid_only, &ChatEncodingOptions::default())
+            .unwrap_err();
+        assert!(err_q4.to_string().contains("<|video_pad|>"));
+        let err_q38 = Qwen38ChatTemplate::default()
+            .encode(&tok_min, &vid_only, &ChatEncodingOptions::default())
+            .unwrap_err();
+        assert!(err_q38.to_string().contains("<|video_pad|>"));
+        // Text-only prompt still encodes cleanly without <|video_pad|>.
+        assert!(Qwen4ChatEncoder::new(&tok_min)
+            .encode(&[ChatMessage::user("a")], &ChatEncodingOptions::default())
+            .is_ok());
+        assert!(Qwen38ChatTemplate::default()
+            .encode(&tok_min, &[ChatMessage::user("a")], &ChatEncodingOptions::default())
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_and_qwen38_video_timestamp_expansion_and_interleaved_multimodal() {
+        let tok = Sm75Tokenizer::fallback_byte();
+        let sp = tok.special_tokens();
+        let encoder = Qwen4ChatEncoder::new(&tok);
+
+        // 1. Qwen4 pure Video exact `<{ts:.1} seconds><|vision_start|><|video_pad|>*N<|vision_end|>`
+        let video_msg = ChatMessage::user_parts(vec![
+            ContentPart::Video {
+                frame_tokens: vec![(0.5, 3), (1.5, 4)],
+            },
+            ContentPart::Text("What happens?".to_string()),
+        ]);
+        let enc_vid = encoder
+            .encode(
+                &[video_msg.clone()],
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let decoded_vid = tok.decode(&enc_vid.token_ids, false);
+        assert_eq!(
+            decoded_vid,
+            concat!(
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+                "<|im_start|>user\n",
+                "<0.5 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>",
+                "<1.5 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>",
+                "What happens?<|im_end|>\n",
+                "<|im_start|>assistant\n<think></think>"
+            )
+        );
+        assert_eq!(enc_vid.image_count, 0);
+        assert_eq!(enc_vid.vision_token_positions.len(), 7);
+        for &pos in &enc_vid.vision_token_positions {
+            assert_eq!(enc_vid.token_ids[pos as usize], sp.video_pad);
+        }
+
+        // 2. Interleaved [Image, Video, Audio (ignored when absent), Text]
+        let interleaved = vec![ChatMessage::user_parts(vec![
+            ContentPart::Image {
+                num_visual_tokens: 2,
+            },
+            ContentPart::Video {
+                frame_tokens: vec![(0.0, 2), (2.5, 3)],
+            },
+            ContentPart::Audio {
+                num_audio_tokens: 5,
+            },
+            ContentPart::Text(" Compare <|video_pad|> both.".to_string()),
+        ])];
+        let enc_mix = encoder
+            .encode(
+                &interleaved,
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc_mix.image_count, 1);
+        // 2 image_pad + 2 video_pad + 3 video_pad = 7 visual tokens total (user literal `<|video_pad|>` NOT special!)
+        assert_eq!(enc_mix.vision_token_positions.len(), 7);
+        assert_eq!(enc_mix.token_ids[enc_mix.vision_token_positions[0] as usize], sp.image_pad);
+        assert_eq!(enc_mix.token_ids[enc_mix.vision_token_positions[1] as usize], sp.image_pad);
+        for &pos in &enc_mix.vision_token_positions[2..] {
+            assert_eq!(enc_mix.token_ids[pos as usize], sp.video_pad);
+        }
+        assert_eq!(
+            enc_mix.token_ids.iter().filter(|&&id| id == sp.video_pad).count(),
+            5,
+            "user literal <|video_pad|> must never emit special token ID"
+        );
+        let decoded_mix = tok.decode(&enc_mix.token_ids, false);
+        assert!(decoded_mix.contains(concat!(
+            "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>",
+            "<0.0 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|>",
+            "<2.5 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>",
+            " Compare <|video_pad|> both."
+        )));
+
+        // 3. Qwen3.8 default template AND HF single-placeholder template produce identical video expansion
+        let tpl_default = Qwen38ChatTemplate::default();
+        let enc38_def = tpl_default
+            .encode(
+                &tok,
+                &interleaved,
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc38_def.image_count, 1);
+        assert_eq!(enc38_def.vision_token_positions.len(), 7);
+        assert_eq!(
+            enc38_def.token_ids.iter().filter(|&&id| id == sp.video_pad).count(),
+            5
+        );
+        assert!(tok.decode(&enc38_def.token_ids, false).contains(concat!(
+            "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>",
+            "<0.0 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|>",
+            "<2.5 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>",
+            " Compare <|video_pad|> both."
+        )));
+
+        let hf_tpl_src = concat!(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n",
+            "{% if m.content is string %}{{ m.content }}",
+            "{% else %}{% for p in m.content %}",
+            "{% if p.type == 'text' %}{{ p.text }}",
+            "{% elif p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>",
+            "{% elif p.type == 'video' %}<|vision_start|><|video_pad|><|vision_end|>",
+            "{% endif %}{% endfor %}{% endif %}<|im_end|>\n{% endfor %}"
+        );
+        let tpl_hf = Qwen38ChatTemplate::new(hf_tpl_src).unwrap();
+        let enc38_hf = tpl_hf
+            .encode(
+                &tok,
+                &interleaved,
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc38_hf.token_ids, enc38_def.token_ids);
+        assert_eq!(enc38_hf.vision_token_positions, enc38_def.vision_token_positions);
+
+        // 4. Audio tokens emit <|audio_start|><|audio_pad|>*N<|audio_end|> when tokenizer supports them
+        let omni_json = r#"{
+            "added_tokens": [
+                {"id": 248044, "content": "<|endoftext|>", "special": true},
+                {"id": 248045, "content": "<|im_start|>", "special": true},
+                {"id": 248046, "content": "<|im_end|>", "special": true},
+                {"id": 248053, "content": "<|vision_start|>", "special": true},
+                {"id": 248054, "content": "<|vision_end|>", "special": true},
+                {"id": 248056, "content": "<|image_pad|>", "special": true},
+                {"id": 248057, "content": "<|video_pad|>", "special": true},
+                {"id": 248058, "content": "<|audio_start|>", "special": true},
+                {"id": 248059, "content": "<|audio_end|>", "special": true},
+                {"id": 248060, "content": "<|audio_pad|>", "special": true},
+                {"id": 248068, "content": "<think>", "special": true},
+                {"id": 248069, "content": "</think>", "special": true}
+            ],
+            "model": {"vocab": {"a": 1}, "merges": []}
+        }"#;
+        let omni_tok = Sm75Tokenizer::from_tokenizer_json_str(omni_json).unwrap();
+        let audio_msgs = vec![ChatMessage::user_parts(vec![ContentPart::Audio {
+            num_audio_tokens: 3,
+        }])];
+        let enc_q4_aud = Qwen4ChatEncoder::new(&omni_tok)
+            .encode(
+                &audio_msgs,
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc_q4_aud.token_ids.iter().filter(|&&id| id == 248_058).count(), 1);
+        assert_eq!(enc_q4_aud.token_ids.iter().filter(|&&id| id == 248_060).count(), 3);
+        assert_eq!(enc_q4_aud.token_ids.iter().filter(|&&id| id == 248_059).count(), 1);
+        let enc_q38_aud = tpl_default
+            .encode(
+                &omni_tok,
+                &audio_msgs,
+                &ChatEncodingOptions {
+                    enable_thinking: false,
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc_q38_aud.token_ids.iter().filter(|&&id| id == 248_058).count(), 1);
+        assert_eq!(enc_q38_aud.token_ids.iter().filter(|&&id| id == 248_060).count(), 3);
+        assert_eq!(enc_q38_aud.token_ids.iter().filter(|&&id| id == 248_059).count(), 1);
+
+        // 5. Muse-Glimmer emits <|video|> + n_tok <|patch|> per slice and ignores Audio
+        let muse_tok = Sm75Tokenizer::fallback_muse();
+        let muse_tpl = MuseGlimmerChatTemplate::default();
+        let enc_muse = muse_tpl
+            .encode(&muse_tok, &interleaved, &ChatEncodingOptions::default())
+            .unwrap();
+        assert_eq!(enc_muse.image_count, 1);
+        assert_eq!(enc_muse.vision_token_positions.len(), 7);
+        assert_eq!(
+            enc_muse.token_ids.iter().filter(|&&id| id == MUSE_VIDEO_ID).count(),
+            2
+        );
+        assert_eq!(
+            enc_muse.token_ids.iter().filter(|&&id| id == MUSE_IMAGE_ID).count(),
+            7
+        );
     }
 }

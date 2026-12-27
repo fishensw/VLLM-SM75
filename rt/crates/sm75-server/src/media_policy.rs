@@ -3,6 +3,8 @@
 //! Designed for shared reuse across OpenAI (`/v1/chat/completions`) and Anthropic
 //! (`/v1/messages`) gateways without blocking Tokio worker threads or adding external crates.
 
+use crate::executor::VideoInputSource;
+use sm75_core::step::DecodedVideo;
 use sm75_core::{DecodedImage, Result, Sm75Error};
 use sm75_tokenizer::decode_base64;
 use sha2::{Digest, Sha256};
@@ -16,6 +18,9 @@ pub const DEFAULT_MAX_CONCURRENT_IMAGE_DECODES: usize = 8;
 
 /// Maximum local or base64-decoded image payload accepted by the fallback server decoder (64 MiB).
 pub const MAX_IMAGE_FILE_BYTES_FALLBACK: usize = 64 * 1024 * 1024;
+
+/// Maximum local or base64-decoded video payload accepted by policy/fallback decoder (128 MiB).
+pub const MAX_VIDEO_FILE_BYTES_FALLBACK: usize = 128 * 1024 * 1024;
 
 /// Hard maximum image width enforced during header sniffing (matches `sm75-vision`).
 pub const MAX_IMAGE_WIDTH: u32 = 16_384;
@@ -803,6 +808,294 @@ pub fn validate_image_source_policy(source: &str, ssrf_policy: &SsrfPolicy) -> R
     Ok(())
 }
 
+/// Validate a single video source string (`data:video/<fmt>;base64,...`, `file://`, or local path)
+/// against SSRF, URL scheme, MIME subtype, and 128 MiB base64 payload caps.
+pub fn validate_video_source_policy(source: &str, ssrf_policy: &SsrfPolicy) -> Result<()> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(Sm75Error::Vision("empty video source".to_string()));
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    {
+        let Some((meta, payload)) = trimmed.split_once(',') else {
+            return Err(Sm75Error::Vision(
+                "video data URL must be base64 encoded (data:video/<fmt>;base64,...)".to_string(),
+            ));
+        };
+        let meta_lower = meta.to_ascii_lowercase();
+        let Some(rest) = meta_lower.strip_prefix("data:video/") else {
+            return Err(Sm75Error::Vision(format!(
+                "unsupported video data URL header '{meta}'; expected data:video/<fmt>;base64,..."
+            )));
+        };
+        let mut parts = rest.split(';');
+        let subtype = parts.next().unwrap_or("").trim();
+        let has_base64 = parts.any(|p| p.trim() == "base64");
+        if subtype.is_empty() || !has_base64 {
+            return Err(Sm75Error::Vision(format!(
+                "invalid video data URL header '{meta}'; expected data:video/<fmt>;base64,..."
+            )));
+        }
+        if !matches!(
+            subtype,
+            "mp4"
+                | "webm"
+                | "quicktime"
+                | "mov"
+                | "x-matroska"
+                | "mkv"
+                | "x-msvideo"
+                | "avi"
+                | "mpeg"
+                | "octet-stream"
+        ) {
+            return Err(Sm75Error::Vision(format!(
+                "unsupported video MIME subtype 'video/{subtype}'; expected mp4, webm, quicktime/mov, mkv, avi, mpeg, or octet-stream"
+            )));
+        }
+        let clean_len = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .count();
+        if clean_len == 0 {
+            return Err(Sm75Error::Vision("empty base64 video payload".to_string()));
+        }
+        let pad = payload
+            .trim_end()
+            .bytes()
+            .rev()
+            .take(2)
+            .filter(|&b| b == b'=')
+            .count();
+        let est_bytes = (clean_len.div_ceil(4).saturating_mul(3)).saturating_sub(pad);
+        if est_bytes > MAX_VIDEO_FILE_BYTES_FALLBACK {
+            return Err(Sm75Error::Vision(format!(
+                "base64 video payload size ~{est_bytes} bytes exceeds maximum {MAX_VIDEO_FILE_BYTES_FALLBACK} bytes (128 MiB)"
+            )));
+        }
+        return Ok(());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        if let Some(msg) = file_url_authority_is_blocked_ip(trimmed) {
+            return Err(Sm75Error::Vision(msg));
+        }
+        return Ok(());
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                ssrf_policy.validate_remote_url(trimmed)?;
+            }
+            return Err(Sm75Error::Vision(format!(
+                "unsupported remote video URL scheme '{scheme}://'; expected data:video/<fmt>;base64,... or local file path"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a frame-list video by checking every frame source through `validate_image_source_policy`.
+pub fn validate_video_frame_list_policy(frames: &[String], ssrf_policy: &SsrfPolicy) -> Result<()> {
+    if frames.is_empty() {
+        return Err(Sm75Error::Vision(
+            "video frame list is empty; at least 1 frame is required".to_string(),
+        ));
+    }
+    for (idx, frame) in frames.iter().enumerate() {
+        validate_image_source_policy(frame, ssrf_policy)
+            .map_err(|e| Sm75Error::Vision(format!("video frame[{idx}]: {e}")))?;
+    }
+    Ok(())
+}
+
+fn uniform_subsample_indices(total: usize, max_frames: usize) -> Vec<usize> {
+    if total <= max_frames {
+        return (0..total).collect();
+    }
+    if max_frames == 1 {
+        return vec![0];
+    }
+    let last = (total - 1) as f64;
+    let denom = (max_frames - 1) as f64;
+    (0..max_frames)
+        .map(|i| ((i as f64) * last / denom).round() as usize)
+        .collect()
+}
+
+fn compute_fallback_video_hash(frames: &[DecodedImage], timestamps_sec: &[f32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sm75-vision-video-v1:");
+    hasher.update((frames.len() as u64).to_le_bytes());
+    for (idx, frame) in frames.iter().enumerate() {
+        hasher.update(frame.width.to_le_bytes());
+        hasher.update(frame.height.to_le_bytes());
+        hasher.update(frame.content_hash);
+        let ts = timestamps_sec.get(idx).copied().unwrap_or(0.0);
+        let bits = if ts == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            ts.to_bits()
+        };
+        hasher.update(bits.to_le_bytes());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// Lightweight fallback video decoder used by standalone mock executors (`EchoMockExecutor`)
+/// without requiring `sm75-vision` or `ffmpeg` subprocesses.
+pub fn decode_fallback_video_source_with_policy(
+    source: &VideoInputSource,
+    fps: f32,
+    max_frames: u32,
+    ssrf_policy: &SsrfPolicy,
+) -> Result<DecodedVideo> {
+    if !fps.is_finite() || fps <= 0.0 || fps > 60.0 {
+        return Err(Sm75Error::Vision(format!(
+            "invalid video fps {fps}: must be finite and in (0.0, 60.0]"
+        )));
+    }
+    if max_frames == 0 || max_frames > sm75_core::config::MAX_CONFIG_VIDEO_FRAMES {
+        return Err(Sm75Error::Vision(format!(
+            "invalid video max_frames {max_frames}: must be in [1, {}]",
+            sm75_core::config::MAX_CONFIG_VIDEO_FRAMES
+        )));
+    }
+    let eff_fps = fps.max(0.25);
+    match source {
+        VideoInputSource::FrameList(items) => {
+            validate_video_frame_list_policy(items, ssrf_policy)?;
+            let selected = uniform_subsample_indices(items.len(), max_frames as usize);
+            let mut frames = Vec::with_capacity(selected.len());
+            let mut timestamps_sec = Vec::with_capacity(selected.len());
+            for (out_idx, orig_idx) in selected.into_iter().enumerate() {
+                let img = decode_fallback_image_source_with_policy(&items[orig_idx], ssrf_policy)
+                    .map_err(|e| {
+                        Sm75Error::Vision(format!(
+                            "video frame[{out_idx}] (source index {orig_idx}): {e}"
+                        ))
+                    })?;
+                frames.push(img);
+                timestamps_sec.push((orig_idx as f32) / eff_fps);
+            }
+            let content_hash = compute_fallback_video_hash(&frames, &timestamps_sec);
+            Ok(DecodedVideo {
+                frames,
+                timestamps_sec,
+                fps: eff_fps,
+                content_hash,
+            })
+        }
+        VideoInputSource::DataUrlOrPath(raw) => {
+            let trimmed = raw.trim();
+            validate_video_source_policy(trimmed, ssrf_policy)?;
+            let raw_bytes = if trimmed
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+            {
+                let (_, payload) = trimmed.split_once(',').ok_or_else(|| {
+                    Sm75Error::Vision(
+                        "video data URL must be base64 encoded (data:video/<fmt>;base64,...)"
+                            .to_string(),
+                    )
+                })?;
+                let bytes = decode_base64(payload)?;
+                if bytes.is_empty() {
+                    return Err(Sm75Error::Vision("empty base64 video payload".to_string()));
+                }
+                if bytes.len() > MAX_VIDEO_FILE_BYTES_FALLBACK {
+                    return Err(Sm75Error::Vision(format!(
+                        "base64 video payload size {} bytes exceeds maximum {MAX_VIDEO_FILE_BYTES_FALLBACK} bytes (128 MiB)",
+                        bytes.len()
+                    )));
+                }
+                bytes
+            } else {
+                let path = if trimmed
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+                {
+                    parse_file_url_to_path(trimmed)?
+                } else {
+                    PathBuf::from(trimmed)
+                };
+                let meta = std::fs::metadata(&path).map_err(|e| {
+                    Sm75Error::Vision(format!(
+                        "failed to stat local video file '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(Sm75Error::Vision(format!(
+                        "local video path '{}' is not a regular file",
+                        path.display()
+                    )));
+                }
+                if meta.len() == 0 {
+                    return Err(Sm75Error::Vision(format!(
+                        "local video file '{}' is empty",
+                        path.display()
+                    )));
+                }
+                if meta.len() > MAX_VIDEO_FILE_BYTES_FALLBACK as u64 {
+                    return Err(Sm75Error::Vision(format!(
+                        "local video file '{}' size {} bytes exceeds maximum {MAX_VIDEO_FILE_BYTES_FALLBACK} bytes (128 MiB)",
+                        path.display(),
+                        meta.len(),
+                    )));
+                }
+                std::fs::read(&path).map_err(|e| {
+                    Sm75Error::Vision(format!(
+                        "failed to read local video file '{}': {e}",
+                        path.display()
+                    ))
+                })?
+            };
+            let content_hash = sha256_bytes_digest(&raw_bytes);
+            let frame0 = DecodedImage {
+                width: 32,
+                height: 32,
+                rgb_bytes: vec![0u8; 32 * 32 * 3],
+                content_hash,
+            };
+            let frame1 = frame0.clone();
+            Ok(DecodedVideo {
+                frames: vec![frame0, frame1],
+                timestamps_sec: vec![0.0, 1.0 / eff_fps],
+                fps: eff_fps,
+                content_hash,
+            })
+        }
+    }
+}
+
+/// Synchronously decode fallback video sources using default strict SSRF policy.
+pub fn decode_fallback_video_sources(
+    sources: &[VideoInputSource],
+    fps: f32,
+    max_frames: u32,
+) -> Result<Vec<DecodedVideo>> {
+    let policy = SsrfPolicy::strict();
+    let mut out = Vec::with_capacity(sources.len());
+    for (idx, src) in sources.iter().enumerate() {
+        let vid = decode_fallback_video_source_with_policy(src, fps, max_frames, &policy)
+            .map_err(|e| Sm75Error::Vision(format!("video[{idx}]: {e}")))?;
+        out.push(vid);
+    }
+    Ok(out)
+}
+
 /// Synchronously decode a `data:` URL, `file://` URL, or local path using default strict SSRF policy.
 pub fn decode_fallback_image_source(source: &str) -> Result<DecodedImage> {
     decode_fallback_image_source_with_policy(source, &SsrfPolicy::strict())
@@ -917,6 +1210,14 @@ impl MediaDecodePool {
 
     pub fn validate_source_policy(&self, source: &str) -> Result<()> {
         validate_image_source_policy(source, &self.ssrf_policy)
+    }
+
+    pub fn validate_video_source_policy(&self, source: &str) -> Result<()> {
+        validate_video_source_policy(source, &self.ssrf_policy)
+    }
+
+    pub fn validate_video_frame_list_policy(&self, frames: &[String]) -> Result<()> {
+        validate_video_frame_list_policy(frames, &self.ssrf_policy)
     }
 
     /// Execute one blocking media job gated by a single semaphore permit.
@@ -1117,11 +1418,11 @@ mod tests {
         assert!(scheme_err.to_string().contains("unsupported remote image URL scheme"));
 
         // Allowlist overrides private host/suffix, but metadata requires exact match.
-        let allow = SsrfPolicy::from_allowlist_str("10.20.30.40, .corp.example, 169.254.169.254");
-        assert!(allow.validate_remote_url("http://10.20.30.40:8080/img.png").is_ok());
+        let allow = SsrfPolicy::from_allowlist_str("10.20.30.22, .corp.example, 169.254.169.254");
+        assert!(allow.validate_remote_url("http://10.20.30.22:8080/img.png").is_ok());
         assert!(allow.validate_remote_url("https://cdn.corp.example/img.png").is_ok());
         assert!(allow.validate_remote_url("http://169.254.169.254/ok").is_ok());
-        assert!(allow.validate_remote_url("http://10.20.30.41/img.png").is_err());
+        assert!(allow.validate_remote_url("http://10.20.30.23/img.png").is_err());
 
         // Wildcard suffix must NOT unlock cloud metadata hostnames.
         let wild_meta = SsrfPolicy::from_allowlist_str(".google.internal");
@@ -1179,5 +1480,64 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= 2);
         assert_eq!(pool.available_permits(), 2);
+    }
+
+    #[test]
+    fn video_source_policy_enforces_ssrf_mime_and_128_mib_cap() {
+        let strict = SsrfPolicy::strict();
+        // Valid video data URL MIME types
+        for subtype in [
+            "mp4",
+            "webm",
+            "quicktime",
+            "mov",
+            "x-matroska",
+            "mkv",
+            "x-msvideo",
+            "avi",
+            "mpeg",
+            "octet-stream",
+        ] {
+            let url = format!("data:video/{subtype};base64,AAAA");
+            assert!(
+                validate_video_source_policy(&url, &strict).is_ok(),
+                "expected allowed video/{subtype}"
+            );
+        }
+        // Invalid MIME subtype rejected
+        assert!(validate_video_source_policy("data:video/flv;base64,AAAA", &strict).is_err());
+        assert!(validate_video_source_policy("data:image/png;base64,AAAA", &strict).is_err());
+
+        // SSRF private/metadata URLs rejected with SSRF policy
+        let ssrf_err =
+            validate_video_source_policy("http://169.254.169.254/clip.mp4", &strict).unwrap_err();
+        assert!(ssrf_err.to_string().contains("SSRF policy"));
+        let rem_err =
+            validate_video_source_policy("https://example.com/clip.mp4", &strict).unwrap_err();
+        assert!(rem_err
+            .to_string()
+            .contains("unsupported remote video URL scheme"));
+
+        // Local path and file:// pass (non-restricted authority)
+        assert!(validate_video_source_policy("/tmp/demo.mp4", &strict).is_ok());
+        assert!(validate_video_source_policy("file:///tmp/demo.mp4", &strict).is_ok());
+        assert!(validate_video_source_policy("file://169.254.169.254/clip.mp4", &strict).is_err());
+
+        // Frame-list validation checks every frame against image SSRF policy
+        assert!(validate_video_frame_list_policy(&[], &strict).is_err());
+        assert!(validate_video_frame_list_policy(
+            &["data:image/png;base64,AA==".to_string()],
+            &strict
+        )
+        .is_ok());
+        let frame_ssrf = validate_video_frame_list_policy(
+            &[
+                "data:image/png;base64,AA==".to_string(),
+                "http://127.0.0.1/secret.png".to_string(),
+            ],
+            &strict,
+        )
+        .unwrap_err();
+        assert!(frame_ssrf.to_string().contains("SSRF policy"));
     }
 }

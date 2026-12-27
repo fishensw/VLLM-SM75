@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wave R2.1 — Multi-Model Real-Weight Header, FP8->INT8 SQNR & Humming Parity Suite.
 
-Verifies on an SM75 acceptance host against real checkpoints:
+Verifies on 4x Tesla T10 acceptance host against real checkpoints:
   1. `Qwen4-35B-A3B-FP8`:
      - Header check: 40L (3:1 GDN:QSA), 256 routed experts (`F8_E4M3` + `weight_scale_inv`),
        BF16 dense, FP8 PLE shards, 5 never-quantize categories intact.

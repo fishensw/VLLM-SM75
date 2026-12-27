@@ -5,12 +5,21 @@ pub mod types;
 
 pub use loader::{Sm75AotLibrary, SM75_QSA_TOPK_FAST_WS_PER_TOKEN};
 pub use types::{
+    sm75_fa2_d128_decode_scratch_bytes, sm75_fa2_d128_decode_scratch_bytes_56sm,
+    sm75_moe_nvfp4_prefill_2cta_workspace_bytes,
+    sm75_moe_prefill_fused_int8_g128_workspace_bytes, sm75_moe_prefill_fused_workspace_bytes,
     Sm75DType, Sm75DirectDcpArgs, Sm75FlashAttnArgs, Sm75FlashAttnMode, Sm75GdnForwardArgs,
     Sm75GdnPackQkArgs, Sm75HummingGemmArgs, Sm75HummingGemmKind, Sm75HummingInt8GemmArgs,
     Sm75HummingRepackArgs, Sm75HummingWeightDType, Sm75P2pAllReduceArgs, Sm75QsaKvFormat,
     Sm75QsaMergeSplitkArgs, Sm75QsaPagedArgs, Sm75Status, Sm75StatusCode, Sm75Stream,
     Sm75TopkSoftmaxArgs, SM75_AOT_ABI_VERSION, SM75_ERR_CUDA, SM75_ERR_DEVICE_ARCH,
-    SM75_ERR_INVALID_ARG, SM75_ERR_UNSUPPORTED, SM75_OK, SM75_P2P_UVA_CANARY_DEFAULT_PATTERN,
+    SM75_ERR_INVALID_ARG, SM75_ERR_UNSUPPORTED, SM75_FA2_D128_BM, SM75_FA2_D128_BN,
+    SM75_FA2_D128_MAX_SPLITS, SM75_FA2_D128_MAX_SPLITS_56SM, SM75_FA2_D128_NVFP4_ROW_BYTES,
+    SM75_INT8_SCALE_RAW_LAYOUT_BIT, SM75_MOE_PREFILL_ACCUM_FP16_PRESCALED,
+    SM75_MOE_PREFILL_ACCUM_FP32_EXACT, SM75_MOE_PREFILL_DEFAULT_DOWN_BAND_NTILES,
+    SM75_MOE_PREFILL_QUANT_FP8_BLK128, SM75_MOE_PREFILL_QUANT_NVFP4, SM75_OK,
+    SM75_P2P_UVA_CANARY_DEFAULT_PATTERN, SM75_QSA_BQ2_GROUP_SIZE,
+    SM75_QSA_BQ2_MAX_UNION_BLOCKS, SM75_SKINNY_MOE_MAX_M_V0220,
 };
 
 pub fn abi_expected_version() -> i32 {

@@ -2,6 +2,15 @@
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';
 const html=fs.readFileSync(new URL('../dashboard/dashboard.html',import.meta.url),'utf8');
 const scope={};vm.createContext(scope);vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],scope);export const metrics=scope.MonitorCore;
+export const SSD_KV_METRIC_NAMES=Object.freeze([
+ 'sm75_ssd_kv_used_bytes',
+ 'sm75_ssd_kv_quota_bytes',
+ 'sm75_ssd_kv_restore_bytes_total',
+ 'sm75_ssd_kv_restore_mib_per_s',
+ 'sm75_ssd_kv_hit_tokens_total',
+ 'sm75_ssd_kv_skipped_quota_total',
+ 'sm75_ssd_kv_d2_defer_timeouts_total',
+]);
 export const V030_METRIC_NAMES=Object.freeze([
  'sm75_l2_state_slots',
  'sm75_l2_state_ops_total',
@@ -9,6 +18,7 @@ export const V030_METRIC_NAMES=Object.freeze([
  'sm75_pack_cache_load_seconds',
  'sm75_pack_cache_bytes',
  'sm75_spec_accounting_tokens_total',
+ ...SSD_KV_METRIC_NAMES,
 ]);
 export function extractV030Metrics(raw){
  const out={};if(!raw||typeof raw!=='object')return out;
@@ -24,8 +34,37 @@ function sumEntries(list,labelKey,labelValue){
  if(!matched.length||matched.some(x=>!Number.isFinite(x.value)))return null;
  return matched.reduce((acc,x)=>acc+x.value,0);
 }
+function maxEntries(list){
+ if(!Array.isArray(list)||!list.length)return null;
+ const vals=list.map(x=>x?.value).filter(Number.isFinite);
+ return vals.length?Math.max(...vals):null;
+}
+export function summarizeSsdKv(m){
+ if(!m||typeof m!=='object')return null;
+ const hasAny=SSD_KV_METRIC_NAMES.some(name=>Array.isArray(m[name])&&m[name].length>0);
+ if(!hasAny)return null;
+ const used_bytes=Math.max(0,sumEntries(m.sm75_ssd_kv_used_bytes)??0);
+ const quota_bytes=Math.max(0,sumEntries(m.sm75_ssd_kv_quota_bytes)??0);
+ const restore_bytes_total=Math.max(0,sumEntries(m.sm75_ssd_kv_restore_bytes_total)??0);
+ const restore_mib_per_s=Math.max(0,maxEntries(m.sm75_ssd_kv_restore_mib_per_s)??0);
+ const hit_tokens_total=Math.max(0,sumEntries(m.sm75_ssd_kv_hit_tokens_total)??0);
+ const skipped_quota_total=Math.max(0,sumEntries(m.sm75_ssd_kv_skipped_quota_total)??0);
+ const d2_defer_timeouts_total=Math.max(0,sumEntries(m.sm75_ssd_kv_d2_defer_timeouts_total)??0);
+ const active=quota_bytes>0||used_bytes>0||restore_bytes_total>0||restore_mib_per_s>0||hit_tokens_total>0||skipped_quota_total>0||d2_defer_timeouts_total>0;
+ return{
+  active,
+  used_bytes,
+  quota_bytes,
+  restore_bytes_total,
+  restore_mib_per_s,
+  hit_tokens_total,
+  skipped_quota_total,
+  d2_defer_timeouts_total,
+  usage_pct:quota_bytes>0?Math.min(100,(100*used_bytes)/quota_bytes):null,
+ };
+}
 export function summarizeV030(m){
- if(!m||typeof m!=='object')return{l2_state:null,pack_cache:null,spec_accounting:null};
+ if(!m||typeof m!=='object')return{l2_state:null,pack_cache:null,spec_accounting:null,ssd_kv:null};
  const slots=m.sm75_l2_state_slots;
  const ops=m.sm75_l2_state_ops_total;
  const l2_state=(Array.isArray(slots)&&slots.length)||(Array.isArray(ops)&&ops.length)?{
@@ -59,7 +98,7 @@ export function summarizeV030(m){
    accept_rate:proposed>0?Math.min(100,(100*accepted)/proposed):null,
   };
  })():null;
- return{l2_state,pack_cache,spec_accounting};
+ return{l2_state,pack_cache,spec_accounting,ssd_kv:summarizeSsdKv(m)};
 }
 export class Telemetry {
  constructor(root){this.root=root;this.rows=new Map();this.lastSave=new Map();this.failed=new Set();this.flushSeq=0;fs.mkdirSync(root,{recursive:true});}

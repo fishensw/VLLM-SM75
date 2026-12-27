@@ -1375,3 +1375,110 @@ extern "C" Sm75Status sm75_lm_head_int4_qpn4_certify_fp16(
 
     return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
 }
+
+// 4. Lossless 16B Vectorized Peer Sum (Contract C-102.5, 7bd646da66 pattern, 0 B LMEM/STACK/SMEM).
+namespace {
+struct DflashPeerPack8 { const __half* ptrs[kMaxWorld]; };
+
+__device__ __forceinline__ uint4 dflash_ldcg_u4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ __half dflash_ldcg_half(const __half* p) {
+    unsigned short raw;
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(raw) : "l"(p));
+    __half_raw hr; hr.x = raw; return __half(hr);
+}
+__device__ __forceinline__ void dflash_acc_u4_f32(uint4 v, float2& a0, float2& a1, float2& a2, float2& a3) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+    a0.x += f0.x; a0.y += f0.y; a1.x += f1.x; a1.y += f1.y;
+    a2.x += f2.x; a2.y += f2.y; a3.x += f3.x; a3.y += f3.y;
+}
+
+template <bool HOST_PTRS>
+__global__ __launch_bounds__(kBlock256, 4)
+void dflash_sum_peer_fp16_vec8_kernel(
+    DflashPeerPack8 host_pack, const void* const* __restrict__ dev_ptrs,
+    __half* __restrict__ out_fp16, int32_t num_peers, int64_t num_vec8) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * kBlock256;
+    uint4* out_v4 = reinterpret_cast<uint4*>(out_fp16);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kBlock256 + threadIdx.x; i < num_vec8; i += stride) {
+        float2 a0 = make_float2(0.0f, 0.0f), a1 = make_float2(0.0f, 0.0f);
+        float2 a2 = make_float2(0.0f, 0.0f), a3 = make_float2(0.0f, 0.0f);
+        if constexpr (HOST_PTRS) {
+#pragma unroll
+            for (int32_t p = 0; p < kMaxWorld; ++p) {
+                if (p < num_peers) dflash_acc_u4_f32(dflash_ldcg_u4(reinterpret_cast<const uint4*>(host_pack.ptrs[p]) + i), a0, a1, a2, a3);
+            }
+        } else {
+            for (int32_t p = 0; p < num_peers; ++p) {
+                dflash_acc_u4_f32(dflash_ldcg_u4(reinterpret_cast<const uint4*>(dev_ptrs[p]) + i), a0, a1, a2, a3);
+            }
+        }
+        const __half2 h0 = __floats2half2_rn(a0.x, a0.y), h1 = __floats2half2_rn(a1.x, a1.y);
+        const __half2 h2 = __floats2half2_rn(a2.x, a2.y), h3 = __floats2half2_rn(a3.x, a3.y);
+        out_v4[i] = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                               *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+    }
+}
+
+template <bool HOST_PTRS>
+__global__ __launch_bounds__(kBlock256, 4)
+void dflash_sum_peer_fp16_scalar_kernel(
+    DflashPeerPack8 host_pack, const void* const* __restrict__ dev_ptrs,
+    __half* __restrict__ out_fp16, int32_t num_peers, int64_t num_elems) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * kBlock256;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kBlock256 + threadIdx.x; i < num_elems; i += stride) {
+        float acc = 0.0f;
+        if constexpr (HOST_PTRS) {
+#pragma unroll
+            for (int32_t p = 0; p < kMaxWorld; ++p) {
+                if (p < num_peers) acc += __half2float(dflash_ldcg_half(host_pack.ptrs[p] + i));
+            }
+        } else {
+            for (int32_t p = 0; p < num_peers; ++p) {
+                acc += __half2float(dflash_ldcg_half(static_cast<const __half*>(dev_ptrs[p]) + i));
+            }
+        }
+        out_fp16[i] = __float2half_rn(acc);
+    }
+}
+}  // namespace
+
+extern "C" Sm75Status sm75_dflash_sum_peer_fp16(
+    const void* const* peer_ptrs, void* out_fp16, int32_t num_peers, int64_t num_elems, Sm75Stream stream) {
+    if (!peer_ptrs || !out_fp16 || num_peers <= 0 || num_peers > kMaxWorld || num_elems < 0) return SM75_ERR_INVALID_ARG;
+    if (num_elems == 0) return SM75_OK;
+    cudaPointerAttributes attr{};
+    const cudaError_t ae = cudaPointerGetAttributes(&attr, peer_ptrs);
+    if (ae != cudaSuccess) (void)cudaGetLastError();
+    const bool is_dev = (ae == cudaSuccess) && (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged);
+    DflashPeerPack8 pack{};
+    // Only dispatch 16B vec8 when host can verify every peer pointer is 16B-aligned;
+    // device/managed peer_ptrs arrays take the alignment-safe FP16 scalar kernel.
+    bool aligned16 = (!is_dev) && ((reinterpret_cast<uintptr_t>(out_fp16) & 15u) == 0u);
+    if (!is_dev) {
+        for (int32_t p = 0; p < num_peers; ++p) {
+            if (!peer_ptrs[p]) return SM75_ERR_INVALID_ARG;
+            pack.ptrs[p] = static_cast<const __half*>(peer_ptrs[p]);
+            if ((reinterpret_cast<uintptr_t>(peer_ptrs[p]) & 15u) != 0u) aligned16 = false;
+        }
+    }
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    if (!is_dev && aligned16 && (num_elems & 7LL) == 0LL) {
+        const int64_t nv = num_elems >> 3, blks = (nv + kBlock256 - 1) / kBlock256;
+        const unsigned int grid = static_cast<unsigned int>(blks < 4096LL ? blks : 4096LL);
+        dflash_sum_peer_fp16_vec8_kernel<true><<<grid, kBlock256, 0, cu_stream>>>(pack, nullptr, static_cast<__half*>(out_fp16), num_peers, nv);
+    } else {
+        const int64_t blks = (num_elems + kBlock256 - 1) / kBlock256;
+        const unsigned int grid = static_cast<unsigned int>(blks < 4096LL ? blks : 4096LL);
+        if (!is_dev) dflash_sum_peer_fp16_scalar_kernel<true><<<grid, kBlock256, 0, cu_stream>>>(pack, nullptr, static_cast<__half*>(out_fp16), num_peers, num_elems);
+        else dflash_sum_peer_fp16_scalar_kernel<false><<<grid, kBlock256, 0, cu_stream>>>(pack, peer_ptrs, static_cast<__half*>(out_fp16), num_peers, num_elems);
+    }
+    return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
+}

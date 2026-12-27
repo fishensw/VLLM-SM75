@@ -730,6 +730,150 @@ pub const fn sm75_fa2_d256_lpt_workspace_bytes(batch_size: usize, num_qo_tokens:
 /// Default 64-bit canary pattern for `sm75_p2p_sm_uva_canary` SM-initiated UVA P2P probes.
 pub const SM75_P2P_UVA_CANARY_DEFAULT_PATTERN: u64 = 0x5A3C_96A5_7E1D_C33Cu64;
 
+/* ========================================================================= */
+/* 12. v0.2.1.0 (Contracts C-001 / C-002 / C-003): FA2 D=128 & Muse Limits   */
+/* ========================================================================= */
+
+/// Query tile height (BM=64) for `sm75_fa2_d128_paged_prefill_fp16`.
+pub const SM75_FA2_D128_BM: i32 = 64;
+/// KV tile width (BN=32) for `sm75_fa2_d128_paged_prefill_fp16` / `sm75_fa2_d128_decode_fp16`.
+pub const SM75_FA2_D128_BN: i32 = 32;
+/// Maximum Split-KV partitions supported by `sm75_fa2_d128_decode_fp16`.
+pub const SM75_FA2_D128_MAX_SPLITS: i32 = 64;
+/// Exact row stride in bytes for `kv_dtype = 2` (NVFP4_UNIT_1X16, D=128: 64B E2M1 + 8B E4M3fn).
+pub const SM75_FA2_D128_NVFP4_ROW_BYTES: usize = 72;
+
+/// Required device scratch bytes for Split-KV `sm75_fa2_d128_decode_fp16`
+/// (`partial_o[total_slots * 128]` + `partial_lse[total_slots]`, FP32, 16B aligned).
+/// Clamps `max_splits` to `SM75_FA2_D128_MAX_SPLITS` (64).
+#[inline]
+pub const fn sm75_fa2_d128_decode_scratch_bytes(
+    num_seqs: usize,
+    num_q_heads: usize,
+    max_splits: usize,
+) -> usize {
+    let max_s = SM75_FA2_D128_MAX_SPLITS as usize;
+    let eff_splits = if max_splits > max_s { max_s } else { max_splits };
+    num_seqs * num_q_heads * eff_splits * (128 + 1) * 4
+}
+
+/* ========================================================================= */
+/* 13. v0.2.2.0 (Contracts C-101 & C-102): 56-SM Limits & Fused MoE Prefill  */
+/* ========================================================================= */
+
+/// 56-SM wave-snapped max splits (1-wave=56, 2-wave=112, cap=128) for `sm75_fa2_d128_decode_fp16`.
+pub const SM75_FA2_D128_MAX_SPLITS_56SM: i32 = 128;
+/// Extended max rows (M <= 16) supported by v0.2.2.0 `sm75_skinny_moe_nvfp4_{w13_swiglu,w2_shared_reduce}`.
+pub const SM75_SKINNY_MOE_MAX_M_V0220: i32 = 16;
+/// `quant_kind` for `sm75_moe_prefill_fused_sm75`: Qwen4 NVFP4 (Humming/ModelOpt 1x16 packed).
+pub const SM75_MOE_PREFILL_QUANT_NVFP4: i32 = 0;
+/// `quant_kind` for `sm75_moe_prefill_fused_sm75`: Qwen4 FP8 E4M3 128x128 block-scaled.
+pub const SM75_MOE_PREFILL_QUANT_FP8_BLK128: i32 = 1;
+/// `accum_mode` for `sm75_moe_prefill_fused_sm75`: default FP32 exact HMMA accumulation.
+pub const SM75_MOE_PREFILL_ACCUM_FP32_EXACT: i32 = 0;
+/// `accum_mode` for `sm75_moe_prefill_fused_sm75`: 1/128 prescaled FP16 HMMA (2x throughput).
+pub const SM75_MOE_PREFILL_ACCUM_FP16_PRESCALED: i32 = 1;
+/// Default L2-banding N-tile width for `sm75_moe_prefill_fused_sm75` Stage-3 Down.
+pub const SM75_MOE_PREFILL_DEFAULT_DOWN_BAND_NTILES: i32 = 2;
+
+/// Required device scratch bytes for 56-SM Split-KV `sm75_fa2_d128_decode_fp16`
+/// (clamps `max_splits` to `SM75_FA2_D128_MAX_SPLITS_56SM` = 128).
+#[inline]
+pub const fn sm75_fa2_d128_decode_scratch_bytes_56sm(
+    num_seqs: usize,
+    num_q_heads: usize,
+    max_splits: usize,
+) -> usize {
+    let max_s = SM75_FA2_D128_MAX_SPLITS_56SM as usize;
+    let eff_splits = if max_splits > max_s { max_s } else { max_splits };
+    num_seqs * num_q_heads * eff_splits * (128 + 1) * 4
+}
+
+#[inline]
+const fn align_up_256(n: usize) -> usize {
+    (n + 255) & !255
+}
+
+/// Exact device workspace bytes required by `sm75_moe_prefill_fused_sm75`
+/// (matches the 256B-aligned partition inside `moe_prefill_fused_sm75.cu` byte-for-byte).
+#[inline]
+pub const fn sm75_moe_prefill_fused_workspace_bytes(
+    num_tokens: usize,
+    inter_size: usize,
+    num_experts_local: usize,
+    top_k: usize,
+) -> usize {
+    let total_tasks = num_tokens * top_k;
+    let e = num_experts_local;
+    let max_big = (total_tasks + e * 63 + 63) / 64 + e;
+    let max_32 = e;
+    let max_64 = (total_tasks + 63) / 64 + e + 64;
+    let sz_e = align_up_256(e * 4);
+    let sz_big = align_up_256(max_big * 4);
+    let sz_32 = align_up_256(max_32 * 4);
+    let sz_64 = align_up_256(max_64 * 4);
+    3 * sz_e
+        + 3 * sz_big
+        + 3 * sz_32
+        + 3 * sz_64
+        + align_up_256(total_tasks * 4)
+        + align_up_256(8 * 4)
+        + align_up_256(64 * 4)
+        + align_up_256(total_tasks * inter_size * 2)
+}
+
+/* ========================================================================= */
+/* 14. v0.2.1-beta3 (Contracts C-201 & C-202): INT8-g128 Fused Prefill       */
+/* ========================================================================= */
+
+/// Optional `accum_mode` flag bit (`| 2`) selecting raw unpermuted `[..., K/128, N]`
+/// FP32 scales in `sm75_moe_prefill_fused_int8_g128_sm75` and
+/// `sm75_dense_prefill_int8_g128_fp16out_sm75` (default `0`/`1` uses Humming 8x8 scales).
+pub const SM75_INT8_SCALE_RAW_LAYOUT_BIT: i32 = 2;
+
+/// Exact device workspace bytes required by `sm75_moe_prefill_fused_int8_g128_sm75`
+/// (identical 256B-aligned triple-bucket partition as `sm75_moe_prefill_fused_sm75`).
+#[inline]
+pub const fn sm75_moe_prefill_fused_int8_g128_workspace_bytes(
+    num_tokens: usize,
+    inter_size: usize,
+    num_experts_local: usize,
+    top_k: usize,
+) -> usize {
+    sm75_moe_prefill_fused_workspace_bytes(num_tokens, inter_size, num_experts_local, top_k)
+}
+
+/* ========================================================================= */
+/* 15. v0.2.1 (Contract C-403): QSA Bq=2 & 2-CTA/SM FP32_EXACT NVFP4 MoE     */
+/* ========================================================================= */
+
+/// Queries per union group for `sm75_qsa_plan_bq2_union_blocks` / `sm75_qsa_flash_bq2_g8_bn32_ptx`.
+pub const SM75_QSA_BQ2_GROUP_SIZE: i32 = 2;
+/// Zero-overflow union block capacity for `Bq=2` (`2 * (512 + 1) = 1026`, 8-aligned to 1032).
+pub const SM75_QSA_BQ2_MAX_UNION_BLOCKS: usize = 1032;
+
+/// Exact device workspace bytes required by `sm75_moe_nvfp4_prefill_2cta_fp32_sm75`
+/// (256B-aligned unified all-BM=64 partition; strictly `<= sm75_moe_prefill_fused_workspace_bytes`).
+#[inline]
+pub const fn sm75_moe_nvfp4_prefill_2cta_workspace_bytes(
+    num_tokens: usize,
+    inter_size: usize,
+    num_experts_local: usize,
+    top_k: usize,
+) -> usize {
+    let total_tasks = num_tokens * top_k;
+    let e = num_experts_local;
+    let max_64 = (total_tasks + 63) / 64 + e + 64;
+    let sz_e = align_up_256(e * 4);
+    let sz_64 = align_up_256(max_64 * 4);
+    3 * sz_e
+        + 3 * sz_64
+        + align_up_256(total_tasks * 4)
+        + align_up_256(8 * 4)
+        + align_up_256(64 * 4)
+        + align_up_256(total_tasks * inter_size * 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +927,53 @@ mod tests {
         // batch=4, qo_tokens=4096 -> max_tiles = 128 + 4 = 132 -> 16 + 132*16 = 2128 B
         assert_eq!(sm75_fa2_d256_lpt_workspace_bytes(4, 4096), 2128);
         assert_eq!(sm75_fa2_d256_lpt_workspace_bytes(2, 33), 16 + (2 + 2) * 16);
+    }
+
+    #[test]
+    fn v0210_fa2_d128_constants_and_decode_scratch_bytes() {
+        assert_eq!(SM75_FA2_D128_BM, 64);
+        assert_eq!(SM75_FA2_D128_BN, 32);
+        assert_eq!(SM75_FA2_D128_MAX_SPLITS, 64);
+        assert_eq!(SM75_FA2_D128_NVFP4_ROW_BYTES, 72);
+        // num_seqs=4, num_q_heads=32, max_splits=16 -> 4 * 32 * 16 * 129 * 4 = 1_056_768 B
+        assert_eq!(sm75_fa2_d128_decode_scratch_bytes(4, 32, 16), 1_056_768);
+        // max_splits clamped at 64
+        assert_eq!(
+            sm75_fa2_d128_decode_scratch_bytes(1, 32, 128),
+            sm75_fa2_d128_decode_scratch_bytes(1, 32, 64)
+        );
+    }
+
+    #[test]
+    fn v0220_c102_constants_and_workspace_bytes() {
+        assert_eq!(SM75_FA2_D128_MAX_SPLITS_56SM, 128);
+        assert_eq!(SM75_SKINNY_MOE_MAX_M_V0220, 16);
+        assert_eq!(SM75_MOE_PREFILL_QUANT_NVFP4, 0);
+        assert_eq!(SM75_MOE_PREFILL_QUANT_FP8_BLK128, 1);
+        assert_eq!(SM75_MOE_PREFILL_ACCUM_FP32_EXACT, 0);
+        assert_eq!(SM75_MOE_PREFILL_ACCUM_FP16_PRESCALED, 1);
+        assert_eq!(SM75_MOE_PREFILL_DEFAULT_DOWN_BAND_NTILES, 2);
+        assert_eq!(
+            sm75_fa2_d128_decode_scratch_bytes_56sm(1, 32, 112),
+            32 * 112 * 129 * 4
+        );
+        assert_eq!(
+            sm75_fa2_d128_decode_scratch_bytes_56sm(1, 32, 200),
+            sm75_fa2_d128_decode_scratch_bytes_56sm(1, 32, 128)
+        );
+        let ws = sm75_moe_prefill_fused_workspace_bytes(4096, 128, 128, 8);
+        assert_eq!(ws % 256, 0);
+        assert!(ws > 4096 * 8 * 128 * 2);
+        assert_eq!(
+            sm75_moe_prefill_fused_int8_g128_workspace_bytes(4096, 128, 128, 8),
+            ws
+        );
+        assert_eq!(SM75_INT8_SCALE_RAW_LAYOUT_BIT, 2);
+        assert_eq!(SM75_QSA_BQ2_GROUP_SIZE, 2);
+        assert_eq!(SM75_QSA_BQ2_MAX_UNION_BLOCKS, 1032);
+        let ws_2cta = sm75_moe_nvfp4_prefill_2cta_workspace_bytes(4096, 128, 128, 8);
+        assert_eq!(ws_2cta % 256, 0);
+        assert!(ws_2cta <= ws);
+        assert!(ws_2cta > 4096 * 8 * 128 * 2);
     }
 }

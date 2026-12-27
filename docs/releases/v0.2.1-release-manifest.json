@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "release": "0.2.1",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.2.1",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.2.1",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.2.1",
+  "source_tag": "v0.2.1",
+  "build_date": "2026-12-27",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
+  "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
+  "acknowledgements": [
+    "https://github.com/ztxz16/fastllm/pull/797 (SM75 prefill optimization inspiration)"
+  ],
+  "runtime": {
+    "engine": "sm75-rt (standalone SM75 AOT CUDA engine)",
+    "sm75_rt": "0.2.1",
+    "cuda": "13.2.1",
+    "default_kv_cache_dtype": "fp8",
+    "optional_kv_cache_dtypes": [
+      "nvfp4",
+      "fp16"
+    ],
+    "default_cpu_kv_offload_gib": 16,
+    "default_ssd_cache_enabled": false,
+    "default_gpu_overclocking": false,
+    "python_ml_stack": "none (zero PyTorch / vLLM / FlashInfer in rt images)",
+    "legacy_python_track": "docker/v0.1.8/ synchronized with v0.1.8 stable"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75-rt:v0.2.1-standard",
+      "local_image_id": "sha256:efbfdc1dcf046f50eaee2d6e4d3968a8b84d030700bde7ac4af762de090f2b4f",
+      "size_bytes": 1264794582,
+      "sm75_rt_sha256": "8f4f2b83eb3321151eb882743f8f54fdc26ec387c74653886b516dbc81d2fa36",
+      "aot_lib_sha256": "d2917c1f0f7631df002f4fea219a91beffb6196a171f3d42f1d5e764ed7d271a",
+      "aot_kernels": 833,
+      "humming_kernels": 629,
+      "max_smem_bytes": 47360,
+      "lmem_bytes": 0,
+      "stack_bytes": 0,
+      "offline_ffmpeg": "6.1.1",
+      "context_inputs": 165,
+      "context_hash": "18f2cd71a04edb4804319990b44e45527d57fd68bed11d4e3b6e71be7b2c2e59"
+    },
+    "ultra": {
+      "tag": "vllm-sm75-rt:v0.2.1-ultra",
+      "local_image_id": "sha256:3e349dcd71d902bbaa0d3deb46316787ac0bce049faeb164a4b4dcf082ffb49b",
+      "size_bytes": 4298243216,
+      "base": "vllm-sm75-rt:v0.2.1-standard",
+      "sm75_rt_sha256": "8f4f2b83eb3321151eb882743f8f54fdc26ec387c74653886b516dbc81d2fa36",
+      "aot_lib_sha256": "d2917c1f0f7631df002f4fea219a91beffb6196a171f3d42f1d5e764ed7d271a",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.2.1",
+      "cards": 6,
+      "supported_tp": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "supported_dp": [
+        1,
+        2,
+        4
+      ],
+      "context_inputs": 419,
+      "context_hash": "28f8432a566e77597cd2df41a76a481bb6a11dd73a2e850347d83df7ab2412bc"
+    }
+  },
+  "acceptance": {
+    "standard": [
+      "sm75-rt 0.2.1 verified: libvllm_sm75_aot.so 833/833 sm_75-only kernels strictly 0 B LMEM + 0 B STACK (MAX_SMEM = 47,360 B <= 56 KiB); libhumming_sm75_aot.so 629 kernels 0 B LMEM, STACK <= 96 B; offline ffmpeg 6.1.1 bundled; ZERO_PYTHON_OK",
+      "534/534 cargo test --workspace --offline across 12 crates, tier0_gate.py --strict 11/11 PASS, byte-identical sm75-rt & libvllm_sm75_aot.so across standard & ultra images",
+      "4x Tesla T10 stock-clock (6300 MHz, non-Switch, default FP8 KV, 100% lossless FP16+FP32, zero lossy AR): Qwen4-NVFP4 flat-curve 4K-131K prefill 7,881 / 8,244 / 8,329 / 8,386 / 7,763 / 7,639 tok/s (+70%-+97% vs v0.2.0.0, 4K/2K=1.018x, 7/7 flat-curve PASS); Qwen4-FP8 4K-131K prefill 7,279 / 7,600 / 7,728 / 7,795 / 7,584 / 7,459 tok/s (+70%-+91%, 4K/2K=1.046x); Plain decode C=1 103-108 / C=4 309-317 tok/s; DFlash2-7 @131K prefill 7,926 tok/s, chunk ITL 20.79 ms; mixed coalescing 0 5xx",
+      "Optional L3 V5 O_DIRECT SSD prefix cache (disabled by default; Tier-2 CPU KV offload 16 GiB enabled by default): when enabled, SSD ON vs OFF 4K-131K TTFT delta stays within -3.98% to +1.78% (13/13 gate PASS) with 0% decode stall (131K 106.3 tok/s); cold docker restart Qwen4-NVFP4 4K->1M 24/24 needle recall across 6 tiers, 1M TTFT 17.85 s (56,481 tok/s, 8.4x-9.9x faster, 99.9996% hit, 0 defer timeout, 0 quota skip); Muse-Glimmer 32K 1.21 s (13.3x), 131K 3.03 s (28.5x), 10/10 PASS",
+      "Muse-Glimmer-1.5-30B-NVFP4 native support: 39L SWA-2048 ring + 13L Global KV (2.51M pool), Plain C=1 55.2 (SK 58.4) / C=4 158.7 (SK 164.1), DFlash-2 512 C=1 156.3 tok/s, ephemeral ViT + 2 GiB cache 2.0x, 7/7 functional & long-context suites PASS",
+      "Native video + configurable 1-128 images: 16/32/64 images linear scaling (16,565 tok, 17.82x cache hit, 2.0 MiB O(1) VRAM delta); 16/32-frame & real H.264 MP4 video inference (2.0 MiB O(1) VRAM delta, 1.44x cache hit, MRoPE decode delta & QSA Indexer compressed-K RoPE fixed, honest HTTP 400 audio probe)",
+      "P8-safe NVML PCIe RX/TX throughput CLI (sm75-rt pcie-throughput --json): exact KB/s on 4x T10 while remaining in P8 (9.39-13.05 W), active load RX 197-214 MiB/s / TX 143-146 MiB/s, Xid_delta=0"
+    ],
+    "ultra": [
+      "4.30 GB Ultra image verified ZERO_ML_INFERENCE_STACK_OK and OFFLINE_FFMPEG_AND_VERSION_OK",
+      "All 6 built-in preset cards default to --kv-cache-dtype fp8 + --cpu-kv-offload-gib 16 with nvfp4 KV and L3 V5 SSD cache kept optional (SSD disabled by default); collapsed cards with in-card quick-switch & edit; live PCIe RX/TX telemetry; 0 forbidden UI copy strings",
+      "Go host-broker tests (including fatal rejection frame), 90/90 DSH client bundles, verify-client-bundles (12/12), test-rules, test-metrics, test_ui, and test_v0220_ultra_contract (12/12) PASS",
+      "Live BenchLocal host-broker verified connected=true, ready=true with all 9/9 packs ready and zero ECONNRESET; docker/v0.1.8/ untouched"
+    ]
+  },
+  "context_hash_method": "SHA-256 of the concatenation of UTF-8 relative path, NUL and raw SHA-256 per file in UTF-8 byte order (forward slashes)."
+}

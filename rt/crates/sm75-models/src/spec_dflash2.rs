@@ -25,13 +25,20 @@
 //!   all-edges kernel (`sm75_dflash2_all_edges_partial_f32`) with only 2x host syncs.
 
 use crate::context::{env_int8_cublaslt_prefill, transposed_tc_int8_min_m};
+use crate::muse_glimmer::muse_humming_nvfp4_launch_policy;
+use crate::qwen4_full::{f32_to_fp8_e4m3fn, fuse_nvfp4_w13_scales};
 use crate::spec_gpu::{
-    decode_cols_f16, decode_raw_slice_f16, decode_rows_f16, load_full_f16, p2p_allreduce_fp16,
-    resolve_required, upload_bytes, upload_f16, upload_f32, SpecRuntimeRefs,
+    decode_cols_f16, decode_raw_slice_f16, decode_rows_f16, load_full_f16,
+    p2p_allreduce_fp16_with_peer_scratch, resolve_required, spec_allgather_and_sum_peer_fp16,
+    upload_bytes, upload_f16, upload_f32, DeviceChainVerifyState, SharedTargetLmHead,
+    SpecRuntimeRefs, SPEC_DEVICE_CHAIN_MAX_BATCH,
 };
 use rayon::prelude::*;
 use sm75_aot_sys::types::Sm75HummingInt8GemmArgs;
-use sm75_aot_sys::{Sm75AotLibrary, Sm75HummingGemmKind, SM75_ERR_UNSUPPORTED};
+use sm75_aot_sys::{
+    Sm75AotLibrary, Sm75HummingGemmArgs, Sm75HummingGemmKind, Sm75HummingRepackArgs,
+    Sm75HummingWeightDType, SM75_ERR_UNSUPPORTED,
+};
 use sm75_core::{
     DenseQuantMode, LmHeadQuantMode, Result, Sm75Error, DEFAULT_INT8_SQNR_MIN_DB,
 };
@@ -43,10 +50,11 @@ use sm75_loader::quant_int8::quantize_f32_to_int8_g128_flat;
 use sm75_loader::{
     bf16_bits_to_f32, decode_scale_bytes_to_f32, f16_bits_to_f32, f32_to_f16_bits_clamped,
     fp8_e4m3fn_to_f32, quantize_bf16_to_int8_g128_flat, quantize_fp16_to_int8_g128_flat,
-    resolve_fp8_scale_block_dims, should_never_quantize_tensor, QuantInt8Weight,
+    resolve_fp8_scale_block_dims, should_never_quantize_tensor,
+    transform_humming_nvfp4_weight_scale, wildcard_match, QuantInt8Weight,
     RealCheckpointInspector, SafeDType, INT8_BS_TILE_N, INT8_GROUP_SIZE,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +69,53 @@ const DFLASH2_SM75_ACTIVATION_GAIN: f32 = 32.0;
 const DFLASH2_SM75_RESIDUAL_GAIN: f32 = 256.0;
 const DFLASH2_SM75_HALF_PAYLOAD_LIMIT: f32 = 32752.0;
 const DFLASH2_P2P_SINGLE_CTA_MAX_FP16_ELEMS: usize = 32_768;
+const DFLASH2_P2P_PER_TOK_MAX_TOKENS: usize = 64;
+const DFLASH2_P2P_PER_TOK_HIDDEN_SIZE: usize = 2048;
+
+/// Check whether `(num_tokens, hidden_size)` hits a 1-launch UVA P2P pure-AR fast path in
+/// `sm75_p2p_allreduce_hc_combine_norm_fp16` (`residual == nullptr`):
+/// - Single-CTA path (`elems <= 32_768`, arbitrary `hidden_size`), matching `kSingleCtaMaxFp16Elems`;
+/// - Per-token independent CTA path (`hidden_size == 2048 && num_tokens <= 64`, up to `131_072`
+///   elems), matching `kPerTokMaxTokens = 64, kPerTokHiddenSize = 2048` in `p2p_collectives.cu`
+///   (covers Qwen4 `C=4, K=7 -> t_draft=32, elems=65_536` in 1 kernel launch!).
+#[inline]
+pub(crate) const fn dflash2_p2p_fast_ar_eligible(num_tokens: usize, hidden_size: usize) -> bool {
+    let elems = num_tokens.saturating_mul(hidden_size);
+    elems > 0
+        && (elems & 7) == 0
+        && (elems <= DFLASH2_P2P_SINGLE_CTA_MAX_FP16_ELEMS
+            || (hidden_size == DFLASH2_P2P_PER_TOK_HIDDEN_SIZE
+                && num_tokens <= DFLASH2_P2P_PER_TOK_MAX_TOKENS))
+}
+
+/// Decide whether DFlash2's shared INT8 `lm_head_tp` should quantize `d_mask_h_ptr` via
+/// DynamicGroup128 and dispatch `dispatch_w8a8_int8_weight` (Humming `m8n8k16` IMMA Tensor Core):
+/// - `LmHeadQuantMode::Int8Group128`: `m_mask > 8 || decode_w8a8` (unchanged).
+/// - `LmHeadQuantMode::W8A16`: keeps `m_mask <= 8` (`C=1, K=7 -> m_mask=7`) strictly on exact
+///   `int8_gemv_w8a16_group128`; for `m_mask > 8` (`C=2..4 -> m_mask=14..28`), upgrades to
+///   Humming W8A8 IMMA Tensor Core whenever the weight uses Humming layout (`n % 64 == 0`,
+///   `h % 128 == 0`, `humming_supported == true`), cutting `[28, 62080, 2048]` GEMV latency!
+#[inline]
+pub(crate) fn should_use_lm_head_w8a8_tc(
+    lm: &SharedLmHeadInt8,
+    m_mask: usize,
+    h: usize,
+    decode_w8a8: bool,
+) -> bool {
+    if (h % INT8_GROUP_SIZE) != 0 {
+        return false;
+    }
+    match lm.mode {
+        LmHeadQuantMode::Int8Group128 => m_mask > 8 || decode_w8a8,
+        LmHeadQuantMode::W8A16 => {
+            m_mask > 8
+                && (lm.weight.n % INT8_BS_TILE_N) == 0
+                && lm.weight.bs_is_humming_layout
+                && lm.weight.humming_supported.load(Ordering::Relaxed)
+        }
+        LmHeadQuantMode::Fp16 => false,
+    }
+}
 
 /* ========================================================================= */
 /* Wave R1-B / R1-B.2 (Contract C-R1B.2): Shared SM75 Native INT8 Primitives */
@@ -1466,6 +1521,73 @@ impl FusedSplit3Table {
         }
         Ok(())
     }
+
+    /// Unpack ONLY the K (`out1`) and V (`out2`) columns from a fused `[M, n0 + n1 + n2]` QKV
+    /// output (used by Muse NVFP4 context-KV append hitting Humming `"muse_glimmer"` QKV kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn split_kv_only_fp16(
+        &self,
+        aot: &Sm75AotLibrary,
+        runtime: &CudaRuntime,
+        stream: &CudaStream,
+        fused_in: *const c_void,
+        out1: *mut c_void,
+        out2: *mut c_void,
+        m: usize,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        let total_bytes = (self.n0 + self.n1 + self.n2) * 2;
+        let b0 = self.n0 * 2;
+        let b1 = self.n1 * 2;
+        let b2 = self.n2 * 2;
+        if (self.unit_cols % 8) == 0 {
+            let mut m_off = 0usize;
+            while m_off < m {
+                let cm = (m - m_off).min(self.max_tokens);
+                let in_ptr = (fused_in as *const u8).add(m_off * total_bytes) as *const c_void;
+                let dst1 = (out1 as *mut u8).add(m_off * b1) as *mut c_void;
+                let dst2 = (out2 as *mut u8).add(m_off * b2) as *mut c_void;
+                aot.moe_gather_compact_fp16(
+                    in_ptr,
+                    self.idx1.as_ptr() as *const i32,
+                    self.d_u32_max.as_ptr() as *const u32,
+                    dst1,
+                    (cm * self.u1) as i32,
+                    self.unit_cols as i32,
+                    stream.raw(),
+                )?;
+                aot.moe_gather_compact_fp16(
+                    in_ptr,
+                    self.idx2.as_ptr() as *const i32,
+                    self.d_u32_max.as_ptr() as *const u32,
+                    dst2,
+                    (cm * self.u2) as i32,
+                    self.unit_cols as i32,
+                    stream.raw(),
+                )?;
+                m_off += cm;
+            }
+        } else {
+            for t in 0..m {
+                let src = (fused_in as *const u8).add(t * total_bytes);
+                runtime.memcpy_d2d_async(
+                    (out1 as *mut u8).add(t * b1) as *mut c_void,
+                    src.add(b0) as *const c_void,
+                    b1,
+                    stream,
+                )?;
+                runtime.memcpy_d2d_async(
+                    (out2 as *mut u8).add(t * b2) as *mut c_void,
+                    src.add(b0 + b1) as *const c_void,
+                    b2,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -1488,7 +1610,111 @@ const fn select_ctx_graph_cap(num_tokens: usize) -> Option<usize> {
     }
 }
 
-/// Parsed configuration for a DFlash2 draft checkpoint (`config.json` + `dflash_config`).
+/// ModelOpt quantization config parsed from `config.json -> quantization_config`
+/// (e.g. `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` `W4A16_NVFP4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DFlash2QuantConfig {
+    pub quant_method: String,
+    pub quant_algo: String,
+    pub group_size: usize,
+    pub kv_cache_quant_algo: Option<String>,
+    pub exclude_modules: Vec<String>,
+}
+
+impl DFlash2QuantConfig {
+    /// Canonical Contract C-006 `W4A16_NVFP4` quantization config for
+    /// `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
+    pub fn muse_w4a16_nvfp4_default() -> Self {
+        Self {
+            quant_method: "modelopt".to_string(),
+            quant_algo: "W4A16_NVFP4".to_string(),
+            group_size: 16,
+            kv_cache_quant_algo: None,
+            exclude_modules: vec![
+                "candidate_selector*".to_string(),
+                "*attention_conv*".to_string(),
+                "*mlp_conv*".to_string(),
+                "*embed_tokens*".to_string(),
+                "*lm_head*".to_string(),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn is_w4a16_nvfp4(&self) -> bool {
+        self.quant_method.eq_ignore_ascii_case("modelopt")
+            && self.quant_algo.to_ascii_uppercase().contains("NVFP4")
+            && self.group_size == 16
+    }
+
+    /// Returns `true` when `tensor_or_module_name` matches any glob pattern in `exclude_modules`
+    /// (tested against raw name, optional `model.`-stripped name, and `.weight`/scale-stripped stem).
+    pub fn is_module_excluded(&self, tensor_or_module_name: &str) -> bool {
+        fn strip_suffix(s: &str) -> &str {
+            for sfx in [
+                ".weight_scale_2",
+                ".weight_scale",
+                ".input_scale",
+                ".weight",
+                ".bias",
+            ] {
+                if let Some(stem) = s.strip_suffix(sfx) {
+                    return stem;
+                }
+            }
+            s
+        }
+        let stripped_prefix = tensor_or_module_name
+            .strip_prefix("model.")
+            .unwrap_or(tensor_or_module_name);
+        let candidates = [
+            tensor_or_module_name,
+            stripped_prefix,
+            strip_suffix(tensor_or_module_name),
+            strip_suffix(stripped_prefix),
+        ];
+        self.exclude_modules
+            .iter()
+            .any(|pat| candidates.iter().any(|c| wildcard_match(pat, c)))
+    }
+
+    /// Returns `true` when this config declares `W4A16_NVFP4` and the module is NOT excluded.
+    #[inline]
+    pub fn is_nvfp4_eligible(&self, tensor_or_module_name: &str) -> bool {
+        self.is_w4a16_nvfp4() && !self.is_module_excluded(tensor_or_module_name)
+    }
+}
+
+/// Validated per-rank TP sharding geometry for a DFlash2 draft model (TP1 / TP2 / TP4 / TP8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DFlash2TpSharding {
+    pub tp: usize,
+    pub rank: usize,
+    pub q_heads_local: usize,
+    pub kv_heads_local: usize,
+    pub kv_rank: usize,
+    pub q_dim_local: usize,
+    pub kv_dim_local: usize,
+    pub qkv_dim_local: usize,
+    pub inter_local: usize,
+    pub rank_local: usize,
+    pub num_conv_groups: usize,
+}
+
+/// Zero-copy shared reference to a target model's replicated NVFP4 `embed_tokens` table
+/// (`sm75_nvfp4_embedding_lookup_fp16`, Contract C-003/C-006 for Muse-Glimmer-1.5-30B-NVFP4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharedTargetNvfp4Embed {
+    pub w_packed_addr: usize,
+    pub w_scale_fp8_addr: usize,
+    pub w_scale2: f32,
+    pub apply_unit_rmsnorm: bool,
+    pub rms_eps: f32,
+}
+
+/// Parsed configuration for a DFlash2 draft checkpoint (`config.json` + `dflash_config` +
+/// optional ModelOpt `quantization_config`). Supports both Qwen4 DFlash2-7 and
+/// `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (`block_size=16`, `H=6656`, `W4A16_NVFP4`).
 #[derive(Debug, Clone)]
 pub struct DFlash2DraftConfig {
     pub hidden_size: usize,
@@ -1499,6 +1725,9 @@ pub struct DFlash2DraftConfig {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub sliding_window: usize,
+    pub use_sliding_window: bool,
+    pub max_window_layers: Option<usize>,
+    pub layer_types: Vec<String>,
     pub is_causal: bool,
     pub is_neox_style: bool,
     pub attention_value_scale: f32,
@@ -1507,6 +1736,11 @@ pub struct DFlash2DraftConfig {
     pub rope_theta: f32,
     pub partial_rotary_factor: f32,
     pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub num_target_layers: Option<usize>,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_ids: Vec<u32>,
+    pub pad_token_id: Option<u32>,
     pub block_size: usize,
     pub mask_token_id: u32,
     pub target_layer_ids: Vec<usize>,
@@ -1517,6 +1751,7 @@ pub struct DFlash2DraftConfig {
     pub output_multiplier: f32,
     pub input_embedding_scale: f32,
     pub final_logit_softcapping: Option<f32>,
+    pub quantization: Option<DFlash2QuantConfig>,
 }
 
 impl Default for DFlash2DraftConfig {
@@ -1530,6 +1765,9 @@ impl Default for DFlash2DraftConfig {
             num_key_value_heads: 2,
             head_dim: 128,
             sliding_window: 2048,
+            use_sliding_window: true,
+            max_window_layers: None,
+            layer_types: Vec::new(),
             is_causal: false,
             is_neox_style: true,
             attention_value_scale: 1.0,
@@ -1538,6 +1776,11 @@ impl Default for DFlash2DraftConfig {
             rope_theta: 10_000_000.0,
             partial_rotary_factor: 1.0,
             vocab_size: 248_320,
+            max_position_embeddings: 1_048_576,
+            num_target_layers: None,
+            bos_token_id: None,
+            eos_token_ids: Vec::new(),
+            pad_token_id: None,
             block_size: 8,
             mask_token_id: 248_077,
             target_layer_ids: vec![19, 23, 27, 31, 35],
@@ -1548,11 +1791,163 @@ impl Default for DFlash2DraftConfig {
             output_multiplier: 1.0,
             input_embedding_scale: 1.0,
             final_logit_softcapping: None,
+            quantization: None,
         }
     }
 }
 
 impl DFlash2DraftConfig {
+    /// Exact Contract C-006 configuration for `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
+    pub fn muse_glimmer_1_5_30b_default() -> Self {
+        Self {
+            hidden_size: 6656,
+            target_hidden_size: 6656,
+            intermediate_size: 19968,
+            num_hidden_layers: 5,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            sliding_window: 2048,
+            use_sliding_window: true,
+            max_window_layers: Some(5),
+            layer_types: vec!["sliding_attention".to_string(); 5],
+            is_causal: false,
+            is_neox_style: true,
+            attention_value_scale: 1.0,
+            is_bf16_checkpoint: true,
+            rms_norm_eps: 1e-5,
+            rope_theta: 500_000.0,
+            partial_rotary_factor: 1.0,
+            vocab_size: 202_048,
+            max_position_embeddings: 1_048_576,
+            num_target_layers: Some(52),
+            bos_token_id: Some(200_000),
+            eos_token_ids: vec![200_001, 200_008],
+            pad_token_id: Some(200_018),
+            block_size: 16,
+            mask_token_id: 201_818,
+            target_layer_ids: vec![1, 13, 25, 37, 49],
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 256,
+            selector_top_k: 16,
+            output_multiplier: 1.0,
+            input_embedding_scale: 1.0,
+            final_logit_softcapping: None,
+            quantization: Some(DFlash2QuantConfig::muse_w4a16_nvfp4_default()),
+        }
+    }
+
+    /// True when this config matches the 5-layer Muse-Glimmer-1.5-30B DFlash-2 assistant schema.
+    #[inline]
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.hidden_size == 6656
+            && self.num_hidden_layers == 5
+            && (self.vocab_size == 202_048
+                || self.num_target_layers == Some(52)
+                || self.target_layer_ids.as_slice() == [1, 13, 25, 37, 49])
+    }
+
+    /// True when all draft layers use `sliding_attention` (or `layer_types` is omitted).
+    #[inline]
+    pub fn is_all_sliding_attention(&self) -> bool {
+        self.layer_types.is_empty()
+            || (self.layer_types.len() == self.num_hidden_layers
+                && self.layer_types.iter().all(|t| t == "sliding_attention"))
+    }
+
+    /// True when `quantization_config` declares ModelOpt `W4A16_NVFP4` (`group_size=16`).
+    #[inline]
+    pub fn is_w4a16_nvfp4(&self) -> bool {
+        self.quantization
+            .as_ref()
+            .is_some_and(DFlash2QuantConfig::is_w4a16_nvfp4)
+    }
+
+    /// True when `quantization_config.exclude_modules` excludes `tensor_or_module_name`.
+    #[inline]
+    pub fn is_nvfp4_excluded(&self, tensor_or_module_name: &str) -> bool {
+        self.quantization
+            .as_ref()
+            .is_some_and(|q| q.is_module_excluded(tensor_or_module_name))
+    }
+
+    /// Compute and validate per-rank TP sharding geometry across TP1 / TP2 / TP4 / TP8.
+    pub fn resolve_tp_sharding(&self, tp: usize, rank: usize) -> Result<DFlash2TpSharding> {
+        let tp = tp.max(1);
+        if rank >= tp {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 rank={rank} >= world_size={tp}"
+            )));
+        }
+        if self.num_attention_heads == 0 || self.num_attention_heads % tp != 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 num_attention_heads={} not divisible by tp={tp}",
+                self.num_attention_heads
+            )));
+        }
+        let q_heads_local = self.num_attention_heads / tp;
+
+        let (kv_heads_local, kv_rank) = if self.num_key_value_heads >= tp {
+            if self.num_key_value_heads % tp != 0 {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "DFlash2 num_key_value_heads={} not divisible by tp={tp}",
+                    self.num_key_value_heads
+                )));
+            }
+            (self.num_key_value_heads / tp, rank)
+        } else {
+            if self.num_key_value_heads == 0 || tp % self.num_key_value_heads != 0 {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "DFlash2 tp={tp} not divisible by num_key_value_heads={}",
+                    self.num_key_value_heads
+                )));
+            }
+            (1usize, (rank * self.num_key_value_heads) / tp)
+        };
+
+        if self.intermediate_size == 0 || self.intermediate_size % tp != 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 intermediate_size={} not divisible by tp={tp}",
+                self.intermediate_size
+            )));
+        }
+        let inter_local = self.intermediate_size / tp;
+
+        if self.selector_rank == 0 || self.selector_rank % tp != 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 selector_rank={} not divisible by tp={tp}",
+                self.selector_rank
+            )));
+        }
+        let rank_local = self.selector_rank / tp;
+
+        if self.conv_group_size == 0 || self.hidden_size % self.conv_group_size != 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 hidden_size={} not divisible by conv_group_size={}",
+                self.hidden_size, self.conv_group_size
+            )));
+        }
+        let num_conv_groups = self.hidden_size / self.conv_group_size;
+        let q_dim_local = q_heads_local * self.head_dim;
+        let kv_dim_local = kv_heads_local * self.head_dim;
+        let qkv_dim_local = q_dim_local + 2 * kv_dim_local;
+
+        Ok(DFlash2TpSharding {
+            tp,
+            rank,
+            q_heads_local,
+            kv_heads_local,
+            kv_rank,
+            q_dim_local,
+            kv_dim_local,
+            qkv_dim_local,
+            inter_local,
+            rank_local,
+            num_conv_groups,
+        })
+    }
+
     /// Parse `config.json` in `draft_model_path` (or its parent directory if a file path was passed).
     pub fn load_from_dir(draft_model_path: &Path) -> Result<Self> {
         let dir = if draft_model_path.is_file() {
@@ -1611,6 +2006,18 @@ impl DFlash2DraftConfig {
         }
         if let Some(v) = root.get("sliding_window").and_then(|v| v.as_u64()) {
             cfg.sliding_window = v as usize;
+        }
+        if let Some(v) = root.get("use_sliding_window").and_then(|v| v.as_bool()) {
+            cfg.use_sliding_window = v;
+        }
+        if let Some(v) = root.get("max_window_layers").and_then(|v| v.as_u64()) {
+            cfg.max_window_layers = Some(v as usize);
+        }
+        if let Some(arr) = root.get("layer_types").and_then(|v| v.as_array()) {
+            cfg.layer_types = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect();
         }
         // Matches `qwen3_dflash.py:88-92` (`_dflash_layer_causal`): explicit top-level
         // `config.is_causal` is respected first, then `dflash_config.causal` /
@@ -1680,6 +2087,66 @@ impl DFlash2DraftConfig {
         if let Some(v) = root.get("vocab_size").and_then(|v| v.as_u64()) {
             cfg.vocab_size = v as usize;
         }
+        if let Some(v) = root.get("max_position_embeddings").and_then(|v| v.as_u64()) {
+            cfg.max_position_embeddings = v as usize;
+        }
+        if let Some(v) = root.get("num_target_layers").and_then(|v| v.as_u64()) {
+            cfg.num_target_layers = Some(v as usize);
+        }
+        if let Some(v) = root.get("bos_token_id").and_then(|v| v.as_u64()) {
+            cfg.bos_token_id = Some(v as u32);
+        }
+        if let Some(v) = root.get("eos_token_id") {
+            if let Some(id) = v.as_u64() {
+                cfg.eos_token_ids = vec![id as u32];
+            } else if let Some(arr) = v.as_array() {
+                cfg.eos_token_ids = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect();
+            }
+        }
+        if let Some(v) = root.get("pad_token_id").and_then(|v| v.as_u64()) {
+            cfg.pad_token_id = Some(v as u32);
+        }
+        if let Some(qc) = root.get("quantization_config").and_then(|v| v.as_object()) {
+            let quant_method = qc
+                .get("quant_method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let quant_algo = qc
+                .get("quant_algo")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let group_size = qc
+                .get("group_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16) as usize;
+            let kv_cache_quant_algo = qc
+                .get("kv_cache_quant_algo")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let exclude_modules = qc
+                .get("exclude_modules")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !quant_method.is_empty() || !quant_algo.is_empty() {
+                cfg.quantization = Some(DFlash2QuantConfig {
+                    quant_method,
+                    quant_algo,
+                    group_size,
+                    kv_cache_quant_algo,
+                    exclude_modules,
+                });
+            }
+        }
         if let Some(arr) = root.get("target_layer_ids").and_then(|v| v.as_array()) {
             let ids: Vec<usize> = arr
                 .iter()
@@ -1741,10 +2208,851 @@ impl DFlash2DraftConfig {
     }
 }
 
+/* ========================================================================= */
+/* Contract C-006: Muse Adaptive Draft Controller & Exact Rollback Contracts */
+/* ========================================================================= */
+
+/// Parse `SM75_DFLASH_ADAPTIVE` (`"0"|"false"|"off"|"no"` -> fixed upper bound; default `true`).
+#[inline]
+pub fn parse_dflash_adaptive_env_value(raw: Option<&str>) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        _ => true,
+    }
+}
+
+/// Read `SM75_DFLASH_ADAPTIVE` from environment (defaults to `true` = adaptive enabled).
+#[inline]
+pub fn env_dflash_adaptive() -> bool {
+    parse_dflash_adaptive_env_value(std::env::var("SM75_DFLASH_ADAPTIVE").ok().as_deref())
+}
+
+/// Allowed legal CUDA Graph draft-width buckets (`k` proposed tokens -> `k + 1` verify rows)
+/// for a batch size, matching `fastllm_muse_glimmer.cpp::AllowedDrafts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftWidths {
+    max_limit: usize,
+    widths: Vec<usize>,
+}
+
+impl DraftWidths {
+    /// Build legal descending unique draft widths:
+    /// - `adaptive == true`: `B <= 8` -> `[15, 7, 4, 2, 1]`, `B > 8` -> `[7, 3, 2, 1]`,
+    ///   each truncated to `user_max_spec_tokens` (clamped by `max_block_size - 1`) and deduped.
+    /// - `adaptive == false`: fixed upper bound `[batch_cap]` (`B <= 8`: `limit`, `B > 8`: `limit.min(7)`).
+    pub fn for_batch(
+        batch_size: usize,
+        user_max_spec_tokens: usize,
+        max_block_size: usize,
+        adaptive: bool,
+    ) -> Self {
+        let max_draft = max_block_size.saturating_sub(1).max(1);
+        let user_cap = user_max_spec_tokens.clamp(1, max_draft);
+        let batch_cap = if batch_size <= 8 {
+            user_cap
+        } else {
+            user_cap.min(7)
+        };
+        if !adaptive {
+            return Self {
+                max_limit: batch_cap,
+                widths: vec![batch_cap],
+            };
+        }
+        let template: &[usize] = if batch_size <= 8 {
+            &[15, 7, 4, 2, 1]
+        } else {
+            &[7, 3, 2, 1]
+        };
+        let mut widths = Vec::with_capacity(template.len());
+        for &w in template {
+            let clamped = w.min(batch_cap);
+            if clamped >= 1 && widths.last().copied() != Some(clamped) {
+                widths.push(clamped);
+            }
+        }
+        if widths.is_empty() {
+            widths.push(1);
+        }
+        Self {
+            max_limit: widths[0],
+            widths,
+        }
+    }
+
+    #[inline]
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
+    }
+
+    #[inline]
+    pub fn max_width(&self) -> usize {
+        self.max_limit
+    }
+
+    /// Return the largest legal CUDA Graph bucket `k <= cap` for which `fits_draft_k(k)` returns
+    /// `true`, or `0` (plain decode) if no legal bucket fits (never creates an arbitrary tail graph).
+    pub fn fitting<F>(&self, cap: usize, mut fits_draft_k: F) -> usize
+    where
+        F: FnMut(usize) -> bool,
+    {
+        for &k in &self.widths {
+            if k <= cap && fits_draft_k(k) {
+                return k;
+            }
+        }
+        0
+    }
+}
+
+/// Per-request speculative acceptance EMA (`DraftHistory`) tracking continuation probability.
+#[derive(Debug, Clone)]
+pub struct DraftHistory {
+    pub accept_rate_ema: f64,
+    pub accepted_len_ema: f64,
+    pub ema_alpha: f64,
+    pub rounds: u64,
+    pub total_proposed: u64,
+    pub total_accepted: u64,
+    pub consecutive_low_rounds: u32,
+    pub plain_rounds: u64,
+}
+
+impl Default for DraftHistory {
+    fn default() -> Self {
+        Self {
+            // Optimistic prior avoids initial detour through plain decode on high-acceptance prompts.
+            accept_rate_ema: 0.75,
+            accepted_len_ema: 3.0,
+            ema_alpha: 0.25,
+            rounds: 0,
+            total_proposed: 0,
+            total_accepted: 0,
+            consecutive_low_rounds: 0,
+            plain_rounds: 0,
+        }
+    }
+}
+
+impl DraftHistory {
+    /// Observe one speculative verification round (`proposed` draft tokens, `accepted <= proposed`).
+    pub fn observe(&mut self, proposed: usize, accepted: usize) {
+        let accepted = accepted.min(proposed);
+        self.rounds = self.rounds.saturating_add(1);
+        self.total_proposed = self.total_proposed.saturating_add(proposed as u64);
+        self.total_accepted = self.total_accepted.saturating_add(accepted as u64);
+        if proposed == 0 {
+            return;
+        }
+        // Geometric continuation MLE: `accepted` successes + 1 stopping failure (or Laplace-smoothed
+        // full acceptance when all `proposed` draft tokens match target).
+        let obs_p = if accepted == proposed {
+            (accepted as f64) / (proposed as f64 + 0.25)
+        } else {
+            (accepted as f64) / ((accepted + 1) as f64)
+        };
+        let alpha = if self.rounds == 1 {
+            self.ema_alpha.max(0.50)
+        } else {
+            self.ema_alpha
+        };
+        self.accept_rate_ema = ((1.0 - alpha) * self.accept_rate_ema + alpha * obs_p).clamp(0.0, 0.995);
+        self.accepted_len_ema = (1.0 - alpha) * self.accepted_len_ema + alpha * (accepted as f64);
+        if accepted == 0 {
+            self.consecutive_low_rounds = self.consecutive_low_rounds.saturating_add(1);
+        } else {
+            self.consecutive_low_rounds = 0;
+        }
+    }
+
+    /// Expected committed tokens (`1` bonus/anchor + geometric prefix matches) for draft width `k`.
+    #[inline]
+    pub fn expected_committed(&self, k: usize) -> f64 {
+        if k == 0 {
+            return 1.0;
+        }
+        let p = self.accept_rate_ema.clamp(0.0, 0.995);
+        let mut expected = 1.0f64;
+        let mut pow_p = p;
+        for _ in 0..k {
+            expected += pow_p;
+            pow_p *= p;
+        }
+        expected
+    }
+}
+
+/// Execution mode chosen by [`MuseAdaptiveDraftController::select_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseDecodeMode {
+    /// Run DFlash-2 draft (`draft_width` tokens) + target verify (`verify_width = draft_width + 1`).
+    Speculative,
+    /// Acceptance collapsed so even `k=1` is slower than plain decode; run plain 1-token target
+    /// decode while continuing to capture target features & maintain draft SWA KV history.
+    PlainPerformanceFallback,
+    /// KV headroom or remaining context/output budget cannot fit any legal bucket; run plain decode
+    /// while maintaining draft SWA KV history (never creates an arbitrary tail CUDA Graph).
+    PlainKvConstrained,
+}
+
+/// Per-step decision emitted by [`MuseAdaptiveDraftController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseDraftDecision {
+    pub draft_width: usize,
+    pub verify_width: usize,
+    pub mode: MuseDecodeMode,
+    /// Always `true` for active decode batches: even in Plain fallback, target captures tap-layer
+    /// residuals and updates the drafter's 5-layer SWA KV ring for instant automatic recovery.
+    pub maintain_draft_context: bool,
+    /// `true` when this speculative `k=1` step is a periodic recovery probe out of Plain mode.
+    pub is_probe: bool,
+    /// Optimal draft width prior to KV-headroom step-down / plain fallback.
+    pub chosen_unconstrained: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MuseBatchTimingState {
+    measured_ms: BTreeMap<usize, f64>,
+    width_obs_count: BTreeMap<usize, u32>,
+    spec_ms_per_token: Option<f64>,
+    plain_ms_per_token: Option<f64>,
+    in_plain_mode: bool,
+    plain_steps_since_probe: u32,
+    plain_probe_interval: u32,
+    plain_fallback_events: u64,
+    plain_recovery_events: u64,
+}
+
+impl MuseBatchTimingState {
+    fn new(probe_interval: u32) -> Self {
+        Self {
+            measured_ms: BTreeMap::new(),
+            width_obs_count: BTreeMap::new(),
+            spec_ms_per_token: None,
+            plain_ms_per_token: None,
+            in_plain_mode: false,
+            plain_steps_since_probe: 0,
+            plain_probe_interval: probe_interval.max(1),
+            plain_fallback_events: 0,
+            plain_recovery_events: 0,
+        }
+    }
+
+    fn est_ms(&self, k: usize, batch_size: usize) -> f64 {
+        if let Some(&ms) = self.measured_ms.get(&k) {
+            return ms.max(1e-3);
+        }
+        // Dense target verify is weight-bandwidth-bound (~0.5% per verify row per batch item,
+        // capped at 15%, matching `fastllm_muse_glimmer.cpp:265`), plus ~20% drafter prior.
+        let slope = (0.005 * (batch_size.max(1) as f64)).min(0.15);
+        let draft_overhead = 0.20;
+        let base_ms = if let Some((&ref_k, &ref_ms)) = self.measured_ms.iter().next() {
+            ref_ms / (1.0 + draft_overhead + slope * (ref_k as f64))
+        } else if let Some(plain_cpt) = self.plain_ms_per_token {
+            plain_cpt * (batch_size.max(1) as f64)
+        } else {
+            10.0
+        };
+        (base_ms * (1.0 + draft_overhead + slope * (k as f64))).max(1e-3)
+    }
+
+    /// Record per-width wall-clock latency while discarding the first 2 steps per `(batch_size, k)`
+    /// CUDA Graph bucket (step 1 eager warmup + step 2 CUDA Graph capture) so `100+ ms` capture
+    /// spikes never poison `measured_ms` or permanently ban wide buckets (`k=15` / `k=7`).
+    /// Returns `true` once steady-state timing (`obs_count >= 3`) is active for width `k`.
+    fn observe_width_ms(&mut self, k: usize, elapsed_ms: f64) -> bool {
+        if !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return false;
+        }
+        let cnt = self.width_obs_count.entry(k).or_insert(0);
+        *cnt = cnt.saturating_add(1);
+        if *cnt <= 2 {
+            return false;
+        }
+        let alpha = 0.30;
+        if *cnt == 3 {
+            self.measured_ms.insert(k, elapsed_ms);
+        } else {
+            self.measured_ms
+                .entry(k)
+                .and_modify(|v| {
+                    let prev = *v;
+                    let clamped = elapsed_ms.min(prev * 2.0);
+                    *v = (1.0 - alpha) * prev + alpha * clamped;
+                })
+                .or_insert(elapsed_ms);
+        }
+        true
+    }
+}
+
+/// Adaptive DFlash-2 draft width controller (`SM75_DFLASH_ADAPTIVE=1` default, `0` fixed max)
+/// coordinating batch-optimal width selection, fixed legal CUDA Graph width buckets, KV-headroom
+/// step-down, and automatic Plain-decode fallback & recovery while keeping draft KV history hot.
+#[derive(Debug, Clone)]
+pub struct MuseAdaptiveDraftController {
+    enabled: bool,
+    user_max_spec_tokens: usize,
+    max_block_size: usize,
+    plain_probe_interval: u32,
+    plain_hysteresis: f64,
+    histories: HashMap<u64, DraftHistory>,
+    batch_states: HashMap<(usize, bool), MuseBatchTimingState>,
+}
+
+impl MuseAdaptiveDraftController {
+    /// Construct a controller using `SM75_DFLASH_ADAPTIVE` from the environment (default `true`).
+    pub fn from_env(user_max_spec_tokens: usize, max_block_size: usize) -> Self {
+        Self::new(env_dflash_adaptive(), user_max_spec_tokens, max_block_size)
+    }
+
+    /// Construct a controller with explicit `enabled` toggle (`true` adaptive, `false` fixed max).
+    pub fn new(enabled: bool, user_max_spec_tokens: usize, max_block_size: usize) -> Self {
+        let max_blk = max_block_size.max(2);
+        let max_spec = user_max_spec_tokens.clamp(1, max_blk - 1);
+        Self {
+            enabled,
+            user_max_spec_tokens: max_spec,
+            max_block_size: max_blk,
+            plain_probe_interval: 8,
+            plain_hysteresis: 0.02,
+            histories: HashMap::new(),
+            batch_states: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn with_plain_probe_interval(mut self, interval: u32) -> Self {
+        self.plain_probe_interval = interval.max(1);
+        self
+    }
+
+    #[inline]
+    pub fn allowed_drafts(&self, batch_size: usize) -> DraftWidths {
+        DraftWidths::for_batch(
+            batch_size,
+            self.user_max_spec_tokens,
+            self.max_block_size,
+            self.enabled,
+        )
+    }
+
+    pub fn history(&self, seq_id: u64) -> Option<&DraftHistory> {
+        self.histories.get(&seq_id)
+    }
+
+    pub fn history_mut(&mut self, seq_id: u64) -> &mut DraftHistory {
+        self.histories.entry(seq_id).or_default()
+    }
+
+    pub fn remove_seq(&mut self, seq_id: u64) {
+        self.histories.remove(&seq_id);
+    }
+
+    pub fn reset_seq(&mut self, seq_id: u64) {
+        self.histories.insert(seq_id, DraftHistory::default());
+    }
+
+    pub fn is_in_plain_mode(&self, batch_size: usize, is_greedy: bool) -> bool {
+        self.batch_states
+            .get(&(batch_size, is_greedy))
+            .is_some_and(|s| s.in_plain_mode)
+    }
+
+    pub fn plain_fallback_count(&self, batch_size: usize, is_greedy: bool) -> u64 {
+        self.batch_states
+            .get(&(batch_size, is_greedy))
+            .map_or(0, |s| s.plain_fallback_events)
+    }
+
+    pub fn plain_recovery_count(&self, batch_size: usize, is_greedy: bool) -> u64 {
+        self.batch_states
+            .get(&(batch_size, is_greedy))
+            .map_or(0, |s| s.plain_recovery_events)
+    }
+
+    /// Select the batch-optimal legal CUDA Graph draft width (`0` for Plain decode, or one of
+    /// `allowed_drafts(batch).widths()`), automatically stepping down if KV headroom is insufficient
+    /// and switching to Plain decode when `k=1` is slower than plain decode.
+    pub fn select_decision<F>(
+        &mut self,
+        seq_ids: &[u64],
+        is_greedy: bool,
+        max_remaining_draft_cap: usize,
+        mut kv_fits_verify_width: F,
+    ) -> MuseDraftDecision
+    where
+        F: FnMut(usize) -> bool,
+    {
+        let batch_size = seq_ids.len();
+        if batch_size == 0 {
+            return MuseDraftDecision {
+                draft_width: 0,
+                verify_width: 1,
+                mode: MuseDecodeMode::PlainKvConstrained,
+                maintain_draft_context: false,
+                is_probe: false,
+                chosen_unconstrained: 0,
+            };
+        }
+
+        let allowed = self.allowed_drafts(batch_size);
+        if !self.enabled {
+            let fixed_k = allowed.max_width();
+            let fits = fixed_k <= max_remaining_draft_cap && kv_fits_verify_width(fixed_k + 1);
+            return if fits {
+                MuseDraftDecision {
+                    draft_width: fixed_k,
+                    verify_width: fixed_k + 1,
+                    mode: MuseDecodeMode::Speculative,
+                    maintain_draft_context: true,
+                    is_probe: false,
+                    chosen_unconstrained: fixed_k,
+                }
+            } else {
+                MuseDraftDecision {
+                    draft_width: 0,
+                    verify_width: 1,
+                    mode: MuseDecodeMode::PlainKvConstrained,
+                    maintain_draft_context: true,
+                    is_probe: false,
+                    chosen_unconstrained: fixed_k,
+                }
+            };
+        }
+
+        for &id in seq_ids {
+            self.histories.entry(id).or_default();
+        }
+        let probe_interval = self.plain_probe_interval;
+        let state = self
+            .batch_states
+            .entry((batch_size, is_greedy))
+            .or_insert_with(|| MuseBatchTimingState::new(probe_interval));
+
+        // Evaluate legal buckets ascending so a wider bucket only wins when throughput improves
+        // by > 0.5% (prevents wasting compute on tiny tail probabilities).
+        let mut chosen_k = *allowed.widths().last().unwrap_or(&1);
+        let mut best_tps = -1.0f64;
+        for &k in allowed.widths().iter().rev() {
+            let expected_tokens: f64 = seq_ids
+                .iter()
+                .map(|id| self.histories[id].expected_committed(k))
+                .sum();
+            let est_ms = state.est_ms(k, batch_size);
+            let tps = expected_tokens / est_ms;
+            if best_tps < 0.0 || tps > best_tps * 1.005 {
+                best_tps = tps;
+                chosen_k = k;
+            }
+        }
+
+        // Fit into a legal CUDA Graph bucket <= `min(chosen_k, max_remaining_draft_cap)`.
+        let cap = chosen_k.min(max_remaining_draft_cap);
+        let fit_k = allowed.fitting(cap, |k| kv_fits_verify_width(k + 1));
+        if fit_k == 0 {
+            return MuseDraftDecision {
+                draft_width: 0,
+                verify_width: 1,
+                mode: MuseDecodeMode::PlainKvConstrained,
+                maintain_draft_context: true,
+                is_probe: false,
+                chosen_unconstrained: chosen_k,
+            };
+        }
+
+        if chosen_k >= 2 {
+            if state.in_plain_mode {
+                state.in_plain_mode = false;
+                state.plain_steps_since_probe = 0;
+                state.plain_probe_interval = self.plain_probe_interval;
+                state.plain_recovery_events = state.plain_recovery_events.saturating_add(1);
+            }
+            return MuseDraftDecision {
+                draft_width: fit_k,
+                verify_width: fit_k + 1,
+                mode: MuseDecodeMode::Speculative,
+                maintain_draft_context: true,
+                is_probe: false,
+                chosen_unconstrained: chosen_k,
+            };
+        }
+
+        // Acceptance collapsed to `chosen_k == 1`: evaluate Plain fallback & periodic recovery probe.
+        if state.in_plain_mode {
+            if state.plain_steps_since_probe >= state.plain_probe_interval {
+                state.plain_steps_since_probe = 0;
+                return MuseDraftDecision {
+                    draft_width: fit_k,
+                    verify_width: fit_k + 1,
+                    mode: MuseDecodeMode::Speculative,
+                    maintain_draft_context: true,
+                    is_probe: true,
+                    chosen_unconstrained: chosen_k,
+                };
+            }
+            return MuseDraftDecision {
+                draft_width: 0,
+                verify_width: 1,
+                mode: MuseDecodeMode::PlainPerformanceFallback,
+                maintain_draft_context: true,
+                is_probe: false,
+                chosen_unconstrained: chosen_k,
+            };
+        }
+
+        if let Some(spec_cpt) = state.spec_ms_per_token {
+            match state.plain_ms_per_token {
+                None => {
+                    // Price ordinary decode once when acceptance collapses to `k == 1`.
+                    return MuseDraftDecision {
+                        draft_width: 0,
+                        verify_width: 1,
+                        mode: MuseDecodeMode::PlainPerformanceFallback,
+                        maintain_draft_context: true,
+                        is_probe: false,
+                        chosen_unconstrained: chosen_k,
+                    };
+                }
+                Some(plain_cpt) if spec_cpt > plain_cpt * (1.0 + self.plain_hysteresis) => {
+                    state.in_plain_mode = true;
+                    state.plain_steps_since_probe = 0;
+                    state.plain_fallback_events = state.plain_fallback_events.saturating_add(1);
+                    return MuseDraftDecision {
+                        draft_width: 0,
+                        verify_width: 1,
+                        mode: MuseDecodeMode::PlainPerformanceFallback,
+                        maintain_draft_context: true,
+                        is_probe: false,
+                        chosen_unconstrained: chosen_k,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        MuseDraftDecision {
+            draft_width: fit_k,
+            verify_width: fit_k + 1,
+            mode: MuseDecodeMode::Speculative,
+            maintain_draft_context: true,
+            is_probe: false,
+            chosen_unconstrained: chosen_k,
+        }
+    }
+
+    /// Record observed verification outcomes & wall-clock latency for a speculative step.
+    pub fn observe_spec_step(
+        &mut self,
+        seq_ids: &[u64],
+        is_greedy: bool,
+        draft_width: usize,
+        proposed_per_seq: &[usize],
+        accepted_per_seq: &[usize],
+        elapsed_ms: f64,
+    ) {
+        let batch_size = seq_ids.len();
+        if batch_size == 0 || draft_width == 0 {
+            return;
+        }
+        let mut total_committed = 0usize;
+        let mut ema_sum = 0.0f64;
+        for (idx, &seq_id) in seq_ids.iter().enumerate() {
+            let prop = proposed_per_seq.get(idx).copied().unwrap_or(draft_width);
+            let acc = accepted_per_seq.get(idx).copied().unwrap_or(0).min(prop);
+            let hist = self.histories.entry(seq_id).or_default();
+            hist.observe(prop, acc);
+            total_committed += 1 + acc;
+            ema_sum += hist.accept_rate_ema;
+        }
+        let probe_interval = self.plain_probe_interval;
+        let state = self
+            .batch_states
+            .entry((batch_size, is_greedy))
+            .or_insert_with(|| MuseBatchTimingState::new(probe_interval));
+        let steady_state = state.observe_width_ms(draft_width, elapsed_ms);
+        if (steady_state || state.in_plain_mode)
+            && elapsed_ms.is_finite()
+            && elapsed_ms > 0.0
+            && total_committed > 0
+        {
+            let obs_cpt = elapsed_ms / (total_committed as f64);
+            let alpha = if state.in_plain_mode { 0.60 } else { 0.30 };
+            state.spec_ms_per_token = Some(match state.spec_ms_per_token {
+                Some(prev) => (1.0 - alpha) * prev + alpha * obs_cpt,
+                None => obs_cpt,
+            });
+            if state.in_plain_mode {
+                let mean_ema = ema_sum / (batch_size as f64);
+                let faster_than_plain = state
+                    .plain_ms_per_token
+                    .is_some_and(|plain_cpt| obs_cpt <= plain_cpt * (1.0 - self.plain_hysteresis));
+                if faster_than_plain || mean_ema >= 0.35 {
+                    state.in_plain_mode = false;
+                    state.plain_steps_since_probe = 0;
+                    state.plain_probe_interval = self.plain_probe_interval;
+                    state.plain_recovery_events = state.plain_recovery_events.saturating_add(1);
+                } else {
+                    state.plain_probe_interval = (state.plain_probe_interval.saturating_mul(2)).min(32);
+                }
+            }
+        }
+    }
+
+    /// Record observed wall-clock latency for a Plain 1-token decode step (while draft KV history
+    /// continues updating via target residual capture).
+    pub fn observe_plain_step(&mut self, seq_ids: &[u64], is_greedy: bool, elapsed_ms: f64) {
+        let batch_size = seq_ids.len();
+        if batch_size == 0 {
+            return;
+        }
+        for &seq_id in seq_ids {
+            let hist = self.histories.entry(seq_id).or_default();
+            hist.plain_rounds = hist.plain_rounds.saturating_add(1);
+        }
+        let probe_interval = self.plain_probe_interval;
+        let state = self
+            .batch_states
+            .entry((batch_size, is_greedy))
+            .or_insert_with(|| MuseBatchTimingState::new(probe_interval));
+        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            let obs_cpt = elapsed_ms / (batch_size as f64);
+            let alpha = 0.30;
+            state.plain_ms_per_token = Some(match state.plain_ms_per_token {
+                Some(prev) => (1.0 - alpha) * prev + alpha * obs_cpt,
+                None => obs_cpt,
+            });
+        }
+        if state.in_plain_mode {
+            state.plain_steps_since_probe = state.plain_steps_since_probe.saturating_add(1);
+        }
+    }
+}
+
+/// Target residual-stream capture plan exposed to `muse_glimmer.rs` / `sm75-engine` so each tapped
+/// target layer (default `[1, 13, 25, 37, 49]`, post-MLP residual before successor RMSNorm) packs
+/// cleanly into `d_dflash_aux [total_rows, 5 * hidden_size]` FP16.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseResidualCapturePlan {
+    pub target_layer_ids: Vec<usize>,
+    pub hidden_size: usize,
+    pub fc_in_dim: usize,
+    pub verify_width: usize,
+}
+
+impl MuseResidualCapturePlan {
+    pub fn new(target_layer_ids: Vec<usize>, hidden_size: usize, verify_width: usize) -> Self {
+        let fc_in_dim = target_layer_ids.len() * hidden_size;
+        Self {
+            target_layer_ids,
+            hidden_size,
+            fc_in_dim,
+            verify_width: verify_width.max(1),
+        }
+    }
+
+    /// Return the tap slot index (`0..target_layer_ids.len()`) if `layer_idx` should be captured.
+    #[inline]
+    pub fn capture_slot(&self, layer_idx: usize) -> Option<usize> {
+        self.target_layer_ids.iter().position(|&id| id == layer_idx)
+    }
+
+    /// Total FP16 bytes required for `d_dflash_aux` across `total_rows`.
+    #[inline]
+    pub fn aux_buffer_bytes(&self, total_rows: usize) -> usize {
+        total_rows.saturating_mul(self.fc_in_dim).saturating_mul(2)
+    }
+
+    /// Byte offset inside `d_dflash_aux` for `(row, tap_slot)` FP16 slice `[hidden_size]`.
+    #[inline]
+    pub fn row_byte_offset(&self, row: usize, tap_slot: usize) -> usize {
+        (row.saturating_mul(self.fc_in_dim) + tap_slot.saturating_mul(self.hidden_size))
+            .saturating_mul(2)
+    }
+}
+
+/// Exact Global Paged KV rollback coordinates for Muse's 13 Global NoPE layers (`l % 4 == 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseGlobalPagedRewind {
+    pub page_size: u32,
+    pub pages_before: u32,
+    pub pages_to_keep: u32,
+    pub pages_to_release: u32,
+    pub new_last_page_len: u32,
+    pub committed_len: u32,
+}
+
+/// Exact SWA-2048 Ring KV rollback coordinates for Muse's 39 SWA layers (`l % 4 != 3`) and
+/// the 5-layer DFlash-2 SWA draft KV ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseSwaRingRewind {
+    pub window_size: u32,
+    pub ring_capacity: u32,
+    pub new_committed_len: u32,
+    pub new_ring_cursor: u32,
+    /// `true` when speculative write of `verify_width` tokens could not overwrite any live token
+    /// inside `[new_committed_len - window_size + 1 .. new_committed_len]` (guaranteed when
+    /// `pre_verify_len + verify_width <= ring_capacity` or `ring_capacity >= window_size + verify_width - 1`).
+    pub wrap_safe: bool,
+    /// Whole pages eligible for deferred sliding-window eviction after rollback completes.
+    pub paged_swa_drop_pages: u32,
+}
+
+/// Input specification for computing a single sequence's exact speculative verification rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseSeqRollbackSpec {
+    pub seq_slot: u32,
+    pub pre_verify_len: u32,
+    pub verify_width: u32,
+    pub accepted_drafts: u32,
+    pub remaining_output_budget: Option<u32>,
+    pub verify_row_offset: usize,
+}
+
+/// Coordinated rollback plan shared by `muse_glimmer.rs` (39 SWA + 13 Global Paged layers),
+/// `sm75-engine` (KV page release), and `Qwen4DFlash2GpuDrafter` (5-layer SWA ring commit/rewind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseRollbackPlan {
+    pub seq_slot: u32,
+    pub verify_width: u32,
+    pub keep: u32,
+    pub discard: u32,
+    pub committed_len: u32,
+    pub commit_row_offset: usize,
+    pub global_paged: MuseGlobalPagedRewind,
+    pub swa_ring: MuseSwaRingRewind,
+}
+
+impl MuseRollbackPlan {
+    /// Compute exact rollback for `keep <= verify_width` and `discard = verify_width - keep` across
+    /// both Global Paged KV (`page_size`, e.g. 16) and SWA-2048 Ring KV (`swa_window = 2048`).
+    pub fn compute(
+        spec: MuseSeqRollbackSpec,
+        page_size: u32,
+        swa_window: u32,
+        swa_ring_capacity: u32,
+    ) -> Result<Self> {
+        if spec.verify_width == 0 || page_size == 0 || swa_window == 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "invalid MuseRollbackPlan args: verify_width={}, page_size={}, swa_window={}",
+                spec.verify_width, page_size, swa_window
+            )));
+        }
+        let budget = spec.remaining_output_budget.unwrap_or(spec.verify_width).max(1);
+        let max_valid = spec.verify_width.min(budget);
+        let keep = (1u32.saturating_add(spec.accepted_drafts)).min(max_valid).max(1);
+        let discard = spec.verify_width - keep;
+        let len_before = spec.pre_verify_len.saturating_add(spec.verify_width);
+        let committed_len = spec.pre_verify_len.saturating_add(keep);
+
+        let pages_before = len_before.div_ceil(page_size);
+        let pages_to_keep = committed_len.div_ceil(page_size);
+        let pages_to_release = pages_before.saturating_sub(pages_to_keep);
+        let new_last_page_len = committed_len - (pages_to_keep - 1) * page_size;
+
+        let ring_cap = swa_ring_capacity.max(swa_window);
+        let wrap_safe = len_before <= ring_cap
+            || ring_cap >= swa_window.saturating_add(spec.verify_width.saturating_sub(1));
+        let paged_swa_drop_pages = committed_len.saturating_sub(swa_window) / page_size;
+
+        Ok(Self {
+            seq_slot: spec.seq_slot,
+            verify_width: spec.verify_width,
+            keep,
+            discard,
+            committed_len,
+            commit_row_offset: spec.verify_row_offset,
+            global_paged: MuseGlobalPagedRewind {
+                page_size,
+                pages_before,
+                pages_to_keep,
+                pages_to_release,
+                new_last_page_len,
+                committed_len,
+            },
+            swa_ring: MuseSwaRingRewind {
+                window_size: swa_window,
+                ring_capacity: ring_cap,
+                new_committed_len: committed_len,
+                new_ring_cursor: committed_len % ring_cap,
+                wrap_safe,
+                paged_swa_drop_pages,
+            },
+        })
+    }
+}
+
+/// DFlash2 linear weight supporting Qwen4 FP16/INT8 (`Dense`) AND checkpoint-native ModelOpt
+/// `W4A16_NVFP4` (`group_size=16`, Humming SM75 AOT `"muse_glimmer"`).
+pub(crate) enum DFlash2LinearWeight {
+    Dense(DenseLinearWeight),
+    Nvfp4 {
+        repacked: DeviceBuffer,
+        scale: DeviceBuffer,
+        scale2: DeviceBuffer,
+        shape_n: usize,
+        shape_k: usize,
+    },
+}
+
+impl DFlash2LinearWeight {
+    #[inline]
+    pub(crate) fn is_w8a8(&self) -> bool {
+        matches!(self, Self::Dense(w) if w.is_w8a8())
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_w8a16(&self) -> bool {
+        matches!(self, Self::Dense(w) if w.is_w8a16())
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_fp16(&self) -> bool {
+        matches!(self, Self::Dense(w) if w.is_fp16())
+    }
+
+    #[inline]
+    pub(crate) fn is_nvfp4(&self) -> bool {
+        matches!(self, Self::Nvfp4 { .. })
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn as_int8_flat(&self) -> Option<&Int8FlatWeight> {
+        match self {
+            Self::Dense(w) => w.as_int8_flat(),
+            Self::Nvfp4 { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Dense(w) => w.vram_bytes(),
+            Self::Nvfp4 {
+                repacked,
+                scale,
+                scale2,
+                ..
+            } => repacked.len() + scale.len() + scale2.len(),
+        }
+    }
+}
+
 struct DFlash2ConvWeights {
-    base_prepare: DeviceBuffer,   // FP16 [taps, hidden_size]
-    base_finish: DeviceBuffer,    // FP16 [taps, hidden_size]
-    proj_both: DenseLinearWeight, // FP16 or INT8 Group128 [2 * taps * num_groups, hidden_size]
+    base_prepare: DeviceBuffer,     // FP16 [taps, hidden_size]
+    base_finish: DeviceBuffer,      // FP16 [taps, hidden_size]
+    proj_both: DFlash2LinearWeight, // FP16 (Muse excluded) or INT8 Group128 [2 * taps * num_groups, H]
 }
 
 impl DFlash2ConvWeights {
@@ -1755,16 +3063,21 @@ impl DFlash2ConvWeights {
 
 enum DFlash2QkvWeights {
     Split {
-        q_proj: DenseLinearWeight, // [q_heads_local * head_dim, H]
-        k_proj: DenseLinearWeight, // [kv_heads_local * head_dim, H]
-        v_proj: DenseLinearWeight, // [kv_heads_local * head_dim, H]
+        q_proj: DFlash2LinearWeight, // [q_heads_local * head_dim, H]
+        k_proj: DFlash2LinearWeight, // [kv_heads_local * head_dim, H]
+        v_proj: DFlash2LinearWeight, // [kv_heads_local * head_dim, H]
     },
-    /// Wave R1-B.2 fused single-copy INT8 weights:
+    /// Wave R1-B.2 fused single-copy INT8 weights (Qwen4 DFlash2-7):
     /// - `qkv_proj [q_dim + 2 * kv_dim, H]` (draft `M=8` W8A16, batched `M>8` Humming `(768, 2048)`);
     /// - `kv_proj [2 * kv_dim, H]` (context `M<=8` W8A16, prefill `M>8` Humming `(256, 2048)` `sk=1`).
     FusedInt8 {
-        qkv_proj: DenseLinearWeight,
-        kv_proj: DenseLinearWeight,
+        qkv_proj: DFlash2LinearWeight,
+        kv_proj: DFlash2LinearWeight,
+    },
+    /// Contract C-006 fused single-copy `W4A16_NVFP4` weight for Muse-Glimmer DFlash-2 assistant,
+    /// hitting the exact registered Humming AOT `"muse_glimmer"` QKV kernel (`6144/3072/1536/768 x 6656`).
+    FusedNvfp4 {
+        qkv_proj: DFlash2LinearWeight,
     },
 }
 
@@ -1778,6 +3091,7 @@ impl DFlash2QkvWeights {
                 v_proj,
             } => q_proj.vram_bytes() + k_proj.vram_bytes() + v_proj.vram_bytes(),
             Self::FusedInt8 { qkv_proj, kv_proj } => qkv_proj.vram_bytes() + kv_proj.vram_bytes(),
+            Self::FusedNvfp4 { qkv_proj } => qkv_proj.vram_bytes(),
         }
     }
 
@@ -1790,6 +3104,7 @@ impl DFlash2QkvWeights {
                 v_proj,
             } => q_proj.is_w8a8() || k_proj.is_w8a8() || v_proj.is_w8a8(),
             Self::FusedInt8 { qkv_proj, kv_proj } => qkv_proj.is_w8a8() || kv_proj.is_w8a8(),
+            Self::FusedNvfp4 { .. } => false,
         }
     }
 
@@ -1798,6 +3113,7 @@ impl DFlash2QkvWeights {
         match self {
             Self::Split { k_proj, v_proj, .. } => k_proj.is_w8a8() && v_proj.is_w8a8(),
             Self::FusedInt8 { kv_proj, .. } => kv_proj.is_w8a8(),
+            Self::FusedNvfp4 { .. } => false,
         }
     }
 
@@ -1806,7 +3122,13 @@ impl DFlash2QkvWeights {
         match self {
             Self::Split { k_proj, v_proj, .. } => k_proj.is_w8a8() || v_proj.is_w8a8(),
             Self::FusedInt8 { kv_proj, .. } => kv_proj.is_w8a8(),
+            Self::FusedNvfp4 { .. } => false,
         }
+    }
+
+    #[inline]
+    fn is_nvfp4(&self) -> bool {
+        matches!(self, Self::FusedNvfp4 { .. })
     }
 }
 
@@ -1818,10 +3140,10 @@ struct DFlash2LayerWeights {
     qkv: DFlash2QkvWeights,
     q_norm: DeviceBuffer,                   // FP16 [head_dim]
     k_norm: DeviceBuffer,                   // FP16 [head_dim]
-    o_proj: DenseLinearWeight,              // [H, q_heads_local * head_dim]
+    o_proj: DFlash2LinearWeight,            // [H, q_heads_local * head_dim]
     sink_bias: Option<DeviceBuffer>,        // FP32 [q_heads_local]
-    gate_up_proj: DenseLinearWeight,        // [2 * inter_local, H]
-    down_proj: DenseLinearWeight,           // [H, inter_local]
+    gate_up_proj: DFlash2LinearWeight,      // [2 * inter_local, H]
+    down_proj: DFlash2LinearWeight,         // [H, inter_local]
     down_proj_l2_bound: f32,                // max_row ||down_proj_local[row,:]||_2
 }
 
@@ -2018,10 +3340,73 @@ unsafe fn gemm_f16_nt(
         .gemm_f16_row_major_nt(m as i32, n as i32, k as i32, 1.0, a, b, 0.0, c)
 }
 
-/// Dispatch a `DenseLinearWeight` using SM75 Transposed TC INT8 IMMA on `M in 2..=8` when
-/// pre-quantized `(a_int8, a_scale)` are supplied, zero-act-quant `W8A16` on `M == 1 && !decode_w8a8`,
-/// pre-quantized `(a_int8, a_scale)` (with Humming `m8n8k16` + Stream-K on `M > 8`) when W8A8,
-/// `int8_gemv_w8a16_group128` when W8A16, or FP16 `gemm_f16_nt` when FP16.
+/// Dispatch a Humming SM75 AOT `W4A16_NVFP4` (`1x16`) dense projection (`"muse_glimmer"`).
+/// Uses runtime `num_sms`-aware `muse_humming_nvfp4_launch_policy` so Muse DFlash-2 assistant
+/// projections (`N = 1536/3072`) saturate all 56 SMs on Tesla T10 via Stream-K at `m <= 16`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dflash2_dispatch_nvfp4_humming(
+    refs: &SpecRuntimeRefs<'_>,
+    num_sms: u32,
+    locks: *mut i32,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_fp16: *const c_void,
+    repacked_ptr: *const c_void,
+    scale_ptr: *const c_void,
+    scale2_ptr: *const c_void,
+    c_fp16: *mut c_void,
+) -> Result<()> {
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    let (use_sk, bm) = muse_humming_nvfp4_launch_policy(m, n, num_sms, !locks.is_null(), false);
+    let mut args = Sm75HummingGemmArgs {
+        a: a_fp16,
+        b: repacked_ptr,
+        c: c_fp16,
+        bs: scale_ptr,
+        bs2: scale2_ptr,
+        sorted_ids: std::ptr::null(),
+        expert_ids: std::ptr::null(),
+        num_tokens_padded: std::ptr::null(),
+        expert_layout: std::ptr::null(),
+        routed_scale: std::ptr::null(),
+        locks: if use_sk != 0 {
+            locks
+        } else {
+            std::ptr::null_mut()
+        },
+        shape_m: m as u32,
+        shape_n: n as u32,
+        shape_k: k as u32,
+        num_experts: 0,
+        top_k: 1,
+        num_sms,
+        gemm_kind: Sm75HummingGemmKind::Dense as i32,
+        weight_dtype: Sm75HummingWeightDType::Nvfp4E2M1 as i32,
+        use_routed_scale: 0,
+        use_stream_k: use_sk,
+    };
+    match refs.aot.humming_gemm_bm(&args, bm, refs.stream.raw()) {
+        Ok(()) => Ok(()),
+        Err(Sm75Error::AotKernel {
+            status: SM75_ERR_UNSUPPORTED,
+            ..
+        }) if bm != 16 || args.use_stream_k != 0 => {
+            args.use_stream_k = 0;
+            args.locks = std::ptr::null_mut();
+            refs.aot.humming_gemm_bm(&args, 16, refs.stream.raw())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Dispatch a `DFlash2LinearWeight` using Humming NVFP4 (`"muse_glimmer"`), SM75 Transposed TC
+/// INT8 IMMA on `M in 2..=8` when pre-quantized `(a_int8, a_scale)` are supplied, zero-act-quant
+/// `W8A16` on `M == 1 && !decode_w8a8`, pre-quantized `(a_int8, a_scale)` (with Humming `m8n8k16`
+/// + Stream-K on `M > 8`) when W8A8, `int8_gemv_w8a16_group128` when W8A16, or FP16 `gemm_f16_nt`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn dflash2_linear_prequant(
@@ -2035,15 +3420,40 @@ unsafe fn dflash2_linear_prequant(
     a_fp16: *const c_void,
     a_int8: *const i8,
     a_scale: *const f32,
-    w: &DenseLinearWeight,
+    w: &DFlash2LinearWeight,
     c_fp16: *mut c_void,
 ) -> Result<()> {
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
     match w {
-        DenseLinearWeight::Fp16(buf) => gemm_f16_nt(refs, m, n, k, a_fp16, buf.as_ptr(), c_fp16),
-        DenseLinearWeight::Int8W8A8(flat) => {
+        DFlash2LinearWeight::Nvfp4 {
+            repacked,
+            scale,
+            scale2,
+            shape_n,
+            shape_k,
+        } => {
+            debug_assert_eq!(*shape_n, n);
+            debug_assert_eq!(*shape_k, k);
+            dflash2_dispatch_nvfp4_humming(
+                refs,
+                num_sms,
+                locks,
+                m,
+                n,
+                k,
+                a_fp16,
+                repacked.as_ptr(),
+                scale.as_ptr(),
+                scale2.as_ptr(),
+                c_fp16,
+            )
+        }
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(buf)) => {
+            gemm_f16_nt(refs, m, n, k, a_fp16, buf.as_ptr(), c_fp16)
+        }
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A8(flat)) => {
             let use_tc_i8 = !a_int8.is_null()
                 && !a_scale.is_null()
                 && can_use_transposed_tc_int8_m2_8_for_mode(
@@ -2082,21 +3492,24 @@ unsafe fn dflash2_linear_prequant(
                 )
             }
         }
-        DenseLinearWeight::Int8W8A16(flat) => refs.aot.int8_gemv_w8a16_group128(
-            a_fp16,
-            flat.qweight_flat.as_ptr() as *const i8,
-            flat.w_scale.as_ptr() as *const f32,
-            c_fp16,
-            m as i32,
-            n as i32,
-            k as i32,
-            i32::from(flat.bs_is_humming_layout),
-            refs.stream.raw(),
-        ),
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A16(flat)) => {
+            refs.aot.int8_gemv_w8a16_group128(
+                a_fp16,
+                flat.qweight_flat.as_ptr() as *const i8,
+                flat.w_scale.as_ptr() as *const f32,
+                c_fp16,
+                m as i32,
+                n as i32,
+                k as i32,
+                i32::from(flat.bs_is_humming_layout),
+                refs.stream.raw(),
+            )
+        }
     }
 }
 
-/// Dispatch a `DenseLinearWeight` from FP16 activations `a_fp16`:
+/// Dispatch a `DFlash2LinearWeight` from FP16 activations `a_fp16`:
+/// - `Nvfp4`: Humming SM75 AOT `W4A16_NVFP4` (`"muse_glimmer"`).
 /// - `Int8W8A8`: `M in 2..=8` with `has_transposed_tc_gemm()` -> quantize + SM75 Transposed TC IMMA;
 ///   `M == 1 && !decode_w8a8` -> zero-act-quant `int8_gemv_w8a16_group128`;
 ///   `M > 8 || decode_w8a8` -> quantize into `(d_act_q, d_act_s)` + Humming `m8n8k16` (`sk=1` for skinny-N) / `__dp4a`.
@@ -2115,15 +3528,40 @@ unsafe fn dflash2_linear_auto(
     a_fp16: *const c_void,
     d_act_q: *mut i8,
     d_act_s: *mut f32,
-    w: &DenseLinearWeight,
+    w: &DFlash2LinearWeight,
     c_fp16: *mut c_void,
 ) -> Result<()> {
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
     match w {
-        DenseLinearWeight::Fp16(buf) => gemm_f16_nt(refs, m, n, k, a_fp16, buf.as_ptr(), c_fp16),
-        DenseLinearWeight::Int8W8A8(flat) => {
+        DFlash2LinearWeight::Nvfp4 {
+            repacked,
+            scale,
+            scale2,
+            shape_n,
+            shape_k,
+        } => {
+            debug_assert_eq!(*shape_n, n);
+            debug_assert_eq!(*shape_k, k);
+            dflash2_dispatch_nvfp4_humming(
+                refs,
+                num_sms,
+                locks,
+                m,
+                n,
+                k,
+                a_fp16,
+                repacked.as_ptr(),
+                scale.as_ptr(),
+                scale2.as_ptr(),
+                c_fp16,
+            )
+        }
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(buf)) => {
+            gemm_f16_nt(refs, m, n, k, a_fp16, buf.as_ptr(), c_fp16)
+        }
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A8(flat)) => {
             let use_tc_i8 = !d_act_q.is_null()
                 && !d_act_s.is_null()
                 && can_use_transposed_tc_int8_m2_8_for_mode(
@@ -2170,34 +3608,40 @@ unsafe fn dflash2_linear_auto(
                 )
             }
         }
-        DenseLinearWeight::Int8W8A16(flat) => refs.aot.int8_gemv_w8a16_group128(
-            a_fp16,
-            flat.qweight_flat.as_ptr() as *const i8,
-            flat.w_scale.as_ptr() as *const f32,
-            c_fp16,
-            m as i32,
-            n as i32,
-            k as i32,
-            i32::from(flat.bs_is_humming_layout),
-            refs.stream.raw(),
-        ),
+        DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A16(flat)) => {
+            refs.aot.int8_gemv_w8a16_group128(
+                a_fp16,
+                flat.qweight_flat.as_ptr() as *const i8,
+                flat.w_scale.as_ptr() as *const f32,
+                c_fp16,
+                m as i32,
+                n as i32,
+                k as i32,
+                i32::from(flat.bs_is_humming_layout),
+                refs.stream.raw(),
+            )
+        }
     }
 }
 
-/// Direct UVA P2P FP16 AllReduce using the 1-CTA fast path for `elems <= 32768`,
-/// falling back to multi-CTA `p2p_allreduce_fp16` for larger batches.
+/// Direct UVA P2P FP16 AllReduce using the 1-launch fast path (`elems <= 32768` single-CTA or
+/// `H == 2048 && num_tokens <= 64` per-token independent CTAs up to `131_072` elems, covering
+/// Qwen4 `C=4, K=7 -> t_draft=32, elems=65_536`), falling back to 16B vectorized FP32-accum
+/// `sm75_dflash_sum_peer_fp16` (via `spec_allgather_and_sum_peer_fp16` /
+/// `p2p_allreduce_fp16_with_peer_scratch`) and multi-CTA P2P/NCCL for larger batches (`Muse B=1..4`).
+#[allow(clippy::too_many_arguments)]
 unsafe fn dflash2_p2p_allreduce_fp16(
     refs: &SpecRuntimeRefs<'_>,
     in_ptr: *const c_void,
     out_ptr: *mut c_void,
+    peer_gather_buf: *mut c_void,
+    peer_gather_cap_elems: usize,
     num_tokens: usize,
     hidden_size: usize,
 ) -> Result<()> {
     let elems = num_tokens * hidden_size;
     if refs.world_size > 1
-        && elems > 0
-        && elems <= DFLASH2_P2P_SINGLE_CTA_MAX_FP16_ELEMS
-        && (elems & 7) == 0
+        && dflash2_p2p_fast_ar_eligible(num_tokens, hidden_size)
         && ((in_ptr as usize) & 15) == 0
         && ((out_ptr as usize) & 15) == 0
     {
@@ -2226,22 +3670,44 @@ unsafe fn dflash2_p2p_allreduce_fp16(
                     Err(Sm75Error::AotKernel {
                         status: SM75_ERR_UNSUPPORTED,
                         ..
-                    }) => {}
+                    }) => {
+                        if spec_allgather_and_sum_peer_fp16(
+                            refs,
+                            in_ptr,
+                            out_ptr,
+                            peer_gather_buf,
+                            peer_gather_cap_elems,
+                            elems,
+                        )? {
+                            return Ok(());
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
         }
     }
-    p2p_allreduce_fp16(refs, in_ptr, out_ptr, num_tokens, hidden_size)
+    p2p_allreduce_fp16_with_peer_scratch(
+        refs,
+        in_ptr,
+        out_ptr,
+        peer_gather_buf,
+        peer_gather_cap_elems,
+        num_tokens,
+        hidden_size,
+    )
 }
 
 /// Vocab-parallel FP16 token embedding lookup using a caller-provided scratch buffer
-/// and single-CTA P2P AllReduce when eligible (ZERO arena allocations -> CUDA Graph safe).
+/// and single-CTA P2P / 16B peer-sum AllReduce when eligible (ZERO arena allocations -> CUDA Graph safe).
+#[allow(clippy::too_many_arguments)]
 unsafe fn dflash2_tp_embed_tokens_fp16_with_scratch(
     refs: &SpecRuntimeRefs<'_>,
     d_token_ids: *const i32,
     d_local_scratch: *mut c_void,
     out_f16: *mut c_void,
+    peer_gather_buf: *mut c_void,
+    peer_gather_cap_elems: usize,
     num_tokens: usize,
     hidden_size: usize,
 ) -> Result<()> {
@@ -2281,6 +3747,8 @@ unsafe fn dflash2_tp_embed_tokens_fp16_with_scratch(
         refs,
         d_local_scratch as *const c_void,
         out_f16,
+        peer_gather_buf,
+        peer_gather_cap_elems,
         num_tokens,
         hidden_size,
     )
@@ -2428,48 +3896,44 @@ unsafe fn dflash2_residual_rmsnorm(
     }
 }
 
-/// Static pre-allocated device workspace for a captured context-KV append CUDA Graph
-/// (`cap` in `{8, 16, 32, 64}`; unused padding rows have `ring_slots = -1` and are skipped).
-struct DFlash2CtxGraphSlot {
-    // Declared FIRST so `cudaGraphExec_t`/`cudaGraph_t` are destroyed before freeing buffers.
-    graph: Mutex<ThreadLocalCudaGraph>,
+/// Single fixed-address shared GPU workspace for all captured context-KV append CUDA Graph
+/// buckets (`cap` in `{8, 16, 32, 64}`) — `pr/07` pattern: 1x scratch allocation instead of 4x!
+struct DFlash2SharedCtxWorkspace {
     stream_raw: usize,
-    off_ring_i32: usize,
-    total_meta_i32: usize,
-    d_aux_in: DeviceBuffer, // FP16 [cap, fc_in]
-    d_meta: DeviceBuffer,   // packed I32 [pos[align4(cap)], ring_slots[align4(cap)]]
-    d_proj: DeviceBuffer,   // FP16 [cap, H]
-    d_norm: DeviceBuffer,   // FP16 [cap, H]
-    d_kv: DeviceBuffer,     // FP16 [cap, 2 * kv_dim] (fused kv_proj output)
-    d_k: DeviceBuffer,      // FP16 [cap, kv_dim]
-    d_v: DeviceBuffer,      // FP16 [cap, kv_dim]
-    d_act_q: DeviceBuffer,  // INT8 [cap, max(fc_in, H)] (16 B dummy when FP16/W8A16 only)
-    d_act_s: DeviceBuffer,  // FP32 [cap, max(fc_in, H) / 128]
-    warmed_up: bool,
-    captured: bool,
-    capture_failed: bool,
+    max_cap: usize,
+    has_w8a8_scratch: bool,
+    d_aux_in: DeviceBuffer, // FP16 [max_cap, fc_in]
+    d_meta: DeviceBuffer,   // packed I32 [pos[align4(max_cap)], ring_slots[align4(max_cap)]]
+    d_proj: DeviceBuffer,   // FP16 [max_cap, H]
+    d_norm: DeviceBuffer,   // FP16 [max_cap, H]
+    d_kv: DeviceBuffer,     // FP16 [max_cap, kv_proj_out_dim] (2*kv_dim or q_dim+2*kv_dim for NVFP4)
+    d_k: DeviceBuffer,      // FP16 [max_cap, kv_dim]
+    d_v: DeviceBuffer,      // FP16 [max_cap, kv_dim]
+    d_act_q: DeviceBuffer,  // INT8 [max_cap, max(fc_in, H)] (16 B dummy when FP16/W8A16 only)
+    d_act_s: DeviceBuffer,  // FP32 [max_cap, max(fc_in, H) / 128]
 }
 
-impl DFlash2CtxGraphSlot {
+impl DFlash2SharedCtxWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn new(
         runtime: &Arc<CudaRuntime>,
         stream: &CudaStream,
-        cap: usize,
+        max_cap: usize,
         fc_in: usize,
         h: usize,
         kv_dim: usize,
+        kv_proj_out_dim: usize,
         need_w8a8_scratch: bool,
     ) -> Result<Self> {
-        let off_ring_i32 = align4(cap);
-        let total_meta_i32 = off_ring_i32 + align4(cap);
+        let cap = max_cap.max(DFLASH2_CTX_GRAPH_MAX_TOKENS);
+        let total_meta_i32 = align4(cap) * 2;
         let mut d_aux_in = runtime.alloc_device((cap * fc_in * 2).max(16))?;
         // Ensure padding rows start with clean finite zeros.
         d_aux_in.zero_async(stream)?;
         let d_meta = runtime.alloc_device((total_meta_i32 * 4).max(16))?;
         let d_proj = runtime.alloc_device((cap * h * 2).max(16))?;
         let d_norm = runtime.alloc_device((cap * h * 2).max(16))?;
-        let d_kv = runtime.alloc_device((cap * 2 * kv_dim * 2).max(16))?;
+        let d_kv = runtime.alloc_device((cap * kv_proj_out_dim.max(2 * kv_dim) * 2).max(16))?;
         let d_k = runtime.alloc_device((cap * kv_dim * 2).max(16))?;
         let d_v = runtime.alloc_device((cap * kv_dim * 2).max(16))?;
         let max_k = fc_in.max(h);
@@ -2485,13 +3949,9 @@ impl DFlash2CtxGraphSlot {
             16
         })?;
         Ok(Self {
-            graph: Mutex::new(ThreadLocalCudaGraph::new(
-                Arc::clone(runtime),
-                vec![cap as u32],
-            )),
             stream_raw: stream.raw() as usize,
-            off_ring_i32,
-            total_meta_i32,
+            max_cap: cap,
+            has_w8a8_scratch: need_w8a8_scratch,
             d_aux_in,
             d_meta,
             d_proj,
@@ -2501,21 +3961,63 @@ impl DFlash2CtxGraphSlot {
             d_v,
             d_act_q,
             d_act_s,
-            warmed_up: false,
-            captured: false,
-            capture_failed: false,
         })
+    }
+
+    #[inline]
+    fn can_host(&self, stream_raw: usize, cap: usize, need_w8a8_scratch: bool) -> bool {
+        self.stream_raw == stream_raw
+            && cap <= self.max_cap
+            && (!need_w8a8_scratch || self.has_w8a8_scratch)
+    }
+
+    #[inline]
+    fn vram_bytes(&self) -> u64 {
+        (self.d_aux_in.len()
+            + self.d_meta.len()
+            + self.d_proj.len()
+            + self.d_norm.len()
+            + self.d_kv.len()
+            + self.d_k.len()
+            + self.d_v.len()
+            + self.d_act_q.len()
+            + self.d_act_s.len()) as u64
     }
 }
 
-/// External runtime pointer bindings baked into a captured DFlash2 draft CUDA Graph.
-/// If any binding ever changes across steps, the cached slot/graph is cleanly rebuilt.
+/// Lightweight per-`cap` CUDA Graph record sharing [`DFlash2SharedCtxWorkspace`] (0 duplicate VRAM).
+struct DFlash2CtxGraphRecord {
+    graph: Mutex<ThreadLocalCudaGraph>,
+    warmed_up: bool,
+    captured: bool,
+    capture_failed: bool,
+}
+
+impl DFlash2CtxGraphRecord {
+    fn new(runtime: &Arc<CudaRuntime>, cap: usize) -> Self {
+        Self {
+            graph: Mutex::new(ThreadLocalCudaGraph::new(
+                Arc::clone(runtime),
+                vec![cap as u32],
+            )),
+            warmed_up: false,
+            captured: false,
+            capture_failed: false,
+        }
+    }
+}
+
+/// External runtime pointer bindings baked into the shared DFlash2 draft CUDA Graph workspace.
+/// If any external binding changes across steps, records are cleared and the workspace rebinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DFlash2DraftGraphBindings {
     stream_raw: usize,
     embed_tokens_tp: usize,
+    embed_scale_addr: usize,
+    embed_is_nvfp4: bool,
     lm_head_tp: usize,
     lm_head_scale: usize,
+    lm_head_scale2: usize,
     lm_head_mode: u8,
     vocab_start: u32,
     vocab_end: u32,
@@ -2544,6 +4046,8 @@ struct DFlash2DraftBufs {
     d_attn_out: *mut c_void,
     d_o_local: *mut c_void,
     d_o_reduced: *mut c_void,
+    d_peer_gather: *mut c_void,
+    peer_gather_cap_elems: usize,
     d_gu: *mut c_void,
     d_act: *mut c_void,
     d_act_q: *mut i8,
@@ -2558,15 +4062,19 @@ struct DFlash2DraftBufs {
     d_topk_vals: *mut f32,
 }
 
-/// Static pre-allocated device workspace for a captured per-`batch_size` DFlash2 draft CUDA Graph.
-struct DFlash2DraftGraphSlot {
-    // Declared FIRST so `cudaGraphExec_t`/`cudaGraph_t` are destroyed before freeing buffers.
-    graph: Mutex<ThreadLocalCudaGraph>,
+/// Single `pr/07` shared fixed-address GPU workspace backing ALL `(batch_size, block_size)`
+/// DFlash2 draft CUDA Graphs across widths `1/2/3/5/8/16` and batches `B=1..4..16` with
+/// ZERO per-width VRAM duplication (eliminates up to 17x redundant scratch allocations!).
+struct DFlash2SharedDraftWorkspace {
     bindings: DFlash2DraftGraphBindings,
-    off_pos: usize,
-    off_slots: usize,
-    off_ctx: usize,
-    off_topk_vals_elems: usize,
+    cap_batch: usize,
+    cap_t_draft: usize,
+    cap_m_mask: usize,
+    cap_meta_i32: usize,
+    cap_topk_packed_elems: usize,
+    cap_edge_in_i32: usize,
+    cap_edge_elems: usize,
+    has_w8a8_scratch: bool,
     d_draft_meta: DeviceBuffer,
     d_x_f16: DeviceBuffer,
     d_res_f32: DeviceBuffer,
@@ -2581,6 +4089,8 @@ struct DFlash2DraftGraphSlot {
     d_attn_out: DeviceBuffer,
     d_o_local: DeviceBuffer,
     d_o_reduced: DeviceBuffer,
+    d_peer_gather: DeviceBuffer,
+    peer_gather_cap_elems: usize,
     d_gu: DeviceBuffer,
     d_act: DeviceBuffer,
     d_act_q: DeviceBuffer,
@@ -2588,25 +4098,22 @@ struct DFlash2DraftGraphSlot {
     d_scales_local: DeviceBuffer,
     d_scales_gathered: DeviceBuffer,
     d_scales_shared: DeviceBuffer,
-    d_mask: Option<DeviceBuffer>,
+    d_mask: DeviceBuffer,
     d_h_sel: DeviceBuffer,
     d_lm_logits: DeviceBuffer,
     d_topk_packed: DeviceBuffer,
     d_edge_in: DeviceBuffer,
     d_edge_out: DeviceBuffer,
-    warmed_up: bool,
-    captured: bool,
-    capture_failed: bool,
 }
 
-impl DFlash2DraftGraphSlot {
+impl DFlash2SharedDraftWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn new(
         runtime: &Arc<CudaRuntime>,
         bindings: DFlash2DraftGraphBindings,
-        batch_size: usize,
-        block_size: usize,
-        k_steps: usize,
+        cap_batch: usize,
+        cap_block_size: usize,
+        cap_k_steps: usize,
         h: usize,
         q_dim: usize,
         kv_dim: usize,
@@ -2619,105 +4126,179 @@ impl DFlash2DraftGraphSlot {
         use_sm75_transport: bool,
         need_w8a8_scratch: bool,
     ) -> Result<Self> {
-        let t_draft = batch_size * block_size;
-        let m_mask = batch_size * k_steps;
-        let off_pos = align4(t_draft);
-        let off_slots = off_pos + align4(t_draft);
-        let off_ctx = off_slots + align4(batch_size);
-        let total_meta_i32 = off_ctx + align4(batch_size);
+        let cb = cap_batch.max(1);
+        let cblk = cap_block_size.max(2);
+        let ck = cap_k_steps.max(1);
+        let cap_t_draft = cb * cblk;
+        let cap_m_mask = cb * ck;
 
-        let topk_elems = m_mask * eff_top_k;
-        let off_topk_vals_elems = align4(topk_elems);
-        let total_topk_packed_elems = off_topk_vals_elems + topk_elems;
-        let lm_chunk = m_mask.min(DFLASH2_LM_HEAD_CHUNK_ROWS).max(1);
+        // Packed `[ids(align4(T)), pos(align4(T)), slots(align4(B)), ctx(align4(B)), anchors(align4(B))]`
+        let cap_meta_i32 = align4(cap_t_draft) * 2 + align4(cb) * 3;
 
-        let rows_per_seq = 1 + k_steps.saturating_sub(1) * top_k;
+        let topk_elems = cap_m_mask * eff_top_k.max(1);
+        let cap_topk_packed_elems = align4(topk_elems) + topk_elems;
+        let lm_chunk = cap_m_mask.min(DFLASH2_LM_HEAD_CHUNK_ROWS).max(1);
+
+        let rows_per_seq = 1 + ck.saturating_sub(1) * top_k.max(1);
         // Layout: `[anchor_ids(align4(B)), out_cand_ids(align4(M*K)), out_draft_tokens(M)]`
-        let total_edge_in_i32 = align4(batch_size) + align4(m_mask * top_k) + m_mask;
+        let cap_edge_in_i32 = align4(cb) + align4(cap_m_mask * top_k.max(1)) + cap_m_mask;
         // Layout: `[edges_f32(B * rows_per_seq * K), unary_f32(M * K)]` for `§11s` in-graph selector!
-        let total_edge_elems = batch_size * rows_per_seq * top_k + m_mask * top_k;
+        let cap_edge_elems = cb * rows_per_seq * top_k.max(1) + cap_m_mask * top_k.max(1);
 
         let ws = bindings.world_size.max(1) as usize;
         let max_k = h.max(q_dim).max(inter_local);
         let max_groups = (max_k / INT8_GROUP_SIZE).max(1);
+        let desired_peer_elems = if ws > 1 && ws <= 8 {
+            ws.saturating_mul(cap_t_draft).saturating_mul(h)
+        } else {
+            0
+        };
+        let (d_peer_gather, peer_gather_cap_elems) =
+            if desired_peer_elems > 0 && desired_peer_elems.saturating_mul(2) <= (16 << 20) {
+                (
+                    runtime.alloc_device(desired_peer_elems * 2)?,
+                    desired_peer_elems,
+                )
+            } else {
+                (runtime.alloc_device(16)?, 0)
+            };
+
         Ok(Self {
-            graph: Mutex::new(ThreadLocalCudaGraph::new(
-                Arc::clone(runtime),
-                vec![batch_size as u32],
-            )),
             bindings,
-            off_pos,
-            off_slots,
-            off_ctx,
-            off_topk_vals_elems,
-            d_draft_meta: runtime.alloc_device((total_meta_i32 * 4).max(16))?,
-            d_x_f16: runtime.alloc_device((t_draft * h * 2).max(16))?,
-            d_res_f32: runtime.alloc_device((t_draft * h * 4).max(16))?,
-            d_h_f16: runtime.alloc_device((t_draft * h * 2).max(16))?,
-            d_h_f32: runtime.alloc_device((t_draft * h * 4).max(16))?,
-            d_delta_both: runtime.alloc_device((t_draft * conv_both_dim * 2).max(16))?,
-            d_conv_in: runtime.alloc_device((t_draft * h * 2).max(16))?,
-            d_qkv: runtime.alloc_device((t_draft * (q_dim + 2 * kv_dim) * 2).max(16))?,
-            d_q: runtime.alloc_device((t_draft * q_dim * 2).max(16))?,
-            d_k: runtime.alloc_device((t_draft * kv_dim * 2).max(16))?,
-            d_v: runtime.alloc_device((t_draft * kv_dim * 2).max(16))?,
-            d_attn_out: runtime.alloc_device((t_draft * q_dim * 2).max(16))?,
-            d_o_local: runtime.alloc_device((t_draft * h * 2).max(16))?,
-            d_o_reduced: runtime.alloc_device((t_draft * h * 2).max(16))?,
-            d_gu: runtime.alloc_device((t_draft * (2 * inter_local) * 2).max(16))?,
-            d_act: runtime.alloc_device((t_draft * inter_local * 2).max(16))?,
+            cap_batch: cb,
+            cap_t_draft,
+            cap_m_mask,
+            cap_meta_i32,
+            cap_topk_packed_elems,
+            cap_edge_in_i32,
+            cap_edge_elems,
+            has_w8a8_scratch: need_w8a8_scratch,
+            d_draft_meta: runtime.alloc_device((cap_meta_i32 * 4).max(16))?,
+            d_x_f16: runtime.alloc_device((cap_t_draft * h * 2).max(16))?,
+            d_res_f32: runtime.alloc_device((cap_t_draft * h * 4).max(16))?,
+            d_h_f16: runtime.alloc_device((cap_t_draft * h * 2).max(16))?,
+            d_h_f32: runtime.alloc_device((cap_t_draft * h * 4).max(16))?,
+            d_delta_both: runtime.alloc_device((cap_t_draft * conv_both_dim * 2).max(16))?,
+            d_conv_in: runtime.alloc_device((cap_t_draft * h * 2).max(16))?,
+            d_qkv: runtime.alloc_device((cap_t_draft * (q_dim + 2 * kv_dim) * 2).max(16))?,
+            d_q: runtime.alloc_device((cap_t_draft * q_dim * 2).max(16))?,
+            d_k: runtime.alloc_device((cap_t_draft * kv_dim * 2).max(16))?,
+            d_v: runtime.alloc_device((cap_t_draft * kv_dim * 2).max(16))?,
+            d_attn_out: runtime.alloc_device((cap_t_draft * q_dim * 2).max(16))?,
+            d_o_local: runtime.alloc_device((cap_t_draft * h * 2).max(16))?,
+            d_o_reduced: runtime.alloc_device((cap_t_draft * h * 2).max(16))?,
+            d_peer_gather,
+            peer_gather_cap_elems,
+            d_gu: runtime.alloc_device((cap_t_draft * (2 * inter_local) * 2).max(16))?,
+            d_act: runtime.alloc_device((cap_t_draft * inter_local * 2).max(16))?,
             d_act_q: runtime.alloc_device(if need_w8a8_scratch {
-                (t_draft * max_k).max(16)
+                (cap_t_draft * max_k).max(16)
             } else {
                 16
             })?,
             d_act_s: runtime.alloc_device(if need_w8a8_scratch {
-                (t_draft * max_groups * 4).max(16)
+                (cap_t_draft * max_groups * 4).max(16)
             } else {
                 16
             })?,
             d_scales_local: runtime.alloc_device(if use_sm75_transport {
-                (t_draft * 4).max(16)
+                (cap_t_draft * 4).max(16)
             } else {
                 16
             })?,
             d_scales_gathered: runtime.alloc_device(if use_sm75_transport && ws > 1 {
-                (t_draft * ws * 4).max(16)
+                (cap_t_draft * ws * 4).max(16)
             } else {
                 16
             })?,
             d_scales_shared: runtime.alloc_device(if use_sm75_transport && ws > 1 {
-                (t_draft * 4).max(16)
+                (cap_t_draft * 4).max(16)
             } else {
                 16
             })?,
-            d_mask: if batch_size > 1 {
-                Some(runtime.alloc_device((m_mask * h * 2).max(16))?)
-            } else {
-                None
-            },
-            d_h_sel: runtime.alloc_device((m_mask * rank_local * 2).max(16))?,
+            d_mask: runtime.alloc_device((cap_m_mask * h * 2).max(16))?,
+            d_h_sel: runtime.alloc_device((cap_m_mask * rank_local * 2).max(16))?,
             d_lm_logits: runtime.alloc_device((lm_chunk * vocab_local * 2).max(16))?,
-            d_topk_packed: runtime.alloc_device((total_topk_packed_elems * 4).max(16))?,
-            d_edge_in: runtime.alloc_device((total_edge_in_i32 * 4).max(16))?,
-            d_edge_out: runtime.alloc_device((total_edge_elems * 4).max(16))?,
-            warmed_up: false,
-            captured: false,
-            capture_failed: false,
+            d_topk_packed: runtime.alloc_device((cap_topk_packed_elems * 4).max(16))?,
+            d_edge_in: runtime.alloc_device((cap_edge_in_i32 * 4).max(16))?,
+            d_edge_out: runtime.alloc_device((cap_edge_elems * 4).max(16))?,
         })
     }
 
     #[inline]
-    fn as_bufs(&self) -> DFlash2DraftBufs {
+    #[allow(clippy::too_many_arguments)]
+    fn can_host(
+        &self,
+        bindings: DFlash2DraftGraphBindings,
+        batch_size: usize,
+        t_draft: usize,
+        m_mask: usize,
+        total_meta_i32: usize,
+        total_topk_packed_elems: usize,
+        total_edge_in_i32: usize,
+        total_edge_elems: usize,
+        need_w8a8_scratch: bool,
+    ) -> bool {
+        self.bindings == bindings
+            && batch_size <= self.cap_batch
+            && t_draft <= self.cap_t_draft
+            && m_mask <= self.cap_m_mask
+            && total_meta_i32 <= self.cap_meta_i32
+            && total_topk_packed_elems <= self.cap_topk_packed_elems
+            && total_edge_in_i32 <= self.cap_edge_in_i32
+            && total_edge_elems <= self.cap_edge_elems
+            && (!need_w8a8_scratch || self.has_w8a8_scratch)
+    }
+
+    #[inline]
+    fn vram_bytes(&self) -> u64 {
+        (self.d_draft_meta.len()
+            + self.d_x_f16.len()
+            + self.d_res_f32.len()
+            + self.d_h_f16.len()
+            + self.d_h_f32.len()
+            + self.d_delta_both.len()
+            + self.d_conv_in.len()
+            + self.d_qkv.len()
+            + self.d_q.len()
+            + self.d_k.len()
+            + self.d_v.len()
+            + self.d_attn_out.len()
+            + self.d_o_local.len()
+            + self.d_o_reduced.len()
+            + self.d_peer_gather.len()
+            + self.d_gu.len()
+            + self.d_act.len()
+            + self.d_act_q.len()
+            + self.d_act_s.len()
+            + self.d_scales_local.len()
+            + self.d_scales_gathered.len()
+            + self.d_scales_shared.len()
+            + self.d_mask.len()
+            + self.d_h_sel.len()
+            + self.d_lm_logits.len()
+            + self.d_topk_packed.len()
+            + self.d_edge_in.len()
+            + self.d_edge_out.len()) as u64
+    }
+
+    #[inline]
+    fn as_bufs(
+        &self,
+        off_pos: usize,
+        off_slots: usize,
+        off_ctx: usize,
+        off_topk_vals_elems: usize,
+    ) -> DFlash2DraftBufs {
         let d_draft_ids = self.d_draft_meta.as_ptr() as *const i32;
         let d_topk_ids = self.d_topk_packed.raw_mut_ptr() as *mut i32;
         let d_topk_vals =
-            unsafe { (self.d_topk_packed.raw_mut_ptr() as *mut f32).add(self.off_topk_vals_elems) };
+            unsafe { (self.d_topk_packed.raw_mut_ptr() as *mut f32).add(off_topk_vals_elems) };
         DFlash2DraftBufs {
             d_draft_ids,
-            d_draft_pos: unsafe { d_draft_ids.add(self.off_pos) },
-            d_seq_slots: unsafe { d_draft_ids.add(self.off_slots) },
-            d_ctx_lens: unsafe { d_draft_ids.add(self.off_ctx) },
+            d_draft_pos: unsafe { d_draft_ids.add(off_pos) },
+            d_seq_slots: unsafe { d_draft_ids.add(off_slots) },
+            d_ctx_lens: unsafe { d_draft_ids.add(off_ctx) },
             d_x_f16: self.d_x_f16.raw_mut_ptr(),
             d_res_f32: self.d_res_f32.raw_mut_ptr() as *mut f32,
             d_h_f16: self.d_h_f16.raw_mut_ptr(),
@@ -2731,6 +4312,8 @@ impl DFlash2DraftGraphSlot {
             d_attn_out: self.d_attn_out.raw_mut_ptr(),
             d_o_local: self.d_o_local.raw_mut_ptr(),
             d_o_reduced: self.d_o_reduced.raw_mut_ptr(),
+            d_peer_gather: self.d_peer_gather.raw_mut_ptr(),
+            peer_gather_cap_elems: self.peer_gather_cap_elems,
             d_gu: self.d_gu.raw_mut_ptr(),
             d_act: self.d_act.raw_mut_ptr(),
             d_act_q: self.d_act_q.raw_mut_ptr() as *mut i8,
@@ -2738,15 +4321,87 @@ impl DFlash2DraftGraphSlot {
             d_scales_local: self.d_scales_local.raw_mut_ptr() as *mut f32,
             d_scales_gathered: self.d_scales_gathered.raw_mut_ptr() as *mut f32,
             d_scales_shared: self.d_scales_shared.raw_mut_ptr() as *mut f32,
-            d_mask: self
-                .d_mask
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.raw_mut_ptr()),
+            d_mask: self.d_mask.raw_mut_ptr(),
             d_h_sel: self.d_h_sel.raw_mut_ptr(),
             d_lm_logits: self.d_lm_logits.raw_mut_ptr(),
             d_topk_ids,
             d_topk_vals,
         }
+    }
+}
+
+/// Lightweight per-`(batch_size, block_size)` CUDA Graph record referencing the single shared
+/// [`DFlash2SharedDraftWorkspace`] (0 duplicate VRAM across widths `1/2/3/5/8/16`).
+struct DFlash2DraftGraphRecord {
+    graph: Mutex<ThreadLocalCudaGraph>,
+    selector_in_graph: bool,
+    selector_path_mode: i32,
+    warmed_up: bool,
+    captured: bool,
+    capture_failed: bool,
+}
+
+impl DFlash2DraftGraphRecord {
+    fn new(
+        runtime: &Arc<CudaRuntime>,
+        graph_key: usize,
+        selector_in_graph: bool,
+        selector_path_mode: i32,
+    ) -> Self {
+        Self {
+            graph: Mutex::new(ThreadLocalCudaGraph::new(
+                Arc::clone(runtime),
+                vec![graph_key as u32],
+            )),
+            selector_in_graph,
+            selector_path_mode,
+            warmed_up: false,
+            captured: false,
+            capture_failed: false,
+        }
+    }
+}
+
+/// Returns `true` when `sm75_p2p_spec_selector_graph` can be chained directly inside the single
+/// captured `B=1..4` DFlash-2 draft CUDA Graph (eliminating Sync #1, both CPU TP barriers, and
+/// the second H2D transfer for Qwen4 `DFlash2-7` and Muse `DFlash-2`).
+#[inline]
+fn can_inline_p2p_spec_selector_graph(
+    refs: &SpecRuntimeRefs<'_>,
+    selector: &DFlash2CandidateSelectorWeights,
+    batch_size: usize,
+    k_steps: usize,
+    top_k: usize,
+    eff_top_k: usize,
+) -> bool {
+    let ws = refs.world_size.max(1) as usize;
+    if refs.runtime.backend() != CudaBackend::RealCuda
+        || !refs.aot.has_p2p_spec_selector_graph()
+        || batch_size == 0
+        || batch_size > SPEC_DEVICE_CHAIN_MAX_BATCH
+        || k_steps == 0
+        || k_steps > 16
+        || top_k == 0
+        || top_k > 16
+        || eff_top_k == 0
+        || eff_top_k > 16
+        || selector.rank_local == 0
+        || selector.codebook_vocab == 0
+        || ws > 8
+    {
+        return false;
+    }
+    if ws > 1 {
+        let m_mask = batch_size * k_steps;
+        let rows_per_seq = 1 + k_steps.saturating_sub(1) * top_k;
+        let total_edges = batch_size * rows_per_seq * top_k;
+        let need_u64_fp16 = ((m_mask * eff_top_k + 1) & !1) * 4;
+        let need_f32_fp16 = ((total_edges + 3) & !3) * 2;
+        refs.p2p_buffers.is_some_and(|p| {
+            p.peers_initialized && p.max_elems >= need_u64_fp16.max(need_f32_fp16)
+        })
+    } else {
+        true
     }
 }
 
@@ -2758,8 +4413,9 @@ unsafe fn launch_ctx_kv_ops(
     num_sms: u32,
     decode_w8a8: bool,
     humming_locks: *mut i32,
+    qkv_split_tbl: &FusedSplit3Table,
     use_sm75_transport: bool,
-    fc_weight: &DenseLinearWeight,
+    fc_weight: &DFlash2LinearWeight,
     hidden_norm: &DeviceBuffer,
     layers: &[DFlash2LayerWeights],
     kv_rings: &[DFlash2KvRingLayer],
@@ -2776,6 +4432,7 @@ unsafe fn launch_ctx_kv_ops(
     num_tokens: usize,
     h: usize,
     fc_in: usize,
+    q_dim: usize,
     kv_h: usize,
     hd: usize,
     eps: f32,
@@ -2847,10 +4504,35 @@ unsafe fn launch_ctx_kv_ops(
         }
     }
 
-    // 3. Per-layer fused `kv_proj` (or split `k_proj` / `v_proj`) -> plain `k_norm` -> NeoX RoPE -> KV ring store
+    // 3. Per-layer fused `kv_proj` / `qkv_proj` (NVFP4) / split `k_proj`+`v_proj` -> plain `k_norm` -> NeoX RoPE -> KV ring store
     //    (`attention_value_scale` is applied linearly in FP32 inside `swa_attn_scaled`!)
     for (l, layer) in layers.iter().enumerate() {
         match &layer.qkv {
+            DFlash2QkvWeights::FusedNvfp4 { qkv_proj } => {
+                dflash2_linear_prequant(
+                    refs,
+                    num_sms,
+                    decode_w8a8,
+                    humming_locks,
+                    num_tokens,
+                    q_dim + 2 * kv_dim,
+                    h,
+                    d_ctx_norm as *const c_void,
+                    d_act_q as *const i8,
+                    d_act_s as *const f32,
+                    qkv_proj,
+                    d_kv,
+                )?;
+                qkv_split_tbl.split_kv_only_fp16(
+                    refs.aot,
+                    refs.runtime,
+                    refs.stream,
+                    d_kv as *const c_void,
+                    d_k,
+                    d_v,
+                    num_tokens,
+                )?;
+            }
             DFlash2QkvWeights::FusedInt8 { kv_proj, .. } => {
                 dflash2_linear_prequant(
                     refs,
@@ -2960,6 +4642,8 @@ unsafe fn launch_draft_propose_ops(
     final_norm: &DeviceBuffer,
     mask_embedding: Option<&DeviceBuffer>,
     shared_lm_head: Option<&SharedLmHeadInt8>,
+    shared_target_lm_head: Option<&SharedTargetLmHead>,
+    shared_nvfp4_embed: Option<SharedTargetNvfp4Embed>,
     q_h: usize,
     kv_h: usize,
     inter_local: usize,
@@ -2967,12 +4651,12 @@ unsafe fn launch_draft_propose_ops(
     use_sm75_transport: bool,
     mlp_accum_limit: f32,
     batch_size: usize,
+    block_size: usize,
     k_steps: usize,
     eff_top_k: usize,
     vocab_local: usize,
     bufs: DFlash2DraftBufs,
 ) -> Result<()> {
-    let block_size = cfg.block_size;
     let t_draft = batch_size * block_size;
     let m_mask = batch_size * k_steps;
     let h = cfg.hidden_size;
@@ -3009,15 +4693,33 @@ unsafe fn launch_draft_propose_ops(
     let d_delta_fin_ptr =
         (bufs.d_delta_both as *const u8).add(conv_proj_dim * 2) as *const c_void;
 
-    // 1. Shared vocab-parallel token embeddings -> `d_x_f16 [T_draft, H]` (reuses `d_o_local` scratch).
-    dflash2_tp_embed_tokens_fp16_with_scratch(
-        refs,
-        bufs.d_draft_ids,
-        bufs.d_o_local,
-        bufs.d_x_f16,
-        t_draft,
-        h,
-    )?;
+    // 1. Shared token embeddings -> `d_x_f16 [T_draft, H]` (Muse replicated NVFP4 table or
+    //    vocab-parallel FP16 table reusing `d_o_local` scratch).
+    if let Some(emb) = shared_nvfp4_embed {
+        refs.aot.nvfp4_embedding_lookup_fp16(
+            bufs.d_draft_ids,
+            emb.w_packed_addr as *const c_void,
+            emb.w_scale_fp8_addr as *const c_void,
+            emb.w_scale2,
+            bufs.d_x_f16,
+            t_draft as i32,
+            h as i32,
+            i32::from(emb.apply_unit_rmsnorm),
+            emb.rms_eps,
+            refs.stream.raw(),
+        )?;
+    } else {
+        dflash2_tp_embed_tokens_fp16_with_scratch(
+            refs,
+            bufs.d_draft_ids,
+            bufs.d_o_local,
+            bufs.d_x_f16,
+            bufs.d_peer_gather,
+            bufs.peer_gather_cap_elems,
+            t_draft,
+            h,
+        )?;
+    }
 
     // Optional dedicated mask embedding override (if shipped by checkpoint).
     if let Some(mask_emb) = mask_embedding {
@@ -3100,10 +4802,11 @@ unsafe fn launch_draft_propose_ops(
             refs.stream.raw(),
         )?;
 
-        // Fused single-launch `qkv_proj [q_dim + 2*kv_dim, H]` + 128-bit `uint4` unpack (Wave R1-B.2),
-        // or Split `q_proj`/`k_proj`/`v_proj` (FP16 / SQNR fallback).
+        // Fused single-launch `qkv_proj [q_dim + 2*kv_dim, H]` + 128-bit `uint4` unpack
+        // (Wave R1-B.2 INT8 or Contract C-006 Muse W4A16_NVFP4), or Split `q`/`k`/`v`.
         match &layer.qkv {
-            DFlash2QkvWeights::FusedInt8 { qkv_proj, .. } => {
+            DFlash2QkvWeights::FusedInt8 { qkv_proj, .. }
+            | DFlash2QkvWeights::FusedNvfp4 { qkv_proj } => {
                 dflash2_linear_auto(
                     refs,
                     num_sms,
@@ -3271,6 +4974,8 @@ unsafe fn launch_draft_propose_ops(
             refs,
             bufs.d_o_local as *const c_void,
             bufs.d_o_reduced,
+            bufs.d_peer_gather,
+            bufs.peer_gather_cap_elems,
             t_draft,
             h,
         )?;
@@ -3412,6 +5117,8 @@ unsafe fn launch_draft_propose_ops(
                 refs,
                 bufs.d_o_local as *const c_void,
                 bufs.d_o_reduced,
+                bufs.d_peer_gather,
+                bufs.peer_gather_cap_elems,
                 t_draft,
                 h,
             )?;
@@ -3433,7 +5140,7 @@ unsafe fn launch_draft_propose_ops(
                 refs.stream.raw(),
             )?;
         } else {
-            if let (true, DenseLinearWeight::Int8W8A8(flat)) = (
+            if let (true, DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A8(flat))) = (
                 (t_draft > 8
                     || decode_w8a8
                     || ((2..=8).contains(&t_draft) && refs.aot.has_transposed_tc_gemm()))
@@ -3488,6 +5195,8 @@ unsafe fn launch_draft_propose_ops(
                 refs,
                 bufs.d_o_local as *const c_void,
                 bufs.d_o_reduced,
+                bufs.d_peer_gather,
+                bufs.peer_gather_cap_elems,
                 t_draft,
                 h,
             )?;
@@ -3553,10 +5262,12 @@ unsafe fn launch_draft_propose_ops(
         bufs.d_h_sel,
     )?;
 
-    // Only quantize `d_mask_h_ptr` if `lm_head_tp` explicitly uses `Int8Group128` AND (`m_mask > 8 || decode_w8a8`).
-    let lm_head_is_w8a8 =
-        shared_lm_head.is_some_and(|lm| lm.mode == LmHeadQuantMode::Int8Group128);
-    let use_lm_w8a8 = lm_head_is_w8a8 && (m_mask > 8 || decode_w8a8) && (h % INT8_GROUP_SIZE) == 0;
+    // Quantize `d_mask_h_ptr` when `lm_head_tp` selects W8A8 Tensor Core dispatch:
+    // - `Int8Group128`: `m_mask > 8 || decode_w8a8`
+    // - `W8A16`: keeps `m_mask <= 8` (`C=1, K=7 -> m_mask=7`) strictly on exact `int8_gemv_w8a16_group128`;
+    //   for `m_mask > 8` (`C=2..4 -> m_mask=14..28`), upgrades to Humming `m8n8k16` IMMA Tensor Core!
+    let use_lm_w8a8 = shared_lm_head
+        .is_some_and(|lm| should_use_lm_head_w8a8_tc(lm, m_mask, h, decode_w8a8));
     if use_lm_w8a8 {
         refs.aot.quantize_dynamic_group128_fp16_to_int8(
             d_mask_h_ptr,
@@ -3568,7 +5279,7 @@ unsafe fn launch_draft_propose_ops(
         )?;
     }
 
-    // 6. Shared `lm_head_tp` (`W8A16` default, optional `W8A8` or `Fp16`) + GPU `topk_vocab_fp16`.
+    // 6. Shared `lm_head_tp` (Muse NVFP4, Qwen4 `W8A16` default, optional `W8A8`, or `Fp16`) + GPU `topk_vocab_fp16`.
     let lm_chunk = m_mask.min(DFLASH2_LM_HEAD_CHUNK_ROWS).max(1);
     let h_groups = h / INT8_GROUP_SIZE;
     let mut row_off = 0usize;
@@ -3576,22 +5287,35 @@ unsafe fn launch_draft_propose_ops(
         let cr = (m_mask - row_off).min(lm_chunk);
         let h_chunk_ptr = (d_mask_h_ptr as *const u8).add(row_off * h * 2) as *const c_void;
         let out_off = row_off * eff_top_k;
-        if let Some(lm) = shared_lm_head {
+        if let Some(SharedTargetLmHead::Nvfp4 {
+            repacked_addr,
+            scale_addr,
+            scale2_addr,
+            locks_addr,
+            num_sms: lm_sms,
+        }) = shared_target_lm_head
+        {
+            let lm_locks = if *locks_addr != 0 {
+                *locks_addr as *mut i32
+            } else {
+                humming_locks
+            };
+            dflash2_dispatch_nvfp4_humming(
+                refs,
+                (*lm_sms).max(num_sms),
+                lm_locks,
+                cr,
+                vocab_local,
+                h,
+                h_chunk_ptr,
+                *repacked_addr as *const c_void,
+                *scale_addr as *const c_void,
+                *scale2_addr as *const c_void,
+                bufs.d_lm_logits,
+            )?;
+        } else if let Some(lm) = shared_lm_head {
             match lm.mode {
-                LmHeadQuantMode::W8A16 => {
-                    refs.aot.int8_gemv_w8a16_group128(
-                        h_chunk_ptr,
-                        lm.weight.qweight_flat.as_ptr() as *const i8,
-                        lm.weight.w_scale.as_ptr() as *const f32,
-                        bufs.d_lm_logits,
-                        cr as i32,
-                        vocab_local as i32,
-                        h as i32,
-                        i32::from(lm.weight.bs_is_humming_layout),
-                        refs.stream.raw(),
-                    )?;
-                }
-                LmHeadQuantMode::Int8Group128 => {
+                LmHeadQuantMode::W8A16 | LmHeadQuantMode::Int8Group128 => {
                     if use_lm_w8a8 {
                         let q_chunk = bufs.d_act_q.add(row_off * h) as *const i8;
                         let s_chunk = bufs.d_act_s.add(row_off * h_groups) as *const f32;
@@ -3991,7 +5715,10 @@ fn finish_topk_and_all_edges(
     Ok(chosen)
 }
 
-/// Real GPU worker-colocated `Qwen4-35B-A3B-DFlash2` speculative drafter.
+/// Real GPU worker-colocated DFlash2 speculative drafter supporting both
+/// `RadixArk/Qwen4-35B-A3B-Dflash2` (BF16/INT8 `block_size=8`) and
+/// `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (`W4A16_NVFP4`, `block_size=16`,
+/// 5-layer SWA-2048, adaptive draft width & SWA/Paged rollback).
 pub struct Qwen4DFlash2GpuDrafter {
     runtime: Arc<CudaRuntime>,
     cfg: DFlash2DraftConfig,
@@ -4010,25 +5737,35 @@ pub struct Qwen4DFlash2GpuDrafter {
     decode_w8a8: bool,
     num_sms: u32,
     need_w8a8_scratch: bool,
+    has_any_nvfp4: bool,
+    has_nvfp4_qkv: bool,
     quant_summary: Int8QuantSummary,
-    // Per-key thread-local CUDA Graph slots (declared BEFORE GPU weights/KV rings so every
-    // `cudaGraphExec_t` is destroyed before any referenced `DeviceBuffer` is freed).
-    ctx_graph_slots: BTreeMap<usize, DFlash2CtxGraphSlot>,
-    draft_graph_slots: BTreeMap<usize, DFlash2DraftGraphSlot>,
-    // Static Humming Stream-K locks (256 KiB zeroed when W8A8 active) + 3-way QKV gather table
+    // Lightweight per-key thread-local CUDA Graph records + single `pr/07` shared workspaces
+    // (declared BEFORE workspaces & GPU weights/KV rings so every `cudaGraphExec_t` is
+    // destroyed before any referenced `DeviceBuffer` is freed).
+    ctx_graph_records: BTreeMap<usize, DFlash2CtxGraphRecord>,
+    draft_graph_records: BTreeMap<(usize, usize), DFlash2DraftGraphRecord>,
+    ctx_workspace: Option<DFlash2SharedCtxWorkspace>,
+    draft_workspace: Option<DFlash2SharedDraftWorkspace>,
+    device_chain: DeviceChainVerifyState,
+    // Static Humming Stream-K locks (256 KiB zeroed when W8A8/NVFP4 active) + 3-way QKV gather table
     humming_locks: DeviceBuffer,
     qkv_split_tbl: FusedSplit3Table,
     // GPU weights
-    fc_weight: DenseLinearWeight,         // FP16 or INT8 Group128 [H, fc_in_dim] (replicated)
+    fc_weight: DFlash2LinearWeight,       // FP16, INT8 Group128, or W4A16_NVFP4 [H, fc_in_dim] (replicated)
     hidden_norm: DeviceBuffer,            // FP16 [H]
     final_norm: DeviceBuffer,             // FP16 [H]
     mask_embedding: Option<DeviceBuffer>, // optional FP16 [H]
     layers: Vec<DFlash2LayerWeights>,
     selector: DFlash2CandidateSelectorWeights,
     shared_lm_head_int8: Option<SharedLmHeadInt8>,
+    shared_target_lm_head: Option<SharedTargetLmHead>,
+    shared_nvfp4_embed: Option<SharedTargetNvfp4Embed>,
     // 5-layer SWA Context KV Ring Pool
     kv_rings: Vec<DFlash2KvRingLayer>,
     ctx_lens: Vec<u32>,
+    // Adaptive draft-width controller (`SM75_DFLASH_ADAPTIVE=1` default; used by Muse-Glimmer)
+    adaptive_ctrl: MuseAdaptiveDraftController,
     // Persistent page-locked staging buffers + async `ctx_kv_graph` overlap tracking
     staging: DFlash2PinnedStaging,
     ctx_meta_ev: CudaEvent,
@@ -4040,14 +5777,14 @@ pub struct Qwen4DFlash2GpuDrafter {
 impl std::fmt::Debug for Qwen4DFlash2GpuDrafter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ctx_replays: u64 = self
-            .ctx_graph_slots
+            .ctx_graph_records
             .values()
-            .map(|s| s.graph.try_lock().map(|g| g.total_replays()).unwrap_or(0))
+            .map(|r| r.graph.try_lock().map(|g| g.total_replays()).unwrap_or(0))
             .sum();
         let draft_replays: u64 = self
-            .draft_graph_slots
+            .draft_graph_records
             .values()
-            .map(|s| s.graph.try_lock().map(|g| g.total_replays()).unwrap_or(0))
+            .map(|r| r.graph.try_lock().map(|g| g.total_replays()).unwrap_or(0))
             .sum();
         f.debug_struct("Qwen4DFlash2GpuDrafter")
             .field("hidden_size", &self.cfg.hidden_size)
@@ -4061,7 +5798,11 @@ impl std::fmt::Debug for Qwen4DFlash2GpuDrafter {
             .field("dense_quant", &self.dense_quant)
             .field("lm_head_quant", &self.lm_head_quant)
             .field("decode_w8a8", &self.decode_w8a8)
+            .field("has_any_nvfp4", &self.has_any_nvfp4)
             .field("shared_lm_head_int8", &self.shared_lm_head_int8.is_some())
+            .field("shared_target_lm_head", &self.shared_target_lm_head.is_some())
+            .field("shared_nvfp4_embed", &self.shared_nvfp4_embed.is_some())
+            .field("adaptive_enabled", &self.adaptive_ctrl.is_enabled())
             .field("quantized_tensors", &self.quant_summary.quantized_tensors)
             .field("graph_enabled", &self.graph_enabled)
             .field("ctx_graph_replays", &ctx_replays)
@@ -4076,6 +5817,321 @@ impl std::fmt::Debug for Qwen4DFlash2GpuDrafter {
     }
 }
 
+/// Check whether `weight_name` is stored as checkpoint-native ModelOpt NVFP4 (`U8` + `weight_scale_2`).
+#[inline]
+fn has_nvfp4_weight(inspector: &RealCheckpointInspector, weight_name: &str) -> bool {
+    let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+    inspector.has_tensor(&format!("{stem}.weight_scale_2"))
+        && inspector
+            .tensor_meta(weight_name)
+            .is_some_and(|m| m.dtype == SafeDType::U8)
+}
+
+/// Rescale FP8 E4M3FN group-16 scales for 3-way fused `qkv_proj = [q_proj, k_proj, v_proj]`
+/// onto one common tensor-level FP32 `s2_fused = max(|q_s2|, |k_s2|, |v_s2|, 1e-30)`.
+fn fuse_nvfp4_qkv_scales(
+    q_scale: &[u8],
+    q_s2: f32,
+    k_scale: &[u8],
+    k_s2: f32,
+    v_scale: &[u8],
+    v_s2: f32,
+) -> (Vec<u8>, f32) {
+    let s2_fused = q_s2.abs().max(k_s2.abs()).max(v_s2.abs()).max(1e-30);
+    let mut fused = Vec::with_capacity(q_scale.len() + k_scale.len() + v_scale.len());
+    for (sl, s2) in [(q_scale, q_s2), (k_scale, k_s2), (v_scale, v_s2)] {
+        let ratio = s2 / s2_fused;
+        if (ratio - 1.0).abs() < 1e-7 {
+            fused.extend_from_slice(sl);
+        } else {
+            for &b in sl {
+                fused.push(f32_to_fp8_e4m3fn(fp8_e4m3fn_to_f32(b) * ratio));
+            }
+        }
+    }
+    (fused, s2_fused)
+}
+
+/// Repack packed NVFP4 U8 bytes into SM75 Humming layout on `RealCuda` when `aot` is present,
+/// or upload directly on `MockCpu` / unit tests.
+fn repack_or_upload_nvfp4(
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    packed_bytes: &[u8],
+    shape_n: usize,
+    shape_k: usize,
+) -> Result<DeviceBuffer> {
+    if runtime.backend() == CudaBackend::RealCuda {
+        if let Some(lib) = aot {
+            let d_src = upload_bytes(runtime, packed_bytes)?;
+            let d_repacked = runtime.alloc_device(packed_bytes.len().max(16))?;
+            let rargs = Sm75HummingRepackArgs {
+                src_weight: d_src.as_ptr(),
+                dst_repacked: d_repacked.raw_mut_ptr(),
+                num_experts: 1,
+                shape_n: shape_n as i32,
+                shape_k: shape_k as i32,
+                weight_bits: 4,
+            };
+            unsafe {
+                lib.humming_repack_weight(&rargs, stream.raw())?;
+            }
+            stream.synchronize()?;
+            return Ok(d_repacked);
+        }
+    }
+    upload_bytes(runtime, packed_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dflash2_nvfp4_row_sharded(
+    inspector: &RealCheckpointInspector,
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    weight_name: &str,
+    row_start: usize,
+    row_end: usize,
+) -> Result<DFlash2LinearWeight> {
+    let bundle = inspector.read_nvfp4_linear_bundle(weight_name)?;
+    let local_n = row_end.saturating_sub(row_start);
+    let shape_k = bundle.shape_k;
+    let k_bytes = shape_k / 2;
+    let num_groups_k = shape_k / 16;
+    if local_n == 0 || local_n % 64 != 0 || row_start % 64 != 0 || row_end > bundle.shape_n {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 row slice [{row_start}..{row_end}) for '{weight_name}' (N={}) must be 64-aligned",
+            bundle.shape_n
+        )));
+    }
+    let w_slice = &bundle.weight_packed[row_start * k_bytes..row_end * k_bytes];
+    let mut s_slice = Vec::with_capacity(num_groups_k * local_n);
+    for g in 0..num_groups_k {
+        let base = g * bundle.shape_n;
+        s_slice.extend_from_slice(&bundle.weight_scale_humming[base + row_start..base + row_end]);
+    }
+    let repacked = repack_or_upload_nvfp4(runtime, aot, stream, w_slice, local_n, shape_k)?;
+    Ok(DFlash2LinearWeight::Nvfp4 {
+        repacked,
+        scale: upload_bytes(runtime, &s_slice)?,
+        scale2: upload_f32(runtime, &[bundle.weight_scale_2])?,
+        shape_n: local_n,
+        shape_k,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dflash2_nvfp4_col_sharded(
+    inspector: &RealCheckpointInspector,
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    weight_name: &str,
+    col_start: usize,
+    col_end: usize,
+) -> Result<DFlash2LinearWeight> {
+    let bundle = inspector.read_nvfp4_linear_bundle(weight_name)?;
+    let shape_n = bundle.shape_n;
+    let local_k = col_end.saturating_sub(col_start);
+    if local_k == 0 || col_start % 16 != 0 || local_k % 16 != 0 || col_end > bundle.shape_k {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 col slice [{col_start}..{col_end}) for '{weight_name}' (K={}) must be 16-aligned",
+            bundle.shape_k
+        )));
+    }
+    let full_k_bytes = bundle.shape_k / 2;
+    let local_k_bytes = local_k / 2;
+    let b0 = col_start / 2;
+    let b1 = b0 + local_k_bytes;
+    let mut w_sl = Vec::with_capacity(shape_n * local_k_bytes);
+    if col_start == 0 && local_k == bundle.shape_k {
+        w_sl.extend_from_slice(&bundle.weight_packed);
+    } else {
+        for r in 0..shape_n {
+            w_sl.extend_from_slice(
+                &bundle.weight_packed[r * full_k_bytes + b0..r * full_k_bytes + b1],
+            );
+        }
+    }
+    let g0 = col_start / 16;
+    let g1 = col_end / 16;
+    let s_sl = &bundle.weight_scale_humming[g0 * shape_n..g1 * shape_n];
+    let repacked = repack_or_upload_nvfp4(runtime, aot, stream, &w_sl, shape_n, local_k)?;
+    Ok(DFlash2LinearWeight::Nvfp4 {
+        repacked,
+        scale: upload_bytes(runtime, s_sl)?,
+        scale2: upload_f32(runtime, &[bundle.weight_scale_2])?,
+        shape_n,
+        shape_k: local_k,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dflash2_nvfp4_fused_qkv(
+    inspector: &RealCheckpointInspector,
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    q_name: &str,
+    k_name: &str,
+    v_name: &str,
+    q_range: (usize, usize),
+    kv_range: (usize, usize),
+) -> Result<DFlash2LinearWeight> {
+    let qb = inspector.read_nvfp4_linear_bundle(q_name)?;
+    let kb = inspector.read_nvfp4_linear_bundle(k_name)?;
+    let vb = inspector.read_nvfp4_linear_bundle(v_name)?;
+    if qb.shape_k != kb.shape_k || kb.shape_k != vb.shape_k {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 QKV K mismatch: q={}, k={}, v={}",
+            qb.shape_k, kb.shape_k, vb.shape_k
+        )));
+    }
+    let shape_k = qb.shape_k;
+    let k_bytes = shape_k / 2;
+    let num_groups_k = shape_k / 16;
+    let q_n = q_range.1.saturating_sub(q_range.0);
+    let kv_n = kv_range.1.saturating_sub(kv_range.0);
+    let qkv_n = q_n + 2 * kv_n;
+    if qkv_n == 0 || qkv_n % 64 != 0 {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 fused QKV N={qkv_n} must be 64-aligned"
+        )));
+    }
+
+    let q_stem = q_name.strip_suffix(".weight").unwrap_or(q_name);
+    let k_stem = k_name.strip_suffix(".weight").unwrap_or(k_name);
+    let v_stem = v_name.strip_suffix(".weight").unwrap_or(v_name);
+    let (qs_raw, _) = inspector.read_tensor_bytes(&format!("{q_stem}.weight_scale"))?;
+    let (ks_raw, _) = inspector.read_tensor_bytes(&format!("{k_stem}.weight_scale"))?;
+    let (vs_raw, _) = inspector.read_tensor_bytes(&format!("{v_stem}.weight_scale"))?;
+
+    let mut w_cat = Vec::with_capacity(qkv_n * k_bytes);
+    w_cat.extend_from_slice(&qb.weight_packed[q_range.0 * k_bytes..q_range.1 * k_bytes]);
+    w_cat.extend_from_slice(&kb.weight_packed[kv_range.0 * k_bytes..kv_range.1 * k_bytes]);
+    w_cat.extend_from_slice(&vb.weight_packed[kv_range.0 * k_bytes..kv_range.1 * k_bytes]);
+
+    let qs_sl = &qs_raw[q_range.0 * num_groups_k..q_range.1 * num_groups_k];
+    let ks_sl = &ks_raw[kv_range.0 * num_groups_k..kv_range.1 * num_groups_k];
+    let vs_sl = &vs_raw[kv_range.0 * num_groups_k..kv_range.1 * num_groups_k];
+    let (s_cat_raw, s2_fused) = fuse_nvfp4_qkv_scales(
+        qs_sl,
+        qb.weight_scale_2,
+        ks_sl,
+        kb.weight_scale_2,
+        vs_sl,
+        vb.weight_scale_2,
+    );
+    let s_humming = transform_humming_nvfp4_weight_scale(&s_cat_raw, qkv_n, num_groups_k)?;
+    let repacked = repack_or_upload_nvfp4(runtime, aot, stream, &w_cat, qkv_n, shape_k)?;
+    Ok(DFlash2LinearWeight::Nvfp4 {
+        repacked,
+        scale: upload_bytes(runtime, &s_humming)?,
+        scale2: upload_f32(runtime, &[s2_fused])?,
+        shape_n: qkv_n,
+        shape_k,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dflash2_nvfp4_fused_gate_up(
+    inspector: &RealCheckpointInspector,
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    gate_name: &str,
+    up_name: &str,
+    row_start: usize,
+    row_end: usize,
+) -> Result<DFlash2LinearWeight> {
+    let gb = inspector.read_nvfp4_linear_bundle(gate_name)?;
+    let ub = inspector.read_nvfp4_linear_bundle(up_name)?;
+    if gb.shape_n != ub.shape_n || gb.shape_k != ub.shape_k {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 gate/up shape mismatch: [{},{}] vs [{},{}]",
+            gb.shape_n, gb.shape_k, ub.shape_n, ub.shape_k
+        )));
+    }
+    let local_n = row_end.saturating_sub(row_start);
+    let shape_k = gb.shape_k;
+    let k_bytes = shape_k / 2;
+    let num_groups_k = shape_k / 16;
+    if local_n == 0 || (2 * local_n) % 64 != 0 || row_end > gb.shape_n {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 gate_up row slice [{row_start}..{row_end}) incompatible with N={}",
+            gb.shape_n
+        )));
+    }
+    let g_stem = gate_name.strip_suffix(".weight").unwrap_or(gate_name);
+    let u_stem = up_name.strip_suffix(".weight").unwrap_or(up_name);
+    let (gs_raw, _) = inspector.read_tensor_bytes(&format!("{g_stem}.weight_scale"))?;
+    let (us_raw, _) = inspector.read_tensor_bytes(&format!("{u_stem}.weight_scale"))?;
+
+    let mut w_cat = Vec::with_capacity(2 * local_n * k_bytes);
+    w_cat.extend_from_slice(&gb.weight_packed[row_start * k_bytes..row_end * k_bytes]);
+    w_cat.extend_from_slice(&ub.weight_packed[row_start * k_bytes..row_end * k_bytes]);
+
+    let gs_sl = &gs_raw[row_start * num_groups_k..row_end * num_groups_k];
+    let us_sl = &us_raw[row_start * num_groups_k..row_end * num_groups_k];
+    let (s_cat_raw, s2_fused) =
+        fuse_nvfp4_w13_scales(gs_sl, gb.weight_scale_2, us_sl, ub.weight_scale_2);
+    let s_humming = transform_humming_nvfp4_weight_scale(&s_cat_raw, 2 * local_n, num_groups_k)?;
+    let repacked = repack_or_upload_nvfp4(runtime, aot, stream, &w_cat, 2 * local_n, shape_k)?;
+    Ok(DFlash2LinearWeight::Nvfp4 {
+        repacked,
+        scale: upload_bytes(runtime, &s_humming)?,
+        scale2: upload_f32(runtime, &[s2_fused])?,
+        shape_n: 2 * local_n,
+        shape_k,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dflash2_nvfp4_presplit_gate_up(
+    inspector: &RealCheckpointInspector,
+    runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    gu_name: &str,
+    inter_full: usize,
+    row_start: usize,
+    row_end: usize,
+) -> Result<DFlash2LinearWeight> {
+    let b = inspector.read_nvfp4_linear_bundle(gu_name)?;
+    let local_n = row_end.saturating_sub(row_start);
+    let shape_k = b.shape_k;
+    let k_bytes = shape_k / 2;
+    let num_groups_k = shape_k / 16;
+    if local_n == 0 || (2 * local_n) % 64 != 0 || inter_full + row_end > b.shape_n {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "DFlash2 NVFP4 fused gate_up_proj slice [{row_start}..{row_end}) out of bounds for N={}",
+            b.shape_n
+        )));
+    }
+    let stem = gu_name.strip_suffix(".weight").unwrap_or(gu_name);
+    let (s_raw, _) = inspector.read_tensor_bytes(&format!("{stem}.weight_scale"))?;
+    let mut w_cat = Vec::with_capacity(2 * local_n * k_bytes);
+    w_cat.extend_from_slice(&b.weight_packed[row_start * k_bytes..row_end * k_bytes]);
+    w_cat.extend_from_slice(
+        &b.weight_packed[(inter_full + row_start) * k_bytes..(inter_full + row_end) * k_bytes],
+    );
+    let mut s_cat = Vec::with_capacity(2 * local_n * num_groups_k);
+    s_cat.extend_from_slice(&s_raw[row_start * num_groups_k..row_end * num_groups_k]);
+    s_cat.extend_from_slice(
+        &s_raw[(inter_full + row_start) * num_groups_k..(inter_full + row_end) * num_groups_k],
+    );
+    let s_humming = transform_humming_nvfp4_weight_scale(&s_cat, 2 * local_n, num_groups_k)?;
+    let repacked = repack_or_upload_nvfp4(runtime, aot, stream, &w_cat, 2 * local_n, shape_k)?;
+    Ok(DFlash2LinearWeight::Nvfp4 {
+        repacked,
+        scale: upload_bytes(runtime, &s_humming)?,
+        scale2: upload_f32(runtime, &[b.weight_scale_2])?,
+        shape_n: 2 * local_n,
+        shape_k,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_conv_weights(
     inspector: &RealCheckpointInspector,
@@ -4085,6 +6141,7 @@ fn load_conv_weights(
     taps: usize,
     num_groups: usize,
     dense_quant: DenseQuantMode,
+    exclude_quant: bool,
     int8_sqnr_min_db: f32,
     has_humming_int8: bool,
     rank: u32,
@@ -4123,19 +6180,24 @@ fn load_conv_weights(
         &format!("{prefix}.kernel_projection"),
     )?;
     let proj_total_rows = 2 * taps * num_groups;
+    let eff_quant = if exclude_quant {
+        DenseQuantMode::Fp16
+    } else {
+        dense_quant
+    };
     let (proj_host, _, _) = decode_rows_host(inspector, &proj_name, &[(0, proj_total_rows)])?;
-    let proj_both = quantize_and_upload_dense_weight(
+    let proj_both = DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
         runtime,
         &proj_name,
         proj_host,
         proj_total_rows,
         hidden_size,
-        dense_quant,
+        eff_quant,
         int8_sqnr_min_db,
         has_humming_int8,
         rank,
         quant_summary,
-    )?;
+    )?);
 
     Ok(DFlash2ConvWeights {
         base_prepare,
@@ -4145,6 +6207,8 @@ fn load_conv_weights(
 }
 
 /// Load DFlash2 per-layer `q_proj` / `k_proj` / `v_proj`:
+/// - Checkpoint-native ModelOpt `W4A16_NVFP4` (Muse-Glimmer assistant, not in `exclude_modules`):
+///   fuses `[q, k, v]` into one `FusedNvfp4 { qkv_proj }` hitting Humming AOT `"muse_glimmer"` QKV!
 /// - `--dense-quant fp16`: keeps exact `Split` FP16 weights with zero duplicate VRAM;
 /// - `--dense-quant int8-group128` / `w8a16`: fuses into single-copy `qkv_proj [q_rows + 2*kv_rows, H]`
 ///   (draft attention) and `kv_proj [2*kv_rows, H]` (context KV append) when aligned & passing SQNR,
@@ -4153,6 +6217,9 @@ fn load_conv_weights(
 fn load_dflash2_qkv_weights(
     inspector: &RealCheckpointInspector,
     runtime: &Arc<CudaRuntime>,
+    aot: Option<&Sm75AotLibrary>,
+    stream: &CudaStream,
+    cfg: &DFlash2DraftConfig,
     lp: &str,
     r: usize,
     q_rows: usize,
@@ -4170,14 +6237,35 @@ fn load_dflash2_qkv_weights(
     let q_range = [(r * q_rows, (r + 1) * q_rows)];
     let kv_range = [(kv_rank * kv_rows, (kv_rank + 1) * kv_rows)];
 
+    if !cfg.is_nvfp4_excluded(&q_name)
+        && !cfg.is_nvfp4_excluded(&k_name)
+        && !cfg.is_nvfp4_excluded(&v_name)
+        && has_nvfp4_weight(inspector, &q_name)
+        && has_nvfp4_weight(inspector, &k_name)
+        && has_nvfp4_weight(inspector, &v_name)
+    {
+        let qkv_proj = load_dflash2_nvfp4_fused_qkv(
+            inspector,
+            runtime,
+            aot,
+            stream,
+            &q_name,
+            &k_name,
+            &v_name,
+            q_range[0],
+            kv_range[0],
+        )?;
+        return Ok(DFlash2QkvWeights::FusedNvfp4 { qkv_proj });
+    }
+
     if dense_quant == DenseQuantMode::Fp16 {
         let (q_f16, _, _) = decode_rows_f16(inspector, &q_name, &q_range)?;
         let (k_f16, _, _) = decode_rows_f16(inspector, &k_name, &kv_range)?;
         let (v_f16, _, _) = decode_rows_f16(inspector, &v_name, &kv_range)?;
         return Ok(DFlash2QkvWeights::Split {
-            q_proj: DenseLinearWeight::Fp16(upload_f16(runtime, &q_f16)?),
-            k_proj: DenseLinearWeight::Fp16(upload_f16(runtime, &k_f16)?),
-            v_proj: DenseLinearWeight::Fp16(upload_f16(runtime, &v_f16)?),
+            q_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(runtime, &q_f16)?)),
+            k_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(runtime, &k_f16)?)),
+            v_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(runtime, &v_f16)?)),
         });
     }
 
@@ -4244,13 +6332,13 @@ fn load_dflash2_qkv_weights(
             });
             let (qkv_proj, kv_proj) = if is_w8a16 {
                 (
-                    DenseLinearWeight::Int8W8A16(qkv_flat),
-                    DenseLinearWeight::Int8W8A16(kv_flat),
+                    DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A16(qkv_flat)),
+                    DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A16(kv_flat)),
                 )
             } else {
                 (
-                    DenseLinearWeight::Int8W8A8(qkv_flat),
-                    DenseLinearWeight::Int8W8A8(kv_flat),
+                    DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A8(qkv_flat)),
+                    DFlash2LinearWeight::Dense(DenseLinearWeight::Int8W8A8(kv_flat)),
                 )
             };
             return Ok(DFlash2QkvWeights::FusedInt8 { qkv_proj, kv_proj });
@@ -4273,16 +6361,22 @@ fn load_dflash2_qkv_weights(
         let q_elems = q_n * q_k;
         let k_elems = k_n * k_k;
         return Ok(DFlash2QkvWeights::Split {
-            q_proj: DenseLinearWeight::Fp16(upload_f16(runtime, &all_f16[..q_elems])?),
-            k_proj: DenseLinearWeight::Fp16(upload_f16(
+            q_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(
+                runtime,
+                &all_f16[..q_elems],
+            )?)),
+            k_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(
                 runtime,
                 &all_f16[q_elems..q_elems + k_elems],
-            )?),
-            v_proj: DenseLinearWeight::Fp16(upload_f16(runtime, &all_f16[q_elems + k_elems..])?),
+            )?)),
+            v_proj: DFlash2LinearWeight::Dense(DenseLinearWeight::Fp16(upload_f16(
+                runtime,
+                &all_f16[q_elems + k_elems..],
+            )?)),
         });
     }
 
-    let q_proj = quantize_and_upload_dense_weight(
+    let q_proj = DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
         runtime,
         &q_name,
         q_host,
@@ -4293,8 +6387,8 @@ fn load_dflash2_qkv_weights(
         has_humming_int8,
         rank,
         quant_summary,
-    )?;
-    let k_proj = quantize_and_upload_dense_weight(
+    )?);
+    let k_proj = DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
         runtime,
         &k_name,
         k_host,
@@ -4305,8 +6399,8 @@ fn load_dflash2_qkv_weights(
         has_humming_int8,
         rank,
         quant_summary,
-    )?;
-    let v_proj = quantize_and_upload_dense_weight(
+    )?);
+    let v_proj = DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
         runtime,
         &v_name,
         v_host,
@@ -4317,7 +6411,7 @@ fn load_dflash2_qkv_weights(
         has_humming_int8,
         rank,
         quant_summary,
-    )?;
+    )?);
     Ok(DFlash2QkvWeights::Split {
         q_proj,
         k_proj,
@@ -4374,6 +6468,44 @@ impl Qwen4DFlash2GpuDrafter {
         has_humming_int8: bool,
         num_sms: u32,
     ) -> Result<Self> {
+        Self::load_with_quant_and_aot(
+            draft_model_path,
+            requested_num_spec_tokens,
+            requested_block_size,
+            rank,
+            world_size,
+            device_id,
+            runtime,
+            None,
+            max_num_seqs,
+            dense_quant,
+            lm_head_quant,
+            int8_sqnr_min_db,
+            has_humming_int8,
+            num_sms,
+        )
+    }
+
+    /// Generalized loader supporting BOTH Qwen4 DFlash2-7 (BF16/INT8) and
+    /// `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (`W4A16_NVFP4`, repacked via `aot`
+    /// for Humming SM75 AOT `"muse_glimmer"` kernels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_quant_and_aot(
+        draft_model_path: &str,
+        requested_num_spec_tokens: u32,
+        requested_block_size: u32,
+        rank: u32,
+        world_size: u32,
+        device_id: i32,
+        runtime: &Arc<CudaRuntime>,
+        aot: Option<&Sm75AotLibrary>,
+        max_num_seqs: usize,
+        dense_quant: DenseQuantMode,
+        lm_head_quant: LmHeadQuantMode,
+        int8_sqnr_min_db: f32,
+        has_humming_int8: bool,
+        num_sms: u32,
+    ) -> Result<Self> {
         let trimmed = draft_model_path.trim();
         if trimmed.is_empty() {
             return Err(Sm75Error::InvalidConfig(
@@ -4382,6 +6514,7 @@ impl Qwen4DFlash2GpuDrafter {
         }
 
         runtime.set_device(device_id)?;
+        let load_stream = runtime.create_stream()?;
         let path = Path::new(trimmed);
         let mut cfg = DFlash2DraftConfig::load_from_dir(path)?;
         let inspector = RealCheckpointInspector::open(path)?;
@@ -4406,7 +6539,7 @@ impl Qwen4DFlash2GpuDrafter {
             )));
         }
 
-        // Verify actual tensor shapes against config.json.
+        // Verify actual tensor shapes against config.json (handling packed NVFP4 U8 `K/2` dim!).
         let fc_name = format!("{prefix}fc.weight");
         let fc_meta = inspector
             .tensor_meta(&fc_name)
@@ -4417,15 +6550,21 @@ impl Qwen4DFlash2GpuDrafter {
                 fc_meta.shape
             )));
         }
+        let fc_is_nvfp4 = has_nvfp4_weight(&inspector, &fc_name) && !cfg.is_nvfp4_excluded(&fc_name);
         cfg.hidden_size = fc_meta.shape[0];
-        let fc_in_dim = fc_meta.shape[1];
+        let fc_in_dim = if fc_is_nvfp4 || fc_meta.dtype == SafeDType::U8 {
+            fc_meta.shape[1] * 2
+        } else {
+            fc_meta.shape[1]
+        };
         if fc_meta.dtype == SafeDType::BF16 {
             cfg.is_bf16_checkpoint = true;
         }
         let env_sm75_transport = std::env::var("VLLM_DFLASH2_SM75_TRANSPORT")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let use_sm75_transport = env_sm75_transport && cfg.is_bf16_checkpoint;
+        let use_sm75_transport =
+            env_sm75_transport && cfg.is_bf16_checkpoint && !cfg.is_w4a16_nvfp4() && !fc_is_nvfp4;
         let graph_enabled = std::env::var("SM75_DFLASH2_DISABLE_GRAPH")
             .map(|v| v.trim() != "1")
             .unwrap_or(true);
@@ -4459,6 +6598,16 @@ impl Qwen4DFlash2GpuDrafter {
                     "DFlash2 target_layer_ids differs from Qwen4 captured tap layers [19,23,27,31,35]"
                 );
             }
+            if cfg.hidden_size == 6656
+                && fc_in_dim == 5 * 6656
+                && cfg.target_layer_ids.as_slice() != [1, 13, 25, 37, 49]
+            {
+                tracing::warn!(
+                    target_layer_ids = ?cfg.target_layer_ids,
+                    expected_muse_taps = ?[1, 13, 25, 37, 49],
+                    "DFlash2 target_layer_ids differs from Muse-Glimmer captured tap layers [1,13,25,37,49]"
+                );
+            }
         }
 
         let sel_proj_name = resolve_required(
@@ -4484,72 +6633,47 @@ impl Qwen4DFlash2GpuDrafter {
             cfg.block_size - 1
         };
 
-        if cfg.num_attention_heads == 0 || cfg.num_attention_heads % tp != 0 {
-            return Err(Sm75Error::InvalidConfig(format!(
-                "DFlash2 num_attention_heads={} not divisible by tp={tp}",
-                cfg.num_attention_heads
-            )));
-        }
-        let q_heads_local = cfg.num_attention_heads / tp;
-
-        let (kv_heads_local, kv_rank) = if cfg.num_key_value_heads >= tp {
-            if cfg.num_key_value_heads % tp != 0 {
-                return Err(Sm75Error::InvalidConfig(format!(
-                    "DFlash2 num_key_value_heads={} not divisible by tp={tp}",
-                    cfg.num_key_value_heads
-                )));
-            }
-            (cfg.num_key_value_heads / tp, r)
-        } else {
-            if cfg.num_key_value_heads == 0 || tp % cfg.num_key_value_heads != 0 {
-                return Err(Sm75Error::InvalidConfig(format!(
-                    "DFlash2 tp={tp} not divisible by num_key_value_heads={}",
-                    cfg.num_key_value_heads
-                )));
-            }
-            (1usize, (r * cfg.num_key_value_heads) / tp)
-        };
-
-        if cfg.intermediate_size % tp != 0 {
-            return Err(Sm75Error::InvalidConfig(format!(
-                "DFlash2 intermediate_size={} not divisible by tp={tp}",
-                cfg.intermediate_size
-            )));
-        }
-        let inter_local = cfg.intermediate_size / tp;
-
-        if cfg.selector_rank == 0 || cfg.selector_rank % tp != 0 {
-            return Err(Sm75Error::InvalidConfig(format!(
-                "DFlash2 selector_rank={} not divisible by tp={tp}",
-                cfg.selector_rank
-            )));
-        }
-        let rank_local = cfg.selector_rank / tp;
-
-        if cfg.conv_group_size == 0 || cfg.hidden_size % cfg.conv_group_size != 0 {
-            return Err(Sm75Error::InvalidConfig(format!(
-                "DFlash2 hidden_size={} not divisible by conv_group_size={}",
-                cfg.hidden_size, cfg.conv_group_size
-            )));
-        }
-        let num_groups = cfg.hidden_size / cfg.conv_group_size;
+        let sharding = cfg.resolve_tp_sharding(tp, r)?;
+        let q_heads_local = sharding.q_heads_local;
+        let kv_heads_local = sharding.kv_heads_local;
+        let kv_rank = sharding.kv_rank;
+        let inter_local = sharding.inter_local;
+        let rank_local = sharding.rank_local;
+        let num_groups = sharding.num_conv_groups;
 
         let mut quant_summary = Int8QuantSummary::default();
 
         // 1. Top-level weights (`fc`, `hidden_norm`, `norm`, optional `mask_embedding`).
-        let (fc_host, fc_n, fc_k) = decode_full_2d_host(&inspector, &fc_name)?;
-        let fc_weight = quantize_and_upload_dense_weight(
-            runtime,
-            &fc_name,
-            fc_host,
-            fc_n,
-            fc_k,
-            dense_quant,
-            int8_sqnr_min_db,
-            has_humming_int8,
-            rank,
-            &mut quant_summary,
-        )?;
+        let fc_weight = if fc_is_nvfp4 {
+            load_dflash2_nvfp4_row_sharded(
+                &inspector,
+                runtime,
+                aot,
+                &load_stream,
+                &fc_name,
+                0,
+                cfg.hidden_size,
+            )?
+        } else {
+            let (fc_host, fc_n, fc_k) = decode_full_2d_host(&inspector, &fc_name)?;
+            let eff_fc_quant = if cfg.is_nvfp4_excluded(&fc_name) {
+                DenseQuantMode::Fp16
+            } else {
+                dense_quant
+            };
+            DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
+                runtime,
+                &fc_name,
+                fc_host,
+                fc_n,
+                fc_k,
+                eff_fc_quant,
+                int8_sqnr_min_db,
+                has_humming_int8,
+                rank,
+                &mut quant_summary,
+            )?)
+        };
         let hidden_norm_name = resolve_required(
             &inspector,
             &[
@@ -4582,27 +6706,31 @@ impl Qwen4DFlash2GpuDrafter {
                 &format!("{lp}post_attention_layernorm.weight"),
             )?;
 
+            let attn_conv_prefix = format!("{lp}attention_conv");
             let attn_conv = load_conv_weights(
                 &inspector,
                 runtime,
-                &format!("{lp}attention_conv"),
+                &attn_conv_prefix,
                 cfg.hidden_size,
                 cfg.conv_kernel_size,
                 num_groups,
                 dense_quant,
+                cfg.is_nvfp4_excluded(&attn_conv_prefix),
                 int8_sqnr_min_db,
                 has_humming_int8,
                 rank,
                 &mut quant_summary,
             )?;
+            let mlp_conv_prefix = format!("{lp}mlp_conv");
             let mlp_conv = load_conv_weights(
                 &inspector,
                 runtime,
-                &format!("{lp}mlp_conv"),
+                &mlp_conv_prefix,
                 cfg.hidden_size,
                 cfg.conv_kernel_size,
                 num_groups,
                 dense_quant,
+                cfg.is_nvfp4_excluded(&mlp_conv_prefix),
                 int8_sqnr_min_db,
                 has_humming_int8,
                 rank,
@@ -4612,6 +6740,9 @@ impl Qwen4DFlash2GpuDrafter {
             let qkv = load_dflash2_qkv_weights(
                 &inspector,
                 runtime,
+                aot,
+                &load_stream,
+                &cfg,
                 &lp,
                 r,
                 q_rows,
@@ -4630,20 +6761,33 @@ impl Qwen4DFlash2GpuDrafter {
                 load_full_f16(&inspector, runtime, &format!("{lp}self_attn.k_norm.weight"))?;
 
             let o_name = format!("{lp}self_attn.o_proj.weight");
-            let (o_host, o_n, o_k) =
-                decode_cols_host(&inspector, &o_name, r * q_rows, (r + 1) * q_rows)?;
-            let o_proj = quantize_and_upload_dense_weight(
-                runtime,
-                &o_name,
-                o_host,
-                o_n,
-                o_k,
-                dense_quant,
-                int8_sqnr_min_db,
-                has_humming_int8,
-                rank,
-                &mut quant_summary,
-            )?;
+            let o_proj = if !cfg.is_nvfp4_excluded(&o_name) && has_nvfp4_weight(&inspector, &o_name)
+            {
+                load_dflash2_nvfp4_col_sharded(
+                    &inspector,
+                    runtime,
+                    aot,
+                    &load_stream,
+                    &o_name,
+                    r * q_rows,
+                    (r + 1) * q_rows,
+                )?
+            } else {
+                let (o_host, o_n, o_k) =
+                    decode_cols_host(&inspector, &o_name, r * q_rows, (r + 1) * q_rows)?;
+                DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
+                    runtime,
+                    &o_name,
+                    o_host,
+                    o_n,
+                    o_k,
+                    dense_quant,
+                    int8_sqnr_min_db,
+                    has_humming_int8,
+                    rank,
+                    &mut quant_summary,
+                )?)
+            };
 
             let sink_name = format!("{lp}self_attn.attention_sink_bias");
             let sink_bias = if inspector.has_tensor(&sink_name) {
@@ -4666,53 +6810,85 @@ impl Qwen4DFlash2GpuDrafter {
             let fused_gu_name = format!("{lp}mlp.gate_up_proj.weight");
             let gate_up_proj = if inspector.has_tensor(&gate_name) && inspector.has_tensor(&up_name)
             {
-                let (gate_host, _, _) = decode_rows_host(
-                    &inspector,
-                    &gate_name,
-                    &[(r * inter_local, (r + 1) * inter_local)],
-                )?;
-                let (up_host, _, _) = decode_rows_host(
-                    &inspector,
-                    &up_name,
-                    &[(r * inter_local, (r + 1) * inter_local)],
-                )?;
-                let gu_host = SlicedWeightHost::concat(gate_host, up_host);
-                quantize_and_upload_dense_weight(
-                    runtime,
-                    &fused_gu_name,
-                    gu_host,
-                    2 * inter_local,
-                    cfg.hidden_size,
-                    dense_quant,
-                    int8_sqnr_min_db,
-                    has_humming_int8,
-                    rank,
-                    &mut quant_summary,
-                )?
+                if !cfg.is_nvfp4_excluded(&gate_name)
+                    && !cfg.is_nvfp4_excluded(&up_name)
+                    && has_nvfp4_weight(&inspector, &gate_name)
+                    && has_nvfp4_weight(&inspector, &up_name)
+                {
+                    load_dflash2_nvfp4_fused_gate_up(
+                        &inspector,
+                        runtime,
+                        aot,
+                        &load_stream,
+                        &gate_name,
+                        &up_name,
+                        r * inter_local,
+                        (r + 1) * inter_local,
+                    )?
+                } else {
+                    let (gate_host, _, _) = decode_rows_host(
+                        &inspector,
+                        &gate_name,
+                        &[(r * inter_local, (r + 1) * inter_local)],
+                    )?;
+                    let (up_host, _, _) = decode_rows_host(
+                        &inspector,
+                        &up_name,
+                        &[(r * inter_local, (r + 1) * inter_local)],
+                    )?;
+                    let gu_host = SlicedWeightHost::concat(gate_host, up_host);
+                    DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
+                        runtime,
+                        &fused_gu_name,
+                        gu_host,
+                        2 * inter_local,
+                        cfg.hidden_size,
+                        dense_quant,
+                        int8_sqnr_min_db,
+                        has_humming_int8,
+                        rank,
+                        &mut quant_summary,
+                    )?)
+                }
             } else if inspector.has_tensor(&fused_gu_name) {
-                let (gu_host, gu_n, gu_k) = decode_rows_host(
-                    &inspector,
-                    &fused_gu_name,
-                    &[
-                        (r * inter_local, (r + 1) * inter_local),
-                        (
-                            cfg.intermediate_size + r * inter_local,
-                            cfg.intermediate_size + (r + 1) * inter_local,
-                        ),
-                    ],
-                )?;
-                quantize_and_upload_dense_weight(
-                    runtime,
-                    &fused_gu_name,
-                    gu_host,
-                    gu_n,
-                    gu_k,
-                    dense_quant,
-                    int8_sqnr_min_db,
-                    has_humming_int8,
-                    rank,
-                    &mut quant_summary,
-                )?
+                if !cfg.is_nvfp4_excluded(&fused_gu_name)
+                    && has_nvfp4_weight(&inspector, &fused_gu_name)
+                {
+                    load_dflash2_nvfp4_presplit_gate_up(
+                        &inspector,
+                        runtime,
+                        aot,
+                        &load_stream,
+                        &fused_gu_name,
+                        cfg.intermediate_size,
+                        r * inter_local,
+                        (r + 1) * inter_local,
+                    )?
+                } else {
+                    let (gu_host, gu_n, gu_k) = decode_rows_host(
+                        &inspector,
+                        &fused_gu_name,
+                        &[
+                            (r * inter_local, (r + 1) * inter_local),
+                            (
+                                cfg.intermediate_size + r * inter_local,
+                                cfg.intermediate_size + (r + 1) * inter_local,
+                            ),
+                        ],
+                    )?;
+                    DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
+                        runtime,
+                        &fused_gu_name,
+                        gu_host,
+                        gu_n,
+                        gu_k,
+                        dense_quant,
+                        int8_sqnr_min_db,
+                        has_humming_int8,
+                        rank,
+                        &mut quant_summary,
+                    )?)
+                }
             } else {
                 return Err(Sm75Error::Loader(format!(
                     "DFlash2 layer {l} missing mlp gate_proj/up_proj or gate_up_proj"
@@ -4720,21 +6896,40 @@ impl Qwen4DFlash2GpuDrafter {
             };
 
             let down_name = format!("{lp}mlp.down_proj.weight");
-            let (down_host, down_n, down_k) =
-                decode_cols_host(&inspector, &down_name, r * inter_local, (r + 1) * inter_local)?;
-            let down_proj_l2_bound = down_host.max_row_l2_norm(cfg.hidden_size, inter_local);
-            let down_proj = quantize_and_upload_dense_weight(
-                runtime,
-                &down_name,
-                down_host,
-                down_n,
-                down_k,
-                dense_quant,
-                int8_sqnr_min_db,
-                has_humming_int8,
-                rank,
-                &mut quant_summary,
-            )?;
+            let (down_proj, down_proj_l2_bound) =
+                if !cfg.is_nvfp4_excluded(&down_name) && has_nvfp4_weight(&inspector, &down_name) {
+                    let w = load_dflash2_nvfp4_col_sharded(
+                        &inspector,
+                        runtime,
+                        aot,
+                        &load_stream,
+                        &down_name,
+                        r * inter_local,
+                        (r + 1) * inter_local,
+                    )?;
+                    (w, 0.0f32)
+                } else {
+                    let (down_host, down_n, down_k) = decode_cols_host(
+                        &inspector,
+                        &down_name,
+                        r * inter_local,
+                        (r + 1) * inter_local,
+                    )?;
+                    let l2 = down_host.max_row_l2_norm(cfg.hidden_size, inter_local);
+                    let w = DFlash2LinearWeight::Dense(quantize_and_upload_dense_weight(
+                        runtime,
+                        &down_name,
+                        down_host,
+                        down_n,
+                        down_k,
+                        dense_quant,
+                        int8_sqnr_min_db,
+                        has_humming_int8,
+                        rank,
+                        &mut quant_summary,
+                    )?);
+                    (w, l2)
+                };
 
             layers.push(DFlash2LayerWeights {
                 input_layernorm,
@@ -4753,7 +6948,7 @@ impl Qwen4DFlash2GpuDrafter {
         }
 
         // 3. TP-sharded `candidate_selector`: `hidden_projection` is hard-locked FP16
-        //    (Wave R1-B.2 Upgrade 5, aligning with `qwen3_dflash2.py:552` — NEVER quantize!).
+        //    (Wave R1-B.2 Upgrade 5 & Muse `exclude_modules = ["candidate_selector*", ...]` — NEVER quantize!).
         let (sel_h_f16, _, _) = decode_rows_f16(
             &inspector,
             &sel_proj_name,
@@ -4807,8 +7002,18 @@ impl Qwen4DFlash2GpuDrafter {
         }
 
         let decode_w8a8 = env_int8_decode_w8a8();
+        let has_nvfp4_qkv = layers.iter().any(|l| l.qkv.is_nvfp4());
+        let has_any_nvfp4 = fc_weight.is_nvfp4()
+            || has_nvfp4_qkv
+            || layers.iter().any(|l| {
+                l.o_proj.is_nvfp4() || l.gate_up_proj.is_nvfp4() || l.down_proj.is_nvfp4()
+            });
+        let use_sm75_transport = use_sm75_transport && !has_any_nvfp4;
         let need_w8a8_scratch = fc_weight.is_w8a8()
-            || lm_head_quant == LmHeadQuantMode::Int8Group128
+            || matches!(
+                lm_head_quant,
+                LmHeadQuantMode::Int8Group128 | LmHeadQuantMode::W8A16
+            )
             || layers.iter().any(|l| {
                 l.attn_conv.proj_both.is_w8a8()
                     || l.mlp_conv.proj_both.is_w8a8()
@@ -4817,15 +7022,22 @@ impl Qwen4DFlash2GpuDrafter {
                     || l.gate_up_proj.is_w8a8()
                     || l.down_proj.is_w8a8()
             });
-        // Zeroed Stream-K lock buffer (`65_536 * i32 = 256 KiB` when W8A8 active; `16 B` dummy otherwise).
-        let humming_locks = if need_w8a8_scratch {
+        // Zeroed Stream-K lock buffer (`65_536 * i32 = 256 KiB` when W8A8/NVFP4 active; `16 B` dummy otherwise).
+        let humming_locks = if need_w8a8_scratch || has_any_nvfp4 {
             upload_bytes(runtime, &vec![0u8; 65_536 * std::mem::size_of::<i32>()])?
         } else {
             runtime.alloc_device(16)?
         };
         let qkv_split_tbl = FusedSplit3Table::allocate(
             runtime,
-            max_seq_slots.max(DFLASH2_DRAFT_GRAPH_MAX_BATCH) * cfg.block_size,
+            max_seq_slots
+                .max(DFLASH2_DRAFT_GRAPH_MAX_BATCH)
+                .saturating_mul(cfg.block_size)
+                .max(if has_nvfp4_qkv {
+                    DFLASH2_CTX_CHUNK_TOKENS
+                } else {
+                    1
+                }),
             q_rows,
             kv_rows,
             kv_rows,
@@ -4855,6 +7067,7 @@ impl Qwen4DFlash2GpuDrafter {
             num_spec_tokens,
             cfg.selector_top_k,
         )?;
+        let adaptive_ctrl = MuseAdaptiveDraftController::from_env(num_spec_tokens, cfg.block_size);
 
         tracing::info!(
             rank,
@@ -4867,6 +7080,8 @@ impl Qwen4DFlash2GpuDrafter {
             is_neox_style = cfg.is_neox_style,
             attention_value_scale = cfg.attention_value_scale,
             use_sm75_transport,
+            has_any_nvfp4,
+            adaptive_draft = adaptive_ctrl.is_enabled(),
             dense_quant = dense_quant.as_str(),
             lm_head_quant = lm_head_quant.as_str(),
             decode_w8a8,
@@ -4883,7 +7098,7 @@ impl Qwen4DFlash2GpuDrafter {
             max_seq_slots,
             vram_mib = weights_vram_bytes / (1024 * 1024),
             path = %path.display(),
-            "loaded Qwen4DFlash2GpuDrafter weights (SM75 INT8 Group128/FP16), SM75 transport, CUDA Graph & SWA KV rings"
+            "loaded DFlash2 GPU drafter weights (NVFP4/INT8/FP16), transport, CUDA Graph & SWA KV rings"
         );
 
         let ctx_meta_ev = runtime.create_event()?;
@@ -4905,9 +7120,16 @@ impl Qwen4DFlash2GpuDrafter {
             decode_w8a8,
             num_sms,
             need_w8a8_scratch,
+            has_any_nvfp4,
+            has_nvfp4_qkv,
             quant_summary,
-            ctx_graph_slots: BTreeMap::new(),
-            draft_graph_slots: BTreeMap::new(),
+            ctx_graph_records: BTreeMap::new(),
+            draft_graph_records: BTreeMap::new(),
+            ctx_workspace: None,
+            draft_workspace: None,
+            device_chain: DeviceChainVerifyState::new(
+                max_seq_slots.min(SPEC_DEVICE_CHAIN_MAX_BATCH),
+            ),
             humming_locks,
             qkv_split_tbl,
             fc_weight,
@@ -4917,8 +7139,11 @@ impl Qwen4DFlash2GpuDrafter {
             layers,
             selector,
             shared_lm_head_int8: None,
+            shared_target_lm_head: None,
+            shared_nvfp4_embed: None,
             kv_rings,
             ctx_lens: vec![0u32; max_seq_slots],
+            adaptive_ctrl,
             staging,
             ctx_meta_ev,
             ctx_meta_in_flight: false,
@@ -4934,7 +7159,7 @@ impl Qwen4DFlash2GpuDrafter {
         match shared {
             Some(ref s) => {
                 self.lm_head_quant = s.mode;
-                if s.mode == LmHeadQuantMode::Int8Group128 {
+                if matches!(s.mode, LmHeadQuantMode::Int8Group128 | LmHeadQuantMode::W8A16) {
                     self.need_w8a8_scratch = true;
                 }
             }
@@ -4943,7 +7168,115 @@ impl Qwen4DFlash2GpuDrafter {
             }
         }
         self.shared_lm_head_int8 = shared;
-        self.draft_graph_slots.clear();
+        self.shared_target_lm_head = None;
+        self.draft_graph_records.clear();
+    }
+
+    /// Attach a generalized target `SharedTargetLmHead` (FP16, INT8 W8A16/W8A8, or Muse NVFP4
+    /// Humming-repacked `lm_head_tp`) with zero weight duplication.
+    pub fn set_shared_target_lm_head(&mut self, lm_head: SharedTargetLmHead) {
+        match lm_head {
+            SharedTargetLmHead::Fp16 => {
+                self.set_shared_lm_head_int8(None);
+            }
+            SharedTargetLmHead::Int8(s) => {
+                self.set_shared_lm_head_int8(Some(s));
+            }
+            SharedTargetLmHead::Nvfp4 { .. } => {
+                self.shared_lm_head_int8 = None;
+                self.shared_target_lm_head = Some(lm_head);
+                self.draft_graph_records.clear();
+            }
+        }
+    }
+
+    /// Attach or clear the target model's shared replicated NVFP4 `embed_tokens` table
+    /// (`sm75_nvfp4_embedding_lookup_fp16`, used by Muse-Glimmer-1.5-30B-NVFP4).
+    pub fn set_shared_nvfp4_embed(&mut self, embed: Option<SharedTargetNvfp4Embed>) {
+        self.shared_nvfp4_embed = embed;
+        self.draft_graph_records.clear();
+    }
+
+    #[inline]
+    pub fn device_chain_state(&self) -> &DeviceChainVerifyState {
+        &self.device_chain
+    }
+
+    #[inline]
+    pub fn device_chain_state_mut(&mut self) -> &mut DeviceChainVerifyState {
+        &mut self.device_chain
+    }
+
+    #[inline]
+    pub fn shared_graph_workspace_bytes(&self) -> u64 {
+        self.ctx_workspace.as_ref().map_or(0, |w| w.vram_bytes())
+            + self.draft_workspace.as_ref().map_or(0, |w| w.vram_bytes())
+    }
+
+    #[inline]
+    pub fn draft_graph_record_count(&self) -> usize {
+        self.draft_graph_records.len()
+    }
+
+    #[inline]
+    pub fn ctx_graph_record_count(&self) -> usize {
+        self.ctx_graph_records.len()
+    }
+
+    #[inline]
+    pub fn last_device_draft_tokens_ptr(&self) -> (*const i32, usize, usize) {
+        self.device_chain.last_device_draft_tokens_ptr()
+    }
+
+    #[inline]
+    pub fn adaptive_controller(&self) -> &MuseAdaptiveDraftController {
+        &self.adaptive_ctrl
+    }
+
+    #[inline]
+    pub fn adaptive_controller_mut(&mut self) -> &mut MuseAdaptiveDraftController {
+        &mut self.adaptive_ctrl
+    }
+
+    #[inline]
+    pub fn target_layer_ids(&self) -> &[usize] {
+        &self.cfg.target_layer_ids
+    }
+
+    #[inline]
+    pub fn is_nvfp4_active(&self) -> bool {
+        self.has_any_nvfp4
+    }
+
+    /// Build a residual capture plan describing the target tap layers and packed `d_dflash_aux`
+    /// buffer geometry for `muse_glimmer.rs` / `sm75-engine`.
+    #[inline]
+    pub fn residual_capture_plan(&self, verify_width: usize) -> MuseResidualCapturePlan {
+        MuseResidualCapturePlan::new(
+            self.cfg.target_layer_ids.clone(),
+            self.cfg.target_hidden_size,
+            verify_width,
+        )
+    }
+
+    /// Strictly rewind drafter SWA KV context cursors by `discard = verify_width - keep`
+    /// uncommitted tokens per sequence (called alongside target SWA + Global Paged rollback
+    /// when a caller optimistically advanced drafter state).
+    pub fn rollback_uncommitted(&mut self, seq_slots: &[u32], discards: &[u32]) -> Result<()> {
+        if seq_slots.len() != discards.len() {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "DFlash2 rollback_uncommitted length mismatch: seq_slots={} vs discards={}",
+                seq_slots.len(),
+                discards.len()
+            )));
+        }
+        for (&slot, &discard) in seq_slots.iter().zip(discards.iter()) {
+            let idx = (slot as usize) % self.max_seq_slots;
+            self.ctx_lens[idx] = self.ctx_lens[idx].saturating_sub(discard);
+        }
+        self.pending_async_ctx.clear();
+        self.device_chain.reset();
+        Ok(())
     }
 
     #[inline]
@@ -4972,6 +7305,7 @@ impl Qwen4DFlash2GpuDrafter {
             self.ctx_lens[idx] = 0;
         }
         self.pending_async_ctx.clear();
+        self.device_chain.reset();
     }
 
     fn wait_ctx_meta_ready(&mut self) -> Result<()> {
@@ -5068,9 +7402,16 @@ impl Qwen4DFlash2GpuDrafter {
 
         let h = self.cfg.hidden_size;
         let fc_in = self.fc_in_dim;
+        let q_h = self.q_heads_local;
         let kv_h = self.kv_heads_local;
         let hd = self.cfg.head_dim;
+        let q_dim = q_h * hd;
         let kv_dim = kv_h * hd;
+        let kv_proj_out_dim = if self.has_nvfp4_qkv {
+            q_dim + 2 * kv_dim
+        } else {
+            2 * kv_dim
+        };
         let window = self.cfg.sliding_window as u32;
         let total = items.len();
 
@@ -5096,6 +7437,7 @@ impl Qwen4DFlash2GpuDrafter {
         } else {
             std::ptr::null_mut()
         };
+        let qkv_split_tbl = &self.qkv_split_tbl;
         let need_w8a8_scratch = self.need_w8a8_scratch;
         let use_sm75_transport = self.use_sm75_transport;
         let eps = self.cfg.rms_norm_eps;
@@ -5156,7 +7498,7 @@ impl Qwen4DFlash2GpuDrafter {
                 let d_ring_slots = refs.arena.alloc_typed::<i32>(ct)?;
                 let d_ctx_proj = refs.arena.alloc(ct * h * 2)?;
                 let d_ctx_norm = refs.arena.alloc(ct * h * 2)?;
-                let d_kv = refs.arena.alloc(ct * 2 * kv_dim * 2)?;
+                let d_kv = refs.arena.alloc(ct * kv_proj_out_dim * 2)?;
                 let d_k = refs.arena.alloc(ct * kv_dim * 2)?;
                 let d_v = refs.arena.alloc(ct * kv_dim * 2)?;
                 let max_k = fc_in.max(h);
@@ -5185,6 +7527,7 @@ impl Qwen4DFlash2GpuDrafter {
                         num_sms,
                         decode_w8a8,
                         humming_locks,
+                        qkv_split_tbl,
                         use_sm75_transport,
                         fc_weight,
                         hidden_norm,
@@ -5203,6 +7546,7 @@ impl Qwen4DFlash2GpuDrafter {
                         ct,
                         h,
                         fc_in,
+                        q_dim,
                         kv_h,
                         hd,
                         eps,
@@ -5220,8 +7564,8 @@ impl Qwen4DFlash2GpuDrafter {
     }
 
     /// CUDA-Graph-accelerated context-KV append for decode steps (`items.len() <= 64`):
-    /// packs `pos` + `ring_slots` (padded with `-1`) into 1 pinned H2D + coalesced D2D into static
-    /// `DFlash2CtxGraphSlot`, then replays 1 captured CUDA Graph replacing 27 eager kernels!
+    /// packs `pos` + `ring_slots` (padded with `-1`) into 1 pinned H2D + coalesced D2D into shared
+    /// `DFlash2SharedCtxWorkspace`, then replays 1 captured CUDA Graph replacing 27 eager kernels!
     fn append_context_kv_items_graph(
         &mut self,
         refs: &SpecRuntimeRefs<'_>,
@@ -5236,37 +7580,47 @@ impl Qwen4DFlash2GpuDrafter {
 
         let h = self.cfg.hidden_size;
         let fc_in = self.fc_in_dim;
+        let q_h = self.q_heads_local;
         let kv_h = self.kv_heads_local;
         let hd = self.cfg.head_dim;
+        let q_dim = q_h * hd;
         let kv_dim = kv_h * hd;
+        let kv_proj_out_dim = if self.has_nvfp4_qkv {
+            q_dim + 2 * kv_dim
+        } else {
+            2 * kv_dim
+        };
         let window = self.cfg.sliding_window as u32;
         let total = items.len();
         let cur_stream_raw = refs.stream.raw() as usize;
 
-        let needs_rebuild = match self.ctx_graph_slots.get(&cap) {
-            Some(slot) => slot.stream_raw != cur_stream_raw,
+        let needs_ws_rebuild = match self.ctx_workspace.as_ref() {
+            Some(ws) => !ws.can_host(cur_stream_raw, cap, self.need_w8a8_scratch),
             None => true,
         };
-        if needs_rebuild {
-            if let Some(mut old_slot) = self.ctx_graph_slots.remove(&cap) {
+        if needs_ws_rebuild {
+            if self.ctx_workspace.is_some() {
                 let _ = refs.stream.synchronize();
-                old_slot
-                    .graph
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                drop(old_slot);
+                for rec in self.ctx_graph_records.values_mut() {
+                    rec.graph
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                }
+                self.ctx_graph_records.clear();
+                self.ctx_workspace = None;
             }
-            let slot = DFlash2CtxGraphSlot::new(
+            let ws = DFlash2SharedCtxWorkspace::new(
                 &self.runtime,
                 refs.stream,
-                cap,
+                DFLASH2_CTX_GRAPH_MAX_TOKENS.max(cap),
                 fc_in,
                 h,
                 kv_dim,
+                kv_proj_out_dim,
                 self.need_w8a8_scratch,
             )?;
-            self.ctx_graph_slots.insert(cap, slot);
+            self.ctx_workspace = Some(ws);
         }
 
         let off_ring_i32 = align4(cap);
@@ -5294,12 +7648,15 @@ impl Qwen4DFlash2GpuDrafter {
             }
         }
 
-        let slot = self
-            .ctx_graph_slots
-            .get_mut(&cap)
-            .expect("ctx graph slot inserted");
-        debug_assert_eq!(slot.off_ring_i32, off_ring_i32);
-        debug_assert_eq!(slot.total_meta_i32, total_meta_i32);
+        let runtime_arc = &self.runtime;
+        let ws = self
+            .ctx_workspace
+            .as_ref()
+            .expect("shared ctx workspace initialized");
+        let rec = self
+            .ctx_graph_records
+            .entry(cap)
+            .or_insert_with(|| DFlash2CtxGraphRecord::new(runtime_arc, cap));
         let meta_bytes = &self.staging.ctx_meta.as_slice()[..total_meta_bytes];
         let num_sms = self.num_sms;
         let decode_w8a8 = self.decode_w8a8;
@@ -5308,6 +7665,7 @@ impl Qwen4DFlash2GpuDrafter {
         } else {
             std::ptr::null_mut()
         };
+        let qkv_split_tbl = &self.qkv_split_tbl;
         let use_sm75_transport = self.use_sm75_transport;
         let eps = self.cfg.rms_norm_eps;
         let rope_theta = self.cfg.rope_theta;
@@ -5317,8 +7675,8 @@ impl Qwen4DFlash2GpuDrafter {
         let layers = &self.layers;
         let kv_rings = &self.kv_rings;
 
-        // Stage committed auxiliary rows into static `slot.d_aux_in` (coalesced D2D runs)
-        // + 1 single packed pinned H2D into static `slot.d_meta`.
+        // Stage committed auxiliary rows into shared `ws.d_aux_in` (coalesced D2D runs)
+        // + 1 single packed pinned H2D into shared `ws.d_meta`.
         let row_bytes = fc_in * 2;
         let mut i = 0usize;
         while i < total {
@@ -5330,7 +7688,7 @@ impl Qwen4DFlash2GpuDrafter {
             unsafe {
                 let src = (d_dflash_aux as *const u8).add(run_src * row_bytes) as *const c_void;
                 let dst =
-                    (slot.d_aux_in.raw_mut_ptr() as *mut u8).add(i * row_bytes) as *mut c_void;
+                    (ws.d_aux_in.raw_mut_ptr() as *mut u8).add(i * row_bytes) as *mut c_void;
                 refs.runtime
                     .memcpy_d2d_async(dst, src, run_len * row_bytes, refs.stream)?;
             }
@@ -5339,19 +7697,19 @@ impl Qwen4DFlash2GpuDrafter {
         unsafe {
             dma_guard.arm();
             refs.runtime
-                .memcpy_h2d_async(slot.d_meta.raw_mut_ptr(), meta_bytes, refs.stream)?;
+                .memcpy_h2d_async(ws.d_meta.raw_mut_ptr(), meta_bytes, refs.stream)?;
         }
 
-        let d_aux_ptr = slot.d_aux_in.as_ptr();
-        let d_pos_ptr = slot.d_meta.as_ptr() as *const i32;
-        let d_ring_ptr = unsafe { d_pos_ptr.add(slot.off_ring_i32) };
-        let d_proj_ptr = slot.d_proj.raw_mut_ptr();
-        let d_norm_ptr = slot.d_norm.raw_mut_ptr();
-        let d_kv_ptr = slot.d_kv.raw_mut_ptr();
-        let d_k_ptr = slot.d_k.raw_mut_ptr();
-        let d_v_ptr = slot.d_v.raw_mut_ptr();
-        let d_act_q_ptr = slot.d_act_q.raw_mut_ptr() as *mut i8;
-        let d_act_s_ptr = slot.d_act_s.raw_mut_ptr() as *mut f32;
+        let d_aux_ptr = ws.d_aux_in.as_ptr();
+        let d_pos_ptr = ws.d_meta.as_ptr() as *const i32;
+        let d_ring_ptr = unsafe { d_pos_ptr.add(off_ring_i32) };
+        let d_proj_ptr = ws.d_proj.raw_mut_ptr();
+        let d_norm_ptr = ws.d_norm.raw_mut_ptr();
+        let d_kv_ptr = ws.d_kv.raw_mut_ptr();
+        let d_k_ptr = ws.d_k.raw_mut_ptr();
+        let d_v_ptr = ws.d_v.raw_mut_ptr();
+        let d_act_q_ptr = ws.d_act_q.raw_mut_ptr() as *mut i8;
+        let d_act_s_ptr = ws.d_act_s.raw_mut_ptr() as *mut f32;
 
         let launch_body = || unsafe {
             launch_ctx_kv_ops(
@@ -5359,6 +7717,7 @@ impl Qwen4DFlash2GpuDrafter {
                 num_sms,
                 decode_w8a8,
                 humming_locks,
+                qkv_split_tbl,
                 use_sm75_transport,
                 fc_weight,
                 hidden_norm,
@@ -5377,6 +7736,7 @@ impl Qwen4DFlash2GpuDrafter {
                 cap,
                 h,
                 fc_in,
+                q_dim,
                 kv_h,
                 hd,
                 eps,
@@ -5385,15 +7745,15 @@ impl Qwen4DFlash2GpuDrafter {
             )
         };
 
-        let ctx_graph = slot.graph.get_mut().unwrap_or_else(|e| e.into_inner());
-        if slot.captured && !slot.capture_failed {
+        let ctx_graph = rec.graph.get_mut().unwrap_or_else(|e| e.into_inner());
+        if rec.captured && !rec.capture_failed {
             unsafe { ctx_graph.replay_key_on_raw_stream(cap, refs.stream.raw()) }
-        } else if !slot.warmed_up {
+        } else if !rec.warmed_up {
             refs.cublas.set_stream(refs.stream)?;
             launch_body()?;
-            slot.warmed_up = true;
+            rec.warmed_up = true;
             Ok(())
-        } else if !slot.capture_failed {
+        } else if !rec.capture_failed {
             // G07 / #2032 dual `tp_sync` barrier: `stream.synchronize()` -> barrier 1 -> capture -> barrier 2
             // so no TP rank holds `libcuda`'s global graph-capture write-lock while a peer runs P2P!
             let mut pre_err: Option<Sm75Error> = refs.cublas.set_stream(refs.stream).err();
@@ -5405,7 +7765,7 @@ impl Qwen4DFlash2GpuDrafter {
             }
             let all_pre_ok = refs.tp_sync.barrier_all_ok(refs.rank, pre_err.is_none());
             if !all_pre_ok {
-                slot.capture_failed = true;
+                rec.capture_failed = true;
                 ctx_graph.clear();
                 return Err(pre_err.unwrap_or_else(|| Sm75Error::Cuda {
                     code: -1,
@@ -5419,15 +7779,15 @@ impl Qwen4DFlash2GpuDrafter {
             };
             let all_cap_ok = refs.tp_sync.barrier_all_ok(refs.rank, cap_res.is_ok());
             if all_cap_ok {
-                slot.captured = true;
+                rec.captured = true;
                 tracing::info!(
                     rank = refs.rank,
                     cap,
-                    "captured DFlash2 context-KV append CUDA Graph"
+                    "captured DFlash2 context-KV append CUDA Graph (shared workspace)"
                 );
                 unsafe { ctx_graph.replay_key_on_raw_stream(cap, refs.stream.raw()) }
             } else {
-                slot.capture_failed = true;
+                rec.capture_failed = true;
                 ctx_graph.clear();
                 tracing::warn!(
                     rank = refs.rank,
@@ -5496,10 +7856,10 @@ impl Qwen4DFlash2GpuDrafter {
         Ok(())
     }
 
-    /// Append newly committed context KV (when `!d_dflash_aux.is_null()`), run the 8-token
-    /// DFlash2 block forward (respecting `config.is_causal` / `dflash_config.causal`) with SM75
-    /// BF16-range transport and CUDA Graph replay, select top-16 candidates via shared `lm_head_tp`,
-    /// and execute 1-launch batched all-edges + CPU greedy Markov walk.
+    /// Append newly committed context KV (when `!d_dflash_aux.is_null()`), run the DFlash2
+    /// block forward (respecting `config.is_causal` / `dflash_config.causal`) with SM75
+    /// BF16-range transport or Muse `W4A16_NVFP4` Humming kernels and CUDA Graph replay, select
+    /// top-16 candidates via shared `lm_head_tp`, and execute 1-launch batched all-edges + walk.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_after_step(
         &mut self,
@@ -5510,6 +7870,38 @@ impl Qwen4DFlash2GpuDrafter {
         row_offsets: &[usize],
         committed_counts: &[usize],
         d_dflash_aux: *const c_void,
+    ) -> Result<Vec<Vec<u32>>> {
+        let default_width = self.num_spec_tokens;
+        self.propose_after_step_with_width(
+            refs,
+            seq_slots,
+            bonus_tokens,
+            next_positions,
+            row_offsets,
+            committed_counts,
+            d_dflash_aux,
+            default_width,
+        )
+    }
+
+    /// Adaptive-width variant of [`Self::propose_after_step`]:
+    /// - `draft_width == 0` (Plain decode fallback): still updates all 5 DFlash-2 SWA KV rings
+    ///   with committed target residuals so draft KV history stays hot for instant recovery, then
+    ///   returns empty draft slices without launching the 5-layer draft block.
+    /// - `draft_width in 1..=self.num_spec_tokens`: executes the exact adaptive block
+    ///   (`block_size = draft_width + 1`, or `self.cfg.block_size` at full width) with per-
+    ///   `(batch_size, block_size)` CUDA Graph buckets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_after_step_with_width(
+        &mut self,
+        refs: &mut SpecRuntimeRefs<'_>,
+        seq_slots: &[u32],
+        bonus_tokens: &[u32],
+        next_positions: &[u32],
+        row_offsets: &[usize],
+        committed_counts: &[usize],
+        d_dflash_aux: *const c_void,
+        draft_width: usize,
     ) -> Result<Vec<Vec<u32>>> {
         let batch_size = seq_slots.len();
         if batch_size == 0 || self.num_spec_tokens == 0 {
@@ -5525,16 +7917,23 @@ impl Qwen4DFlash2GpuDrafter {
             )));
         }
 
+        let k_steps = draft_width.min(self.num_spec_tokens);
         let vocab_local = refs.vocab_end.saturating_sub(refs.vocab_start) as usize;
         let h_cfg = self.cfg.hidden_size;
-        let has_valid_shared_lm_head = self
-            .shared_lm_head_int8
-            .as_ref()
-            .is_some_and(|lm| lm.weight.n == vocab_local && lm.weight.k == h_cfg);
-        if vocab_local == 0 || (!has_valid_shared_lm_head && refs.lm_head_tp.is_null()) {
-            return Err(Sm75Error::InvalidConfig(
-                "DFlash2 requires valid shared lm_head_tp and non-zero vocab_local".to_string(),
-            ));
+        if k_steps > 0 {
+            let has_valid_shared_lm_head = self
+                .shared_lm_head_int8
+                .as_ref()
+                .is_some_and(|lm| lm.weight.n == vocab_local && lm.weight.k == h_cfg)
+                || matches!(
+                    self.shared_target_lm_head,
+                    Some(SharedTargetLmHead::Nvfp4 { .. })
+                );
+            if vocab_local == 0 || (!has_valid_shared_lm_head && refs.lm_head_tp.is_null()) {
+                return Err(Sm75Error::InvalidConfig(
+                    "DFlash2 requires valid shared lm_head_tp and non-zero vocab_local".to_string(),
+                ));
+            }
         }
 
         let mut dma_guard = StreamSyncOnDrop::new(refs.stream);
@@ -5543,7 +7942,8 @@ impl Qwen4DFlash2GpuDrafter {
             && refs.runtime.backend() == CudaBackend::RealCuda;
 
         // 1. Optional Context KV Append (skips rows already projected asynchronously by
-        //    `launch_ctx_kv_async` during Verify D2H overlap!).
+        //    `launch_ctx_kv_async` during Verify D2H overlap; also runs when `k_steps == 0`
+        //    so Plain decode keeps draft SWA KV history synchronized!).
         let prefilled = std::mem::take(&mut self.pending_async_ctx);
         if !d_dflash_aux.is_null() {
             let total_committed: usize = committed_counts[..batch_size].iter().sum();
@@ -5600,16 +8000,32 @@ impl Qwen4DFlash2GpuDrafter {
             }
         }
 
-        // 2. Pack all 4 draft metadata arrays into 1 single 16B-aligned pinned H2D transfer!
-        let block_size = self.cfg.block_size;
+        // Plain-decode maintenance mode: context KV is updated, skip draft generation.
+        if k_steps == 0 {
+            if dma_guard.armed {
+                refs.stream.synchronize()?;
+                dma_guard.disarm();
+            }
+            return Ok(vec![Vec::new(); batch_size]);
+        }
+
+        // 2. Pack all 5 draft metadata arrays (`ids`, `pos`, `slots`, `ctx_lens`, `anchors`)
+        //    into 1 single 16B-aligned pinned H2D transfer!
+        let block_size = if k_steps == self.num_spec_tokens {
+            self.cfg.block_size
+        } else {
+            k_steps + 1
+        };
         let t_draft = batch_size * block_size;
-        let k_steps = self.num_spec_tokens;
         let m_mask = batch_size * k_steps;
         let top_k = self.cfg.selector_top_k.max(1);
         let eff_top_k = top_k.min(vocab_local);
         let topk_elems = m_mask * eff_top_k;
         let off_topk_vals_elems = align4(topk_elems);
         let total_topk_packed_elems = off_topk_vals_elems + topk_elems;
+        let rows_per_seq = 1 + k_steps.saturating_sub(1) * top_k;
+        let total_edge_in_i32 = align4(batch_size) + align4(m_mask * top_k) + m_mask;
+        let total_edge_elems = batch_size * rows_per_seq * top_k + m_mask * top_k;
 
         let h = self.cfg.hidden_size;
         let q_h = self.q_heads_local;
@@ -5624,7 +8040,8 @@ impl Qwen4DFlash2GpuDrafter {
         let off_pos = align4(t_draft);
         let off_slots = off_pos + align4(t_draft);
         let off_ctx = off_slots + align4(batch_size);
-        let total_meta_i32 = off_ctx + align4(batch_size);
+        let off_anchors = off_ctx + align4(batch_size);
+        let total_meta_i32 = off_anchors + align4(batch_size);
         let total_meta_bytes = total_meta_i32 * 4;
 
         ensure_pinned_bytes(
@@ -5632,14 +8049,19 @@ impl Qwen4DFlash2GpuDrafter {
             &mut self.staging.draft_meta,
             total_meta_bytes,
         )?;
+        let mut chain_slots = [0u32; SPEC_DEVICE_CHAIN_MAX_BATCH];
         {
             let meta_i32: &mut [i32] = bytemuck::cast_slice_mut(
                 &mut self.staging.draft_meta.as_mut_slice()[..total_meta_bytes],
             );
             for b in 0..batch_size {
                 let slot = (seq_slots[b] as usize) % self.max_seq_slots;
+                if b < SPEC_DEVICE_CHAIN_MAX_BATCH {
+                    chain_slots[b] = slot as u32;
+                }
                 meta_i32[off_slots + b] = slot as i32;
                 meta_i32[off_ctx + b] = self.ctx_lens[slot] as i32;
+                meta_i32[off_anchors + b] = bonus_tokens[b] as i32;
 
                 let row_base = b * block_size;
                 meta_i32[off_ids + row_base] = bonus_tokens[b] as i32;
@@ -5653,7 +8075,8 @@ impl Qwen4DFlash2GpuDrafter {
             }
         }
 
-        // 3. CUDA Graph Fast Path (5-layer draft + h_sel + lm_head_tp + topk in 1 Graph Launch!)
+        // 3. `pr/07` Shared-Workspace CUDA Graph Fast Path (5-layer draft + h_sel + lm_head_tp +
+        //    topk, PLUS in-graph `sm75_p2p_spec_selector_graph` for zero-sync `B=1..4` device-chain!).
         let p2p_ok = refs.world_size <= 1
             || refs.p2p_buffers.is_some_and(|p| p.peers_initialized);
         let use_draft_graph = allow_cuda_graph
@@ -5661,27 +8084,46 @@ impl Qwen4DFlash2GpuDrafter {
             && p2p_ok;
 
         if use_draft_graph {
-            let (lm_head_ptr, lm_head_scale_ptr, lm_head_mode_u8) = match self
-                .shared_lm_head_int8
-                .as_ref()
-                .filter(|lm| lm.weight.n == vocab_local && lm.weight.k == h)
-            {
-                Some(lm) => (
-                    lm.weight.qweight_flat.as_ptr() as usize,
-                    lm.weight.w_scale.as_ptr() as usize,
-                    match lm.mode {
-                        LmHeadQuantMode::Fp16 => 0u8,
-                        LmHeadQuantMode::W8A16 => 1u8,
-                        LmHeadQuantMode::Int8Group128 => 2u8,
-                    },
-                ),
-                None => (refs.lm_head_tp as usize, 0usize, 0u8),
+            let (lm_head_ptr, lm_head_scale_ptr, lm_head_scale2_ptr, lm_head_mode_u8) =
+                if let Some(SharedTargetLmHead::Nvfp4 {
+                    repacked_addr,
+                    scale_addr,
+                    scale2_addr,
+                    ..
+                }) = self.shared_target_lm_head.as_ref()
+                {
+                    (*repacked_addr, *scale_addr, *scale2_addr, 3u8)
+                } else {
+                    match self
+                        .shared_lm_head_int8
+                        .as_ref()
+                        .filter(|lm| lm.weight.n == vocab_local && lm.weight.k == h)
+                    {
+                        Some(lm) => (
+                            lm.weight.qweight_flat.as_ptr() as usize,
+                            lm.weight.w_scale.as_ptr() as usize,
+                            0usize,
+                            match lm.mode {
+                                LmHeadQuantMode::Fp16 => 0u8,
+                                LmHeadQuantMode::W8A16 => 1u8,
+                                LmHeadQuantMode::Int8Group128 => 2u8,
+                            },
+                        ),
+                        None => (refs.lm_head_tp as usize, 0usize, 0usize, 0u8),
+                    }
+                };
+            let (embed_ptr, embed_scale_addr, embed_is_nvfp4) = match self.shared_nvfp4_embed {
+                Some(emb) => (emb.w_packed_addr, emb.w_scale_fp8_addr, true),
+                None => (refs.embed_tokens_tp as usize, 0usize, false),
             };
             let bindings = DFlash2DraftGraphBindings {
                 stream_raw: refs.stream.raw() as usize,
-                embed_tokens_tp: refs.embed_tokens_tp as usize,
+                embed_tokens_tp: embed_ptr,
+                embed_scale_addr,
+                embed_is_nvfp4,
                 lm_head_tp: lm_head_ptr,
                 lm_head_scale: lm_head_scale_ptr,
+                lm_head_scale2: lm_head_scale2_ptr,
                 lm_head_mode: lm_head_mode_u8,
                 vocab_start: refs.vocab_start,
                 vocab_end: refs.vocab_end,
@@ -5690,26 +8132,60 @@ impl Qwen4DFlash2GpuDrafter {
                     .p2p_buffers
                     .map_or(0, |p| p.local_staging.device_addr()),
             };
-            let needs_rebuild = match self.draft_graph_slots.get(&batch_size) {
-                Some(slot) => slot.bindings != bindings,
-                None => true,
-            };
-            if needs_rebuild {
-                if let Some(mut old_slot) = self.draft_graph_slots.remove(&batch_size) {
-                    let _ = refs.stream.synchronize();
-                    old_slot
-                        .graph
-                        .get_mut()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    drop(old_slot);
-                }
-                let slot = DFlash2DraftGraphSlot::new(
-                    &self.runtime,
+            let slot_key = (batch_size, block_size);
+            let graph_key = (batch_size << 8) | (block_size & 0xFF);
+            let inline_selector = can_inline_p2p_spec_selector_graph(
+                refs,
+                &self.selector,
+                batch_size,
+                k_steps,
+                top_k,
+                eff_top_k,
+            );
+            let selector_path_mode: i32 =
+                if std::env::var("SM75_DFLASH2_VITERBI").as_deref() == Ok("1") {
+                    1
+                } else {
+                    0
+                };
+
+            let needs_ws_rebuild = match self.draft_workspace.as_ref() {
+                Some(ws) => !ws.can_host(
                     bindings,
                     batch_size,
-                    block_size,
-                    k_steps,
+                    t_draft,
+                    m_mask,
+                    total_meta_i32,
+                    total_topk_packed_elems,
+                    total_edge_in_i32,
+                    total_edge_elems,
+                    self.need_w8a8_scratch,
+                ),
+                None => true,
+            };
+            if needs_ws_rebuild {
+                if self.draft_workspace.is_some() {
+                    let _ = refs.stream.synchronize();
+                    for rec in self.draft_graph_records.values_mut() {
+                        rec.graph
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                    }
+                    self.draft_graph_records.clear();
+                    self.draft_workspace = None;
+                }
+                // High-water-mark sizing covers `B=1..4` and all widths `1/2/3/5/8/16` in ONE allocation!
+                let hwm_batch =
+                    batch_size.max(SPEC_DEVICE_CHAIN_MAX_BATCH.min(self.max_seq_slots.max(1)));
+                let hwm_block = block_size.max(self.cfg.block_size.max(2));
+                let hwm_k_steps = k_steps.max(self.num_spec_tokens.max(1));
+                let ws = DFlash2SharedDraftWorkspace::new(
+                    &self.runtime,
+                    bindings,
+                    hwm_batch,
+                    hwm_block,
+                    hwm_k_steps,
                     h,
                     q_dim,
                     kv_dim,
@@ -5722,14 +8198,42 @@ impl Qwen4DFlash2GpuDrafter {
                     self.use_sm75_transport,
                     self.need_w8a8_scratch,
                 )?;
-                self.draft_graph_slots.insert(batch_size, slot);
+                self.draft_workspace = Some(ws);
             }
 
-            let slot = self
-                .draft_graph_slots
-                .get_mut(&batch_size)
-                .expect("draft graph slot inserted");
+            let runtime_arc = &self.runtime;
+            let ws = self
+                .draft_workspace
+                .as_ref()
+                .expect("shared draft workspace initialized");
+            let rec = self
+                .draft_graph_records
+                .entry(slot_key)
+                .or_insert_with(|| {
+                    DFlash2DraftGraphRecord::new(
+                        runtime_arc,
+                        graph_key,
+                        inline_selector,
+                        selector_path_mode,
+                    )
+                });
+            if rec.selector_in_graph != inline_selector
+                || rec.selector_path_mode != selector_path_mode
+            {
+                let _ = refs.stream.synchronize();
+                rec.graph
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                rec.selector_in_graph = inline_selector;
+                rec.selector_path_mode = selector_path_mode;
+                rec.warmed_up = false;
+                rec.captured = false;
+                rec.capture_failed = false;
+            }
+
             let staging = &mut self.staging;
+            let device_chain = &mut self.device_chain;
             let cfg = &self.cfg;
             let layers = &self.layers;
             let kv_rings = &self.kv_rings;
@@ -5740,6 +8244,8 @@ impl Qwen4DFlash2GpuDrafter {
                 .shared_lm_head_int8
                 .as_ref()
                 .filter(|lm| lm.weight.n == vocab_local && lm.weight.k == h);
+            let shared_target_lm_head = self.shared_target_lm_head.as_ref();
+            let shared_nvfp4_embed = self.shared_nvfp4_embed;
             let num_sms = self.num_sms;
             let decode_w8a8 = self.decode_w8a8;
             let humming_locks = if self.humming_locks.len() >= 65_536 * std::mem::size_of::<i32>()
@@ -5757,13 +8263,23 @@ impl Qwen4DFlash2GpuDrafter {
             let h2d_res = unsafe {
                 dma_guard.arm();
                 refs_ref.runtime.memcpy_h2d_async(
-                    slot.d_draft_meta.raw_mut_ptr(),
+                    ws.d_draft_meta.raw_mut_ptr(),
                     &staging.draft_meta.as_slice()[..total_meta_bytes],
                     refs_ref.stream,
                 )
             };
 
-            let bufs = slot.as_bufs();
+            let bufs = ws.as_bufs(off_pos, off_slots, off_ctx, off_topk_vals_elems);
+            let d_edge_in_ptr = ws.d_edge_in.raw_mut_ptr();
+            let d_edge_out_ptr = ws.d_edge_out.raw_mut_ptr();
+            let off_cands_i32 = align4(batch_size);
+            let off_drafts_i32 = off_cands_i32 + align4(m_mask * top_k);
+            let d_anchor_ids_ptr = unsafe { bufs.d_draft_ids.add(off_anchors) };
+            let d_out_cand_ids_ptr = unsafe { (d_edge_in_ptr as *mut i32).add(off_cands_i32) };
+            let d_out_draft_tokens_ptr =
+                unsafe { (d_edge_in_ptr as *mut i32).add(off_drafts_i32) };
+            let logit_softcap = cfg.final_logit_softcapping.unwrap_or(0.0f32);
+
             let launch_body = || unsafe {
                 launch_draft_propose_ops(
                     refs_ref,
@@ -5778,6 +8294,8 @@ impl Qwen4DFlash2GpuDrafter {
                     final_norm,
                     mask_embedding,
                     shared_lm_head,
+                    shared_target_lm_head,
+                    shared_nvfp4_embed,
                     q_h,
                     kv_h,
                     inter_local,
@@ -5785,26 +8303,80 @@ impl Qwen4DFlash2GpuDrafter {
                     use_sm75_transport,
                     mlp_accum_limit,
                     batch_size,
+                    block_size,
                     k_steps,
                     eff_top_k,
                     vocab_local,
                     bufs,
-                )
+                )?;
+                if inline_selector {
+                    let ws_i32 = refs_ref.world_size.max(1) as i32;
+                    let (peer_buf_ptrs, peer_flag_ptrs, local_staging, local_flags, epoch_ptr) =
+                        if ws_i32 > 1 {
+                            let p2p = refs_ref
+                                .p2p_buffers
+                                .expect("inline_selector checked p2p_buffers");
+                            (
+                                p2p.peer_buf_ptrs.as_ptr() as *const u64,
+                                p2p.peer_flag_ptrs.as_ptr() as *const u64,
+                                p2p.local_staging.raw_mut_ptr(),
+                                p2p.local_flags.raw_mut_ptr() as *mut u32,
+                                p2p.epoch.raw_mut_ptr() as *mut u64,
+                            )
+                        } else {
+                            (
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            )
+                        };
+                    refs_ref.aot.p2p_spec_selector_graph(
+                        d_anchor_ids_ptr,
+                        bufs.d_topk_ids as *const i32,
+                        bufs.d_topk_vals as *const f32,
+                        bufs.d_h_sel as *const c_void,
+                        selector.predecessor_codebook.as_ptr(),
+                        selector.successor_codebook.as_ptr(),
+                        d_out_draft_tokens_ptr,
+                        d_out_cand_ids_ptr,
+                        d_edge_out_ptr as *mut f32,
+                        peer_buf_ptrs,
+                        peer_flag_ptrs,
+                        local_staging,
+                        local_flags,
+                        epoch_ptr,
+                        batch_size as i32,
+                        k_steps as i32,
+                        top_k as i32,
+                        eff_top_k as i32,
+                        selector.rank_local as i32,
+                        selector.codebook_vocab as i32,
+                        cfg.output_multiplier,
+                        logit_softcap,
+                        selector_path_mode,
+                        ws_i32,
+                        refs_ref.rank as i32,
+                        refs_ref.stream.raw(),
+                    )?;
+                }
+                Ok(())
             };
 
-            let draft_graph = slot.graph.get_mut().unwrap_or_else(|e| e.into_inner());
-            if slot.captured && !slot.capture_failed {
+            let draft_graph = rec.graph.get_mut().unwrap_or_else(|e| e.into_inner());
+            if rec.captured && !rec.capture_failed {
                 h2d_res?;
                 unsafe {
-                    draft_graph.replay_key_on_raw_stream(batch_size, refs_ref.stream.raw())?;
+                    draft_graph.replay_key_on_raw_stream(graph_key, refs_ref.stream.raw())?;
                 }
-            } else if !slot.warmed_up {
-                // 1st call for this batch_size: warm up cuBLAS Tensor Core heuristics + kernels eagerly.
+            } else if !rec.warmed_up {
+                // 1st call for this (batch_size, block_size): warm up cuBLAS/Humming heuristics eagerly.
                 h2d_res?;
                 refs_ref.cublas.set_stream(refs_ref.stream)?;
                 launch_body()?;
-                slot.warmed_up = true;
-            } else if !slot.capture_failed {
+                rec.warmed_up = true;
+            } else if !rec.capture_failed {
                 // 2nd call: collect H2D / cublas / sync status BEFORE the TP barrier so a
                 // single-rank error never strands sibling TP ranks in `Barrier::wait()`.
                 let mut pre_err: Option<Sm75Error> = h2d_res.err();
@@ -5824,19 +8396,19 @@ impl Qwen4DFlash2GpuDrafter {
                     refs_ref.tp_sync.sum_f32_slice(refs_ref.rank, &[local_pre_ok])[0];
                 let all_pre_ok = sum_pre_ok >= (refs_ref.world_size.max(1) as f32) - 0.5;
                 if !all_pre_ok {
-                    slot.capture_failed = true;
+                    rec.capture_failed = true;
                     draft_graph.clear();
                     return Err(pre_err.unwrap_or_else(|| Sm75Error::Cuda {
                         code: -1,
                         msg: format!(
-                            "DFlash2 draft CUDA Graph pre-capture failed on >=1 peer TP rank (batch_size={batch_size})"
+                            "DFlash2 draft CUDA Graph pre-capture failed on >=1 peer TP rank (batch_size={batch_size}, block_size={block_size})"
                         ),
                     }));
                 }
 
                 let cap_res = unsafe {
                     draft_graph.capture_key_on_raw_stream(
-                        batch_size,
+                        graph_key,
                         refs_ref.stream.raw(),
                         || launch_body(),
                     )
@@ -5846,23 +8418,27 @@ impl Qwen4DFlash2GpuDrafter {
                 let all_ranks_ok = sum_ok >= (refs_ref.world_size.max(1) as f32) - 0.5;
 
                 if all_ranks_ok {
-                    slot.captured = true;
+                    rec.captured = true;
                     tracing::info!(
                         rank = refs_ref.rank,
                         batch_size,
+                        block_size,
                         t_draft,
                         m_mask,
-                        "captured DFlash2 5-layer draft + lm_head + topk CUDA Graph"
+                        inline_selector,
+                        shared_ws_mib = format_args!("{:.1}", ws.vram_bytes() as f64 / (1024.0 * 1024.0)),
+                        "captured DFlash2 draft CUDA Graph (pr/07 shared workspace)"
                     );
                     unsafe {
-                        draft_graph.replay_key_on_raw_stream(batch_size, refs_ref.stream.raw())?;
+                        draft_graph.replay_key_on_raw_stream(graph_key, refs_ref.stream.raw())?;
                     }
                 } else {
-                    slot.capture_failed = true;
+                    rec.capture_failed = true;
                     draft_graph.clear();
                     tracing::warn!(
                         rank = refs_ref.rank,
                         batch_size,
+                        block_size,
                         err = ?cap_res.err(),
                         "DFlash2 draft CUDA Graph capture failed on >=1 TP rank; falling back to eager"
                     );
@@ -5874,10 +8450,39 @@ impl Qwen4DFlash2GpuDrafter {
                 launch_body()?;
             }
 
-            let d_h_sel_ptr = slot.d_h_sel.as_ptr();
-            let d_topk_packed_ptr = slot.d_topk_packed.as_ptr();
-            let d_edge_in_ptr = slot.d_edge_in.raw_mut_ptr();
-            let d_edge_out_ptr = slot.d_edge_out.raw_mut_ptr();
+            if inline_selector {
+                let _ = device_chain.begin_device_draft(
+                    batch_size,
+                    k_steps,
+                    &chain_slots[..batch_size],
+                    d_out_draft_tokens_ptr as usize,
+                    true,
+                );
+                let draft_out_bytes = m_mask * 4;
+                ensure_pinned_bytes(&staging.runtime, &mut staging.edge_out, draft_out_bytes)?;
+                unsafe {
+                    dma_guard.arm();
+                    refs_ref.runtime.memcpy_d2h_async(
+                        &mut staging.edge_out.as_mut_slice()[..draft_out_bytes],
+                        d_out_draft_tokens_ptr as *const c_void,
+                        refs_ref.stream,
+                    )?;
+                }
+                refs_ref.stream.synchronize()?;
+                dma_guard.disarm();
+                let h_drafts: &[i32] =
+                    bytemuck::cast_slice(&staging.edge_out.as_slice()[..draft_out_bytes]);
+                let mut chosen: Vec<Vec<u32>> = vec![vec![0u32; k_steps]; batch_size];
+                for b in 0..batch_size {
+                    for step in 0..k_steps {
+                        chosen[b][step] = h_drafts[b * k_steps + step].max(0) as u32;
+                    }
+                }
+                return Ok(chosen);
+            }
+
+            let d_h_sel_ptr = ws.d_h_sel.as_ptr();
+            let d_topk_packed_ptr = ws.d_topk_packed.as_ptr();
             return finish_topk_and_all_edges(
                 refs_ref,
                 cfg,
@@ -5909,6 +8514,8 @@ impl Qwen4DFlash2GpuDrafter {
             .shared_lm_head_int8
             .as_ref()
             .filter(|lm| lm.weight.n == vocab_local && lm.weight.k == h);
+        let shared_target_lm_head = self.shared_target_lm_head.as_ref();
+        let shared_nvfp4_embed = self.shared_nvfp4_embed;
         let num_sms = self.num_sms;
         let decode_w8a8 = self.decode_w8a8;
         let humming_locks = if self.humming_locks.len() >= 65_536 * std::mem::size_of::<i32>() {
@@ -5942,6 +8549,21 @@ impl Qwen4DFlash2GpuDrafter {
             let d_attn_out = refs.arena.alloc(t_draft * q_dim * 2)?;
             let d_o_local = refs.arena.alloc(t_draft * h * 2)?;
             let d_o_reduced = refs.arena.alloc(t_draft * h * 2)?;
+            let ws_eager = refs.world_size.max(1) as usize;
+            let desired_peer_elems = if ws_eager > 1
+                && ws_eager <= 8
+                && refs.aot.has_dflash_sum_peer_fp16()
+            {
+                ws_eager.saturating_mul(t_draft).saturating_mul(h)
+            } else {
+                0
+            };
+            let (d_peer_gather, peer_gather_cap_elems) =
+                if desired_peer_elems > 0 && desired_peer_elems.saturating_mul(2) <= (16 << 20) {
+                    (refs.arena.alloc(desired_peer_elems * 2)?, desired_peer_elems)
+                } else {
+                    (refs.arena.alloc(16)?, 0)
+                };
             let d_gu = refs.arena.alloc(t_draft * (2 * inter_local) * 2)?;
             let d_act = refs.arena.alloc(t_draft * inter_local * 2)?;
             let max_k = h.max(q_dim).max(inter_local);
@@ -6012,6 +8634,8 @@ impl Qwen4DFlash2GpuDrafter {
                 d_attn_out: d_attn_out.as_mut_ptr(),
                 d_o_local: d_o_local.as_mut_ptr(),
                 d_o_reduced: d_o_reduced.as_mut_ptr(),
+                d_peer_gather: d_peer_gather.as_mut_ptr(),
+                peer_gather_cap_elems,
                 d_gu: d_gu.as_mut_ptr(),
                 d_act: d_act.as_mut_ptr(),
                 d_act_q: d_act_q.as_mut_ptr() as *mut i8,
@@ -6046,6 +8670,8 @@ impl Qwen4DFlash2GpuDrafter {
                     final_norm,
                     mask_embedding,
                     shared_lm_head,
+                    shared_target_lm_head,
+                    shared_nvfp4_embed,
                     q_h,
                     kv_h,
                     inter_local,
@@ -6053,6 +8679,7 @@ impl Qwen4DFlash2GpuDrafter {
                     use_sm75_transport,
                     mlp_accum_limit,
                     batch_size,
+                    block_size,
                     k_steps,
                     eff_top_k,
                     vocab_local,
@@ -6620,7 +9247,9 @@ mod tests {
                 assert_eq!(qkv_proj.as_int8_flat().unwrap().n, 384);
                 assert_eq!(kv_proj.as_int8_flat().unwrap().n, 256);
             }
-            DFlash2QkvWeights::Split { .. } => panic!("expected FusedInt8 QKV in DFlash2 INT8 mode"),
+            DFlash2QkvWeights::Split { .. } | DFlash2QkvWeights::FusedNvfp4 { .. } => {
+                panic!("expected FusedInt8 QKV in DFlash2 INT8 mode")
+            }
         }
         assert!(int8_drafter.layers[0].down_proj.is_w8a8());
         assert!(int8_drafter.layers[0].down_proj_l2_bound > 0.0);
@@ -6697,5 +9326,817 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_dflash2_config_parses_ms_nvfp4_assistant_schema_and_exclusions() {
+        // Exact verified schema from `ms_nvfp4_assistant_config.json` (Contract C-006).
+        let json = r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-05,
+            "rope_parameters": {
+                "rope_theta": 500000.0,
+                "rope_type": "default"
+            },
+            "vocab_size": 202048,
+            "max_position_embeddings": 1048576,
+            "hidden_act": "silu",
+            "attention_bias": false,
+            "tie_word_embeddings": false,
+            "is_causal": false,
+            "num_target_layers": 52,
+            "bos_token_id": 200000,
+            "eos_token_id": [200001, 200008],
+            "pad_token_id": 200018,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 201818,
+                "target_layer_ids": [1, 13, 25, 37, 49],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16
+            },
+            "dtype": "bfloat16",
+            "sliding_window": 2048,
+            "use_sliding_window": true,
+            "max_window_layers": 5,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention"
+            ],
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16,
+                "kv_cache_quant_algo": null,
+                "exclude_modules": [
+                    "candidate_selector*",
+                    "*attention_conv*",
+                    "*mlp_conv*",
+                    "*embed_tokens*",
+                    "*lm_head*"
+                ]
+            },
+            "use_cache": false
+        }"#;
+
+        let cfg = DFlash2DraftConfig::from_json_str(json).unwrap();
+        assert!(cfg.is_muse_glimmer());
+        assert_eq!(cfg.hidden_size, 6656);
+        assert_eq!(cfg.target_hidden_size, 6656);
+        assert_eq!(cfg.intermediate_size, 19968);
+        assert_eq!(cfg.num_hidden_layers, 5);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, 8);
+        assert_eq!(cfg.head_dim, 128);
+        assert!((cfg.rms_norm_eps - 1e-5).abs() < 1e-10);
+        assert!((cfg.rope_theta - 500_000.0).abs() < 1e-3);
+        assert_eq!(cfg.sliding_window, 2048);
+        assert!(cfg.use_sliding_window);
+        assert_eq!(cfg.max_window_layers, Some(5));
+        assert!(cfg.is_all_sliding_attention());
+        assert_eq!(cfg.layer_types.len(), 5);
+        assert!(!cfg.is_causal);
+        assert_eq!(cfg.vocab_size, 202_048);
+        assert_eq!(cfg.max_position_embeddings, 1_048_576);
+        assert_eq!(cfg.num_target_layers, Some(52));
+        assert_eq!(cfg.bos_token_id, Some(200_000));
+        assert_eq!(cfg.eos_token_ids, vec![200_001, 200_008]);
+        assert_eq!(cfg.pad_token_id, Some(200_018));
+        assert_eq!(cfg.block_size, 16);
+        assert_eq!(cfg.mask_token_id, 201_818);
+        assert_eq!(cfg.target_layer_ids, vec![1, 13, 25, 37, 49]);
+        assert_eq!(cfg.conv_kernel_size, 2);
+        assert_eq!(cfg.conv_group_size, 16);
+        assert_eq!(cfg.selector_rank, 256);
+        assert_eq!(cfg.selector_top_k, 16);
+
+        // W4A16_NVFP4 quantization config & exclude_modules verification.
+        assert!(cfg.is_w4a16_nvfp4());
+        let qc = cfg.quantization.as_ref().unwrap();
+        assert_eq!(qc.quant_method, "modelopt");
+        assert_eq!(qc.quant_algo, "W4A16_NVFP4");
+        assert_eq!(qc.group_size, 16);
+        assert_eq!(qc.kv_cache_quant_algo, None);
+
+        // Excluded modules stay BF16/FP16.
+        for excluded in [
+            "candidate_selector.hidden_projection.weight",
+            "model.candidate_selector.hidden_projection.weight",
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+            "layers.0.attention_conv.kernel_projection.weight",
+            "model.layers.4.attention_conv.base_kernel",
+            "layers.2.mlp_conv.kernel_projection.weight",
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+        ] {
+            assert!(
+                qc.is_module_excluded(excluded) && !qc.is_nvfp4_eligible(excluded),
+                "expected '{excluded}' to be excluded from W4A16_NVFP4"
+            );
+        }
+
+        // 5-layer Attention QKV/O, MLP GateUp/Down, and fc are NVFP4-eligible.
+        for eligible in [
+            "fc.weight",
+            "model.fc.weight",
+            "layers.0.self_attn.q_proj.weight",
+            "layers.0.self_attn.k_proj.weight",
+            "layers.0.self_attn.v_proj.weight",
+            "layers.0.self_attn.o_proj.weight",
+            "layers.4.mlp.gate_proj.weight",
+            "layers.4.mlp.up_proj.weight",
+            "layers.4.mlp.down_proj.weight",
+        ] {
+            assert!(
+                !qc.is_module_excluded(eligible) && qc.is_nvfp4_eligible(eligible),
+                "expected '{eligible}' to be eligible for W4A16_NVFP4"
+            );
+        }
+
+        // Preset helper matches parsed config.
+        let preset = DFlash2DraftConfig::muse_glimmer_1_5_30b_default();
+        assert_eq!(preset.hidden_size, cfg.hidden_size);
+        assert_eq!(preset.target_layer_ids, cfg.target_layer_ids);
+        assert_eq!(preset.mask_token_id, cfg.mask_token_id);
+        assert_eq!(preset.quantization, cfg.quantization);
+    }
+
+    #[test]
+    fn muse_tp1_tp2_tp4_tp8_sharding_and_synthetic_nvfp4_load_verify_contract() {
+        let cfg = DFlash2DraftConfig::muse_glimmer_1_5_30b_default();
+        let expected = [
+            // (tp, q_h, kv_h, q_dim, kv_dim, qkv_dim, inter_local, rank_local)
+            (1usize, 32usize, 8usize, 4096usize, 1024usize, 6144usize, 19968usize, 256usize),
+            (2, 16, 4, 2048, 512, 3072, 9984, 128),
+            (4, 8, 2, 1024, 256, 1536, 4992, 64),
+            (8, 4, 1, 512, 128, 768, 2496, 32),
+        ];
+        for (tp, qh, kvh, qd, kvd, qkvd, inter_l, rank_l) in expected {
+            for rank in 0..tp {
+                let s = cfg.resolve_tp_sharding(tp, rank).unwrap();
+                assert_eq!(s.q_heads_local, qh);
+                assert_eq!(s.kv_heads_local, kvh);
+                assert_eq!(s.kv_rank, rank);
+                assert_eq!(s.q_dim_local, qd);
+                assert_eq!(s.kv_dim_local, kvd);
+                assert_eq!(s.qkv_dim_local, qkvd);
+                assert_eq!(s.inter_local, inter_l);
+                assert_eq!(s.rank_local, rank_l);
+                assert_eq!(s.num_conv_groups, 416);
+                // All Muse Humming AOT NVFP4 dimensions are 64-aligned in N and 16-aligned in K.
+                assert_eq!(s.qkv_dim_local % 64, 0);
+                assert_eq!(s.q_dim_local % 16, 0);
+                assert_eq!((2 * s.inter_local) % 64, 0);
+                assert_eq!(s.inter_local % 16, 0);
+            }
+        }
+
+        // Load a compact synthetic W4A16_NVFP4 Muse DFlash-2 checkpoint across TP1/2/4/8 on MockCpu.
+        let dir = std::env::temp_dir().join(format!(
+            "sm75_muse_dflash2_nvfp4_unit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let h = 256usize; // 64-aligned, 16-aligned
+        let inter = 512usize; // TP8 -> inter_local=64, 2*inter_local=128 (% 64 == 0)
+        let layers = 5usize;
+        let q_heads = 32usize;
+        let kv_heads = 8usize;
+        let hd = 64usize; // TP8 -> q_dim=256, kv_dim=64, qkv_dim=384 (%64==0); TP1 -> qkv_dim=3072
+        let taps = 2usize;
+        let group_size = 16usize;
+        let num_groups = h / group_size;
+        let rank_sel = 64usize; // TP8 -> 8
+        let vocab = 64usize;
+        let fc_in = h * 5;
+
+        let cfg_json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": layers,
+            "num_attention_heads": q_heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": hd,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "vocab_size": vocab,
+            "is_causal": false,
+            "num_target_layers": 52,
+            "bos_token_id": 200000,
+            "eos_token_id": [200001, 200008],
+            "pad_token_id": 200018,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 201818,
+                "target_layer_ids": [1, 13, 25, 37, 49],
+                "conv_kernel_size": taps,
+                "conv_group_size": group_size,
+                "selector_rank": rank_sel,
+                "selector_top_k": 16
+            },
+            "dtype": "bfloat16",
+            "sliding_window": 2048,
+            "use_sliding_window": true,
+            "max_window_layers": 5,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention"
+            ],
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16,
+                "kv_cache_quant_algo": null,
+                "exclude_modules": [
+                    "candidate_selector*",
+                    "*attention_conv*",
+                    "*mlp_conv*",
+                    "*embed_tokens*",
+                    "*lm_head*"
+                ]
+            }
+        });
+        std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
+
+        let bf16_zeros = |n: usize| vec![0u8; n * 2];
+        let mut owned: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        fn add_nvfp4(
+            owned: &mut BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
+            stem: String,
+            n: usize,
+            k: usize,
+        ) {
+            owned.insert(
+                format!("{stem}.weight"),
+                ("U8", vec![n, k / 2], vec![0x21u8; n * (k / 2)]),
+            );
+            owned.insert(
+                format!("{stem}.weight_scale"),
+                ("F8_E4M3", vec![n, k / 16], vec![0x38u8; n * (k / 16)]),
+            );
+            owned.insert(
+                format!("{stem}.weight_scale_2"),
+                ("F32", vec![1], 1.0f32.to_le_bytes().to_vec()),
+            );
+        }
+
+        add_nvfp4(&mut owned, "fc".into(), h, fc_in);
+        owned.insert("hidden_norm.weight".into(), ("BF16", vec![h], bf16_zeros(h)));
+        owned.insert("norm.weight".into(), ("BF16", vec![h], bf16_zeros(h)));
+        for l in 0..layers {
+            let p = format!("layers.{l}.");
+            owned.insert(format!("{p}input_layernorm.weight"), ("BF16", vec![h], bf16_zeros(h)));
+            owned.insert(
+                format!("{p}post_attention_layernorm.weight"),
+                ("BF16", vec![h], bf16_zeros(h)),
+            );
+            for c in ["attention_conv", "mlp_conv"] {
+                owned.insert(
+                    format!("{p}{c}.base_kernel"),
+                    ("BF16", vec![2, taps, h], bf16_zeros(2 * taps * h)),
+                );
+                owned.insert(
+                    format!("{p}{c}.kernel_projection.weight"),
+                    (
+                        "BF16",
+                        vec![2 * taps * num_groups, h],
+                        bf16_zeros(2 * taps * num_groups * h),
+                    ),
+                );
+            }
+            add_nvfp4(&mut owned, format!("{p}self_attn.q_proj"), q_heads * hd, h);
+            add_nvfp4(&mut owned, format!("{p}self_attn.k_proj"), kv_heads * hd, h);
+            add_nvfp4(&mut owned, format!("{p}self_attn.v_proj"), kv_heads * hd, h);
+            add_nvfp4(&mut owned, format!("{p}self_attn.o_proj"), h, q_heads * hd);
+            owned.insert(format!("{p}self_attn.q_norm.weight"), ("BF16", vec![hd], bf16_zeros(hd)));
+            owned.insert(format!("{p}self_attn.k_norm.weight"), ("BF16", vec![hd], bf16_zeros(hd)));
+            add_nvfp4(&mut owned, format!("{p}mlp.gate_proj"), inter, h);
+            add_nvfp4(&mut owned, format!("{p}mlp.up_proj"), inter, h);
+            add_nvfp4(&mut owned, format!("{p}mlp.down_proj"), h, inter);
+        }
+        owned.insert(
+            "candidate_selector.hidden_projection.weight".into(),
+            ("BF16", vec![rank_sel, h], bf16_zeros(rank_sel * h)),
+        );
+        owned.insert(
+            "candidate_selector.predecessor_codebook".into(),
+            ("BF16", vec![vocab, rank_sel], bf16_zeros(vocab * rank_sel)),
+        );
+        owned.insert(
+            "candidate_selector.successor_codebook".into(),
+            ("BF16", vec![vocab, rank_sel], bf16_zeros(vocab * rank_sel)),
+        );
+
+        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = owned
+            .iter()
+            .map(|(k, (dt, s, b))| (k.as_str(), *dt, s.clone(), b.clone()))
+            .collect();
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &refs);
+
+        for tp in [1u32, 2, 4, 8] {
+            let rt = CudaRuntime::new_mock(tp as usize, DEFAULT_MOCK_T10_MEM_BYTES);
+            let mut d = Qwen4DFlash2GpuDrafter::load_with_quant_and_aot(
+                dir.to_str().unwrap(),
+                15,
+                16,
+                0,
+                tp,
+                0,
+                &rt,
+                None,
+                4,
+                DenseQuantMode::Int8Group128,
+                LmHeadQuantMode::W8A16,
+                DEFAULT_INT8_SQNR_MIN_DB,
+                true,
+                56,
+            )
+            .unwrap();
+            assert!(d.is_nvfp4_active());
+            assert!(!d.use_sm75_transport);
+            assert_eq!(d.num_spec_tokens(), 15);
+            assert_eq!(d.config().block_size, 16);
+            assert_eq!(d.target_layer_ids(), &[1, 13, 25, 37, 49]);
+            assert_eq!(d.q_heads_local, 32 / (tp as usize));
+            assert_eq!(d.kv_heads_local, 8 / (tp as usize));
+            assert!(d.fc_weight.is_nvfp4());
+            assert!(matches!(
+                d.layers[0].qkv,
+                DFlash2QkvWeights::FusedNvfp4 { .. }
+            ));
+            assert!(d.layers[0].o_proj.is_nvfp4());
+            assert!(d.layers[0].gate_up_proj.is_nvfp4());
+            assert!(d.layers[0].down_proj.is_nvfp4());
+            // Excluded conv modules MUST stay FP16 (never NVFP4 or INT8).
+            assert!(d.layers[0].attn_conv.proj_both.is_fp16());
+            assert!(d.layers[0].mlp_conv.proj_both.is_fp16());
+            // Verify shared NVFP4 target embed + lm_head setters and rollback hook.
+            d.set_shared_nvfp4_embed(Some(SharedTargetNvfp4Embed {
+                w_packed_addr: 0x1000,
+                w_scale_fp8_addr: 0x2000,
+                w_scale2: 1.0,
+                apply_unit_rmsnorm: true,
+                rms_eps: 1e-5,
+            }));
+            d.set_shared_target_lm_head(SharedTargetLmHead::Nvfp4 {
+                repacked_addr: 0x3000,
+                scale_addr: 0x4000,
+                scale2_addr: 0x5000,
+                locks_addr: 0,
+                num_sms: 56,
+            });
+            d.ctx_lens[0] = 64;
+            d.rollback_uncommitted(&[0], &[11]).unwrap();
+            assert_eq!(d.ctx_lens[0], 53);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_adaptive_draft_controller_buckets_plain_fallback_recovery_and_kv_stepdown() {
+        // 1. Env parsing (`SM75_DFLASH_ADAPTIVE`: default true, "0"/"false"/"off" -> false).
+        assert!(parse_dflash_adaptive_env_value(None));
+        assert!(parse_dflash_adaptive_env_value(Some("1")));
+        assert!(!parse_dflash_adaptive_env_value(Some("0")));
+        assert!(!parse_dflash_adaptive_env_value(Some("false")));
+        assert!(!parse_dflash_adaptive_env_value(Some("off")));
+
+        // 2. Allowed width buckets (`B <= 8` vs `B > 8`) with user `num_speculative_tokens` truncation & dedup.
+        assert_eq!(
+            DraftWidths::for_batch(1, 15, 16, true).widths(),
+            &[15, 7, 4, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(8, 15, 16, true).widths(),
+            &[15, 7, 4, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(9, 15, 16, true).widths(),
+            &[7, 3, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(4, 10, 16, true).widths(),
+            &[10, 7, 4, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(4, 6, 16, true).widths(),
+            &[6, 4, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(12, 5, 16, true).widths(),
+            &[5, 3, 2, 1]
+        );
+        assert_eq!(
+            DraftWidths::for_batch(4, 1, 16, true).widths(),
+            &[1]
+        );
+        // Fixed mode (`SM75_DFLASH_ADAPTIVE=0`): locks to upper bound.
+        assert_eq!(DraftWidths::for_batch(1, 15, 16, false).widths(), &[15]);
+        assert_eq!(DraftWidths::for_batch(12, 15, 16, false).widths(), &[7]);
+
+        // 3. Adaptive selection: high acceptance -> k=15; KV cap -> legal step-down (never non-bucket).
+        let mut ctrl = MuseAdaptiveDraftController::new(true, 15, 16).with_plain_probe_interval(3);
+        for _ in 0..6 {
+            ctrl.observe_spec_step(&[1], true, 15, &[15], &[14], 15.0);
+        }
+        let d_hi = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d_hi.mode, MuseDecodeMode::Speculative);
+        assert_eq!(d_hi.draft_width, 15);
+        assert_eq!(d_hi.verify_width, 16);
+        assert!(d_hi.maintain_draft_context);
+
+        // KV only fits verify_width <= 6 -> MUST step down to legal bucket k=4 (verify_width=5), NOT k=5!
+        let d_kv = ctrl.select_decision(&[1], true, 15, |vw| vw <= 6);
+        assert_eq!(d_kv.mode, MuseDecodeMode::Speculative);
+        assert_eq!(d_kv.draft_width, 4);
+        assert_eq!(d_kv.verify_width, 5);
+
+        // KV fits only verify_width == 1 -> clean PlainKvConstrained fallback maintaining draft context.
+        let d_kv_plain = ctrl.select_decision(&[1], true, 15, |vw| vw <= 1);
+        assert_eq!(d_kv_plain.mode, MuseDecodeMode::PlainKvConstrained);
+        assert_eq!(d_kv_plain.draft_width, 0);
+        assert_eq!(d_kv_plain.verify_width, 1);
+        assert!(d_kv_plain.maintain_draft_context);
+
+        // 4. Acceptance collapse -> downshift to k=1 -> slower than plain -> PlainPerformanceFallback
+        //    -> keep maintaining draft KV -> periodic probe -> rebound -> auto-recover!
+        let mut collapse_ctrl =
+            MuseAdaptiveDraftController::new(true, 15, 16).with_plain_probe_interval(2);
+        // Seed latency observations: speculative k=1 takes 14 ms while plain decode takes 10 ms.
+        for _ in 0..10 {
+            collapse_ctrl.observe_spec_step(&[7], true, 1, &[1], &[0], 14.0);
+        }
+        // First collapse decision prices plain decode when plain_ms_per_token is unmeasured.
+        let d_price = collapse_ctrl.select_decision(&[7], true, 15, |_| true);
+        assert_eq!(d_price.mode, MuseDecodeMode::PlainPerformanceFallback);
+        assert_eq!(d_price.draft_width, 0);
+        assert!(d_price.maintain_draft_context);
+        collapse_ctrl.observe_plain_step(&[7], true, 10.0);
+
+        // Now spec (14 ms/tok) > plain (10 ms/tok) -> enters Plain mode!
+        let d_plain1 = collapse_ctrl.select_decision(&[7], true, 15, |_| true);
+        assert_eq!(d_plain1.mode, MuseDecodeMode::PlainPerformanceFallback);
+        assert!(collapse_ctrl.is_in_plain_mode(1, true));
+        assert_eq!(collapse_ctrl.plain_fallback_count(1, true), 1);
+        collapse_ctrl.observe_plain_step(&[7], true, 10.0);
+
+        let d_plain2 = collapse_ctrl.select_decision(&[7], true, 15, |_| true);
+        assert_eq!(d_plain2.mode, MuseDecodeMode::PlainPerformanceFallback);
+        collapse_ctrl.observe_plain_step(&[7], true, 10.0);
+
+        // After 2 plain rounds (`plain_probe_interval = 2`), controller emits a recovery probe!
+        let d_probe = collapse_ctrl.select_decision(&[7], true, 15, |_| true);
+        assert_eq!(d_probe.mode, MuseDecodeMode::Speculative);
+        assert!(d_probe.is_probe);
+        assert_eq!(d_probe.draft_width, 1);
+
+        // Acceptance rebounds (accepted=1 in 12ms -> 6 ms/tok < 10 ms/tok plain) -> auto-recovers!
+        collapse_ctrl.observe_spec_step(&[7], true, 1, &[1], &[1], 12.0);
+        assert!(!collapse_ctrl.is_in_plain_mode(1, true));
+        assert_eq!(collapse_ctrl.plain_recovery_count(1, true), 1);
+
+        // Continued high acceptance scales width back up past k=1!
+        for _ in 0..8 {
+            collapse_ctrl.observe_spec_step(&[7], true, 4, &[4], &[4], 13.0);
+        }
+        let d_recovered = collapse_ctrl.select_decision(&[7], true, 15, |_| true);
+        assert_eq!(d_recovered.mode, MuseDecodeMode::Speculative);
+        assert!(d_recovered.draft_width >= 4);
+
+        // 5. Fixed mode (`SM75_DFLASH_ADAPTIVE=0`) stays locked at max width regardless of low EMA.
+        let mut fixed_ctrl = MuseAdaptiveDraftController::new(false, 15, 16);
+        for _ in 0..5 {
+            fixed_ctrl.observe_spec_step(&[9], true, 15, &[15], &[0], 20.0);
+        }
+        let d_fixed = fixed_ctrl.select_decision(&[9], true, 15, |_| true);
+        assert_eq!(d_fixed.draft_width, 15);
+        assert_eq!(d_fixed.verify_width, 16);
+    }
+
+    #[test]
+    fn muse_adaptive_controller_ignores_graph_capture_spike_for_wide_buckets() {
+        let mut ctrl = MuseAdaptiveDraftController::new(true, 15, 16);
+
+        // Initial B=1 choice starts at k=15 (fits 1 bm=16 Humming tile).
+        let d0 = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d0.mode, MuseDecodeMode::Speculative);
+        assert_eq!(d0.draft_width, 15);
+
+        // Non-finite / <= 0 durations are ignored and do not consume warmup slots.
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], 0.0);
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], -10.0);
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], f64::NAN);
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], f64::INFINITY);
+        {
+            let st = &ctrl.batch_states[&(1, true)];
+            assert_eq!(st.width_obs_count.get(&15).copied().unwrap_or(0), 0);
+            assert!(!st.measured_ms.contains_key(&15));
+            assert!(st.spec_ms_per_token.is_none());
+        }
+
+        // Step 1 (eager warmup = 150 ms) & Step 2 (CUDA Graph capture = 150 ms) on k=15
+        // MUST NOT poison `measured_ms[15]` or `spec_ms_per_token` or demote k=15!
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[5], 150.0);
+        assert!(!ctrl.batch_states[&(1, true)].measured_ms.contains_key(&15));
+        assert!(ctrl.batch_states[&(1, true)].spec_ms_per_token.is_none());
+        let d1 = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d1.draft_width, 15);
+
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], 150.0);
+        assert!(!ctrl.batch_states[&(1, true)].measured_ms.contains_key(&15));
+        assert!(ctrl.batch_states[&(1, true)].spec_ms_per_token.is_none());
+        let d2 = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d2.draft_width, 15);
+
+        // Same immunity for k=7: two 150 ms warmup/capture spikes leave `measured_ms[7]` empty.
+        ctrl.observe_spec_step(&[1], true, 7, &[7], &[5], 150.0);
+        ctrl.observe_spec_step(&[1], true, 7, &[7], &[5], 150.0);
+        assert!(!ctrl.batch_states[&(1, true)].measured_ms.contains_key(&7));
+        assert!(ctrl.batch_states[&(1, true)].spec_ms_per_token.is_none());
+        let d_after_k7_spikes = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d_after_k7_spikes.draft_width, 15);
+
+        // Step 3 steady-state graph replay (`22 ms` on k=15, `21 ms` on k=7) establishes clean baselines.
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], 22.0);
+        ctrl.observe_spec_step(&[1], true, 7, &[7], &[5], 21.0);
+        {
+            let st = &ctrl.batch_states[&(1, true)];
+            assert!((st.measured_ms[&15] - 22.0).abs() < 1e-9);
+            assert!((st.measured_ms[&7] - 21.0).abs() < 1e-9);
+            assert!(st.spec_ms_per_token.is_some());
+        }
+        let d3 = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d3.mode, MuseDecodeMode::Speculative);
+        assert_eq!(d3.draft_width, 15);
+        assert_eq!(d3.verify_width, 16);
+
+        // Step 4 transient outlier (`150 ms` on k=15) is clamped at `2.0 * prev` (`44 ms`),
+        // yielding `0.7 * 22.0 + 0.3 * 44.0 = 28.6 ms` instead of unclamped `60.4 ms`.
+        ctrl.observe_spec_step(&[1], true, 15, &[15], &[6], 150.0);
+        let after_outlier = ctrl.batch_states[&(1, true)].measured_ms[&15];
+        assert!(
+            (after_outlier - 28.6).abs() < 1e-9,
+            "expected clamped EMA 28.6 ms, got {after_outlier}"
+        );
+        // Steady runs quickly recover and keep k=15 unlocked.
+        for _ in 0..3 {
+            ctrl.observe_spec_step(&[1], true, 15, &[15], &[7], 22.0);
+        }
+        let d_steady = ctrl.select_decision(&[1], true, 15, |_| true);
+        assert_eq!(d_steady.mode, MuseDecodeMode::Speculative);
+        assert_eq!(d_steady.draft_width, 15);
+        assert!(!ctrl.is_in_plain_mode(1, true));
+    }
+
+    #[test]
+    fn muse_swa_ring_and_global_paged_rollback_and_residual_capture_plan() {
+        // Residual capture plan for 52L Muse target (`[1, 13, 25, 37, 49]`, H=6656).
+        let cap = MuseResidualCapturePlan::new(vec![1, 13, 25, 37, 49], 6656, 16);
+        assert_eq!(cap.fc_in_dim, 5 * 6656);
+        assert_eq!(cap.capture_slot(1), Some(0));
+        assert_eq!(cap.capture_slot(13), Some(1));
+        assert_eq!(cap.capture_slot(25), Some(2));
+        assert_eq!(cap.capture_slot(37), Some(3));
+        assert_eq!(cap.capture_slot(49), Some(4));
+        assert_eq!(cap.capture_slot(0), None);
+        assert_eq!(cap.capture_slot(51), None);
+        assert_eq!(cap.aux_buffer_bytes(16), 16 * 33_280 * 2);
+        assert_eq!(cap.row_byte_offset(2, 3), (2 * 33_280 + 3 * 6656) * 2);
+
+        // Exact rollback crossing a 16-token Global Paged KV boundary:
+        // pre_verify_len=30, width=16 (len_before=46 -> 3 pages: 16+16+14),
+        // accepted_drafts=1 -> keep=2, discard=14, committed_len=32 (exact 2 pages -> release 1 page!).
+        let plan = MuseRollbackPlan::compute(
+            MuseSeqRollbackSpec {
+                seq_slot: 3,
+                pre_verify_len: 30,
+                verify_width: 16,
+                accepted_drafts: 1,
+                remaining_output_budget: Some(100),
+                verify_row_offset: 16,
+            },
+            16,
+            2048,
+            2064,
+        )
+        .unwrap();
+        assert_eq!(plan.keep, 2);
+        assert_eq!(plan.discard, 14);
+        assert_eq!(plan.committed_len, 32);
+        assert_eq!(plan.global_paged.pages_before, 3);
+        assert_eq!(plan.global_paged.pages_to_keep, 2);
+        assert_eq!(plan.global_paged.pages_to_release, 1);
+        assert_eq!(plan.global_paged.new_last_page_len, 16);
+        assert!(plan.swa_ring.wrap_safe);
+        assert_eq!(plan.swa_ring.new_ring_cursor, 32);
+        assert_eq!(plan.swa_ring.paged_swa_drop_pages, 0);
+
+        // Wrapped SWA check (> 2048 tokens) with output budget truncation:
+        // pre_verify_len=4096, width=16, accepted=12, remaining_budget=5 -> keep=5, discard=11!
+        let wrapped = MuseRollbackPlan::compute(
+            MuseSeqRollbackSpec {
+                seq_slot: 0,
+                pre_verify_len: 4096,
+                verify_width: 16,
+                accepted_drafts: 12,
+                remaining_output_budget: Some(5),
+                verify_row_offset: 0,
+            },
+            16,
+            2048,
+            2064,
+        )
+        .unwrap();
+        assert_eq!(wrapped.keep, 5);
+        assert_eq!(wrapped.discard, 11);
+        assert_eq!(wrapped.committed_len, 4101);
+        assert!(wrapped.swa_ring.wrap_safe);
+        assert_eq!(wrapped.swa_ring.paged_swa_drop_pages, (4101 - 2048) / 16);
+
+        // Undersized ring (`cap == 2048` while `len_before > 2048` and `width == 16`) flags `!wrap_safe`.
+        let unsafe_ring = MuseRollbackPlan::compute(
+            MuseSeqRollbackSpec {
+                seq_slot: 0,
+                pre_verify_len: 2048,
+                verify_width: 16,
+                accepted_drafts: 0,
+                remaining_output_budget: None,
+                verify_row_offset: 0,
+            },
+            16,
+            2048,
+            2048,
+        )
+        .unwrap();
+        assert!(!unsafe_ring.swa_ring.wrap_safe);
+    }
+
+    #[test]
+    fn dflash2_shared_draft_workspace_hosts_b1_to_b4_and_all_widths_without_duplication() {
+        let rt = CudaRuntime::new_mock(4, DEFAULT_MOCK_T10_MEM_BYTES);
+        let bindings = DFlash2DraftGraphBindings {
+            stream_raw: 0x100,
+            embed_tokens_tp: 0x200,
+            embed_scale_addr: 0x300,
+            embed_is_nvfp4: true,
+            lm_head_tp: 0x400,
+            lm_head_scale: 0x500,
+            lm_head_scale2: 0x600,
+            lm_head_mode: 3,
+            vocab_start: 0,
+            vocab_end: 50_512,
+            world_size: 4,
+            p2p_staging_addr: 0x700,
+        };
+        let h = 6656usize;
+        let q_dim = 1024usize;
+        let kv_dim = 256usize;
+        let conv_both_dim = 2 * 2 * (h / 16);
+        let inter_local = 4992usize;
+        let rank_local = 64usize;
+        let vocab_local = 50_512usize;
+        let top_k = 16usize;
+
+        let ws = DFlash2SharedDraftWorkspace::new(
+            &rt,
+            bindings,
+            SPEC_DEVICE_CHAIN_MAX_BATCH,
+            16,
+            15,
+            h,
+            q_dim,
+            kv_dim,
+            conv_both_dim,
+            inter_local,
+            rank_local,
+            vocab_local,
+            top_k,
+            top_k,
+            false,
+            false,
+        )
+        .unwrap();
+        let single_ws_bytes = ws.vram_bytes();
+        assert!(single_ws_bytes > 0);
+        assert!(ws.peer_gather_cap_elems >= 4 * 64 * h);
+
+        // Verify ALL `B=1..4` x adaptive widths (`2, 3, 5, 8, 16`) fit inside this ONE shared workspace.
+        let mut records: BTreeMap<(usize, usize), DFlash2DraftGraphRecord> = BTreeMap::new();
+        for b in 1..=SPEC_DEVICE_CHAIN_MAX_BATCH {
+            for &block_size in &[2usize, 3, 5, 8, 16] {
+                let k_steps = block_size - 1;
+                let t_draft = b * block_size;
+                let m_mask = b * k_steps;
+                let total_meta_i32 = align4(t_draft) * 2 + align4(b) * 3;
+                let topk_elems = m_mask * top_k;
+                let total_topk_packed = align4(topk_elems) + topk_elems;
+                let rows_per_seq = 1 + k_steps.saturating_sub(1) * top_k;
+                let total_edge_in_i32 = align4(b) + align4(m_mask * top_k) + m_mask;
+                let total_edge_elems = b * rows_per_seq * top_k + m_mask * top_k;
+                assert!(
+                    ws.can_host(
+                        bindings,
+                        b,
+                        t_draft,
+                        m_mask,
+                        total_meta_i32,
+                        total_topk_packed,
+                        total_edge_in_i32,
+                        total_edge_elems,
+                        false,
+                    ),
+                    "shared workspace must host B={b}, block_size={block_size} without rebuild"
+                );
+                let gkey = (b << 8) | block_size;
+                records.insert((b, block_size), DFlash2DraftGraphRecord::new(&rt, gkey, true, 0));
+            }
+        }
+        assert_eq!(records.len(), 20);
+        assert_eq!(ws.vram_bytes(), single_ws_bytes);
+
+        // Muse DFlash-2 assistant NVFP4 defaults to 100% deterministic `(sk=0, bm=16)` at `m <= 16`,
+        // deterministic `(sk=0, bm=64)` at `m > 16` (`C=4` `m=32` reads 30B weights once!), and
+        // opt-in Stream-K `(sk=1, bm=0)` only when `force_sk = true` (`SM75_MUSE_HUMMING_SK=1`).
+        assert_eq!(muse_humming_nvfp4_launch_policy(16, 1536, 56, true, false), (0, 16));
+        assert_eq!(muse_humming_nvfp4_launch_policy(16, 3072, 56, true, false), (0, 16));
+        assert_eq!(muse_humming_nvfp4_launch_policy(16, 4992, 56, true, false), (0, 16));
+        assert_eq!(muse_humming_nvfp4_launch_policy(16, 1536, 56, true, true), (1, 0));
+        assert_eq!(muse_humming_nvfp4_launch_policy(32, 1536, 56, true, false), (0, 64));
+        assert_eq!(muse_humming_nvfp4_launch_policy(32, 4992, 56, true, true), (0, 64));
+    }
+
+    #[test]
+    fn wave3_w8a16_lm_head_tc_and_p2p_per_tok_64_policy() {
+        let rt = CudaRuntime::new_mock(4, DEFAULT_MOCK_T10_MEM_BYTES);
+        let mk_shared = |mode: LmHeadQuantMode, n: usize, k: usize, humming_layout: bool, humming_ok: bool| {
+            SharedLmHeadInt8 {
+                weight: Arc::new(Int8FlatWeight {
+                    qweight_flat: rt.alloc_device(16).unwrap(),
+                    w_scale: rt.alloc_device(16).unwrap(),
+                    n,
+                    k,
+                    bs_is_humming_layout: humming_layout,
+                    humming_supported: AtomicBool::new(humming_ok),
+                    humming_sk_supported: AtomicBool::new(false),
+                    cublaslt_per_ch: None,
+                }),
+                mode,
+            }
+        };
+
+        // W8A16 keeps C=1 (`m_mask <= 8`) strictly on exact W8A16 GEMV (even with decode_w8a8=true),
+        // and upgrades C=2..4 (`m_mask = 14, 28`) to Humming IMMA TC when layout & support hold.
+        let lm_w8a16 = mk_shared(LmHeadQuantMode::W8A16, 62080, 2048, true, true);
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a16, 1, 2048, false));
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a16, 7, 2048, true));
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a16, 8, 2048, true));
+        assert!(should_use_lm_head_w8a8_tc(&lm_w8a16, 9, 2048, false));
+        assert!(should_use_lm_head_w8a8_tc(&lm_w8a16, 14, 2048, false));
+        assert!(should_use_lm_head_w8a8_tc(&lm_w8a16, 28, 2048, false));
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a16, 28, 2000, false));
+
+        // Latching `humming_supported = false` or non-Humming layout cleanly falls back to W8A16 GEMV.
+        lm_w8a16.weight.humming_supported.store(false, Ordering::Relaxed);
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a16, 28, 2048, false));
+        let lm_non_humming = mk_shared(LmHeadQuantMode::W8A16, 62080, 2048, false, true);
+        assert!(!should_use_lm_head_w8a8_tc(&lm_non_humming, 28, 2048, false));
+
+        // Int8Group128 preserves `m_mask > 8 || decode_w8a8`; Fp16 stays false.
+        let lm_w8a8 = mk_shared(LmHeadQuantMode::Int8Group128, 62080, 2048, true, true);
+        assert!(!should_use_lm_head_w8a8_tc(&lm_w8a8, 7, 2048, false));
+        assert!(should_use_lm_head_w8a8_tc(&lm_w8a8, 7, 2048, true));
+        assert!(should_use_lm_head_w8a8_tc(&lm_w8a8, 28, 2048, false));
+        let lm_fp16 = mk_shared(LmHeadQuantMode::Fp16, 62080, 2048, true, true);
+        assert!(!should_use_lm_head_w8a8_tc(&lm_fp16, 28, 2048, true));
+
+        // 1-launch UVA P2P fast AR: covers Qwen4 `t_draft=32, H=2048` (`65_536`) up to `64 x 2048`,
+        // and preserves the `<= 32_768` single-CTA cap for arbitrary hidden sizes (e.g. Muse `3328`).
+        assert!(dflash2_p2p_fast_ar_eligible(8, 2048));
+        assert!(dflash2_p2p_fast_ar_eligible(32, 2048));
+        assert!(dflash2_p2p_fast_ar_eligible(64, 2048));
+        assert!(!dflash2_p2p_fast_ar_eligible(65, 2048));
+        assert!(dflash2_p2p_fast_ar_eligible(8, 3328));
+        assert!(!dflash2_p2p_fast_ar_eligible(16, 3328));
+        assert!(!dflash2_p2p_fast_ar_eligible(0, 2048));
     }
 }

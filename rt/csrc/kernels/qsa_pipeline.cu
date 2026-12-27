@@ -4377,49 +4377,40 @@ extern "C" Sm75Status sm75_qsa_topk_fast(
     if (num_tokens == 0) {
         return SM75_OK;
     }
-
-    const int64_t required_ws =
-        static_cast<int64_t>(num_tokens) * static_cast<int64_t>(kTopkFastWsPerToken);
-    if (workspace == nullptr ||
-        !is_aligned_16(workspace) ||
-        num_tokens > 64 ||
-        max_seq_len <= 2048 ||
-        static_cast<int64_t>(workspace_bytes) < required_ws) {
+    if (workspace == nullptr || !is_aligned_16(workspace) ||
+        max_seq_len <= 2048 || workspace_bytes < kTopkFastWsPerToken) {
         return sm75_qsa_persistent_topk(
             scores_in, seq_lens, indices_out, num_tokens, max_seq_len, top_k, stream);
     }
 
+    int32_t chunk_cap = workspace_bytes / kTopkFastWsPerToken;
+    if (chunk_cap > 64) chunk_cap = 64;
     cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    const unsigned int tok_grid = static_cast<unsigned int>(num_tokens);
-    const dim3 multi_grid(tok_grid, static_cast<unsigned int>(kTopkFastCtas));
-
-    qsa_topk_fast_init_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
-        seq_lens, indices_out, workspace, num_tokens, max_seq_len, top_k);
-    if (cudaGetLastError() != cudaSuccess) {
-        return SM75_ERR_CUDA;
+    const int64_t out_stride = static_cast<int64_t>(top_k) + 1;
+    for (int32_t t_off = 0; t_off < num_tokens; t_off += chunk_cap) {
+        const int32_t ct = (num_tokens - t_off < chunk_cap) ? (num_tokens - t_off) : chunk_cap;
+        const float* sc_sub = scores_in + static_cast<int64_t>(t_off) * max_seq_len;
+        const int32_t* len_sub = (seq_lens != nullptr) ? (seq_lens + t_off) : nullptr;
+        int32_t* out_sub = indices_out + static_cast<int64_t>(t_off) * out_stride;
+        const unsigned int tok_grid = static_cast<unsigned int>(ct);
+        const dim3 multi_grid(tok_grid, static_cast<unsigned int>(kTopkFastCtas));
+        qsa_topk_fast_init_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
+            len_sub, out_sub, workspace, ct, max_seq_len, top_k);
+        if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
+        qsa_topk_fast_hist_kernel<<<multi_grid, kTopkThreads, 0, cu_stream>>>(
+            sc_sub, workspace, ct, max_seq_len);
+        if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
+        qsa_topk_fast_scan_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
+            workspace, ct, top_k);
+        if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
+        qsa_topk_fast_scatter_kernel<<<multi_grid, kTopkThreads, 0, cu_stream>>>(
+            sc_sub, out_sub, workspace, ct, max_seq_len, top_k);
+        if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
+        qsa_topk_fast_finish_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
+            sc_sub, out_sub, workspace, ct, max_seq_len, top_k);
+        if (cudaGetLastError() != cudaSuccess) return SM75_ERR_CUDA;
     }
-
-    qsa_topk_fast_hist_kernel<<<multi_grid, kTopkThreads, 0, cu_stream>>>(
-        scores_in, workspace, num_tokens, max_seq_len);
-    if (cudaGetLastError() != cudaSuccess) {
-        return SM75_ERR_CUDA;
-    }
-
-    qsa_topk_fast_scan_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
-        workspace, num_tokens, top_k);
-    if (cudaGetLastError() != cudaSuccess) {
-        return SM75_ERR_CUDA;
-    }
-
-    qsa_topk_fast_scatter_kernel<<<multi_grid, kTopkThreads, 0, cu_stream>>>(
-        scores_in, indices_out, workspace, num_tokens, max_seq_len, top_k);
-    if (cudaGetLastError() != cudaSuccess) {
-        return SM75_ERR_CUDA;
-    }
-
-    qsa_topk_fast_finish_kernel<<<tok_grid, kTopkThreads, 0, cu_stream>>>(
-        scores_in, indices_out, workspace, num_tokens, max_seq_len, top_k);
-    return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
+    return SM75_OK;
 }
 
 extern "C" Sm75Status sm75_fused_qknorm_rope_kv_store(

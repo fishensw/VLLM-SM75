@@ -65,6 +65,8 @@ PROFILE_PAIRS: dict[str, set[tuple[str, str]]] = {
     "qwen38_nvfp4": {("qwen38", "nvfp4"), ("qwen38", "int8_dense")},
     "qwen38": {("qwen38", "nvfp4"), ("qwen38", "fp8"), ("qwen38", "int8_dense")},
     "qwen38_int8": {("qwen38", "int8_dense")},
+    "muse_glimmer_nvfp4": {("muse_glimmer", "nvfp4")},
+    "muse_glimmer": {("muse_glimmer", "nvfp4")},
     "int8": {("qwen4", "int8_dense"), ("qwen4", "int8_moe"), ("qwen38", "int8_dense")},
     "all": {
         ("qwen4", "nvfp4"),
@@ -74,6 +76,7 @@ PROFILE_PAIRS: dict[str, set[tuple[str, str]]] = {
         ("qwen38", "nvfp4"),
         ("qwen38", "fp8"),
         ("qwen38", "int8_dense"),
+        ("muse_glimmer", "nvfp4"),
     },
 }
 
@@ -170,19 +173,22 @@ def build_production_catalog(
     profile_pairs: set[tuple[str, str]] | None = None,
     include_prefill_tiles: bool = True,
 ) -> list[ShapeSpec]:
-    """Return deduplicated production SM75 Humming shapes for Qwen4-35B-A3B, DFlash2-7 & Qwen3.8-27B."""
+    """Return deduplicated production SM75 Humming shapes for Qwen4-35B-A3B, DFlash2-7, Qwen3.8-27B & Muse-Glimmer-1.5-30B."""
     if profile_pairs is not None:
         active_pairs = set(profile_pairs)
     else:
-        selected_models = models or {"qwen4", "qwen38"}
+        selected_models = models or {"qwen4", "qwen38", "muse_glimmer"}
         selected_dtypes = dtypes_filter or {"nvfp4", "fp8", "int8"}
         active_pairs = set()
         for m in selected_models:
             for d in selected_dtypes:
                 if d == "int8":
-                    active_pairs.add((m, "int8_dense"))
+                    if m != "muse_glimmer":
+                        active_pairs.add((m, "int8_dense"))
                     if m == "qwen4":
                         active_pairs.add((m, "int8_moe"))
+                elif m == "muse_glimmer" and d != "nvfp4":
+                    continue
                 else:
                     active_pairs.add((m, d))
 
@@ -529,6 +535,49 @@ def build_production_catalog(
     add_dense("qwen38", 124160, 5120, "qwen38 lm_head TP2", add_det=True)
     add_dense("qwen38", 62080, 5120, "qwen38 lm_head TP4", add_det=True)
     add_dense("qwen38", 31040, 5120, "qwen38 lm_head TP8", add_det=True)
+
+    # ------------------------------------------------------------------
+    # 2b. Contract C-004: Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 Assistant
+    #     hidden=6656, inter=19968, q_heads=32, kv_heads=2 (KV-head replicated
+    #     at TP4/TP8), head_dim=128, vocab=202048; NVFP4 1x16 W4A16 across
+    #     TP1 / TP2 / TP4 / TP8. Note TP8 MLP Down K=2496 (2496 % 128 == 64)
+    #     strictly selects bk=64 (zero K padding) on both decode & prefill!
+    # ------------------------------------------------------------------
+    # QKVGate (K=6656): TP1/2/4/8
+    add_dense("muse_glimmer", 8704, 6656, "muse_glimmer QKVGate TP1", add_det=True)
+    add_dense("muse_glimmer", 4352, 6656, "muse_glimmer QKVGate TP2", add_det=True)
+    add_dense("muse_glimmer", 2304, 6656, "muse_glimmer QKVGate TP4 (KV-rep)", add_det=True)
+    add_dense("muse_glimmer", 1280, 6656, "muse_glimmer QKVGate TP8 (KV-rep)", add_det=True)
+    # DFlash-2 Assistant QKV (K=6656, Hq=32, Hkv=8, D=128): TP1/2/4/8
+    add_dense("muse_glimmer", 6144, 6656, "muse_glimmer DFlash2 QKV TP1", add_det=True)
+    add_dense("muse_glimmer", 3072, 6656, "muse_glimmer DFlash2 QKV TP2", add_det=True)
+    add_dense("muse_glimmer", 1536, 6656, "muse_glimmer DFlash2 QKV TP4", add_det=True)
+    add_dense("muse_glimmer", 768, 6656, "muse_glimmer DFlash2 QKV TP8", add_det=True)
+    # O_proj (N=6656): TP1/2/4/8 (shared by backbone & DFlash-2)
+    add_dense("muse_glimmer", 6656, 4096, "muse_glimmer O_proj TP1", add_det=True)
+    add_dense("muse_glimmer", 6656, 2048, "muse_glimmer O_proj TP2", add_det=True)
+    add_dense("muse_glimmer", 6656, 1024, "muse_glimmer O_proj TP4", add_det=True)
+    add_dense("muse_glimmer", 6656, 512, "muse_glimmer O_proj TP8", add_det=True)
+    # MLP GateUp (K=6656): TP1/2/4/8 (shared by backbone & DFlash-2)
+    add_dense("muse_glimmer", 39936, 6656, "muse_glimmer MLP GateUp TP1", add_det=True)
+    add_dense("muse_glimmer", 19968, 6656, "muse_glimmer MLP GateUp TP2", add_det=True)
+    add_dense("muse_glimmer", 9984, 6656, "muse_glimmer MLP GateUp TP4", add_det=True)
+    add_dense("muse_glimmer", 4992, 6656, "muse_glimmer MLP GateUp TP8", add_det=True)
+    # MLP Down (N=6656): TP1/2/4/8 (TP8 K=2496 strictly forces bk=64!)
+    add_dense("muse_glimmer", 6656, 19968, "muse_glimmer MLP Down TP1", add_det=True)
+    add_dense("muse_glimmer", 6656, 9984, "muse_glimmer MLP Down TP2", add_det=True)
+    add_dense("muse_glimmer", 6656, 4992, "muse_glimmer MLP Down TP4", add_det=True)
+    add_dense("muse_glimmer", 6656, 2496, "muse_glimmer MLP Down TP8 (forced bk=64)", add_det=True)
+    # Vocab-parallel lm_head (K=6656, vocab=202048, 64-aligned TP1/2/4/8 shards)
+    add_dense("muse_glimmer", 202048, 6656, "muse_glimmer lm_head TP1", add_det=True)
+    add_dense("muse_glimmer", 101056, 6656, "muse_glimmer lm_head TP2 hi-shard", add_det=True)
+    add_dense("muse_glimmer", 100992, 6656, "muse_glimmer lm_head TP2 lo-shard", add_det=True)
+    add_dense("muse_glimmer", 50560, 6656, "muse_glimmer lm_head TP4 hi-shard", add_det=True)
+    add_dense("muse_glimmer", 50496, 6656, "muse_glimmer lm_head TP4 lo-shard", add_det=True)
+    add_dense("muse_glimmer", 25280, 6656, "muse_glimmer lm_head TP8 hi-shard", add_det=True)
+    add_dense("muse_glimmer", 25216, 6656, "muse_glimmer lm_head TP8 lo-shard", add_det=True)
+    # DFlash-2 Assistant fc (5x6656 -> 6656, additive NVFP4 support)
+    add_dense("muse_glimmer", 6656, 33280, "muse_glimmer DFlash2 fc (5x6656 -> 6656)", add_det=True)
 
     # ------------------------------------------------------------------
     # 3. Contract C-R1B: SM75 Native INT8 W8A8 DynamicGroup128 (m8n8k16)
@@ -897,7 +946,19 @@ def _candidate_tile_configs(
         return candidates
 
     if block_m_tier == 64:
-        # Prefill tier: bm=64, bn=64, bk=64 (2-stage SMEM <= 28 KiB, 2 CTAs/SM -> 0 B LMEM).
+        # Track I SM75 Large-Tile Prefill optimization (bm=64 ONLY; zero change to bm=16 decode!):
+        # For NVFP4 with N % 128 == 0, prioritize (64, 128, 64) 2-stage (26.0 KiB <= 28 KiB,
+        # 2 CTAs/SM -> 2x arithmetic intensity) with automatic fallback to proven (64, 64, 64).
+        # Note bk=64 guarantees exact zero-padding for K=2496 (2496 % 128 == 64)!
+        if (
+            weight_dtype == SM75_HUMMING_W_NVFP4_E2M1
+            and shape_k >= 64
+            and shape_n >= 128
+            and (shape_n % 128) == 0
+        ):
+            candidates.append(((64, 128, 64), (32, 32, 64), 2))
+            candidates.append(((64, 128, 64), (16, 32, 64), 2))
+        # Proven 0 B LMEM prefill tier: bm=64, bn=64, bk=64 (2-stage SMEM <= 28 KiB, 2 CTAs/SM).
         if shape_k >= 64 and shape_n >= 64:
             candidates.append(((64, 64, 64), (16, 32, 64), 2))
             candidates.append(((64, 64, 64), (32, 32, 64), 2))
@@ -906,18 +967,26 @@ def _candidate_tile_configs(
             candidates.append(((64, 64, 64), (32, 32, 64), 1))
             candidates.append(((64, 64, 64), (32, 32, 32), 1))
             candidates.append(((64, 64, 64), (16, 64, 32), 1))
-        if shape_k >= 128 and shape_n >= 64 and weight_dtype == SM75_HUMMING_W_NVFP4_E2M1:
+        if (
+            shape_k >= 128
+            and (shape_k % 128) == 0
+            and shape_n >= 64
+            and weight_dtype == SM75_HUMMING_W_NVFP4_E2M1
+        ):
             candidates.append(((64, 64, 128), (32, 32, 64), 1))
             candidates.append(((64, 64, 128), (16, 32, 64), 1))
         return candidates
 
-    # Decode tier (bm=16): proven 0 B LMEM Turing default from Phase 0 prototype
-    if shape_k >= 128 and shape_n >= 64:
+    # Decode tier (bm=16): proven 0 B LMEM Turing default from Phase 0 prototype.
+    # Require (shape_k % 128) == 0 before selecting bk=128 so shapes like Muse-Glimmer TP8
+    # MLP Down (K=2496, 2496 % 128 == 64) strictly select zero-pad bk=64, while preserving
+    # 100% identical tile selection for all existing Qwen4 / Qwen3.8 decode shapes!
+    if shape_k >= 128 and (shape_k % 128) == 0 and shape_n >= 64:
         candidates.append(((16, 64, 128), (16, 32, 64), 2))
     if shape_k >= 64 and shape_n >= 64:
         candidates.append(((16, 64, 64), (16, 32, 32), 2))
         candidates.append(((16, 64, 64), (16, 32, 64), 2))
-    if shape_k >= 128 and shape_n >= 64:
+    if shape_k >= 128 and (shape_k % 128) == 0 and shape_n >= 64:
         candidates.append(((16, 64, 128), (16, 32, 64), 1))
     if shape_k >= 64 and shape_n >= 64:
         candidates.append(((16, 64, 64), (16, 32, 32), 1))
@@ -1313,7 +1382,13 @@ def instantiate_and_render_candidates(
     last_err = "no candidate tile/scale config matched"
     rendered: list[tuple[str, dict[str, Any]]] = []
     smem_rejected_history: list[dict[str, Any]] = []
-    limit = max_candidates if max_candidates is not None else (None if spec.is_int8_group128 else 1)
+    # Collect multiple ordered candidates for INT8 Group128 AND large-tile prefill (bm>=64)
+    # so nvcc automatically falls back to proven 0 B LMEM (64,64,64) if (64,128,64) spills.
+    limit = (
+        max_candidates
+        if max_candidates is not None
+        else (None if (spec.is_int8_group128 or spec.block_m_tier >= 64) else 1)
+    )
 
     for scale_tag, scale_kwargs in scale_candidates:
         for block_shape, warp_shape, num_ctas_per_sm in tile_candidates:
@@ -1564,19 +1639,27 @@ def _parse_cuobjdump_resource_usage(res_text: str) -> list[dict[str, Any]]:
     return kernels
 
 
-def _audit_object_zero_lmem(obj_path: Path) -> list[dict[str, Any]]:
-    """Enforce LOCAL == 0 B independently on a single compiled INT8 `.o` object."""
+def _audit_object_zero_lmem(obj_path: Path, max_stack_bytes: int | None = None) -> list[dict[str, Any]]:
+    """Enforce LOCAL == 0 B (and optional STACK <= max_stack_bytes) on a compiled `.o` object."""
     res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", str(obj_path)], text=True)
     kernels = _parse_cuobjdump_resource_usage(res)
     if not kernels:
-        raise RuntimeError(f"INT8 TU object {obj_path} produced 0 kernels in cuobjdump --dump-resource-usage")
+        raise RuntimeError(f"TU object {obj_path} produced 0 kernels in cuobjdump --dump-resource-usage")
     spilled = [k for k in kernels if k["local"] > 0]
     if spilled:
         max_l = max(k["local"] for k in spilled)
         raise RuntimeError(
-            f"INT8 TU {obj_path.name} violated 0 B LMEM gate (max={max_l} B): "
+            f"TU {obj_path.name} violated 0 B LMEM gate (max={max_l} B): "
             f"{[(k['func'], k['local']) for k in spilled[:3]]}"
         )
+    if max_stack_bytes is not None:
+        over_stack = [k for k in kernels if k["stack"] > max_stack_bytes]
+        if over_stack:
+            max_s = max(k["stack"] for k in over_stack)
+            raise RuntimeError(
+                f"TU {obj_path.name} violated STACK <= {max_stack_bytes} B gate (max={max_s} B): "
+                f"{[(k['func'], k['stack']) for k in over_stack[:3]]}"
+            )
     return kernels
 
 
@@ -1698,6 +1781,7 @@ def nvcc_compile_tu(
     *,
     include_override: Path | None = None,
     require_zero_lmem: bool = False,
+    max_stack_bytes: int | None = None,
     capture_output: bool = False,
 ) -> Path:
     inc_flags = (
@@ -1723,7 +1807,7 @@ def nvcc_compile_tu(
     ]
     subprocess.run(cmd, check=True, capture_output=capture_output, text=capture_output)
     if require_zero_lmem:
-        _audit_object_zero_lmem(obj_path)
+        _audit_object_zero_lmem(obj_path, max_stack_bytes=max_stack_bytes)
     return obj_path
 
 
@@ -1736,16 +1820,53 @@ def _compile_tu_with_fallback(
     strict_zero_lmem: bool,
     include_override: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Compile a TU, retrying fallback INT8 tile candidates if nvcc trips the 28 KiB static_assert."""
+    """Compile a TU, retrying fallback tile candidates on SMEM or LMEM/STACK overflow."""
     if not spec.is_int8_group128:
-        nvcc_compile_tu(
-            cu_path,
-            obj_path,
-            humming_inc,
-            include_override=include_override,
-            require_zero_lmem=False,
-        )
-        return obj_path, candidates[0][1]
+        if len(candidates) <= 1:
+            nvcc_compile_tu(
+                cu_path,
+                obj_path,
+                humming_inc,
+                include_override=include_override,
+                require_zero_lmem=False,
+            )
+            return obj_path, candidates[0][1]
+        fallback_history: list[dict[str, Any]] = []
+        for idx, (tu_src, cand_meta) in enumerate(candidates):
+            if idx > 0:
+                cu_path.write_text(tu_src, encoding="utf-8", newline="\n")
+            is_last = idx + 1 >= len(candidates)
+            try:
+                nvcc_compile_tu(
+                    cu_path,
+                    obj_path,
+                    humming_inc,
+                    include_override=include_override,
+                    require_zero_lmem=strict_zero_lmem and not is_last,
+                    max_stack_bytes=96 if not is_last else None,
+                    capture_output=not is_last,
+                )
+                final_meta = dict(cand_meta)
+                if fallback_history:
+                    final_meta["tile_fallback_history"] = fallback_history
+                return obj_path, final_meta
+            except (subprocess.CalledProcessError, RuntimeError) as exc:
+                if not is_last:
+                    next_meta = candidates[idx + 1][1]
+                    fallback_history.append({
+                        "rejected_block_shape": cand_meta["block_shape"],
+                        "rejected_warp_shape": cand_meta["warp_shape"],
+                        "reason": str(exc)[:240],
+                    })
+                    print(
+                        f"  [FALLBACK] {spec.c_symbol}: block={cand_meta['block_shape']} "
+                        f"failed SM75 prefill gate; retrying candidate {idx + 1}/{len(candidates) - 1} "
+                        f"block={next_meta['block_shape']} warp={next_meta['warp_shape']}",
+                        flush=True,
+                    )
+                    continue
+                raise
+        raise RuntimeError(f"Exhausted all prefill tile candidates for {spec.c_symbol}")
 
     fallback_history: list[dict[str, Any]] = []
     for idx, (tu_src, cand_meta) in enumerate(candidates):
@@ -1806,6 +1927,7 @@ def audit_shared_library(
     kernels = _parse_cuobjdump_resource_usage(res)
 
     max_local = max((k["local"] for k in kernels), default=0)
+    max_stack = max((k["stack"] for k in kernels), default=0)
     int8_kernels = [k for k in kernels if "int8_g128" in k["func"]]
     if expected_int8_count > 0 and len(int8_kernels) < expected_int8_count:
         raise RuntimeError(
@@ -1824,6 +1946,11 @@ def audit_shared_library(
         raise RuntimeError(
             f"LOCAL_MEM > {max_local_bytes} B in {len(spilled)} kernel(s) (max={max_local} B): {spilled[:5]}"
         )
+    if strict_zero_lmem and max_stack > 96:
+        over_stack = [k["func"] for k in kernels if k["stack"] > 96]
+        raise RuntimeError(
+            f"STACK > 96 B in {len(over_stack)} kernel(s) (max={max_stack} B): {over_stack[:5]}"
+        )
 
     ldd = subprocess.check_output(["ldd", str(so_path)], text=True)
     if re.search(r"libtorch|libpython|libc10|libaten", ldd, re.I):
@@ -1837,6 +1964,7 @@ def audit_shared_library(
         "int8_kernel_count": len(int8_kernels),
         "expected_int8_kernel_count": expected_int8_count,
         "max_local_bytes": max_local,
+        "max_stack_bytes": max_stack,
         "int8_max_local_bytes": int8_max_local,
         "max_reg": max((k["reg"] for k in kernels), default=0),
         "ldd": [line.strip() for line in ldd.splitlines() if line.strip()],
@@ -1930,6 +2058,22 @@ def run_dry_run_audit(specs: list[ShapeSpec], as_json: bool = False) -> int:
             continue
 
         block_shape, warp_shape, ctas, smem_est = chosen
+        # Contract C-004 hard invariant: K=2496 (2496 % 128 == 64) MUST strictly use bk=64 (pad_k=0).
+        if (spec.shape_k % 128) != 0 and (spec.shape_k % 64) == 0 and block_shape[2] != 64:
+            failures.append({
+                "c_symbol": spec.c_symbol,
+                "error": (
+                    f"shape K={spec.shape_k} (%128!=0, %64==0) MUST select bk=64, "
+                    f"got block_shape={block_shape}"
+                ),
+            })
+            continue
+        if smem_est > 56 * 1024:
+            failures.append({
+                "c_symbol": spec.c_symbol,
+                "error": f"estimated SMEM {smem_est} B > 56 KiB hard limit",
+            })
+            continue
         if spec.is_int8_group128:
             max_int8_smem = max(max_int8_smem, smem_est)
         else:
@@ -1952,6 +2096,7 @@ def run_dry_run_audit(specs: list[ShapeSpec], as_json: bool = False) -> int:
     int8_moe_cnt = sum(1 for s in specs if s.is_int8_group128 and s.gemm_kind == SM75_HUMMING_MOE_INDEXED)
     nvfp4_cnt = sum(1 for s in specs if s.weight_dtype == SM75_HUMMING_W_NVFP4_E2M1)
     fp8_cnt = sum(1 for s in specs if s.weight_dtype == SM75_HUMMING_W_FP8_E4M3)
+    muse_cnt = sum(1 for s in specs if s.model == "muse_glimmer")
     report: dict[str, Any] = {
         "dry_run": True,
         "sm_version": 75,
@@ -1966,6 +2111,7 @@ def run_dry_run_audit(specs: list[ShapeSpec], as_json: bool = False) -> int:
             "fp8": fp8_cnt,
             "int8_dense": int8_cnt - int8_moe_cnt,
             "int8_moe": int8_moe_cnt,
+            "muse_glimmer": muse_cnt,
         },
         "max_int8_estimated_smem_bytes": max_int8_smem,
         "max_fp_estimated_smem_bytes": max_fp_smem,
@@ -1977,7 +2123,9 @@ def run_dry_run_audit(specs: list[ShapeSpec], as_json: bool = False) -> int:
         print(
             f"[DRY-RUN] Verified {len(verified_entries)}/{len(specs)} SM75 Humming shapes "
             f"(NVFP4={nvfp4_cnt}, FP8={fp8_cnt}, INT8_DENSE={int8_cnt - int8_moe_cnt}, "
-            f"INT8_MOE={int8_moe_cnt}), max_int8_smem={max_int8_smem} B <= {SM75_INT8_2CTA_SMEM_TARGET} B, "
+            f"INT8_MOE={int8_moe_cnt}, MUSE_GLIMMER={muse_cnt}), "
+            f"max_int8_smem={max_int8_smem} B <= {SM75_INT8_2CTA_SMEM_TARGET} B, "
+            f"max_fp_smem={max_fp_smem} B <= {56 * 1024} B, "
             f"mainloop_arith_fp32_bs_patched=True, failures={len(failures)}"
         )
         for fail in failures:
@@ -1996,16 +2144,16 @@ def print_shape_catalog(specs: list[ShapeSpec], as_json: bool = False) -> None:
         f"({len(specs)} kernels: {fp_cnt} FP8/NVFP4, {int8_cnt} INT8_G128)"
     )
     print(
-        f"{'#':>3s}  {'Model':6s} {'Kind':11s} {'DType':10s} {'E':>4s} "
+        f"{'#':>3s}  {'Model':12s} {'Kind':11s} {'DType':10s} {'E':>4s} "
         f"{'N':>6s} {'K':>5s} {'RS':>2s} {'SK':>2s} {'BM':>3s} {'M-Range':>9s}  {'Symbol'}"
     )
-    print("-" * 124)
+    print("-" * 130)
     for idx, s in enumerate(specs, start=1):
         kind = "DENSE" if s.gemm_kind == SM75_HUMMING_DENSE else "MOE_INDEXED"
         dt = s.weight_dtype_label
         m_range = f"{s.min_m}+" if s.max_m >= UINT32_MAX_VAL else f"{s.min_m}..{s.max_m}"
         print(
-            f"{idx:3d}  {s.model:6s} {kind:11s} {dt:10s} {s.num_experts:4d} "
+            f"{idx:3d}  {s.model:12s} {kind:11s} {dt:10s} {s.num_experts:4d} "
             f"{s.shape_n:6d} {s.shape_k:5d} {int(s.use_routed_scale):2d} "
             f"{int(s.use_stream_k):2d} {s.block_m_tier:3d} {m_range:>9s}  {s.c_symbol}"
         )
@@ -2023,9 +2171,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--profile",
         dest="profiles",
         default=None,
-        help="Comma-separated preset profiles: qwen4_nvfp4, qwen4_fp8, qwen4, qwen4_int8, qwen38_fp8, qwen38_nvfp4, qwen38, qwen38_int8, int8, all",
+        help="Comma-separated preset profiles: qwen4_nvfp4, qwen4_fp8, qwen4, qwen4_int8, qwen38_fp8, qwen38_nvfp4, qwen38, qwen38_int8, muse_glimmer_nvfp4, muse_glimmer, int8, all",
     )
-    p.add_argument("--models", default="all", help="Comma-separated subset: all, qwen4, qwen38 (ignored when --profiles is set)")
+    p.add_argument("--models", default="all", help="Comma-separated subset: all, qwen4, qwen38, muse_glimmer (ignored when --profiles is set)")
     p.add_argument(
         "--dtypes",
         default="all",
@@ -2088,7 +2236,7 @@ def main(argv: list[str] | None = None) -> int:
             include_prefill_tiles=not args.no_prefill_tiles,
         )
     else:
-        models = _parse_csv_filter(args.models, {"qwen4", "qwen38"})
+        models = _parse_csv_filter(args.models, {"qwen4", "qwen38", "muse_glimmer"})
         dtypes_filter = _parse_csv_filter(args.dtypes, {"nvfp4", "fp8", "int8", "int8_dense", "int8_moe"})
         specs = build_production_catalog(
             models=models,

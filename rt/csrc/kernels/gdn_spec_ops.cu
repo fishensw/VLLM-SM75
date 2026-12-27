@@ -2038,10 +2038,9 @@ void dflash2_candidate_edge_partial_f32_kernel(
 constexpr int kMlpEncodeSmemCap = 4096;
 constexpr int kMlpSplitThreads = 64;  // 2 warps/CTA -> 56 CTAs on T10 for rows=7..8, inter=4096
 constexpr int kMlpMaxSplitRows = 8;
-constexpr int kMlpMaxSplits = 32;
+constexpr int kMlpMaxSplits = 64;
 
-// Static device partial reduction workspace for Split-CTA DFlash2 MLP Encode
-// (100% CUDA Graph safe, single-stream serial; 2 KiB total).
+// Static device partial reduction workspace for Split-CTA DFlash2 MLP Encode (CUDA Graph safe, 4 KiB).
 __device__ float g_mlp_enc_part_max[kMlpMaxSplitRows * kMlpMaxSplits];
 __device__ float g_mlp_enc_part_sq[kMlpMaxSplitRows * kMlpMaxSplits];
 
@@ -2332,9 +2331,8 @@ void dflash2_mlp_encode_bf16_split_stage1_kernel(
     }
 }
 
-// #2013 Split-CTA Stage 2: deterministic warp reduce of num_splits <= 32 partial stats,
-// emits scales_out[row] and converts staged BF16 uint4 in payload_out -> FP16 in-place.
-// SMEM = 4 B, 0 B LMEM/STACK.
+// #2013 Split-CTA Stage 2: deterministic warp reduce of num_splits <= 64 partial stats,
+// emits scales_out[row] & converts BF16 -> FP16 in-place (SMEM = 4 B, 0 B LMEM/STACK).
 __global__ __launch_bounds__(kMlpSplitThreads)
 void dflash2_mlp_encode_bf16_split_stage2_kernel(
     uint4* __restrict__ payload_inout,
@@ -2355,8 +2353,10 @@ void dflash2_mlp_encode_bf16_split_stage2_kernel(
 
     const int tid = threadIdx.x;
     if (tid < 32) {
-        const float pm = (tid < num_splits) ? g_mlp_enc_part_max[row * num_splits + tid] : 0.0f;
-        const float ps = (tid < num_splits) ? g_mlp_enc_part_sq[row * num_splits + tid] : 0.0f;
+        const int32_t b0 = row * num_splits + tid;
+        const bool hi = (tid + 32 < num_splits);
+        const float pm = fmaxf((tid < num_splits) ? g_mlp_enc_part_max[b0] : 0.0f, hi ? g_mlp_enc_part_max[b0 + 32] : 0.0f);
+        const float ps = ((tid < num_splits) ? g_mlp_enc_part_sq[b0] : 0.0f) + (hi ? g_mlp_enc_part_sq[b0 + 32] : 0.0f);
         const float total_max = spec_warp_reduce_max(pm);
         const float total_sq = spec_warp_reduce_sum(ps);
         if (tid == 0) {

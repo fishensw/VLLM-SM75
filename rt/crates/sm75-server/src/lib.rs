@@ -20,13 +20,13 @@ pub use anthropic::{
     AnthropicMessage, AnthropicMessageContent, AnthropicMessagesRequest, AnthropicMessagesResponse,
     AnthropicMetadata, AnthropicPromptInput, AnthropicSystemBlock, AnthropicSystemPrompt,
     AnthropicThinkingConfig, AnthropicTool, AnthropicToolChoice, AnthropicToolResultContent,
-    AnthropicUsage,
+    AnthropicUsage, AnthropicVideoSource,
 };
 pub use anthropic_stream::{find_stop_cut_with_match, map_anthropic_stop_reason};
 pub use auth::{check_api_key_auth, check_bearer_auth, check_spec_monitor_auth, extract_x_api_key, sha256_hex};
 pub use executor::{
     estimate_kv_stats, DpIslandMetric, DpTelemetrySummary, EchoMockExecutor, ExecutionRequest,
-    RequestExecutor,
+    RequestExecutor, VideoInputSource,
 };
 pub use grammar::{
     build_allow_list_bitmask, build_forbid_tool_calls_lark, build_tool_call_lark,
@@ -37,8 +37,9 @@ pub use grammar::{
 };
 pub use media_policy::{
     sniff_image_dimensions, sniff_image_info, validate_image_source_policy,
-    validate_sniffed_dimensions, DetectedImageFormat, MediaDecodePool, SsrfPolicy,
-    DEFAULT_MAX_CONCURRENT_IMAGE_DECODES, MAX_IMAGE_HEIGHT, MAX_IMAGE_PIXELS, MAX_IMAGE_WIDTH,
+    validate_sniffed_dimensions, validate_video_frame_list_policy, validate_video_source_policy,
+    DetectedImageFormat, MediaDecodePool, SsrfPolicy, DEFAULT_MAX_CONCURRENT_IMAGE_DECODES,
+    MAX_IMAGE_HEIGHT, MAX_IMAGE_PIXELS, MAX_IMAGE_WIDTH, MAX_VIDEO_FILE_BYTES_FALLBACK,
 };
 pub use openai_stream::{
     build_sse_error_json, classify_finish_reason, resolve_chat_final_reason, sse_done_event,
@@ -46,11 +47,11 @@ pub use openai_stream::{
     StreamTermination,
 };
 pub use protocol::{
-    ApiErrorResponse, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse,
-    ChatLogprobs, ChatTokenLogprob, ChatTopLogprob, CompletionChunk, CompletionRequest,
-    CompletionResponse, HealthResponse, JsonSchemaConfig, ModelCard, ModelsListResponse,
-    OpenAiToolChoice, ResponseFormat, SpecDecodeResponse, SpecDecodeToggleRequest,
-    ToolChoiceFunctionName, UsageInfo,
+    ApiContentPart, ApiErrorResponse, ApiImageUrl, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, ChatLogprobs, ChatTokenLogprob, ChatTopLogprob, CompletionChunk,
+    CompletionRequest, CompletionResponse, HealthResponse, JsonSchemaConfig, MmProcessorKwargs,
+    ModelCard, ModelsListResponse, OpenAiToolChoice, ResponseFormat, SpecDecodeResponse,
+    SpecDecodeToggleRequest, ToolChoiceFunctionName, UsageInfo, VideoPayload, VideoUrl,
 };
 pub use responses::{
     create_response_handler, delete_response_handler, get_response_handler, ResponsesInput,
@@ -64,7 +65,9 @@ pub use responses_store::{
 pub use routes::{build_router, serve, ServerState};
 
 // Re-export key tokenizer types so downstream binaries (e.g. `sm75-rt`) do not need a direct dep.
-pub use sm75_tokenizer::{ParserKind, Qwen38ChatTemplate, Sm75Tokenizer};
+pub use sm75_tokenizer::{
+    MuseGlimmerChatTemplate, ParserKind, Qwen38ChatTemplate, Sm75Tokenizer,
+};
 
 #[cfg(test)]
 mod tests {
@@ -522,19 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multimodal_1_and_8_images_local_path_and_reject_9_and_remote_400() {
-        let mut cfg = Sm75Config::default();
-        cfg.served_model_name = "Qwen3.8-27B-FP8".to_string();
-        cfg.arch = sm75_core::ModelArch::Qwen38Dense27B;
-        cfg.quant = sm75_core::QuantScheme::Fp8;
-        cfg.api_key = None;
-        cfg.normalize_and_validate().unwrap();
-
-        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
-        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
-        let state = Arc::new(ServerState::new(exec, tok));
-        let addr = spawn_test_server(state).await;
-
+    async fn multimodal_default_64_custom_8_max_128_and_reject_over_limit_and_remote_400() {
         let png_1x1_bytes = sm75_tokenizer::decode_base64(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         )
@@ -552,69 +543,69 @@ mod tests {
         } else {
             format!("file:///{}", path_str.replace('\\', "/"))
         };
+        let mixed_srcs = [png_url, path_str.as_str(), file_url.as_str()];
 
-        // 1. Single image accepted
+        let make_parts = |label: &str, count: usize| -> Vec<serde_json::Value> {
+            let mut parts = vec![serde_json::json!({"type": "text", "text": label})];
+            for i in 0..count {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": mixed_srcs[i % mixed_srcs.len()]}
+                }));
+            }
+            parts
+        };
+
+        // 1. Default config (max_images_per_prompt = 64): 1 and 64 accepted, 65 rejected with 400.
+        let mut cfg_default = Sm75Config::default();
+        assert_eq!(cfg_default.max_images_per_prompt, 64);
+        cfg_default.served_model_name = "Qwen3.8-27B-FP8".to_string();
+        cfg_default.arch = sm75_core::ModelArch::Qwen38Dense27B;
+        cfg_default.quant = sm75_core::QuantScheme::Fp8;
+        cfg_default.api_key = None;
+        cfg_default.normalize_and_validate().unwrap();
+        let tok_def = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec_def = Arc::new(EchoMockExecutor::new(cfg_default, Arc::clone(&tok_def)));
+        let addr_def = spawn_test_server(Arc::new(ServerState::new(exec_def, tok_def))).await;
+
         let req1 = serde_json::json!({
             "model": "Qwen3.8-27B-FP8",
             "stream": false,
             "max_tokens": 128,
             "chat_template_kwargs": {"enable_thinking": false},
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe 1 image"},
-                    {"type": "image_url", "image_url": {"url": png_url}}
-                ]
-            }]
+            "messages": [{"role": "user", "content": make_parts("Describe 1 image", 1)}]
         })
         .to_string();
         let (st1, _, body1) =
-            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&req1)).await;
+            send_raw_http(addr_def, "POST", "/v1/chat/completions", &[], Some(&req1)).await;
         assert_eq!(st1, 200);
         assert!(body1.contains("[images=1]"));
 
-        // 2. 8 mixed images (data URL + local path + file:// URL) accepted
-        let mut parts8 = vec![serde_json::json!({"type": "text", "text": "Compare 8 images"})];
-        for src in [
-            png_url,
-            path_str.as_str(),
-            file_url.as_str(),
-            png_url,
-            path_str.as_str(),
-            file_url.as_str(),
-            png_url,
-            path_str.as_str(),
-        ] {
-            parts8.push(serde_json::json!({"type": "image_url", "image_url": {"url": src}}));
-        }
-        let req8 = serde_json::json!({
+        let req64 = serde_json::json!({
             "model": "Qwen3.8-27B-FP8",
             "stream": false,
             "max_tokens": 128,
             "chat_template_kwargs": {"enable_thinking": false},
-            "messages": [{"role": "user", "content": parts8}]
+            "messages": [{"role": "user", "content": make_parts("Compare 64 images", 64)}]
         })
         .to_string();
-        let (st8, _, body8) =
-            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&req8)).await;
-        assert_eq!(st8, 200);
-        assert!(body8.contains("[images=8]"));
+        let (st64, _, body64) =
+            send_raw_http(addr_def, "POST", "/v1/chat/completions", &[], Some(&req64)).await;
+        assert_eq!(st64, 200);
+        assert!(body64.contains("[images=64]"));
 
-        // 3. 9 images rejected with 400 Bad Request
-        let mut parts9 = parts8;
-        parts9.push(serde_json::json!({"type": "image_url", "image_url": {"url": png_url}}));
-        let req9 = serde_json::json!({
+        let req65 = serde_json::json!({
             "model": "Qwen3.8-27B-FP8",
             "stream": false,
-            "messages": [{"role": "user", "content": parts9}]
+            "messages": [{"role": "user", "content": make_parts("Reject 65 images", 65)}]
         })
         .to_string();
-        let (st9, _, body9) =
-            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&req9)).await;
-        assert_eq!(st9, 400);
-        assert!(body9.contains("max_images_per_prompt"));
+        let (st65, _, body65) =
+            send_raw_http(addr_def, "POST", "/v1/chat/completions", &[], Some(&req65)).await;
+        assert_eq!(st65, 400);
+        assert!(body65.contains("max_images_per_prompt"));
 
-        // 4. Remote HTTP/HTTPS URL rejected with 400 Bad Request
+        // 2. Remote HTTP/HTTPS URL rejected with 400 Bad Request.
         let req_remote = serde_json::json!({
             "model": "Qwen3.8-27B-FP8",
             "stream": false,
@@ -627,9 +618,81 @@ mod tests {
         })
         .to_string();
         let (st_rem, _, body_rem) =
-            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&req_remote)).await;
+            send_raw_http(addr_def, "POST", "/v1/chat/completions", &[], Some(&req_remote)).await;
         assert_eq!(st_rem, 400);
         assert!(body_rem.contains("unsupported remote image URL scheme"));
+
+        // 3. Custom limit = 8: 8 accepted, 9 rejected with 400.
+        let mut cfg_8 = Sm75Config::default();
+        cfg_8.served_model_name = "Qwen3.8-27B-FP8".to_string();
+        cfg_8.arch = sm75_core::ModelArch::Qwen38Dense27B;
+        cfg_8.quant = sm75_core::QuantScheme::Fp8;
+        cfg_8.max_images_per_prompt = 8;
+        cfg_8.api_key = None;
+        cfg_8.normalize_and_validate().unwrap();
+        let tok_8 = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec_8 = Arc::new(EchoMockExecutor::new(cfg_8, Arc::clone(&tok_8)));
+        let addr_8 = spawn_test_server(Arc::new(ServerState::new(exec_8, tok_8))).await;
+
+        let req8 = serde_json::json!({
+            "model": "Qwen3.8-27B-FP8",
+            "stream": false,
+            "max_tokens": 128,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": [{"role": "user", "content": make_parts("Compare 8 images", 8)}]
+        })
+        .to_string();
+        let (st8, _, body8) =
+            send_raw_http(addr_8, "POST", "/v1/chat/completions", &[], Some(&req8)).await;
+        assert_eq!(st8, 200);
+        assert!(body8.contains("[images=8]"));
+
+        let req9 = serde_json::json!({
+            "model": "Qwen3.8-27B-FP8",
+            "stream": false,
+            "messages": [{"role": "user", "content": make_parts("Reject 9 images", 9)}]
+        })
+        .to_string();
+        let (st9, _, body9) =
+            send_raw_http(addr_8, "POST", "/v1/chat/completions", &[], Some(&req9)).await;
+        assert_eq!(st9, 400);
+        assert!(body9.contains("max_images_per_prompt"));
+
+        // 4. Max limit = 128: 128 accepted, 129 rejected with 400.
+        let mut cfg_128 = Sm75Config::default();
+        cfg_128.served_model_name = "Qwen3.8-27B-FP8".to_string();
+        cfg_128.arch = sm75_core::ModelArch::Qwen38Dense27B;
+        cfg_128.quant = sm75_core::QuantScheme::Fp8;
+        cfg_128.max_images_per_prompt = 128;
+        cfg_128.api_key = None;
+        cfg_128.normalize_and_validate().unwrap();
+        let tok_128 = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec_128 = Arc::new(EchoMockExecutor::new(cfg_128, Arc::clone(&tok_128)));
+        let addr_128 = spawn_test_server(Arc::new(ServerState::new(exec_128, tok_128))).await;
+
+        let req128 = serde_json::json!({
+            "model": "Qwen3.8-27B-FP8",
+            "stream": false,
+            "max_tokens": 128,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": [{"role": "user", "content": make_parts("Compare 128 images", 128)}]
+        })
+        .to_string();
+        let (st128, _, body128) =
+            send_raw_http(addr_128, "POST", "/v1/chat/completions", &[], Some(&req128)).await;
+        assert_eq!(st128, 200);
+        assert!(body128.contains("[images=128]"));
+
+        let req129 = serde_json::json!({
+            "model": "Qwen3.8-27B-FP8",
+            "stream": false,
+            "messages": [{"role": "user", "content": make_parts("Reject 129 images", 129)}]
+        })
+        .to_string();
+        let (st129, _, body129) =
+            send_raw_http(addr_128, "POST", "/v1/chat/completions", &[], Some(&req129)).await;
+        assert_eq!(st129, 400);
+        assert!(body129.contains("max_images_per_prompt"));
 
         let _ = std::fs::remove_file(&tmp_png);
     }
@@ -771,7 +834,11 @@ mod tests {
         let mods: ModelsListResponse = serde_json::from_str(&body_mod).unwrap();
         assert_eq!(mods.data[0].arch.as_deref(), Some("qwen4_moe_35b_a3b"));
         assert_eq!(mods.data[0].quant.as_deref(), Some("nvfp4_mixed"));
-        assert_eq!(mods.data[0].max_images_per_prompt, Some(8));
+        assert_eq!(mods.data[0].modalities, vec!["text", "image", "video"]);
+        assert_eq!(mods.data[0].max_images_per_prompt, Some(64));
+        assert_eq!(mods.data[0].max_videos_per_prompt, Some(2));
+        assert_eq!(mods.data[0].video_fps, Some(2.0));
+        assert_eq!(mods.data[0].video_max_frames, Some(32));
         assert_eq!(mods.data[0].dp_islands, Some(2));
     }
 
@@ -1309,5 +1376,346 @@ mod tests {
             send_raw_http(addr, "POST", "/v1/responses", &[], Some(&ns_req)).await;
         assert_eq!(st_ns, 500);
         assert!(body_ns.contains("stream_premature_eof"));
+    }
+
+    #[tokio::test]
+    async fn muse_glimmer_openai_anthropic_and_responses_end_to_end() {
+        let mut cfg = Sm75Config {
+            served_model_name: "Muse-Glimmer-1.5-30B-NVFP4".to_string(),
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            api_key: None,
+            ..Default::default()
+        };
+        cfg.topology = sm75_core::ParallelTopology::auto_for_gpus(4, cfg.arch, false);
+        cfg.normalize_and_validate().unwrap();
+
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        assert_eq!(exec.parser_kind(), ParserKind::MuseGlimmer);
+        let state = Arc::new(ServerState::new(exec, tok));
+        assert_eq!(state.parser_kind, ParserKind::MuseGlimmer);
+        assert_eq!(state.default_gen.temperature, 1.0);
+        assert_eq!(state.default_gen.top_p, 0.95);
+        assert_eq!(state.default_gen.top_k, 64);
+        let addr = spawn_test_server(state).await;
+
+        // 1. /v1/models advertises muse_glimmer_1_5_30b
+        let (st_m, _, body_m) = send_raw_http(addr, "GET", "/v1/models", &[], None).await;
+        assert_eq!(st_m, 200);
+        let mods: ModelsListResponse = serde_json::from_str(&body_m).unwrap();
+        assert_eq!(mods.data[0].arch.as_deref(), Some("muse_glimmer_1_5_30b"));
+
+        // 2. Non-streaming /v1/chat/completions with reasoning_effort, response_format, tool call
+        let chat_req = serde_json::json!({
+            "model": "Muse-Glimmer-1.5-30B-NVFP4",
+            "stream": false,
+            "reasoning_effort": "medium",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "ok_schema",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            },
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "description": "Ping service",
+                    "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            }],
+            "tool_choice": "required",
+            "parallel_tool_calls": false,
+            "messages": [{"role": "user", "content": "Call ping"}]
+        })
+        .to_string();
+        let (st_c, _, body_c) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&chat_req)).await;
+        assert_eq!(st_c, 200, "chat body: {body_c}");
+        let chat_resp: ChatCompletionResponse = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(chat_resp.choices[0].finish_reason.as_deref(), Some("tool_calls"));
+        assert!(chat_resp.choices[0].message.reasoning_content.is_some());
+        let tcs = chat_resp.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].function.name, "ping");
+
+        // 3. Streaming /v1/chat/completions with 1x1 PNG multimodal image
+        let png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let stream_req = serde_json::json!({
+            "model": "Muse-Glimmer-1.5-30B-NVFP4",
+            "stream": true,
+            "reasoning_effort": "low",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect"},
+                    {"type": "image_url", "image_url": {"url": png_1x1}}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_s, _, sse_body) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&stream_req)).await;
+        assert_eq!(st_s, 200);
+        let mut s_reasoning = String::new();
+        let mut s_content = String::new();
+        let mut s_tool_calls = Vec::new();
+        let mut saw_done = false;
+        for line in sse_body.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let chunk: ChatCompletionChunk = serde_json::from_str(data).unwrap();
+            for choice in chunk.choices {
+                if let Some(r) = choice.delta.reasoning_content {
+                    s_reasoning.push_str(&r);
+                }
+                if let Some(c) = choice.delta.content {
+                    s_content.push_str(&c);
+                }
+                if let Some(tcs) = choice.delta.tool_calls {
+                    s_tool_calls.extend(tcs);
+                }
+            }
+        }
+        assert!(s_content.contains("[images=1]"), "missing [images=1] in content: {s_content}");
+        assert!(!s_reasoning.is_empty(), "expected non-empty reasoning_content: {sse_body}");
+        assert!(s_tool_calls.is_empty(), "unexpected tool_calls: {s_tool_calls:?}");
+        assert!(saw_done, "missing [DONE]: {sse_body}");
+        assert!(!sse_body.contains("<|eot|>"), "leaked <|eot|>: {sse_body}");
+
+        // 4. Invalid reasoning_effort rejected cleanly with 400
+        let bad_eff = serde_json::json!({
+            "model": "Muse-Glimmer-1.5-30B-NVFP4",
+            "reasoning_effort": "ultra",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (st_be, _, _) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&bad_eff)).await;
+        assert_eq!(st_be, 400);
+
+        // 5. Anthropic /v1/messages (streaming) with thinking + tool_use
+        let ant_req = serde_json::json!({
+            "model": "Muse-Glimmer-1.5-30B-NVFP4",
+            "max_tokens": 512,
+            "stream": true,
+            "thinking": {"type": "enabled", "budget_tokens": 128},
+            "tools": [{
+                "name": "ping",
+                "description": "Ping service",
+                "input_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+            }],
+            "messages": [{"role": "user", "content": "Call ping"}]
+        })
+        .to_string();
+        let (st_a, _, ant_sse) =
+            send_raw_http(addr, "POST", "/v1/messages", &[], Some(&ant_req)).await;
+        assert_eq!(st_a, 200);
+        for needle in ["thinking_delta", "tool_use", "input_json_delta", "message_stop"] {
+            assert!(ant_sse.contains(needle), "missing {needle}: {ant_sse}");
+        }
+        assert!(!ant_sse.contains("<|eot|>"), "leaked <|eot|>: {ant_sse}");
+
+        // 6. OpenAI /v1/responses (streaming) with reasoning + function_call + text.format json_schema
+        let resp_req = serde_json::json!({
+            "model": "Muse-Glimmer-1.5-30B-NVFP4",
+            "stream": true,
+            "input": "Call ping",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "ping_out",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            },
+            "tools": [{
+                "type": "function",
+                "name": "ping",
+                "description": "Ping service",
+                "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+            }]
+        })
+        .to_string();
+        let (st_r, _, resp_sse) =
+            send_raw_http(addr, "POST", "/v1/responses", &[], Some(&resp_req)).await;
+        assert_eq!(st_r, 200);
+        for needle in ["response.created", "response.function_call_arguments.done", "response.completed"] {
+            assert!(resp_sse.contains(needle), "missing {needle}: {resp_sse}");
+        }
+        assert!(!resp_sse.contains("response.failed"), "unexpected failure: {resp_sse}");
+    }
+
+    #[tokio::test]
+    async fn models_modalities_video_reading_order_and_honest_audio_400() {
+        let png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let mp4_b64 = "data:video/mp4;base64,AAAAIGZ0eXBpc29t";
+
+        // 1. Default vision-only model with max_videos=2 -> ["text","image","video"] (no audio).
+        let mut cfg = Sm75Config::default();
+        cfg.served_model_name = "Qwen4-35B-A3B-NVFP4".to_string();
+        cfg.api_key = None;
+        cfg.normalize_and_validate().unwrap();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(EchoMockExecutor::new(cfg.clone(), Arc::clone(&tok)));
+        let addr = spawn_test_server(Arc::new(ServerState::new(exec, Arc::clone(&tok)))).await;
+
+        let (st_m, _, body_m) = send_raw_http(addr, "GET", "/v1/models", &[], None).await;
+        assert_eq!(st_m, 200);
+        let mods: ModelsListResponse = serde_json::from_str(&body_m).unwrap();
+        assert_eq!(mods.data[0].modalities, vec!["text", "image", "video"]);
+        assert_eq!(mods.data[0].max_images_per_prompt, Some(64));
+        assert_eq!(mods.data[0].max_videos_per_prompt, Some(2));
+        assert_eq!(mods.data[0].video_fps, Some(2.0));
+        assert_eq!(mods.data[0].video_max_frames, Some(32));
+
+        // 2. OpenAI /v1/chat/completions mixed [image, video(frames), video_url(base64), image]
+        let chat_video = serde_json::json!({
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "mm_processor_kwargs": {"fps": 1.5, "max_frames": 8},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": png_1x1}},
+                    {"type": "video", "video": [png_1x1, png_1x1, png_1x1, png_1x1]},
+                    {"type": "video_url", "video_url": {"url": mp4_b64}},
+                    {"type": "image_url", "image_url": {"url": png_1x1}},
+                    {"type": "text", "text": "Summarize all media in order."}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_v, _, body_v) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&chat_video)).await;
+        assert_eq!(st_v, 200, "video chat body: {body_v}");
+        assert!(body_v.contains("[images=2, videos=2]"), "body: {body_v}");
+
+        // 3. Exceeding max_videos_per_prompt=2 -> HTTP 400
+        let chat_3v = serde_json::json!({
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": mp4_b64}},
+                    {"type": "video_url", "video_url": {"url": mp4_b64}},
+                    {"type": "video_url", "video_url": {"url": mp4_b64}}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_3v, _, body_3v) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&chat_3v)).await;
+        assert_eq!(st_3v, 400);
+        assert!(body_3v.contains("max_videos_per_prompt"));
+
+        // 4. SSRF video URL -> HTTP 400
+        let chat_ssrf = serde_json::json!({
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "http://169.254.169.254/v.mp4"}}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_ssrf, _, body_ssrf) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&chat_ssrf)).await;
+        assert_eq!(st_ssrf, 400);
+        assert!(body_ssrf.contains("SSRF policy"));
+
+        // 5. Honest Audio HTTP 400 on Chat, Responses, and Anthropic
+        let audio_chat = serde_json::json!({
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Transcribe"},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_ac, _, body_ac) =
+            send_raw_http(addr, "POST", "/v1/chat/completions", &[], Some(&audio_chat)).await;
+        assert_eq!(st_ac, 400);
+        assert!(body_ac.contains("vision-only; no audio_tower weights loaded"));
+
+        let audio_resp = serde_json::json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]
+            }]
+        })
+        .to_string();
+        let (st_ar, _, body_ar) =
+            send_raw_http(addr, "POST", "/v1/responses", &[], Some(&audio_resp)).await;
+        assert_eq!(st_ar, 400);
+        assert!(body_ar.contains("vision-only; no audio_tower weights loaded"));
+
+        // 6. /v1/responses accepts input_video
+        let video_resp = serde_json::json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_video", "video": [png_1x1, png_1x1]},
+                    {"type": "input_text", "text": "Describe clip"}
+                ]
+            }],
+            "reasoning": {"effort": "none"},
+            "store": false
+        })
+        .to_string();
+        let (st_vr, _, body_vr) =
+            send_raw_http(addr, "POST", "/v1/responses", &[], Some(&video_resp)).await;
+        assert_eq!(st_vr, 200, "responses video body: {body_vr}");
+        assert!(body_vr.contains("[videos=1]"), "body: {body_vr}");
+
+        // 7. max_videos_per_prompt=0 -> ["text","image"] and rejects video with 400
+        let mut cfg_no_vid = cfg.clone();
+        cfg_no_vid.max_videos_per_prompt = 0;
+        let exec_no_vid = Arc::new(EchoMockExecutor::new(cfg_no_vid, Arc::clone(&tok)));
+        let addr_no_vid =
+            spawn_test_server(Arc::new(ServerState::new(exec_no_vid, Arc::clone(&tok)))).await;
+        let (st_mnv, _, body_mnv) = send_raw_http(addr_no_vid, "GET", "/v1/models", &[], None).await;
+        assert_eq!(st_mnv, 200);
+        let mods_nv: ModelsListResponse = serde_json::from_str(&body_mnv).unwrap();
+        assert_eq!(mods_nv.data[0].modalities, vec!["text", "image"]);
+        assert_eq!(mods_nv.data[0].max_videos_per_prompt, Some(0));
+
+        let (st_vnv, _, body_vnv) =
+            send_raw_http(addr_no_vid, "POST", "/v1/chat/completions", &[], Some(&chat_video))
+                .await;
+        assert_eq!(st_vnv, 400);
+        assert!(body_vnv.contains("max_videos_per_prompt=0"));
+
+        // 8. Omni audio_tower=true -> includes "audio" in /v1/models modalities
+        let exec_omni =
+            Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)).with_audio_tower(true));
+        let addr_omni = spawn_test_server(Arc::new(ServerState::new(exec_omni, tok))).await;
+        let (st_mo, _, body_mo) = send_raw_http(addr_omni, "GET", "/v1/models", &[], None).await;
+        assert_eq!(st_mo, 200);
+        let mods_omni: ModelsListResponse = serde_json::from_str(&body_mo).unwrap();
+        assert_eq!(
+            mods_omni.data[0].modalities,
+            vec!["text", "image", "video", "audio"]
+        );
     }
 }

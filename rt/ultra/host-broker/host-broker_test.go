@@ -526,3 +526,26 @@ func TestConcurrentStatusWatchAndCommandsRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHandleRejectsUnauthenticatedPeerWithFatalFrame(t *testing.T) {
+	b := newBroker(sampleConfig(), nil)
+	a, c := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.handle(a)
+	}()
+	raw, err := bufio.NewReader(c).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("expected structured fatal frame before close, got read error: %v", err)
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("invalid json fatal frame %q: %v", string(raw), err)
+	}
+	if msg["type"] != "fatal" || !strings.Contains(strings.ToLower(msg["error"].(string)), "re-bind") {
+		t.Fatalf("unexpected fatal frame: %+v", msg)
+	}
+	_ = c.Close()
+	<-done
+}

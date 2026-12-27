@@ -3,7 +3,7 @@ use crate::error::{Result, Sm75Error};
 use crate::kv::KvPoolStats;
 use crate::metrics::{EngineMetrics, PackCacheStatus};
 use crate::step::{
-    DecodedImage, DraftProposal, GrammarMaskHook, KvBlockDmaOp, Pool3OpKind, StepPlan,
+    DecodedImage, DraftProposal, GrammarMaskHook, KvBlockDmaOp, MediaInput, Pool3OpKind, StepPlan,
     TokenLogprobEntry, VerifyResult, VisionBatch,
 };
 use std::sync::Arc;
@@ -108,6 +108,48 @@ pub trait ModelForward: Send + Sync {
     fn pack_cache_status(&self) -> Option<PackCacheStatus> {
         None
     }
+
+    /// Attach a shared `(Arc<V5DiskPrefixStore>, Arc<V5WriteCoordinator>)` tuple (type-erased via
+    /// `Any` so `sm75-core` stays a leaf crate without circular `sm75-kvcache` dependency) so all
+    /// TP ranks share one V5 SSD store, coordinator, and `/metrics` ledger.
+    fn attach_shared_ssd_v5(
+        &mut self,
+        _shared: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Persist a non-blocking L3 V5 SSD prefix checkpoint from live GPU KV + Pool 2/3/4 (Qwen4)
+    /// or Pool 1B Global leader-only + Pool 1A SWA-2048 ring (Muse) on this rank.
+    /// Returns `Ok(true)` if admitted to the background write coordinator, `Ok(false)` if skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn export_ssd_v5_checkpoint(
+        &mut self,
+        _identity_key: &str,
+        _checkpoint_key: &str,
+        _token_len: u32,
+        _is_on_grid: bool,
+        _block_ids: &[i32],
+        _state_slot: i32,
+        _swa_ring_slot: i32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Restore a cached prefix from L3 V5 SSD (`O_DIRECT` 8-thread streaming) directly into
+    /// allocated GPU KV blocks + Pool 2/3/4 (Qwen4) or Pool 1B Global + Pool 1A SWA ring (Muse).
+    /// Returns `Ok(restored_tokens)` (`0` on cache miss or unsupported arch).
+    fn restore_ssd_v5_checkpoint(
+        &mut self,
+        _identity_key: &str,
+        _checkpoint_key: &str,
+        _token_len: u32,
+        _block_ids: &[i32],
+        _state_slot: i32,
+        _swa_ring_slot: i32,
+    ) -> Result<u32> {
+        Ok(0)
+    }
 }
 
 /// Frozen cross-crate boundary for MTP3/4, DFlash2-7, and DSpark-7 drafters.
@@ -127,6 +169,28 @@ pub trait SpecDrafter: Send + Sync {
 pub trait VisionEncoder: Send + Sync {
     fn max_images_per_prompt(&self) -> u32;
     fn encode_images(&self, images: &[DecodedImage]) -> Result<VisionBatch>;
+
+    /// Encode an ordered sequence of still images and decoded videos into a single `VisionBatch`.
+    ///
+    /// Default implementation forwards image-only slices to `encode_images` and returns a clear
+    /// error when a `MediaInput::Video` item is passed to an encoder without video support.
+    fn encode_media(&self, media: &[MediaInput]) -> Result<VisionBatch> {
+        if media.is_empty() {
+            return Ok(VisionBatch::default());
+        }
+        let mut images = Vec::with_capacity(media.len());
+        for item in media {
+            match item {
+                MediaInput::Image(img) => images.push(img.clone()),
+                MediaInput::Video(_) => {
+                    return Err(Sm75Error::Vision(
+                        "vision encoder does not implement video MediaInput encoding".to_string(),
+                    ));
+                }
+            }
+        }
+        self.encode_images(&images)
+    }
 }
 
 /// Frozen boundary between `sm75-engine` and `sm75-server`.

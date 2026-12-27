@@ -1,9 +1,11 @@
 //! Full Speculative Decoding suite implementing `sm75_core::SpecDrafter`:
 //! 1. `MtpDrafter` (`MTP3` / `MTP4`): autoregressive MTP head with HC-SP hidden-state forwarding,
 //!    `draft_local_argmax`, greedy/probabilistic verify, and GDN/PLE checkpoint rollback.
-//! 2. `DFlash2Drafter` (`DFlash2-7`): 5-layer block-diffusion drafter (`block_size=8`, 7 drafts + 1 bonus;
-//!    target layers `[19,23,27,31,35]` for Qwen4 / `[5,19,33,47,61]` for Qwen3.8; mask token `248077`/`248070`),
-//!    invoking `sm75_dflash2_grouped_conv_fp16` + `sm75_flash_attn_forward(SM75_ATTN_DFLASH2_BLOCK)` + rollback.
+//! 2. `DFlash2Drafter` (`DFlash2-7` / Muse `DFlash2-15`): 5-layer block-diffusion drafter
+//!    (`block_size=8` for Qwen4/Qwen3.8, `block_size=16` for Muse-Glimmer-1.5-30B-NVFP4-assistant;
+//!    target layers `[19,23,27,31,35]` Qwen4 / `[5,19,33,47,61]` Qwen3.8 / `[1,13,25,37,49]` Muse;
+//!    mask token `248077`/`248070`/`201818`), invoking `sm75_dflash2_grouped_conv_fp16` +
+//!    `sm75_flash_attn_forward(SM75_ATTN_DFLASH2_BLOCK)` + rollback.
 //! 3. `DSparkDrafter` (`DSpark-7`): probabilistic semi-AR drafter (`block_size=7`, target layers `[5,19,33,47,61]`,
 //!    `confidence_head_alpha=1.0`, `markov_rank=256`), low-rank Markov-biased draft logits, confidence-gated
 //!    early stopping, and **exact lossless speculative rejection sampling** + GDN/PLE rollback.
@@ -14,7 +16,7 @@ use crate::context::{
 use sm75_aot_sys::{Sm75AotLibrary, Sm75FlashAttnArgs, Sm75FlashAttnMode, Sm75QsaKvFormat};
 use sm75_core::{
     DraftProposal, ForwardOutput, ModelArch, ModelGeometry, Result, SeqId, Sm75Error, SpecDrafter,
-    StepPlan, VerifyResult,
+    SpecMode, StepPlan, VerifyResult,
 };
 use sm75_cuda::{CudaBackend, CudaRuntime, CudaStream, StaticArena};
 use std::collections::HashMap;
@@ -25,10 +27,44 @@ use std::sync::Arc;
 pub const DFLASH2_QWEN4_TARGET_LAYERS: [u32; 5] = [19, 23, 27, 31, 35];
 /// Exact DFlash2 target layers for 64L Qwen3.8-27B.
 pub const DFLASH2_QWEN38_TARGET_LAYERS: [u32; 5] = [5, 19, 33, 47, 61];
+/// Exact DFlash2 target layers for 52L Muse-Glimmer-1.5-30B-NVFP4 (`ms_nvfp4_assistant_config.json`).
+pub const DFLASH2_MUSE_TARGET_LAYERS: [u32; 5] = [1, 13, 25, 37, 49];
 /// Exact DFlash2 mask token ID for Qwen4-35B-A3B.
 pub const DFLASH2_QWEN4_MASK_TOKEN_ID: u32 = 248_077;
 /// Exact DFlash2 mask token ID for Qwen3.8-27B.
 pub const DFLASH2_QWEN38_MASK_TOKEN_ID: u32 = 248_070;
+/// Exact DFlash2 mask token ID for Muse-Glimmer-1.5-30B-NVFP4-assistant.
+pub const DFLASH2_MUSE_MASK_TOKEN_ID: u32 = 201_818;
+/// Default DFlash2 block size for Muse-Glimmer-1.5-30B-NVFP4-assistant (15 draft + 1 anchor).
+pub const DFLASH2_MUSE_DEFAULT_BLOCK_SIZE: u32 = 16;
+
+/// Canonical default speculative decoding mode for a target architecture when a draft model path
+/// is mounted (`MuseGlimmer15_30B` defaults to `DFlash2` block_size=16, up to 15 drafts).
+pub fn default_spec_mode_for_arch(
+    arch: ModelArch,
+    draft_model_path: String,
+    num_spec_tokens: Option<u32>,
+) -> SpecMode {
+    match arch {
+        ModelArch::MuseGlimmer15_30B => SpecMode::DFlash2 {
+            draft_model_path,
+            num_spec_tokens: num_spec_tokens.unwrap_or(15).clamp(1, 15),
+            block_size: DFLASH2_MUSE_DEFAULT_BLOCK_SIZE,
+        },
+        ModelArch::Qwen4Moe35BA3B => SpecMode::DFlash2 {
+            draft_model_path,
+            num_spec_tokens: num_spec_tokens.unwrap_or(7).clamp(1, 7),
+            block_size: 8,
+        },
+        ModelArch::Qwen38Dense27B => SpecMode::DSpark {
+            draft_model_path,
+            num_spec_tokens: num_spec_tokens.unwrap_or(7).clamp(1, 7),
+            block_size: 7,
+            confidence_alpha: DSPARK_DEFAULT_CONFIDENCE_ALPHA,
+            markov_rank: DSPARK_DEFAULT_MARKOV_RANK,
+        },
+    }
+}
 
 /// Exact DSpark-7 target layers for 64L Qwen3.8-27B.
 pub const DSPARK_TARGET_LAYERS: [u32; 5] = [5, 19, 33, 47, 61];
@@ -296,6 +332,11 @@ impl MtpDrafter {
         let geometry = match arch {
             ModelArch::Qwen4Moe35BA3B => ModelGeometry::qwen4_35b_a3b(),
             ModelArch::Qwen38Dense27B => ModelGeometry::qwen38_27b(),
+            ModelArch::MuseGlimmer15_30B => {
+                return Err(Sm75Error::InvalidConfig(
+                    "Muse-Glimmer-1.5-30B has no built-in MTP head; please use DFlash-2 (SpecMode::DFlash2 with meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)".to_string(),
+                ));
+            }
         };
         let stream = runtime.create_stream()?;
         let arena_bytes = if runtime.backend() == CudaBackend::RealCuda {
@@ -599,18 +640,30 @@ impl DFlash2Drafter {
                 "DFlash2Drafter num_spec_tokens={num_spec_tokens} out of range [1, 15]"
             )));
         }
-        let eff_block = block_size.max(num_spec_tokens + 1);
-        let (geometry, target_layer_ids, mask_token_id) = match arch {
+        let (geometry, target_layer_ids, mask_token_id, default_block) = match arch {
             ModelArch::Qwen4Moe35BA3B => (
                 ModelGeometry::qwen4_35b_a3b(),
                 DFLASH2_QWEN4_TARGET_LAYERS.to_vec(),
                 DFLASH2_QWEN4_MASK_TOKEN_ID,
+                8u32,
             ),
             ModelArch::Qwen38Dense27B => (
                 ModelGeometry::qwen38_27b(),
                 DFLASH2_QWEN38_TARGET_LAYERS.to_vec(),
                 DFLASH2_QWEN38_MASK_TOKEN_ID,
+                8u32,
             ),
+            ModelArch::MuseGlimmer15_30B => (
+                ModelGeometry::muse_glimmer_1_5_30b(),
+                DFLASH2_MUSE_TARGET_LAYERS.to_vec(),
+                DFLASH2_MUSE_MASK_TOKEN_ID,
+                DFLASH2_MUSE_DEFAULT_BLOCK_SIZE,
+            ),
+        };
+        let eff_block = if block_size == 0 {
+            default_block.max(num_spec_tokens + 1)
+        } else {
+            block_size.max(num_spec_tokens + 1)
         };
         let stream = runtime.create_stream()?;
         let arena_bytes = if runtime.backend() == CudaBackend::RealCuda {
@@ -688,7 +741,14 @@ impl DFlash2Drafter {
                 let mark = self.arena.checkpoint();
                 let b = batch_size.max(1) as i32;
                 let blk = self.block_size as i32;
-                let hidden = self.geometry.hidden_size.min(2048) as i32;
+                let (hidden, num_qo_heads, num_kv_heads, window_left) = match self.arch {
+                    ModelArch::MuseGlimmer15_30B => {
+                        (self.geometry.hidden_size.min(6656) as i32, 32i32, 8i32, 2048i32)
+                    }
+                    ModelArch::Qwen4Moe35BA3B | ModelArch::Qwen38Dense27B => {
+                        (self.geometry.hidden_size.min(2048) as i32, 16i32, 2i32, 0i32)
+                    }
+                };
                 let num_toks = b * blk;
                 let x_buf = self.arena.alloc((num_toks as usize) * (hidden as usize) * 2)?;
                 let w_buf = self.arena.alloc((hidden as usize) * 4 * 2)?;
@@ -717,12 +777,12 @@ impl DFlash2Drafter {
                         batch_size: b,
                         num_qo_tokens: num_toks,
                         num_kv_tokens: num_toks,
-                        num_qo_heads: 16,
-                        num_kv_heads: 2,
+                        num_qo_heads,
+                        num_kv_heads,
                         head_dim: 128,
                         page_size: 16,
                         max_blocks_per_seq: 1,
-                        window_left: 0,
+                        window_left,
                         kv_dtype: Sm75QsaKvFormat::Fp16 as i32,
                         mode: Sm75FlashAttnMode::Dflash2Block as i32,
                         softmax_scale: 1.0 / (128.0f32).sqrt(),
@@ -943,13 +1003,20 @@ impl DSparkDrafter {
                 "DSparkDrafter markov_rank must be > 0".to_string(),
             ));
         }
-        let geometry = match arch {
-            ModelArch::Qwen4Moe35BA3B => ModelGeometry::qwen4_35b_a3b(),
-            ModelArch::Qwen38Dense27B => ModelGeometry::qwen38_27b(),
-        };
-        let target_layer_ids = match arch {
-            ModelArch::Qwen38Dense27B => DSPARK_TARGET_LAYERS.to_vec(),
-            ModelArch::Qwen4Moe35BA3B => DFLASH2_QWEN4_TARGET_LAYERS.to_vec(),
+        let (geometry, target_layer_ids) = match arch {
+            ModelArch::Qwen4Moe35BA3B => (
+                ModelGeometry::qwen4_35b_a3b(),
+                DFLASH2_QWEN4_TARGET_LAYERS.to_vec(),
+            ),
+            ModelArch::Qwen38Dense27B => (
+                ModelGeometry::qwen38_27b(),
+                DSPARK_TARGET_LAYERS.to_vec(),
+            ),
+            ModelArch::MuseGlimmer15_30B => {
+                return Err(Sm75Error::InvalidConfig(
+                    "Muse-Glimmer-1.5-30B uses DFlash-2 (Muse-Glimmer-1.5-30B-NVFP4-assistant), not DSpark; please use SpecMode::DFlash2".to_string(),
+                ));
+            }
         };
         let stream = runtime.create_stream()?;
         let arena_bytes = if runtime.backend() == CudaBackend::RealCuda {
@@ -1272,5 +1339,88 @@ impl SpecDrafter for DSparkDrafter {
             &self.stream,
             &mut self.arena,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES;
+
+    #[test]
+    fn muse_glimmer_defaults_to_dflash2_and_rejects_mtp_with_clear_message() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+
+        // Muse has no built-in MTP head -> clear diagnostic pointing to DFlash-2.
+        let mtp_err = MtpDrafter::new(ModelArch::MuseGlimmer15_30B, 4, Arc::clone(&rt), None)
+            .expect_err("Muse MTP must return InvalidConfig");
+        let msg = mtp_err.to_string();
+        assert!(
+            msg.contains("Muse-Glimmer-1.5-30B") && msg.contains("MTP") && msg.contains("DFlash-2"),
+            "unexpected Muse MTP error message: {msg}"
+        );
+
+        // Muse DSpark also redirects cleanly to DFlash-2.
+        let dspark_err = DSparkDrafter::new(
+            ModelArch::MuseGlimmer15_30B,
+            "/tmp/muse-assistant".to_string(),
+            7,
+            7,
+            DSPARK_DEFAULT_CONFIDENCE_ALPHA,
+            DSPARK_DEFAULT_MARKOV_RANK,
+            Arc::clone(&rt),
+            None,
+        )
+        .expect_err("Muse DSpark must return InvalidConfig");
+        assert!(dspark_err.to_string().contains("DFlash-2"));
+
+        // Default spec mode for Muse is DFlash-2 with block_size=16, num_spec_tokens=15.
+        let mode = default_spec_mode_for_arch(
+            ModelArch::MuseGlimmer15_30B,
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant".to_string(),
+            None,
+        );
+        match mode {
+            SpecMode::DFlash2 {
+                num_spec_tokens,
+                block_size,
+                ..
+            } => {
+                assert_eq!(num_spec_tokens, 15);
+                assert_eq!(block_size, 16);
+            }
+            other => panic!("expected SpecMode::DFlash2 for Muse, got {other:?}"),
+        }
+
+        // DFlash2Drafter mounts Muse-Glimmer-1.5-30B with exact Contract C-006 tap layers & mask ID.
+        let dflash_muse = DFlash2Drafter::new(
+            ModelArch::MuseGlimmer15_30B,
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant".to_string(),
+            15,
+            0,
+            Arc::clone(&rt),
+            None,
+        )
+        .unwrap();
+        assert_eq!(dflash_muse.num_draft_tokens(), 15);
+        assert_eq!(dflash_muse.block_size(), 16);
+        assert_eq!(dflash_muse.num_draft_layers(), 5);
+        assert_eq!(dflash_muse.target_layer_ids(), &[1, 13, 25, 37, 49]);
+        assert_eq!(dflash_muse.mask_token_id(), 201_818);
+
+        // Qwen4 DFlash2-7 remains 100% unchanged.
+        let dflash_q4 = DFlash2Drafter::new(
+            ModelArch::Qwen4Moe35BA3B,
+            "RadixArk/Qwen4-35B-A3B-Dflash2".to_string(),
+            7,
+            8,
+            rt,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dflash_q4.num_draft_tokens(), 7);
+        assert_eq!(dflash_q4.block_size(), 8);
+        assert_eq!(dflash_q4.target_layer_ids(), &[19, 23, 27, 31, 35]);
+        assert_eq!(dflash_q4.mask_token_id(), 248_077);
     }
 }

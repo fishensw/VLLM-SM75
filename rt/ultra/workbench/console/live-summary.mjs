@@ -39,7 +39,7 @@ export function liveSummary(
   const v030 =
     fresh && !last?.gap && last?.m
       ? summarizeV030(last.m)
-      : { l2_state: null, pack_cache: null, spec_accounting: null };
+      : { l2_state: null, pack_cache: null, spec_accounting: null, ssd_kv: null };
   return {
     fresh,
     sampledAt: last?.t ?? null,
@@ -68,5 +68,6 @@ export function liveSummary(
     l2_state: v030.l2_state,
     pack_cache: v030.pack_cache,
     spec_accounting: v030.spec_accounting,
+    ssd_kv: v030.ssd_kv ?? null,
   };
 }

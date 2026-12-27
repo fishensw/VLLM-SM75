@@ -7,7 +7,7 @@
 //! VRAM delta (`+0.96 GiB`), and recommended concurrency tiers.
 
 use clap::Args;
-use sm75_core::{Sm75Config, Sm75Error};
+use sm75_core::{ModelArch, Sm75Config, Sm75Error, MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP};
 use sm75_engine::EngineTopologyPlan;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -410,6 +410,278 @@ fn concurrency_recommendations(total_kv_tokens: u64, effective_max_model_len: u3
     })
 }
 
+const HUMMING_BK_MUSE_NVFP4: u32 = 64;
+const NATIVE_1M_CONTEXT_TOKENS: u64 = 1_048_576;
+pub(crate) const PREFILL_CHUNK_12K_TOKENS: u32 = 12_288;
+const PREFILL_CHUNK_FALLBACK_TOKENS: u32 = 5_120;
+const PREFILL_CHUNK_MUSE_SWA_LOCKED_TOKENS: u32 = 2_048;
+const PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK: u64 = 1024 * 1024 * 1024;
+
+fn configured_ssd_cache_dir(cfg: &Sm75Config) -> Option<String> {
+    cfg.ssd_cache
+        .ssd_cache_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn resolve_vision_residency_mode_label(cfg: &Sm75Config) -> &'static str {
+    if !cfg.vision_enabled {
+        "disabled"
+    } else {
+        sm75_vision::parse_vision_residency_mode_env().as_str()
+    }
+}
+
+pub(crate) fn resolve_prefill_chunk_tokens(
+    cfg: &Sm75Config,
+    active_plan: Option<&EngineTopologyPlan>,
+) -> u32 {
+    if cfg.arch == ModelArch::MuseGlimmer15_30B {
+        return PREFILL_CHUNK_MUSE_SWA_LOCKED_TOKENS;
+    }
+    let mode = cfg.prefill_chunk_12k_mode.trim().to_ascii_lowercase();
+    let explicit_12k = matches!(mode.as_str(), "1" | "true" | "on" | "yes");
+    let auto_12k = mode == "auto";
+    let headroom_ok = active_plan.is_some_and(|p| {
+        p.total_gpu_kv_tokens_per_island >= PREFILL_CHUNK_12K_TOKENS as u64
+            && p.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK
+    });
+    if cfg.arch == ModelArch::Qwen4Moe35BA3B
+        && cfg.topology.tp >= 4
+        && (explicit_12k || (auto_12k && headroom_ok))
+    {
+        PREFILL_CHUNK_12K_TOKENS
+    } else {
+        PREFILL_CHUNK_FALLBACK_TOKENS
+    }
+}
+
+struct MusePlanStats {
+    swa_layers: u32,
+    sliding_window: u32,
+    swa_ring_cap: u32,
+    global_attn_layers: u32,
+    kv_head_replica_group: u32,
+    kv_heads_local_tp: u32,
+    down_proj_k_local: u32,
+    pool1a_swa_seq_slots: u32,
+    pool1a_swa_slot_bytes_per_rank: u64,
+    pool1a_swa_bytes_per_rank: u64,
+}
+
+fn compute_muse_plan_stats(cfg: &Sm75Config) -> MusePlanStats {
+    let g = cfg.geometry();
+    let tp = cfg.topology.tp.max(1);
+    let swa_layers = g.num_swa_layers() as u32;
+    let global_attn_layers = g.num_global_attn_layers() as u32;
+    let sliding_window = if swa_layers > 0 {
+        g.sliding_window.unwrap_or(2048)
+    } else {
+        0
+    };
+    let swa_ring_cap = if swa_layers > 0 && sliding_window > 0 {
+        MUSE_SWA_RING_CAP.max(sliding_window)
+    } else {
+        0
+    };
+    let kv_heads_local_tp = cfg.topology.local_kv_heads(g.num_key_value_heads);
+    let kv_head_replica_group = cfg.topology.kv_head_replica_group(g.num_key_value_heads);
+    let down_proj_k_local = g.intermediate_size / tp;
+    let pool1a_swa_seq_slots = if swa_layers > 0 && swa_ring_cap > 0 {
+        cfg.max_num_seqs.clamp(1, MAX_MUSE_SWA_RING_SLOTS)
+    } else {
+        0
+    };
+    let pool1a_swa_slot_bytes_per_rank = if pool1a_swa_seq_slots > 0 {
+        (swa_layers as u64)
+            * (swa_ring_cap as u64)
+            * 2u64
+            * (kv_heads_local_tp as u64)
+            * (g.head_dim as u64)
+            * 2u64 // Fixed FP16
+    } else {
+        0
+    };
+    let pool1a_swa_bytes_per_rank =
+        pool1a_swa_slot_bytes_per_rank.saturating_mul(pool1a_swa_seq_slots as u64);
+    MusePlanStats {
+        swa_layers,
+        sliding_window,
+        swa_ring_cap,
+        global_attn_layers,
+        kv_head_replica_group,
+        kv_heads_local_tp,
+        down_proj_k_local,
+        pool1a_swa_seq_slots,
+        pool1a_swa_slot_bytes_per_rank,
+        pool1a_swa_bytes_per_rank,
+    }
+}
+
+fn build_does_not_fit_json(
+    cfg: &Sm75Config,
+    args: &PlanArgs,
+    base_vram_bytes: u64,
+    msg: &str,
+) -> serde_json::Value {
+    let mut fail_report = serde_json::json!({
+        "command": "plan",
+        "zero_gpu_alloc": true,
+        "model_path": cfg.model_path,
+        "served_model_name": cfg.served_model_name,
+        "arch": cfg.arch,
+        "quant": cfg.quant,
+        "dense_quant": cfg.dense_quant.as_str(),
+        "lm_head_quant": cfg.lm_head_quant.as_str(),
+        "kv_dtype": cfg.kv_dtype,
+        "spec_method": cfg.spec_mode.method_name(),
+        "vision_enabled": cfg.vision_enabled,
+        "vision_residency_mode": resolve_vision_residency_mode_label(cfg),
+        "max_images_per_prompt": cfg.max_images_per_prompt,
+        "max_videos_per_prompt": cfg.max_videos_per_prompt,
+        "video_fps": cfg.video_fps,
+        "video_max_frames": cfg.video_max_frames,
+        "max_audios_per_prompt": cfg.max_audios_per_prompt,
+        "image_embed_cache_mb": cfg.image_embed_cache_mb,
+        "ssd_cache_dir": configured_ssd_cache_dir(cfg),
+        "ssd_cache_max_gb": cfg.ssd_cache.ssd_cache_max_gb,
+        "ssd_cache_interval_tokens": cfg.ssd_cache.ssd_cache_interval_tokens,
+        "prefill_chunk_12k_mode": cfg.prefill_chunk_12k_mode,
+        "prefill_chunk_tokens": resolve_prefill_chunk_tokens(cfg, None),
+        "requested_vram_gib": round2(args.vram_gib),
+        "requested_vram_bytes": base_vram_bytes,
+        "fits": false,
+        "used_24gib_fallback": false,
+        "no_fallback": args.no_fallback,
+        "error": msg,
+    });
+    if cfg.arch == ModelArch::MuseGlimmer15_30B {
+        let ms = compute_muse_plan_stats(cfg);
+        if let Some(obj) = fail_report.as_object_mut() {
+            obj.insert(
+                "kv_head_replica_group".to_string(),
+                serde_json::json!(ms.kv_head_replica_group),
+            );
+            obj.insert(
+                "down_proj_k_local".to_string(),
+                serde_json::json!(ms.down_proj_k_local),
+            );
+            obj.insert(
+                "humming_bk".to_string(),
+                serde_json::json!(HUMMING_BK_MUSE_NVFP4),
+            );
+            obj.insert(
+                "vision_mode".to_string(),
+                serde_json::json!("ephemeral"),
+            );
+            obj.insert("vit_idle_gib".to_string(), serde_json::json!(0.0));
+            obj.insert(
+                "pool1a_swa_bytes_per_rank".to_string(),
+                serde_json::json!(ms.pool1a_swa_bytes_per_rank),
+            );
+            obj.insert(
+                "swa_window".to_string(),
+                serde_json::json!(ms.sliding_window),
+            );
+            obj.insert(
+                "swa_ring_cap".to_string(),
+                serde_json::json!(ms.swa_ring_cap),
+            );
+            obj.insert(
+                "recommended_min_gpus".to_string(),
+                serde_json::json!(2),
+            );
+            if cfg.topology.tp == 1 && base_vram_bytes <= T10_16GIB_BYTES {
+                obj.insert(
+                    "recommendation".to_string(),
+                    serde_json::json!(
+                        "Muse-Glimmer-1.5-30B-NVFP4 requires >= 2xT10 (16 GiB) GPUs (TP>=2)"
+                    ),
+                );
+            }
+        }
+    }
+    fail_report
+}
+
+fn attach_muse_plan_fields(
+    report: &mut serde_json::Value,
+    cfg: &Sm75Config,
+    active_plan: &EngineTopologyPlan,
+) {
+    if cfg.arch != ModelArch::MuseGlimmer15_30B {
+        return;
+    }
+    let ms = compute_muse_plan_stats(cfg);
+    let pool1b_global_bytes = active_plan
+        .estimated_kv_bytes_per_rank
+        .saturating_sub(ms.pool1a_swa_bytes_per_rank);
+    let supports_1m = active_plan.total_gpu_kv_tokens_per_island >= NATIVE_1M_CONTEXT_TOKENS;
+    let align_note = if ms.down_proj_k_local % HUMMING_BK_MUSE_NVFP4 == 0 {
+        format!("humming_bk={HUMMING_BK_MUSE_NVFP4}")
+    } else {
+        format!("unaligned_for_humming_bk={HUMMING_BK_MUSE_NVFP4}")
+    };
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "kv_head_replica_group".to_string(),
+            serde_json::json!(ms.kv_head_replica_group),
+        );
+        obj.insert(
+            "down_proj_k_local".to_string(),
+            serde_json::json!(ms.down_proj_k_local),
+        );
+        obj.insert(
+            "humming_bk".to_string(),
+            serde_json::json!(HUMMING_BK_MUSE_NVFP4),
+        );
+        obj.insert(
+            "vision_mode".to_string(),
+            serde_json::json!("ephemeral"),
+        );
+        obj.insert(
+            "pool1a_swa_bytes_per_rank".to_string(),
+            serde_json::json!(ms.pool1a_swa_bytes_per_rank),
+        );
+        obj.insert(
+            "swa_window".to_string(),
+            serde_json::json!(ms.sliding_window),
+        );
+        obj.insert(
+            "swa_ring_cap".to_string(),
+            serde_json::json!(ms.swa_ring_cap),
+        );
+        obj.insert(
+            "muse_glimmer".to_string(),
+            serde_json::json!({
+                "swa_layers": ms.swa_layers,
+                "sliding_window": ms.sliding_window,
+                "swa_window": ms.sliding_window,
+                "swa_ring_cap": ms.swa_ring_cap,
+                "global_attn_layers": ms.global_attn_layers,
+                "pool1a_swa_seq_slots": ms.pool1a_swa_seq_slots,
+                "pool1a_swa_slot_bytes_per_rank": ms.pool1a_swa_slot_bytes_per_rank,
+                "pool1a_swa_bytes_per_rank": ms.pool1a_swa_bytes_per_rank,
+                "pool1a_swa_gib_per_rank": bytes_to_gib_r2(ms.pool1a_swa_bytes_per_rank),
+                "pool1b_global_bytes_per_rank": pool1b_global_bytes,
+                "pool1b_global_gib_per_rank": bytes_to_gib_r2(pool1b_global_bytes),
+                "pool1b_global_blocks_per_island": active_plan.total_blocks_per_island,
+                "pool1b_global_tokens_per_island": active_plan.total_gpu_kv_tokens_per_island,
+                "supports_native_1m_context": supports_1m,
+                "kv_heads_local_tp": ms.kv_heads_local_tp,
+                "kv_head_replica_group": ms.kv_head_replica_group,
+                "down_proj_k_local": ms.down_proj_k_local,
+                "humming_bk": HUMMING_BK_MUSE_NVFP4,
+                "down_proj_k_alignment": align_note,
+                "vision_mode": "ephemeral",
+                "vit_idle_gib": 0.0,
+            }),
+        );
+    }
+}
+
 pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
     if !args.vram_gib.is_finite() || args.vram_gib <= 0.0 {
         eprintln!("sm75-rt plan error: --vram-gib must be finite and > 0");
@@ -428,28 +700,18 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             Ok(PlanOutcome::Fallback24Gib(p)) => (p, false, true),
             Ok(PlanOutcome::DoesNotFit(msg)) => {
                 if args.json {
-                    let fail_report = serde_json::json!({
-                        "command": "plan",
-                        "zero_gpu_alloc": true,
-                        "model_path": cfg.model_path,
-                        "served_model_name": cfg.served_model_name,
-                        "arch": cfg.arch,
-                        "quant": cfg.quant,
-                        "dense_quant": cfg.dense_quant.as_str(),
-                        "lm_head_quant": cfg.lm_head_quant.as_str(),
-                        "kv_dtype": cfg.kv_dtype,
-                        "spec_method": cfg.spec_mode.method_name(),
-                        "vision_enabled": cfg.vision_enabled,
-                        "requested_vram_gib": round2(args.vram_gib),
-                        "requested_vram_bytes": base_vram_bytes,
-                        "fits": false,
-                        "used_24gib_fallback": false,
-                        "no_fallback": args.no_fallback,
-                        "error": msg,
-                    });
+                    let fail_report = build_does_not_fit_json(cfg, args, base_vram_bytes, &msg);
                     if let Ok(s) = serde_json::to_string_pretty(&fail_report) {
                         println!("{s}");
                     }
+                } else if cfg.arch == ModelArch::MuseGlimmer15_30B
+                    && cfg.topology.tp == 1
+                    && base_vram_bytes <= T10_16GIB_BYTES
+                {
+                    eprintln!(
+                        "sm75-rt plan: Muse-Glimmer-1.5-30B-NVFP4 requires >= 2xT10 (16 GiB) GPUs (TP>=2); single {:.2} GiB GPU insufficient: {msg}",
+                        args.vram_gib
+                    );
                 } else {
                     eprintln!(
                         "sm75-rt plan: configuration does not fit in {:.2} GiB/rank: {msg}",
@@ -558,11 +820,16 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
         }
     }
 
-    let vit_active_bytes = if cfg.vision_enabled {
-        VIT_FOOTPRINT_BYTES
-    } else {
-        0
-    };
+    let is_muse = cfg.arch == ModelArch::MuseGlimmer15_30B;
+    let ssd_cache_dir = configured_ssd_cache_dir(cfg);
+    let prefill_chunk_tokens = resolve_prefill_chunk_tokens(cfg, Some(&active_plan));
+    let vision_residency_mode = resolve_vision_residency_mode_label(cfg);
+    let vit_active_bytes =
+        if is_muse || !sm75_core::config::vision_residency_is_resident(cfg) {
+            0
+        } else {
+            VIT_FOOTPRINT_BYTES
+        };
     let est_weights_only = active_plan
         .estimated_weights_and_overhead_bytes_per_rank
         .saturating_sub(RUNTIME_OVERHEAD_BYTES)
@@ -573,7 +840,7 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
         active_plan.effective_max_model_len,
     );
 
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "command": "plan",
         "zero_gpu_alloc": true,
         "model_path": cfg.model_path,
@@ -585,6 +852,18 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
         "kv_dtype": cfg.kv_dtype,
         "spec_method": cfg.spec_mode.method_name(),
         "vision_enabled": cfg.vision_enabled,
+        "vision_residency_mode": vision_residency_mode,
+        "max_images_per_prompt": cfg.max_images_per_prompt,
+        "max_videos_per_prompt": cfg.max_videos_per_prompt,
+        "video_fps": cfg.video_fps,
+        "video_max_frames": cfg.video_max_frames,
+        "max_audios_per_prompt": cfg.max_audios_per_prompt,
+        "image_embed_cache_mb": cfg.image_embed_cache_mb,
+        "ssd_cache_dir": ssd_cache_dir,
+        "ssd_cache_max_gb": cfg.ssd_cache.ssd_cache_max_gb,
+        "ssd_cache_interval_tokens": cfg.ssd_cache.ssd_cache_interval_tokens,
+        "prefill_chunk_12k_mode": cfg.prefill_chunk_12k_mode,
+        "prefill_chunk_tokens": prefill_chunk_tokens,
         "requested_vram_gib": round2(args.vram_gib),
         "fits": fits,
         "used_24gib_fallback": used_24gib_fallback,
@@ -637,6 +916,7 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             "errors": pack_errors,
         },
     });
+    attach_muse_plan_fields(&mut report, cfg, &active_plan);
 
     if args.json {
         match serde_json::to_string_pretty(&report) {
@@ -669,6 +949,29 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             bytes_to_gib_r2(vit_active_bytes),
             bytes_to_gib_r2(active_plan.estimated_kv_bytes_per_rank),
         );
+        if is_muse {
+            let ms = compute_muse_plan_stats(cfg);
+            let pool1b_bytes = active_plan
+                .estimated_kv_bytes_per_rank
+                .saturating_sub(ms.pool1a_swa_bytes_per_rank);
+            let ok_1m = active_plan.total_gpu_kv_tokens_per_island >= NATIVE_1M_CONTEXT_TOKENS;
+            println!(
+                "  Muse Hybrid KV: {}L SWA-{} (ring cap {})={:.2} GiB/rank ({} slots) + {}L Global paged={:.2} GiB/rank ({} tokens/island, 1M={}) | Ephemeral Vision idle=0.00 GiB",
+                ms.swa_layers,
+                ms.sliding_window,
+                ms.swa_ring_cap,
+                bytes_to_gib_r2(ms.pool1a_swa_bytes_per_rank),
+                ms.pool1a_swa_seq_slots,
+                ms.global_attn_layers,
+                bytes_to_gib_r2(pool1b_bytes),
+                active_plan.total_gpu_kv_tokens_per_island,
+                ok_1m,
+            );
+            println!(
+                "  Muse Sharding: kv_head_replica_group={} | down_proj_k_local={} (humming_bk={})",
+                ms.kv_head_replica_group, ms.down_proj_k_local, HUMMING_BK_MUSE_NVFP4,
+            );
+        }
         println!(
             "  KV pool: {} tokens (max_model_len={}, concurrency={:.2}x | @32K={:.2}x @64K={:.2}x @131K={:.2}x)",
             active_plan.aggregate_gpu_kv_tokens,
@@ -683,6 +986,22 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             bytes_to_gib_r2(vision_savings_bytes),
             extra_kv_tokens_if_off,
             extra_conc_if_off,
+        );
+        println!(
+            "  v{}: ssd_cache_dir={} max_gb={} interval_tokens={} | prefill_chunk_tokens={} (mode={}) | vision_residency_mode={} image_embed_cache_mb={} | media(img={}, vid={}@{}fps/{}f, audio={})",
+            sm75_core::metrics::SM75_RT_RELEASE_VERSION,
+            ssd_cache_dir.as_deref().unwrap_or("none"),
+            cfg.ssd_cache.ssd_cache_max_gb,
+            cfg.ssd_cache.ssd_cache_interval_tokens,
+            prefill_chunk_tokens,
+            cfg.prefill_chunk_12k_mode,
+            vision_residency_mode,
+            cfg.image_embed_cache_mb,
+            cfg.max_images_per_prompt,
+            cfg.max_videos_per_prompt,
+            cfg.video_fps,
+            cfg.video_max_frames,
+            cfg.max_audios_per_prompt,
         );
         if report["checkpoint"]["present"].as_bool() == Some(true) {
             println!(
@@ -807,24 +1126,76 @@ mod tests {
         let _ = std::fs::remove_file(&p1);
     }
 
+    static VISION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct VisionEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl VisionEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let lock = VISION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("SM75_VISION");
+            match val {
+                Some(v) => std::env::set_var("SM75_VISION", v),
+                None => std::env::remove_var("SM75_VISION"),
+            }
+            Self { _lock: lock, prev }
+        }
+
+        fn apply(&self, val: Option<&str>) {
+            match val {
+                Some(v) => std::env::set_var("SM75_VISION", v),
+                None => std::env::remove_var("SM75_VISION"),
+            }
+        }
+    }
+
+    impl Drop for VisionEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => std::env::set_var("SM75_VISION", v),
+                None => std::env::remove_var("SM75_VISION"),
+            }
+        }
+    }
+
     #[test]
     fn vision_comparison_reports_0_96_gib_delta() {
+        let env_guard = VisionEnvGuard::set(None);
         let mut cfg_on = Sm75Config::default();
         cfg_on.vision_enabled = true;
         let mut cfg_off = cfg_on.clone();
         cfg_off.vision_enabled = false;
-        let p_on = EngineTopologyPlan::from_config_with_gpu_mem(&cfg_on, T10_16GIB_BYTES).unwrap();
+
+        // Default v0.2.2.0 ephemeral mode reserves 0.00 GiB idle ViT VRAM (identical to disabled).
+        assert!(!sm75_core::config::vision_residency_is_resident(&cfg_on));
+        let p_eph = EngineTopologyPlan::from_config_with_gpu_mem(&cfg_on, T10_16GIB_BYTES).unwrap();
         let p_off = EngineTopologyPlan::from_config_with_gpu_mem(&cfg_off, T10_16GIB_BYTES).unwrap();
-        let diff_gib = (p_off
+        assert_eq!(p_off.estimated_kv_bytes_per_rank, p_eph.estimated_kv_bytes_per_rank);
+        assert_eq!(p_off.aggregate_gpu_kv_tokens, p_eph.aggregate_gpu_kv_tokens);
+
+        // Explicit resident mode reserves 0.96 GiB ViT VRAM vs ephemeral/disabled.
+        env_guard.apply(Some("resident"));
+        assert!(sm75_core::config::vision_residency_is_resident(&cfg_on));
+        let p_res = EngineTopologyPlan::from_config_with_gpu_mem(&cfg_on, T10_16GIB_BYTES).unwrap();
+        let diff_off_gib = (p_off
             .estimated_kv_bytes_per_rank
-            .saturating_sub(p_on.estimated_kv_bytes_per_rank) as f64)
+            .saturating_sub(p_res.estimated_kv_bytes_per_rank) as f64)
             / GIB_F64;
-        assert!((diff_gib - 0.96).abs() < 1e-3);
-        assert!(p_off.aggregate_gpu_kv_tokens > p_on.aggregate_gpu_kv_tokens);
+        let diff_eph_gib = (p_eph
+            .estimated_kv_bytes_per_rank
+            .saturating_sub(p_res.estimated_kv_bytes_per_rank) as f64)
+            / GIB_F64;
+        assert!((diff_off_gib - 0.96).abs() < 1e-3);
+        assert!((diff_eph_gib - 0.96).abs() < 1e-3);
+        assert!(p_off.aggregate_gpu_kv_tokens > p_res.aggregate_gpu_kv_tokens);
     }
 
     #[test]
     fn no_fallback_reports_does_not_fit_for_insufficient_vram() {
+        let _env_guard = VisionEnvGuard::set(None);
         let mut cfg = Sm75Config {
             arch: sm75_core::ModelArch::Qwen4Moe35BA3B,
             quant: sm75_core::QuantScheme::Fp8,
@@ -867,5 +1238,247 @@ mod tests {
             plan_with_fallback(&q38_tp1, T10_16GIB_BYTES, false).unwrap(),
             PlanOutcome::DoesNotFit(_)
         ));
+    }
+
+    #[test]
+    fn muse_glimmer_plan_json_reports_swa_ring_ephemeral_vision_k2496_and_1m() {
+        let _env_guard = VisionEnvGuard::set(None);
+        // 1. Single 16 GiB T10 -> DoesNotFit recommending >= 2xT10 GPUs.
+        let mut cfg_tp1 = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            max_model_len: 1_048_576,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(
+                1,
+                ModelArch::MuseGlimmer15_30B,
+                false,
+            ),
+            ..Default::default()
+        };
+        cfg_tp1.normalize_and_validate().unwrap();
+        let outcome_tp1 = plan_with_fallback(&cfg_tp1, T10_16GIB_BYTES, true).unwrap();
+        match outcome_tp1 {
+            PlanOutcome::DoesNotFit(msg) => {
+                let args = PlanArgs {
+                    pack: None,
+                    vram_gib: 16.0,
+                    no_fallback: true,
+                    json: true,
+                };
+                let j = build_does_not_fit_json(&cfg_tp1, &args, T10_16GIB_BYTES, &msg);
+                assert_eq!(j["fits"], false);
+                assert_eq!(j["recommended_min_gpus"], 2);
+                assert_eq!(j["vision_mode"], "ephemeral");
+                assert_eq!(j["vit_idle_gib"], 0.0);
+                assert!(j["recommendation"].as_str().unwrap().contains(">= 2xT10"));
+            }
+            _ => panic!("expected Muse TP1 on 16 GiB T10 to fail with DoesNotFit"),
+        }
+
+        // 2. TP2, TP4, TP8, and DP2xTP2 all fit 16 GiB T10 with 1M+ native context & Ephemeral Vision (0 GiB idle).
+        for (tp, dp, exp_rep, exp_k_local) in [
+            (2u32, 1u32, 1u32, 9984u32),
+            (4, 1, 2, 4992),
+            (8, 1, 4, 2496),
+            (2, 2, 1, 9984),
+        ] {
+            let mut cfg = Sm75Config {
+                arch: ModelArch::MuseGlimmer15_30B,
+                quant: sm75_core::QuantScheme::Nvfp4Mixed,
+                kv_dtype: sm75_core::KvCacheDType::Fp8,
+                max_model_len: 1_048_576,
+                max_num_seqs: 4,
+                vision_enabled: true,
+                topology: sm75_core::ParallelTopology {
+                    tp,
+                    ep: 1,
+                    dcp: 1,
+                    dp,
+                },
+                ..Default::default()
+            };
+            cfg.normalize_and_validate().unwrap();
+            let p = match plan_with_fallback(&cfg, T10_16GIB_BYTES, true).unwrap() {
+                PlanOutcome::Fits(plan) => plan,
+                _ => panic!("expected Muse TP={tp} DP={dp} to fit on 16 GiB T10"),
+            };
+            let mut cfg_off = cfg.clone();
+            cfg_off.vision_enabled = false;
+            let p_off = EngineTopologyPlan::from_config_with_gpu_mem(&cfg_off, T10_16GIB_BYTES).unwrap();
+            assert_eq!(
+                p.estimated_kv_bytes_per_rank, p_off.estimated_kv_bytes_per_rank,
+                "Muse Ephemeral Vision must reserve 0 GiB idle VRAM"
+            );
+
+            let mut report = serde_json::json!({ "command": "plan" });
+            attach_muse_plan_fields(&mut report, &cfg, &p);
+            assert_eq!(report["kv_head_replica_group"], exp_rep);
+            assert_eq!(report["down_proj_k_local"], exp_k_local);
+            assert_eq!(report["humming_bk"], 64);
+            assert_eq!(report["vision_mode"], "ephemeral");
+            assert_eq!(report["muse_glimmer"]["swa_layers"], 39);
+            assert_eq!(report["muse_glimmer"]["sliding_window"], 2048);
+            assert_eq!(report["swa_window"], 2048);
+            assert_eq!(report["swa_ring_cap"], MUSE_SWA_RING_CAP);
+            assert_eq!(report["muse_glimmer"]["swa_window"], 2048);
+            assert_eq!(report["muse_glimmer"]["swa_ring_cap"], 2064);
+            assert_eq!(report["muse_glimmer"]["global_attn_layers"], 13);
+            assert_eq!(report["muse_glimmer"]["supports_native_1m_context"], true);
+            assert_eq!(report["muse_glimmer"]["vit_idle_gib"], 0.0);
+            let exp_slot_bytes: u64 = 41_213_952;
+            assert_eq!(
+                report["muse_glimmer"]["pool1a_swa_slot_bytes_per_rank"],
+                exp_slot_bytes
+            );
+            assert_eq!(
+                report["pool1a_swa_bytes_per_rank"].as_u64().unwrap(),
+                4 * exp_slot_bytes
+            );
+            if tp == 8 {
+                let blob = serde_json::to_string(&report).unwrap();
+                assert!(blob.contains("2496"));
+                assert_eq!(
+                    report["muse_glimmer"]["down_proj_k_alignment"],
+                    "humming_bk=64"
+                );
+            }
+        }
+
+        // 3. Verify max_num_seqs=128 is rejected by config validation and clamped defensively in plan stats.
+        let mut cfg_over = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            max_num_seqs: 128,
+            topology: sm75_core::ParallelTopology {
+                tp: 4,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        assert!(cfg_over.normalize_and_validate().is_err());
+        let ms_over = compute_muse_plan_stats(&cfg_over);
+        assert_eq!(ms_over.swa_ring_cap, 2064);
+        assert_eq!(ms_over.pool1a_swa_seq_slots, MAX_MUSE_SWA_RING_SLOTS);
+        assert_eq!(
+            ms_over.pool1a_swa_bytes_per_rank,
+            (MAX_MUSE_SWA_RING_SLOTS as u64) * 41_213_952
+        );
+        cfg_over.max_num_seqs = MAX_MUSE_SWA_RING_SLOTS;
+        cfg_over.normalize_and_validate().unwrap();
+        assert_eq!(
+            compute_muse_plan_stats(&cfg_over).pool1a_swa_seq_slots,
+            MAX_MUSE_SWA_RING_SLOTS
+        );
+    }
+
+    #[test]
+    fn v0220_plan_chunk_12k_muse_lock_ssd_and_vision_residency_fields() {
+        let _env_guard = VisionEnvGuard::set(None);
+        // Qwen4 TP>=4 with auto/1 & headroom -> 12288; mode=0 -> 5120 fallback.
+        let mut q4_tp4 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        q4_tp4.ssd_cache.ssd_cache_dir = Some("  /tmp/sm75-ssd  ".to_string());
+        q4_tp4.normalize_and_validate().unwrap();
+        let p_q4 = EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp4, T10_16GIB_BYTES).unwrap();
+        assert!(p_q4.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK);
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp4, Some(&p_q4)), 12_288);
+        let mut q4_tp4_fp8 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: sm75_core::QuantScheme::Fp8,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        q4_tp4_fp8.normalize_and_validate().unwrap();
+        let p_q4_fp8 =
+            EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp4_fp8, T10_16GIB_BYTES).unwrap();
+        assert!(p_q4_fp8.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK);
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp4_fp8, Some(&p_q4_fp8)), 12_288);
+        let mut q4_tp4_forced = q4_tp4.clone();
+        q4_tp4_forced.prefill_chunk_12k_mode = "1".to_string();
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp4_forced, None), 12_288);
+        assert_eq!(configured_ssd_cache_dir(&q4_tp4).as_deref(), Some("/tmp/sm75-ssd"));
+        assert_eq!(q4_tp4.ssd_cache.ssd_cache_max_gb, 256);
+        assert_eq!(q4_tp4.ssd_cache.ssd_cache_interval_tokens, 98_304);
+        assert_eq!(q4_tp4.image_embed_cache_mb, 2048);
+
+        q4_tp4.prefill_chunk_12k_mode = "0".to_string();
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp4, Some(&p_q4)), 5_120);
+
+        // Qwen4 TP2 -> 5120 fallback.
+        let mut q4_tp2 = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(2, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        q4_tp2.normalize_and_validate().unwrap();
+        let p_q4_tp2 =
+            EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp2, T10_16GIB_BYTES).unwrap();
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp2, Some(&p_q4_tp2)), 5_120);
+
+        // Qwen3.8 -> 5120 fallback.
+        let mut q38_tp8 = Sm75Config {
+            arch: ModelArch::Qwen38Dense27B,
+            quant: sm75_core::QuantScheme::Fp8,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(8, ModelArch::Qwen38Dense27B, false),
+            ..Default::default()
+        };
+        q38_tp8.normalize_and_validate().unwrap();
+        let p_q38 = EngineTopologyPlan::from_config_with_gpu_mem(&q38_tp8, T10_16GIB_BYTES).unwrap();
+        assert_eq!(resolve_prefill_chunk_tokens(&q38_tp8, Some(&p_q38)), 5_120);
+
+        // Muse-Glimmer is strictly locked to 2048 even when prefill_chunk_12k_mode == "1".
+        let mut muse_tp8 = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: sm75_core::QuantScheme::Nvfp4Mixed,
+            kv_dtype: sm75_core::KvCacheDType::Fp8,
+            prefill_chunk_12k_mode: "1".to_string(),
+            topology: sm75_core::ParallelTopology::auto_for_gpus(8, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        muse_tp8.normalize_and_validate().unwrap();
+        let p_muse =
+            EngineTopologyPlan::from_config_with_gpu_mem(&muse_tp8, T10_16GIB_BYTES).unwrap();
+        assert_eq!(resolve_prefill_chunk_tokens(&muse_tp8, Some(&p_muse)), 2_048);
+        assert_eq!(resolve_prefill_chunk_tokens(&muse_tp8, None), 2_048);
+        assert_eq!(resolve_vision_residency_mode_label(&muse_tp8), "ephemeral");
+        assert_eq!(resolve_vision_residency_mode_label(&q4_tp4), "ephemeral");
+        assert!(!sm75_core::config::vision_residency_is_resident(&q4_tp4));
+        let q4_vit_bytes = if sm75_core::config::vision_residency_is_resident(&q4_tp4) {
+            VIT_FOOTPRINT_BYTES
+        } else {
+            0
+        };
+        assert_eq!(q4_vit_bytes, 0);
+
+        muse_tp8.vision_enabled = false;
+        assert_eq!(resolve_vision_residency_mode_label(&muse_tp8), "disabled");
+
+        // Does-not-fit JSON still emits all v0.2.2.0 metadata keys cleanly.
+        let args = PlanArgs {
+            pack: None,
+            vram_gib: 16.0,
+            no_fallback: true,
+            json: true,
+        };
+        let fail_j = build_does_not_fit_json(&q4_tp4, &args, T10_16GIB_BYTES, "oom");
+        assert_eq!(fail_j["ssd_cache_dir"], "/tmp/sm75-ssd");
+        assert_eq!(fail_j["ssd_cache_max_gb"], 256);
+        assert_eq!(fail_j["ssd_cache_interval_tokens"], 98_304);
+        assert_eq!(fail_j["image_embed_cache_mb"], 2048);
+        assert_eq!(fail_j["vision_residency_mode"], "ephemeral");
+        assert_eq!(fail_j["prefill_chunk_tokens"], 5_120);
     }
 }

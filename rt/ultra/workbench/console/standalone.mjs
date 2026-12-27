@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cacheLayout, containerCache, flashinferWorkspace } from "./config.mjs";
 import { buildSm75RtLaunchPlan, resolveSm75RtBin } from "./dual_engine_adapter.mjs";
+import { readHardware } from "./hardware.mjs";
 
 // Only expose the spawn argv. API credentials in the process environment stay private.
 
@@ -101,7 +102,9 @@ export class Standalone {
   constructor(root, key, options = {}) {
     this.preflightLMCache = options.preflight || preflightLMCache;
     this.preflightCpuKV = options.preflightCpuKV || preflightCpuKV;
+    this.readHardware = options.readHardware || readHardware;
     this.onEngineChange = options.onEngineChange || (() => {});
+    this._totalMiBCache = null;
     this.root = root;
     this.key = key;
     this.engine = null;
@@ -224,7 +227,27 @@ export class Standalone {
       FLASHINFER_WORKSPACE_BASE: flashinferWorkspace(p.cacheRoot, true),
     };
   }
-  async start(p) {
+  async resolveHostTotalMiB(opts = {}) {
+    const explicit = opts?.totalMiB;
+    if (explicit != null && Number.isFinite(Number(explicit)) && Number(explicit) > 0) {
+      return Number(explicit);
+    }
+    if (this._totalMiBCache && Date.now() - this._totalMiBCache.at < 10_000) {
+      return this._totalMiBCache.value;
+    }
+    try {
+      const hw = await this.readHardware();
+      const gpus = Array.isArray(hw?.gpus) ? hw.gpus : [];
+      const miBs = gpus.map((g) => Number(g?.totalMiB)).filter((n) => Number.isFinite(n) && n > 0);
+      if (miBs.length) {
+        const value = Math.min(...miBs);
+        this._totalMiBCache = { value, at: Date.now() };
+        return value;
+      }
+    } catch {}
+    return null;
+  }
+  async start(p, opts = {}) {
     if (this.closing) throw Error("管理服务正在关闭");
     if (this.starting) throw Error("模型启动进行中");
     if (this.engine) {
@@ -243,7 +266,7 @@ export class Standalone {
         throw Error("未找到 sm75-rt 二进制文件: " + rtBin);
       }
       if (isLMCacheEnabled(p)) {
-        throw Error("sm75-rt 内置原生 Tier-2 CPU KV 卸载，请关闭外部 LMCache 服务后再启用");
+        throw Error("已内置原生 CPU KV 卸载，请关闭外部 LMCache 服务后再启用");
       }
       const args = [...p.args];
       const i = args.indexOf("--port");
@@ -307,7 +330,16 @@ export class Standalone {
       const log = path.join(this.root, p.id + ".log");
       const logOffset = fs.existsSync(log) ? fs.statSync(log).size : 0;
       const startedAt = new Date().toISOString();
-      const plan = buildSm75RtLaunchPlan({ ...p, args, engineRuntime: "sm75-rt" }, { bin: rtBin, port: p.port, apiKey });
+      const totalMiB = await this.resolveHostTotalMiB(opts);
+      const plan = buildSm75RtLaunchPlan(
+        { ...p, args, engineRuntime: "sm75-rt" },
+        {
+          bin: rtBin,
+          port: p.port,
+          apiKey,
+          ...(totalMiB != null && Number.isFinite(totalMiB) && totalMiB > 0 ? { totalMiB } : {}),
+        },
+      );
       const rtEnv = {
         ...(p.env?.CUDA_VISIBLE_DEVICES !== undefined
           ? { CUDA_VISIBLE_DEVICES: String(p.env.CUDA_VISIBLE_DEVICES) }

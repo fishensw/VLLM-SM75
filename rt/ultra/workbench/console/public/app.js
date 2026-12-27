@@ -27,7 +27,18 @@ export function buildSpeculativeSelection(previous = {}, {method, model = "", to
 }
 
 // Shared workbench palette, including embedded console and monitoring frames.
-const SM75_UI_BUILD = "0.1.7";
+export const MAX_CHAT_IMAGES = 64;
+const MAX_CHAT_VIDEO_BYTES = 100 * 1024 * 1024;
+const CHAT_IMAGE_UPLOAD_CONCURRENCY = 4;
+const DEFAULT_CHAT_MEDIA_LIMITS = {
+  allowImage: true,
+  allowVideo: true,
+  allowAudio: false,
+  maxImages: MAX_CHAT_IMAGES,
+  maxVideos: 2,
+  videoFps: 2.0,
+  videoMaxFrames: 32,
+};
 // Asset cache validation is handled by HTTP; never reload a live conversation for a build marker.
 function installWorkbenchTheme() {
   if (globalThis.__sm75ThemeInstalled) return;
@@ -1208,6 +1219,24 @@ export function mountConsole(document = globalThis.document, options = {}) {
     try {await task;}
     finally {if (workspaceLoadTask === task) workspaceLoadTask = null;}
   }
+  function syncVersionBadge(rawVersion) {
+    const raw = String(rawVersion || "").trim();
+    if (!raw) return;
+    const shortVer = raw.replace(/-(?:rt-)?(?:ultra|standard)$/i, "");
+    const badgeText = /^rt\b/i.test(shortVer) ? shortVer : `RT ${shortVer}`;
+    const fullTitle = `VLLM-SM75-RT ${raw}`;
+    for (const id of ["sm75VersionBadge", "sm75FootVersion", "sm75LoginVersion"]) {
+      const el = $(id);
+      if (!el) continue;
+      el.textContent = badgeText;
+      if (id === "sm75VersionBadge") el.title = fullTitle;
+    }
+    const diagTitle = $("sm75DiagTitle");
+    if (diagTitle) diagTitle.textContent = `SM75-RT ${shortVer} 运行状态与诊断`;
+    const monitorCard = $("v030MonitorCard");
+    if (monitorCard) monitorCard.setAttribute("aria-label", `SM75-RT ${shortVer} 状态与诊断`);
+    document.title = `VLLM-SM75-${badgeText.replace(/\s+/g, " ")} 工作台`;
+  }
   function checkSession() {
     if (authTask) return authTask;
     const generation = ++authGeneration;
@@ -1220,6 +1249,7 @@ export function mountConsole(document = globalThis.document, options = {}) {
         if (!r.ok) throw Error("登录状态暂不可用");
         const d = await r.json();
         if (disposed || generation !== authGeneration) return;
+        syncVersionBadge(d.version);
         syncLoginMode(d.accountConfigured);
         if (!d.authenticated) setAuth("anonymous");
         else if (authState !== "authenticated" || !workspaceLoaded) await enterWorkspace();
@@ -1609,6 +1639,8 @@ export function mountConsole(document = globalThis.document, options = {}) {
     }
     active = selected;
     $("model").value = "";
+    chatDefaultsLoaded = false;
+    clearSelectedImages();
     fillProfile();
     await loadChat();
     page(current);
@@ -1624,6 +1656,9 @@ export function mountConsole(document = globalThis.document, options = {}) {
     if (current === "tests") await refreshBenchmarks();
     const runtime = await api('/console-api/runtime');
     cardsUI.runtime(runtime);
+    if (!chatDefaultsLoaded && (runtime.mediaLimits || runtime.modalities) && (!runtime.profile || runtime.profile === active)) {
+      applyChatMediaLimits(runtime, lastModelsPayload);
+    }
     const launch = runtime.launch;
     stopLiveSummary.engine(launch?.startedAt ?? null);
     const nextLaunch = launch ? [
@@ -2037,7 +2072,117 @@ export function mountConsole(document = globalThis.document, options = {}) {
     chatModelReady = false;
   let chatDefaults = { sampling: {}, thinking: false, budgets: {} },
     chatPreference = { mode: "recommended", thinking: "default", custom: {} },
-    chatControlKey = "";
+    chatControlKey = "",
+    chatDefaultsLoaded = false,
+    lastModelsPayload = null,
+    chatMediaLimits = { ...DEFAULT_CHAT_MEDIA_LIMITS };
+  const selectedImages = [];
+  const selectedVideos = [];
+  function parseModalitiesInfo(raw) {
+    if (!raw) return null;
+    if (Array.isArray(raw)) {
+      const list = raw.map(x => String(x || "").toLowerCase());
+      return {
+        image: list.includes("image"),
+        video: list.includes("video"),
+        audio: list.includes("audio"),
+      };
+    }
+    if (typeof raw === "object") {
+      return {
+        ...(typeof raw.image === "boolean" ? { image: raw.image } : {}),
+        ...(typeof raw.video === "boolean" ? { video: raw.video } : {}),
+        ...(typeof raw.audio === "boolean" ? { audio: raw.audio } : {}),
+      };
+    }
+    return null;
+  }
+  function syncChatMediaControls() {
+    const { allowImage, allowVideo, allowAudio, maxImages, maxVideos, videoFps, videoMaxFrames } = chatMediaLimits;
+    const imgBtn = $("pickChatImages");
+    if (imgBtn) {
+      imgBtn.hidden = !allowImage;
+      imgBtn.disabled = !allowImage;
+      imgBtn.title = allowImage
+        ? `添加图片（最多 ${maxImages} 张，支持粘贴/拖拽）`
+        : "当前模型已禁用图像输入";
+    }
+    const vidBtn = $("pickChatVideos");
+    if (vidBtn) {
+      vidBtn.hidden = !allowVideo || maxVideos <= 0;
+      vidBtn.disabled = !allowVideo || maxVideos <= 0;
+      vidBtn.title = allowVideo && maxVideos > 0
+        ? `添加视频（最多 ${maxVideos} 段 · ${videoFps} fps · ≤${videoMaxFrames} 帧）`
+        : "当前模型不支持或已禁用视频输入";
+    }
+    const pill = $("chatModalityInfo");
+    if (pill) {
+      pill.textContent = !allowImage
+        ? "纯文本模式（视觉塔已禁用）"
+        : `图像 ≤${maxImages} · ${allowVideo && maxVideos > 0 ? `视频 ≤${maxVideos} (≤${videoMaxFrames}帧/${videoFps}fps)` : "视频 关"} · ${allowAudio ? "音频 开" : "音频(当前模型无音频塔)"}`;
+    }
+    const promptEl = $("prompt");
+    if (promptEl) {
+      promptEl.placeholder = !allowImage
+        ? "输入消息…（Enter 发送，Shift + Enter 换行）"
+        : allowVideo && maxVideos > 0
+          ? "输入消息…（Enter 发送，Shift + Enter 换行，支持粘贴或拖入图片/视频）"
+          : "输入消息…（Enter 发送，Shift + Enter 换行，支持粘贴或拖入图片）";
+    }
+  }
+  function applyChatMediaLimits(configData, modelsData) {
+    const cfgLim = configData?.mediaLimits && typeof configData.mediaLimits === "object" ? configData.mediaLimits : {};
+    const cfgMod = parseModalitiesInfo(configData?.modalities) || {};
+    const modelRows = Array.isArray(modelsData?.data) ? modelsData.data : [];
+    const curId = $("model")?.value || "";
+    const mInfo = modelRows.find(m => m.id === curId) || modelRows[0] || {};
+    const modelMod = parseModalitiesInfo(mInfo.modalities) || {};
+
+    const rawAllowImage = typeof modelMod.image === "boolean" ? modelMod.image
+      : typeof cfgLim.allowImage === "boolean" ? cfgLim.allowImage
+      : typeof cfgMod.image === "boolean" ? cfgMod.image
+      : DEFAULT_CHAT_MEDIA_LIMITS.allowImage;
+    const rawMaxImages = mInfo.max_images_per_prompt ?? cfgLim.maxImages;
+    const explicitZeroImages = rawMaxImages !== undefined && rawMaxImages !== null && rawMaxImages !== "" && Number(rawMaxImages) === 0;
+    const maxImagesNum = Number(rawMaxImages);
+    const maxImages = rawAllowImage && !explicitZeroImages
+      ? (Number.isFinite(maxImagesNum) && maxImagesNum >= 1 ? Math.min(128, Math.trunc(maxImagesNum)) : DEFAULT_CHAT_MEDIA_LIMITS.maxImages)
+      : 0;
+    const allowImage = rawAllowImage && !explicitZeroImages && maxImages > 0;
+
+    const rawMaxVideos = mInfo.max_videos_per_prompt ?? cfgLim.maxVideos;
+    const maxVideosNum = Number(rawMaxVideos);
+    const hasExplicitMaxVideos = rawMaxVideos !== undefined && rawMaxVideos !== null && rawMaxVideos !== "" && Number.isFinite(maxVideosNum);
+    const rawAllowVideo = typeof modelMod.video === "boolean" ? modelMod.video
+      : typeof cfgLim.allowVideo === "boolean" ? cfgLim.allowVideo
+      : typeof cfgMod.video === "boolean" ? cfgMod.video
+      : DEFAULT_CHAT_MEDIA_LIMITS.allowVideo;
+    const maxVideos = allowImage && rawAllowVideo
+      ? (hasExplicitMaxVideos ? Math.min(8, Math.max(0, Math.trunc(maxVideosNum))) : DEFAULT_CHAT_MEDIA_LIMITS.maxVideos)
+      : 0;
+    const allowVideo = allowImage && rawAllowVideo && maxVideos > 0;
+
+    const rawFps = mInfo.video_fps ?? cfgLim.videoFps;
+    const fpsNum = Number(rawFps);
+    const videoFps = Number.isFinite(fpsNum) && fpsNum > 0
+      ? Math.min(8, Math.max(0.25, Number(fpsNum.toFixed(2))))
+      : DEFAULT_CHAT_MEDIA_LIMITS.videoFps;
+
+    const rawFrames = mInfo.video_max_frames ?? cfgLim.videoMaxFrames;
+    const framesNum = Number(rawFrames);
+    const videoMaxFrames = Number.isFinite(framesNum) && framesNum >= 4
+      ? Math.min(128, Math.trunc(framesNum))
+      : DEFAULT_CHAT_MEDIA_LIMITS.videoMaxFrames;
+
+    const allowAudio = typeof modelMod.audio === "boolean" ? modelMod.audio
+      : typeof cfgLim.allowAudio === "boolean" ? cfgLim.allowAudio
+      : typeof cfgMod.audio === "boolean" ? cfgMod.audio
+      : false;
+
+    chatMediaLimits = { allowImage, allowVideo, allowAudio, maxImages, maxVideos, videoFps, videoMaxFrames };
+    syncChatMediaControls();
+  }
+  syncChatMediaControls();
   function persistChatControls() {
     if (chatControlKey)
       localStorage.setItem(chatControlKey, JSON.stringify(chatPreference));
@@ -2055,8 +2200,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
     el.style.height = Math.min(el.scrollHeight, 220) + "px";
   }
   function syncSendState() {
-    const hasInput = Boolean($("prompt")?.value.trim() || selectedImages.length);
-    if ($("sendChat")) $("sendChat").disabled = !chatModelReady || !hasInput;
+    const hasReadyVideo = selectedVideos.some(v => v.status === "ready");
+    const hasProcessingVideo = selectedVideos.some(v => v.status === "processing");
+    const hasInput = Boolean($("prompt")?.value.trim() || selectedImages.length || hasReadyVideo);
+    if ($("sendChat")) $("sendChat").disabled = !chatModelReady || !hasInput || hasProcessingVideo;
   }
   function paintChatControls() {
     $("chatParameterMode").value = chatPreference.mode;
@@ -2093,12 +2240,15 @@ export function mountConsole(document = globalThis.document, options = {}) {
       chatDefaults = await api(route("chat-config"));
       const models = await api(route("models"));
       if (requestProfile !== active) return;
+      chatDefaultsLoaded = true;
+      lastModelsPayload = models;
       const previous = $("model").value;
       $("model").replaceChildren(
         ...(models.data || []).map((m) => new Option(m.id, m.id)),
       );
       if ((models.data || []).some((m) => m.id === previous))
         $("model").value = previous;
+      applyChatMediaLimits(chatDefaults, models);
       chatModelReady = !!$("model").value;
       syncSendState();
       readChatPreference();
@@ -2131,7 +2281,10 @@ export function mountConsole(document = globalThis.document, options = {}) {
     }
     paintChatControls();
   }
-  $("model").onchange = readChatPreference;
+  $("model").onchange = () => {
+    applyChatMediaLimits(chatDefaults, lastModelsPayload);
+    readChatPreference();
+  };
   $("chatThinking").onchange = () => {
     chatPreference.thinking = $("chatThinking").value;
     persistChatControls();
@@ -2250,7 +2403,8 @@ export function mountConsole(document = globalThis.document, options = {}) {
     el.className = "message " + role;
     if (Array.isArray(content)) {
       const imgs = content.filter(x => x.type === "image" && (x.attachmentId || x.previewUrl));
-      if (imgs.length) {
+      const vids = content.filter(x => (x.type === "video_frames" && Array.isArray(x.frames) && x.frames.length) || (x.type === "video" && (x.id || x.attachmentId)));
+      if (imgs.length || vids.length) {
         const rail = document.createElement("div");
         rail.className = "chat-msg-images";
         for (const item of imgs) {
@@ -2266,6 +2420,44 @@ export function mountConsole(document = globalThis.document, options = {}) {
           btn.onclick = () => openImagePreview(src, "消息图片");
           btn.append(im);
           rail.append(btn);
+        }
+        for (const item of vids) {
+          const card = document.createElement("div");
+          card.className = "chat-msg-video-card";
+          if (item.type === "video_frames") {
+            const src = "/console-api/attachments/" + encodeURIComponent(item.frames[0]);
+            const count = item.frameCount || item.frames.length;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "chat-msg-thumb";
+            btn.title = `${item.name || "视频"} · ${count} 帧（点击查看首帧）`;
+            const im = document.createElement("img");
+            im.src = src;
+            im.alt = item.name || "视频首帧";
+            im.loading = "lazy";
+            const badge = document.createElement("span");
+            badge.className = "chat-video-badge";
+            badge.textContent = `▶ ${count} 帧`;
+            btn.onclick = () => openImagePreview(src, `${item.name || "视频"} 首帧`);
+            btn.append(im, badge);
+            card.append(btn);
+            const meta = document.createElement("span");
+            meta.className = "chat-msg-video-meta";
+            meta.textContent = `${item.name || "视频"} · ${count} 帧${Number.isFinite(item.fps) ? ` · ${item.fps} fps` : ""}`;
+            card.append(meta);
+          } else {
+            const vidId = item.id || item.attachmentId;
+            const vid = document.createElement("video");
+            vid.src = "/console-api/attachments/" + encodeURIComponent(vidId);
+            vid.controls = true;
+            vid.preload = "metadata";
+            card.append(vid);
+            const meta = document.createElement("span");
+            meta.className = "chat-msg-video-meta";
+            meta.textContent = item.name || "原始视频";
+            card.append(meta);
+          }
+          rail.append(card);
         }
         el.append(rail);
       }
@@ -2283,13 +2475,112 @@ export function mountConsole(document = globalThis.document, options = {}) {
     el.scrollIntoView({ block: "end" });
     return el;
   }
-  const MAX_CHAT_IMAGES = 8;
-  const selectedImages = [];
+  function isVideoFile(file) {
+    if (!file) return false;
+    if (/^video\/(mp4|webm|quicktime|x-matroska)$/i.test(file.type || "")) return true;
+    return /\.(mp4|webm|mov|mkv)$/i.test(file.name || "");
+  }
+  function revokeVideoUrls(item) {
+    if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    if (item?.rawUrl) URL.revokeObjectURL(item.rawUrl);
+  }
+  async function extractVideoFrames(file, { videoFps = 2.0, maxFrames = 32, signal } = {}) {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.src = url;
+    const cleanup = () => {
+      try { video.pause(); } catch {}
+      video.removeAttribute("src");
+      try { video.load(); } catch {}
+      URL.revokeObjectURL(url);
+    };
+    try {
+      await new Promise((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(Error("已取消"), { name: "AbortError" }));
+        const timer = setTimeout(() => reject(Error("视频元数据读取超时")), 15000);
+        const done = (fn, val) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          fn(val);
+        };
+        if (signal?.aborted) return done(reject, Object.assign(Error("已取消"), { name: "AbortError" }));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        video.onloadedmetadata = () => {
+          if (video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(video.duration) && video.duration > 0) {
+            done(resolve);
+          } else {
+            done(reject, Error("无法解码视频画面或时长"));
+          }
+        };
+        video.onerror = () => done(reject, Error("浏览器无法解码该视频编码"));
+      });
+      const duration = video.duration;
+      const cap = Math.max(1, Math.min(128, Math.trunc(maxFrames || 32)));
+      const targetFps = Math.max(0.25, Math.min(8, Number(videoFps) || 2));
+      const numFrames = Math.min(cap, Math.max(2, Math.round(duration * targetFps)));
+      const effFps = duration > 0 ? Number((numFrames / duration).toFixed(3)) : targetFps;
+      const maxEdge = 768;
+      const srcW = video.videoWidth;
+      const srcH = video.videoHeight;
+      const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+      const dstW = Math.max(2, Math.round(srcW * scale));
+      const dstH = Math.max(2, Math.round(srcH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw Error("无法初始化画布以抽取视频帧");
+
+      const blobs = [];
+      const maxSeek = Math.max(0, duration - 0.05);
+      for (let i = 0; i < numFrames; i++) {
+        signal?.throwIfAborted();
+        const t = numFrames === 1 ? duration * 0.5 : Math.min(maxSeek, (i / (numFrames - 1)) * maxSeek);
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(Object.assign(Error("已取消"), { name: "AbortError" }));
+          const timer = setTimeout(() => reject(Error("视频跳帧超时")), 10000);
+          const done = (fn, val) => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            video.removeEventListener("seeked", onSeeked);
+            video.removeEventListener("error", onErr);
+            fn(val);
+          };
+          const onSeeked = () => done(resolve);
+          const onErr = () => done(reject, Error("视频帧解码失败"));
+          signal?.addEventListener("abort", onAbort, { once: true });
+          video.addEventListener("seeked", onSeeked, { once: true });
+          video.addEventListener("error", onErr, { once: true });
+          try {
+            if (Math.abs(video.currentTime - t) < 0.01 && video.readyState >= 2) {
+              done(resolve);
+            } else {
+              video.currentTime = t;
+            }
+          } catch (err) {
+            done(reject, err);
+          }
+        });
+        ctx.drawImage(video, 0, 0, dstW, dstH);
+        const blob = await new Promise((resolve, reject) => {
+          canvas.toBlob(b => (b ? resolve(b) : reject(Error("视频帧编码失败"))), "image/jpeg", 0.85);
+        });
+        blobs.push(blob);
+      }
+      const previewUrl = blobs[0] ? URL.createObjectURL(blobs[0]) : "";
+      return { blobs, fps: effFps, frameCount: blobs.length, duration, previewUrl };
+    } finally {
+      cleanup();
+    }
+  }
   function renderSelectedImages() {
     const rail = $("chatImageList");
     if (!rail) return;
     rail.replaceChildren();
-    rail.hidden = !selectedImages.length;
+    rail.hidden = !selectedImages.length && !selectedVideos.length;
     selectedImages.forEach((item, idx) => {
       const wrap = document.createElement("div");
       wrap.className = "chat-thumb-item";
@@ -2316,34 +2607,190 @@ export function mountConsole(document = globalThis.document, options = {}) {
       wrap.append(preview, rm);
       rail.append(wrap);
     });
+    selectedVideos.forEach((item, idx) => {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-thumb-item is-video" + (item.status === "processing" ? " is-processing" : "");
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "chat-thumb-btn";
+      preview.title = item.name || "待发送视频";
+      if (item.status === "processing") {
+        preview.disabled = true;
+        preview.textContent = "处理中…";
+      } else if (item.type === "video_frames" && item.previewUrl) {
+        const img = document.createElement("img");
+        img.src = item.previewUrl;
+        img.alt = item.name || "视频首帧";
+        preview.onclick = () => openImagePreview(item.previewUrl, `${item.name || "视频"} 首帧`);
+        preview.append(img);
+      } else if (item.rawUrl) {
+        const vid = document.createElement("video");
+        vid.src = item.rawUrl;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = "metadata";
+        preview.disabled = true;
+        preview.append(vid);
+      }
+      const badge = document.createElement("span");
+      badge.className = "chat-video-badge";
+      badge.textContent = item.status === "processing"
+        ? "抽帧中…"
+        : item.type === "video_frames"
+          ? `${item.frameCount} 帧`
+          : "原始视频";
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "chat-thumb-remove";
+      rm.setAttribute("aria-label", "移除视频 " + (item.name || idx + 1));
+      rm.textContent = "×";
+      rm.onclick = () => {
+        const [removed] = selectedVideos.splice(idx, 1);
+        if (removed) {
+          removed.controller?.abort();
+          revokeVideoUrls(removed);
+        }
+        renderSelectedImages();
+        syncSendState();
+      };
+      wrap.append(preview, badge, rm);
+      rail.append(wrap);
+    });
   }
   function clearSelectedImages() {
     for (const item of selectedImages) {
       if (item?.url) URL.revokeObjectURL(item.url);
     }
     selectedImages.length = 0;
+    for (const item of selectedVideos) {
+      item?.controller?.abort();
+      revokeVideoUrls(item);
+    }
+    selectedVideos.length = 0;
     if ($("chatImages")) $("chatImages").value = "";
+    if ($("chatVideos")) $("chatVideos").value = "";
     renderSelectedImages();
   }
   function addChatImages(fileList) {
     const files = [...(fileList || [])].filter(f => f && /^image\/(png|jpeg|webp|gif)$/i.test(f.type || ""));
     if (!files.length) return;
+    if (!chatMediaLimits.allowImage || chatMediaLimits.maxImages <= 0) {
+      $("notice").textContent = "当前模型已禁用图像输入。";
+      return;
+    }
     let skipped = 0;
     for (const file of files) {
-      if (selectedImages.length >= MAX_CHAT_IMAGES) { skipped++; continue; }
+      if (selectedImages.length >= chatMediaLimits.maxImages) { skipped++; continue; }
       selectedImages.push({ file, url: URL.createObjectURL(file) });
     }
     if (skipped > 0) {
-      $("notice").textContent = `单次最多支持 ${MAX_CHAT_IMAGES} 张图片（与引擎限制一致），已忽略多余图片。`;
+      $("notice").textContent = `单次最多支持 ${chatMediaLimits.maxImages} 张图片（与引擎限制一致），已忽略多余图片。`;
     }
     renderSelectedImages();
     syncSendState();
+  }
+  async function addChatVideos(fileList) {
+    const files = [...(fileList || [])].filter(isVideoFile);
+    if (!files.length) return;
+    if (!chatMediaLimits.allowVideo || chatMediaLimits.maxVideos <= 0) {
+      $("notice").textContent = "当前模型未启用视频输入。";
+      return;
+    }
+    const reqProfile = active;
+    if (!reqProfile) {
+      $("notice").textContent = "请先选择运行配置后再上传视频。";
+      return;
+    }
+    let skipped = 0;
+    const accepted = [];
+    for (const file of files) {
+      if (selectedVideos.length + accepted.length >= chatMediaLimits.maxVideos) { skipped++; continue; }
+      accepted.push(file);
+    }
+    if (skipped > 0) {
+      $("notice").textContent = `单次最多支持 ${chatMediaLimits.maxVideos} 段视频（与引擎限制一致），已忽略多余视频。`;
+    }
+    for (const file of accepted) {
+      const controller = new AbortController();
+      const entry = {
+        status: "processing",
+        type: "video_frames",
+        frames: [],
+        fps: chatMediaLimits.videoFps,
+        frameCount: 0,
+        name: file.name || "视频",
+        previewUrl: "",
+        rawUrl: URL.createObjectURL(file),
+        controller,
+      };
+      selectedVideos.push(entry);
+      renderSelectedImages();
+      syncSendState();
+      try {
+        const extracted = await extractVideoFrames(file, {
+          videoFps: chatMediaLimits.videoFps,
+          maxFrames: chatMediaLimits.videoMaxFrames,
+          signal: controller.signal,
+        });
+        controller.signal.throwIfAborted();
+        const uploadedIds = await uploadChatImages(
+          extracted.blobs,
+          reqProfile,
+          controller.signal,
+          globalThis.fetch,
+          Math.max(chatMediaLimits.videoMaxFrames, extracted.blobs.length),
+        );
+        if (!selectedVideos.includes(entry) || active !== reqProfile) {
+          if (extracted.previewUrl) URL.revokeObjectURL(extracted.previewUrl);
+          continue;
+        }
+        if (entry.rawUrl) {
+          URL.revokeObjectURL(entry.rawUrl);
+          entry.rawUrl = "";
+        }
+        entry.type = "video_frames";
+        entry.frames = uploadedIds;
+        entry.fps = extracted.fps;
+        entry.frameCount = uploadedIds.length;
+        entry.previewUrl = extracted.previewUrl;
+        entry.status = "ready";
+      } catch (err) {
+        if (err?.name === "AbortError" || !selectedVideos.includes(entry) || active !== reqProfile) continue;
+        try {
+          $("notice").textContent = `浏览器无法解码「${entry.name}」，正在改为原始视频上传…`;
+          const payload = await uploadChatVideo(file, reqProfile, controller.signal);
+          if (!selectedVideos.includes(entry) || active !== reqProfile) continue;
+          entry.type = "video";
+          entry.id = payload.id;
+          entry.frames = [];
+          entry.frameCount = 0;
+          entry.status = "ready";
+          $("notice").textContent = "";
+        } catch (fallbackErr) {
+          if (fallbackErr?.name === "AbortError") continue;
+          const idx = selectedVideos.indexOf(entry);
+          if (idx >= 0) selectedVideos.splice(idx, 1);
+          revokeVideoUrls(entry);
+          $("notice").textContent = `视频处理失败：${fallbackErr?.message || fallbackErr}`;
+        }
+      } finally {
+        renderSelectedImages();
+        syncSendState();
+      }
+    }
   }
   $("pickChatImages").onclick = () => $("chatImages").click();
   $("chatImages").onchange = () => {
     addChatImages($("chatImages").files);
     $("chatImages").value = "";
   };
+  if ($("pickChatVideos") && $("chatVideos")) {
+    $("pickChatVideos").onclick = () => $("chatVideos").click();
+    $("chatVideos").onchange = () => {
+      void addChatVideos($("chatVideos").files);
+      $("chatVideos").value = "";
+    };
+  }
   $("prompt").addEventListener("paste", (e) => {
     const items = [...(e.clipboardData?.items || [])];
     const files = items
@@ -2374,15 +2821,23 @@ export function mountConsole(document = globalThis.document, options = {}) {
     e.preventDefault();
     dragDepth = 0;
     $("chatForm").classList.remove("is-dragging");
-    if (e.dataTransfer?.files?.length) addChatImages(e.dataTransfer.files);
+    if (e.dataTransfer?.files?.length) {
+      addChatImages(e.dataTransfer.files);
+      void addChatVideos(e.dataTransfer.files);
+    }
   });
   $("chatForm").onsubmit = run(async (e) => {
     e.preventDefault();
     if (abort) throw Error("当前回复尚未完成");
+    if (selectedVideos.some(v => v.status === "processing")) throw Error("视频正在抽帧或上传，请稍候");
     const text = $("prompt").value.trim();
-    if (!text && !selectedImages.length) return;
+    const readyVideos = selectedVideos.filter(v => v.status === "ready");
+    if (!text && !selectedImages.length && !readyVideos.length) return;
     const requestProfile = active, requestUrl = route("chat"), requestChat = chat;
     const images = selectedImages.map(x => x.file);
+    const videoParts = readyVideos.map(v => v.type === "video_frames"
+      ? { type: "video_frames", frames: [...v.frames], fps: v.fps, name: v.name, frameCount: v.frameCount }
+      : { type: "video", id: v.id, name: v.name });
     const controller = new AbortController();
     abort = controller;
     if ($("chatParameters")?.open) $("chatParameters").open = false;
@@ -2398,10 +2853,16 @@ export function mountConsole(document = globalThis.document, options = {}) {
     if (!model) throw Error("模型尚未就绪");
     const requestOptions = chatRequestOptions();
     stopLiveSummary.chat(null);
-    const imageIds = await uploadChatImages(images, requestProfile, controller.signal);
+    const imageIds = await uploadChatImages(images, requestProfile, controller.signal, globalThis.fetch, chatMediaLimits.maxImages || MAX_CHAT_IMAGES);
     controller.signal.throwIfAborted();
     if (active !== requestProfile) throw Error("运行配置已变化，请重新发送");
-    const content = imageIds.length ? [{type:"text",text}, ...imageIds.map(attachmentId=>({type:"image",attachmentId}))] : text;
+    const content = (imageIds.length || videoParts.length)
+      ? [
+          ...(text ? [{ type: "text", text }] : []),
+          ...imageIds.map(attachmentId => ({ type: "image", attachmentId })),
+          ...videoParts,
+        ]
+      : text;
     requestChat.push({ role: "user", content });
     message("user", content);
     $("prompt").value = "";
@@ -3808,6 +4269,8 @@ export function mountConsole(document = globalThis.document, options = {}) {
         if (label === "温度")
           item.title =
             "温度分级：低于 60°C 绿 · 60–74°C 黄 · 75–84°C 橙 · 85°C 起红";
+        if (label === "RX 进 GPU" || label === "TX 出 GPU")
+          item.title = "NVML 20ms 窗口 PCIe 实时吞吐（不唤醒 P8）";
         stats.append(item);
       }
       card.append(stats);
@@ -4491,19 +4954,46 @@ export function mountConsole(document = globalThis.document, options = {}) {
 if (globalThis.document.getElementById("login")) mountConsole();
 
 // Capture the profile and cancellation signal before starting any upload.
-export async function uploadChatImages(files, profile, signal, request = globalThis.fetch) {
+export async function uploadChatImages(files, profile, signal, request = globalThis.fetch, maxCount = MAX_CHAT_IMAGES) {
   signal.throwIfAborted();
-  if (files.length > 4) throw Error("每条消息最多发送 4 张图片");
+  const cap = Number.isFinite(Number(maxCount)) && Number(maxCount) >= 1 ? Math.trunc(Number(maxCount)) : MAX_CHAT_IMAGES;
+  if (files.length > cap) throw Error("每条消息最多发送 " + cap + " 张图片");
   if (files.some(file => file.size > 20 * 1024 * 1024)) throw Error("单张图片不能超过 20 MiB");
-  return Promise.all(files.map(async file => {
-    const response = await request("/console-api/attachments?profile=" + encodeURIComponent(profile), {
-      method: "POST", body: file, signal,
-    });
-    const payload = await response.json();
-    if (!response.ok) throw Error(payload.error || "图片上传失败");
-    signal.throwIfAborted();
-    return payload.id;
-  }));
+  const ids = new Array(files.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(CHAT_IMAGE_UPLOAD_CONCURRENCY, files.length);
+  async function uploadWorker() {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= files.length) return;
+      signal.throwIfAborted();
+      const file = files[idx];
+      const response = await request("/console-api/attachments?profile=" + encodeURIComponent(profile), {
+        method: "POST", body: file, signal,
+      });
+      const payload = await response.json();
+      if (!response.ok) throw Error(payload.error || "图片上传失败");
+      signal.throwIfAborted();
+      ids[idx] = payload.id;
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, uploadWorker));
+  return ids;
+}
+
+export async function uploadChatVideo(file, profile, signal, request = globalThis.fetch) {
+  signal.throwIfAborted();
+  if (!file) throw Error("视频文件为空");
+  if (file.size > MAX_CHAT_VIDEO_BYTES) throw Error("单个视频不能超过 100 MiB");
+  const response = await request("/console-api/attachments?profile=" + encodeURIComponent(profile) + "&kind=video", {
+    method: "POST",
+    body: file,
+    signal,
+  });
+  const payload = await response.json();
+  if (!response.ok) throw Error(payload.error || "视频上传失败");
+  signal.throwIfAborted();
+  return payload;
 }
 
 // Read the engine state before toggling; never infer success from a button label.

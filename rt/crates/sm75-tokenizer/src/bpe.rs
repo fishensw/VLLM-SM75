@@ -1,8 +1,11 @@
 use crate::special::{
     SpecialTokens, TOK_ENDOFTEXT, TOK_FIM_MIDDLE, TOK_FIM_PREFIX, TOK_FIM_SUFFIX, TOK_IMAGE_PAD,
-    TOK_IM_END, TOK_IM_START, TOK_MASK, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END,
-    TOK_TOOL_CALL_START, TOK_TOOL_RESPONSE_END, TOK_TOOL_RESPONSE_START, TOK_VIDEO_PAD,
-    TOK_VISION_END, TOK_VISION_START,
+    TOK_IM_END, TOK_IM_START, TOK_MASK, TOK_MUSE_ATEM_EOT, TOK_MUSE_BOS, TOK_MUSE_DFLASH_MASK,
+    TOK_MUSE_EOM, TOK_MUSE_EOT, TOK_MUSE_IMAGE, TOK_MUSE_IMAGE_END, TOK_MUSE_IMAGE_START,
+    TOK_MUSE_MESSAGE, TOK_MUSE_PAD, TOK_MUSE_START,
+    TOK_MUSE_VIDEO, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
+    TOK_TOOL_RESPONSE_END, TOK_TOOL_RESPONSE_START, TOK_VIDEO_PAD, TOK_VISION_END,
+    TOK_VISION_START,
 };
 use ahash::AHashMap;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -32,6 +35,31 @@ fn is_known_qwen_control_token(token: &str) -> bool {
             | TOK_FIM_PREFIX
             | TOK_FIM_MIDDLE
             | TOK_FIM_SUFFIX
+    )
+}
+
+fn is_known_muse_control_token(token: &str) -> bool {
+    matches!(
+        token,
+        TOK_MUSE_BOS
+            | "<|bos|>"
+            | TOK_MUSE_EOT
+            | "<|eot_id|>"
+            | TOK_MUSE_ATEM_EOT
+            | "<|atem_eot|>"
+            | "<|end_of_turn|>"
+            | TOK_MUSE_PAD
+            | "<|finetune_right_pad|>"
+            | "<|finetune_right_pad_id|>"
+            | TOK_MUSE_START
+            | TOK_MUSE_MESSAGE
+            | TOK_MUSE_EOM
+            | "<|eom_id|>"
+            | TOK_MUSE_IMAGE_START
+            | TOK_MUSE_IMAGE_END
+            | TOK_MUSE_IMAGE
+            | TOK_MUSE_VIDEO
+            | TOK_MUSE_DFLASH_MASK
     )
 }
 
@@ -560,6 +588,20 @@ impl Sm75Tokenizer {
         }
     }
 
+    /// Build a deterministic byte-level fallback tokenizer with Muse-Glimmer special tokens.
+    pub fn fallback_muse() -> Self {
+        let special = SpecialTokens::muse_glimmer_default();
+        let sorted_specials = special.sorted_tokens_longest_first();
+        Self {
+            backend: BpeBackend::FallbackByte,
+            special,
+            non_special_added_ids: HashSet::new(),
+            sorted_specials,
+            vocab_size: crate::special::MUSE_DFLASH_MASK_ID as usize + 1,
+            chat_template: None,
+        }
+    }
+
     /// Load a tokenizer automatically from a model directory.
     ///
     /// Search order:
@@ -737,12 +779,13 @@ impl Sm75Tokenizer {
         }
         for tok in parsed.added_tokens {
             max_id = max_id.max(tok.id);
-            let is_qwen_ctrl = is_known_qwen_control_token(&tok.content);
-            if tok.special || is_qwen_ctrl || special.id_of(&tok.content).is_some() {
+            let is_ctrl = is_known_qwen_control_token(&tok.content)
+                || is_known_muse_control_token(&tok.content);
+            if tok.special || is_ctrl || special.id_of(&tok.content).is_some() {
                 special.register(&tok.content, tok.id);
                 if tok.special {
                     non_special_added_ids.remove(&tok.id);
-                } else if is_qwen_ctrl {
+                } else if is_ctrl {
                     non_special_added_ids.insert(tok.id);
                 }
             } else {
@@ -842,6 +885,18 @@ impl Sm75Tokenizer {
 
     pub fn special_tokens(&self) -> &SpecialTokens {
         &self.special
+    }
+
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.special.is_muse_glimmer()
+    }
+
+    pub fn stop_token_ids(&self) -> Vec<u32> {
+        self.special.stop_token_ids()
+    }
+
+    pub fn is_stop_token(&self, id: u32) -> bool {
+        self.special.is_stop_token(id)
     }
 
     pub fn chat_template(&self) -> Option<&str> {
@@ -1660,5 +1715,85 @@ mod tests {
         }
         out_skip.push_str(&dec_skip.finish());
         assert_eq!(out_skip, "assistant\n<think>\n\n</think>\n\n");
+    }
+
+    #[test]
+    fn muse_glimmer_added_tokens_dual_eos_and_anti_hijack() {
+        let b2u = bytes_to_unicode_table();
+        let mut vocab = serde_json::Map::new();
+        for b in 0u16..=255 {
+            vocab.insert(b2u[b as usize].to_string(), serde_json::json!(b));
+        }
+        let hf_json = serde_json::json!({
+            "added_tokens": [
+                {"id": 200_000, "content": "<|begin_of_text|>", "special": true},
+                {"id": 200_001, "content": "<|eot|>", "special": true},
+                {"id": 200_008, "content": "<|end_of_text|>", "special": true},
+                {"id": 200_018, "content": "<|finetune_right_pad|>", "special": true},
+                {"id": 200_080, "content": "<|image_start|>", "special": true},
+                {"id": 200_081, "content": "<|image_end|>", "special": true},
+                {"id": 200_091, "content": "<|video|>", "special": true},
+                {"id": 200_092, "content": "<|patch|>", "special": true},
+                {"id": 201_818, "content": "<|dflash_mask|>", "special": true},
+                {"id": 200_050, "content": "<|start|>", "special": false},
+                {"id": 200_051, "content": "<|message|>", "special": false},
+                {"id": 200_052, "content": "<|eom|>", "special": false}
+            ],
+            "model": {
+                "vocab": vocab,
+                "merges": []
+            }
+        })
+        .to_string();
+
+        let tok = Sm75Tokenizer::from_tokenizer_json_str(&hf_json).unwrap();
+        let sp = tok.special_tokens();
+        assert!(tok.is_muse_glimmer());
+        assert_eq!(sp.bos, Some(200_000));
+        assert_eq!(sp.eot, Some(200_001));
+        assert_eq!(sp.atem_eot, Some(200_008));
+        assert_eq!(sp.pad, Some(200_018));
+        assert_eq!(sp.image_start, Some(200_080));
+        assert_eq!(sp.image_end, Some(200_081));
+        assert_eq!(sp.vision_start, 200_080);
+        assert_eq!(sp.vision_end, 200_081);
+        assert_eq!(sp.video_token, Some(200_091));
+        assert_eq!(sp.image_patch, Some(200_092));
+        assert_eq!(sp.dflash_mask, Some(201_818));
+        assert_eq!(sp.msg_start, Some(200_050));
+        assert_eq!(sp.msg_sep, Some(200_051));
+        assert_eq!(sp.eom, Some(200_052));
+
+        // Dual EOS stop tokens: 200001 and 200008 ONLY (not stale Qwen defaults 151643/151645).
+        assert_eq!(tok.stop_token_ids(), vec![200_001, 200_008]);
+        assert!(tok.is_stop_token(200_001));
+        assert!(tok.is_stop_token(200_008));
+        assert!(!tok.is_stop_token(200_052));
+        assert!(!tok.is_stop_token(151_643));
+        assert!(!tok.is_stop_token(151_645));
+
+        // Atomic encoding with allow_special=true and anti-hijack with encode_ordinary.
+        let text = "<|begin_of_text|><|start|>assistant to=user<|message|>hi<|eot|>";
+        let ids = tok.encode(text, true);
+        assert_eq!(ids[0], 200_000);
+        assert_eq!(ids[1], 200_050);
+        assert!(ids.contains(&200_051));
+        assert_eq!(ids.last().copied(), Some(200_001));
+        assert_eq!(tok.decode(&ids, false), text);
+        // special=true skipped; non-special framing tokens preserved on skip_special_tokens=true.
+        assert_eq!(tok.decode(&ids, true), "<|start|>assistant to=user<|message|>hi");
+
+        let ord = tok.encode_ordinary("<|start|><|message|><|eom|><|eot|><|end_of_text|>");
+        for forbidden in [200_001, 200_008, 200_050, 200_051, 200_052] {
+            assert!(!ord.contains(&forbidden));
+        }
+
+        // Qwen4 default tokenizer remains unaffected (200001/200008 are NOT stop tokens).
+        let qtok = Sm75Tokenizer::fallback_byte();
+        assert!(!qtok.is_muse_glimmer());
+        assert!(!qtok.is_stop_token(200_001));
+        assert!(!qtok.is_stop_token(200_008));
+        assert!(qtok.is_stop_token(151_645));
+        assert!(qtok.is_stop_token(151_643));
     }
 }

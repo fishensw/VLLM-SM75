@@ -13,19 +13,21 @@
 
 use crate::spec_dflash2::dispatch_w8a8_int8_weight;
 use crate::spec_gpu::{
-    decode_cols_f16, decode_raw_slice_f16, decode_rows_f16, load_full_f16, p2p_allreduce_fp16,
-    tp_embed_tokens_fp16, upload_f16, HotVocabNvfp4Head, SpecRuntimeRefs,
+    decode_cols_f16, decode_raw_slice_f16, decode_rows_f16, load_full_f16,
+    p2p_allreduce_fp16_with_peer_scratch, tp_embed_tokens_fp16, upload_f16, DeviceChainVerifyState,
+    HotVocabNvfp4Head, SpecRuntimeRefs, TargetWorkspaceGraphRecord, SPEC_DEVICE_CHAIN_MAX_BATCH,
 };
 use sm75_aot_sys::{
     Sm75AotLibrary, Sm75DType, Sm75QsaKvFormat, Sm75QsaPagedArgs, Sm75TopkSoftmaxArgs,
     SM75_ERR_UNSUPPORTED,
 };
-use sm75_core::{LmHeadQuantMode, Result, Sm75Config, Sm75Error};
+use sm75_core::{LmHeadQuantMode, ModelArch, Result, Sm75Config, Sm75Error};
 use sm75_cuda::{
     CublasHandle, CudaBackend, CudaRuntime, CudaStream, DeviceBuffer, PinnedBuffer, StaticArena,
     ThreadLocalCudaGraph,
 };
 use sm75_loader::{RealCheckpointInspector, INT8_GROUP_SIZE};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -72,13 +74,13 @@ pub(crate) fn select_mtp4_lm_head_dispatch_kind(
 }
 
 /// Persistent fixed-address GPU/pinned state for the 2-Graph Zero-Sync MTP4 Super-Graph
-/// (`SyncCompact` + `MTP_DRAFT_GRAPH`).
-///
-/// In W3-A this owns all fixed-address device buffers, pinned draft readout buffer, and the
-/// thread-local CUDA graph cache; in W3-B (`sm75_aot.h §11s`) single-point hooks bind
-/// `mtp_sync_compact`, `mtp_advance_draft_step`, and `lm_head_hot_vocab_nvfp4` into `draft_graph`.
+/// (`SyncCompact` + `MTP_DRAFT_GRAPH`) with `pr/07` shared scratch/record tracking and
+/// `B=1..4` multi-GPU device-chained verification state.
 #[allow(dead_code)]
 struct Mtp4SuperGraphState {
+    // Declared FIRST so CUDA Graph handles / records drop before fixed-address `DeviceBuffer`s.
+    draft_graph: Mutex<ThreadLocalCudaGraph>,
+    shared_records: BTreeMap<(usize, usize), TargetWorkspaceGraphRecord>,
     enabled: bool,
     max_batch: usize,
     num_spec_tokens: usize,
@@ -91,10 +93,13 @@ struct Mtp4SuperGraphState {
     d_cur_kv_slots: DeviceBuffer,
     d_seq_slots: DeviceBuffer,
     d_draft_tokens_out: DeviceBuffer,
+    d_global_ids: DeviceBuffer,
+    d_peer_gather: DeviceBuffer,
+    peer_gather_cap_elems: usize,
     d_cur_multi_hidden: DeviceBuffer,
     d_next_multi_hidden: DeviceBuffer,
     h_draft_tokens_pin: PinnedBuffer,
-    draft_graph: Mutex<ThreadLocalCudaGraph>,
+    device_chain: DeviceChainVerifyState,
 }
 
 impl Mtp4SuperGraphState {
@@ -103,9 +108,12 @@ impl Mtp4SuperGraphState {
         max_seq_slots: usize,
         num_spec_tokens: usize,
         hc_hidden: usize,
+        hidden_size: usize,
+        world_size: usize,
     ) -> Result<Self> {
         let max_batch = max_seq_slots.clamp(1, MTP_SUPERGRAPH_MAX_BATCH);
         let k_steps = num_spec_tokens.max(1);
+        let ws = world_size.max(1);
         let d_slot_kv_lens = runtime.alloc_device(max_seq_slots.max(1) * 4)?;
         let d_slot_ring_pos = runtime.alloc_device(max_seq_slots.max(1) * 4)?;
         let d_cur_toks = runtime.alloc_device(max_batch * 4)?;
@@ -115,12 +123,31 @@ impl Mtp4SuperGraphState {
         let d_cur_kv_slots = runtime.alloc_device(max_batch * 8)?;
         let d_seq_slots = runtime.alloc_device(max_batch * 4)?;
         let d_draft_tokens_out = runtime.alloc_device(max_batch * k_steps * 4)?;
+        let d_global_ids = runtime.alloc_device(max_batch * 4)?;
+        let desired_peer_elems = if ws > 1 && ws <= 8 {
+            ws.saturating_mul(max_batch).saturating_mul(hidden_size.max(1))
+        } else {
+            0
+        };
+        let (d_peer_gather, peer_gather_cap_elems) =
+            if desired_peer_elems > 0 && desired_peer_elems.saturating_mul(2) <= (8 << 20) {
+                (
+                    runtime.alloc_device(desired_peer_elems * 2)?,
+                    desired_peer_elems,
+                )
+            } else {
+                (runtime.alloc_device(16)?, 0)
+            };
         let d_cur_multi_hidden = runtime.alloc_device(max_batch * hc_hidden * 2)?;
         let d_next_multi_hidden = runtime.alloc_device(max_batch * hc_hidden * 2)?;
         let h_draft_tokens_pin = PinnedBuffer::new(Arc::clone(runtime), max_batch * k_steps * 4)?;
-        let draft_graph =
-            Mutex::new(ThreadLocalCudaGraph::new(Arc::clone(runtime), vec![1, 2, 4, 8]));
+        let draft_graph = Mutex::new(ThreadLocalCudaGraph::new(
+            Arc::clone(runtime),
+            vec![1, 2, 3, 4, 8],
+        ));
         Ok(Self {
+            draft_graph,
+            shared_records: BTreeMap::new(),
             enabled: !env_mtp_graph_disabled(),
             max_batch,
             num_spec_tokens: k_steps,
@@ -133,11 +160,28 @@ impl Mtp4SuperGraphState {
             d_cur_kv_slots,
             d_seq_slots,
             d_draft_tokens_out,
+            d_global_ids,
+            d_peer_gather,
+            peer_gather_cap_elems,
             d_cur_multi_hidden,
             d_next_multi_hidden,
             h_draft_tokens_pin,
-            draft_graph,
+            device_chain: DeviceChainVerifyState::new(max_batch.min(SPEC_DEVICE_CHAIN_MAX_BATCH)),
         })
+    }
+
+    #[inline]
+    fn record_shared_width(&mut self, batch_size: usize, verify_width: usize, hidden_size: usize) {
+        let span = batch_size
+            .saturating_mul(verify_width)
+            .saturating_mul(hidden_size)
+            .saturating_mul(2);
+        let rec = self
+            .shared_records
+            .entry((batch_size, verify_width))
+            .or_insert_with(|| TargetWorkspaceGraphRecord::new(batch_size, verify_width, 1, span));
+        rec.warmed_up = true;
+        rec.replay_count = rec.replay_count.saturating_add(1);
     }
 
     #[inline]
@@ -151,6 +195,8 @@ impl Mtp4SuperGraphState {
             + self.d_cur_kv_slots.len()
             + self.d_seq_slots.len()
             + self.d_draft_tokens_out.len()
+            + self.d_global_ids.len()
+            + self.d_peer_gather.len()
             + self.d_cur_multi_hidden.len()
             + self.d_next_multi_hidden.len()) as u64
     }
@@ -710,6 +756,14 @@ impl Qwen4MtpGpuDrafter {
         runtime: &Arc<CudaRuntime>,
         max_num_seqs: usize,
     ) -> Result<Self> {
+        match config.arch {
+            ModelArch::Qwen4Moe35BA3B | ModelArch::Qwen38Dense27B => {}
+            ModelArch::MuseGlimmer15_30B => {
+                return Err(Sm75Error::InvalidConfig(
+                    "Muse-Glimmer-1.5-30B has no built-in MTP head; please use DFlash-2 (SpecMode::DFlash2 with meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)".to_string(),
+                ));
+            }
+        }
         let model_path = config.model_path.trim();
         if model_path.is_empty() {
             return Err(Sm75Error::InvalidConfig(
@@ -861,7 +915,14 @@ impl Qwen4MtpGpuDrafter {
         }
         let mtp_pending_seam_hidden = runtime.alloc_device(max_seq_slots * hc_hidden * 2)?;
         let eff_spec = (num_spec_tokens as usize).max(1);
-        let supergraph = Mtp4SuperGraphState::new(runtime, max_seq_slots, eff_spec, hc_hidden)?;
+        let supergraph = Mtp4SuperGraphState::new(
+            runtime,
+            max_seq_slots,
+            eff_spec,
+            hc_hidden,
+            hidden_size,
+            tp,
+        )?;
 
         let weights_vram_bytes = (pre_fc_norm_embedding.len()
             + fc_embedding.len()
@@ -949,6 +1010,21 @@ impl Qwen4MtpGpuDrafter {
         self.supergraph.enabled
     }
 
+    #[inline]
+    pub fn device_chain_state(&self) -> &DeviceChainVerifyState {
+        &self.supergraph.device_chain
+    }
+
+    #[inline]
+    pub fn shared_workspace_bytes(&self) -> u64 {
+        self.supergraph.vram_bytes()
+    }
+
+    #[inline]
+    pub fn last_device_draft_tokens_ptr(&self) -> (*const i32, usize, usize) {
+        self.supergraph.device_chain.last_device_draft_tokens_ptr()
+    }
+
     pub fn set_hot_vocab_head(&mut self, head: Option<HotVocabNvfp4Head>) {
         self.hot_vocab_head = head;
     }
@@ -966,6 +1042,7 @@ impl Qwen4MtpGpuDrafter {
             self.mtp_has_pending_seam[idx] = false;
             self.mtp_pending_seam_pos[idx] = 0;
         }
+        self.supergraph.device_chain.reset();
     }
 
     /// Project `[batch_size, H]` through the shared target `lm_head` (honoring `refs.lm_head_int8`
@@ -1728,6 +1805,15 @@ impl Qwen4MtpGpuDrafter {
                 next_positions[b] >= cnt
             });
         let use_in_graph_advance = can_sync_compact && refs.aot.has_mtp_advance_draft_step();
+        let can_p2p_top1 = refs.world_size > 1
+            && refs.world_size <= 8
+            && batch_size <= SPEC_DEVICE_CHAIN_MAX_BATCH
+            && refs.aot.has_p2p_top1_reduce_fp16()
+            && refs
+                .p2p_buffers
+                .is_some_and(|p| p.peers_initialized && p.max_elems >= ((batch_size + 1) & !1) * 4);
+        let zero_sync_device_chain =
+            use_in_graph_advance && (refs.world_size <= 1 || can_p2p_top1);
         let use_hot_vocab = self
             .hot_vocab_head
             .as_ref()
@@ -1739,6 +1825,8 @@ impl Qwen4MtpGpuDrafter {
 
         let locks = self.humming_locks.raw_mut_ptr() as *mut i32;
         let num_sms = self.num_sms;
+        let peer_gather_ptr = self.supergraph.d_peer_gather.raw_mut_ptr();
+        let peer_gather_cap = self.supergraph.peer_gather_cap_elems;
         let step_mark = refs.arena.checkpoint();
         let res = (|refs: &mut SpecRuntimeRefs<'_>| -> Result<Vec<Vec<u32>>> {
             let d_block_table = refs.arena.alloc_typed::<i32>(batch_size * self.pages_per_seq)?;
@@ -2215,10 +2303,12 @@ impl Qwen4MtpGpuDrafter {
                             0.0,
                             d_local_out.as_mut_ptr(),
                         )?;
-                        p2p_allreduce_fp16(
+                        p2p_allreduce_fp16_with_peer_scratch(
                             refs,
                             d_local_out.as_ptr(),
                             d_block_out.as_mut_ptr(),
+                            peer_gather_ptr,
+                            peer_gather_cap,
                             batch_size,
                             h,
                         )?;
@@ -2416,10 +2506,12 @@ impl Qwen4MtpGpuDrafter {
                             self.moe.num_local_experts as i32,
                             refs.stream.raw(),
                         )?;
-                        p2p_allreduce_fp16(
+                        p2p_allreduce_fp16_with_peer_scratch(
                             refs,
                             d_local_mlp.as_ptr(),
                             d_block_out.as_mut_ptr(),
+                            peer_gather_ptr,
+                            peer_gather_cap,
                             batch_size,
                             h,
                         )?;
@@ -2521,22 +2613,72 @@ impl Qwen4MtpGpuDrafter {
                                 refs.stream.raw(),
                             )?;
                         }
-                        refs.runtime.memcpy_d2h_async(
-                            bytemuck::cast_slice_mut(&mut h_local_ids),
-                            d_ids.as_ptr(),
-                            refs.stream,
-                        )?;
-                        refs.runtime.memcpy_d2h_async(
-                            bytemuck::cast_slice_mut(&mut h_local_vals),
-                            d_vals.as_ptr(),
-                            refs.stream,
-                        )?;
+                        if zero_sync_device_chain {
+                            let step_winner_ptr = if can_p2p_top1 {
+                                let p2p = refs
+                                    .p2p_buffers
+                                    .expect("can_p2p_top1 checked p2p_buffers");
+                                refs.aot.p2p_top1_reduce_fp16(
+                                    d_ids.as_ptr() as *const i32,
+                                    d_vals.as_ptr() as *const f32,
+                                    self.supergraph.d_global_ids.raw_mut_ptr() as *mut i32,
+                                    std::ptr::null_mut(),
+                                    p2p.peer_buf_ptrs.as_ptr() as *const u64,
+                                    p2p.peer_flag_ptrs.as_ptr() as *const u64,
+                                    p2p.local_staging.raw_mut_ptr(),
+                                    p2p.local_flags.raw_mut_ptr() as *mut u32,
+                                    p2p.epoch.raw_mut_ptr() as *mut u64,
+                                    batch_size as i32,
+                                    refs.world_size as i32,
+                                    refs.rank as i32,
+                                    refs.stream.raw(),
+                                )?;
+                                self.supergraph.d_global_ids.as_ptr() as *const i32
+                            } else {
+                                d_ids.as_ptr() as *const i32
+                            };
+                            refs.aot.mtp_advance_draft_step(
+                                step_winner_ptr,
+                                self.supergraph.d_draft_tokens_out.raw_mut_ptr() as *mut i32,
+                                self.supergraph.d_cur_toks.raw_mut_ptr() as *mut i32,
+                                self.supergraph.d_cur_pos.raw_mut_ptr() as *mut i32,
+                                self.supergraph.d_cur_kv_lens.raw_mut_ptr() as *mut i32,
+                                self.supergraph.d_cur_ring_pos.raw_mut_ptr() as *mut i32,
+                                self.supergraph.d_cur_kv_slots.raw_mut_ptr() as *mut i64,
+                                self.supergraph.d_seq_slots.as_ptr() as *const i32,
+                                d_hc_streams.as_ptr(),
+                                active_mh_mut,
+                                batch_size as i32,
+                                k_steps as i32,
+                                step as i32,
+                                win as i32,
+                                hc_h as i32,
+                                refs.stream.raw(),
+                            )?;
+                        } else {
+                            refs.runtime.memcpy_d2h_async(
+                                bytemuck::cast_slice_mut(&mut h_local_ids),
+                                d_ids.as_ptr(),
+                                refs.stream,
+                            )?;
+                            refs.runtime.memcpy_d2h_async(
+                                bytemuck::cast_slice_mut(&mut h_local_vals),
+                                d_vals.as_ptr(),
+                                refs.stream,
+                            )?;
+                        }
                     }
-                    refs.stream.synchronize()?;
+                    if !zero_sync_device_chain {
+                        refs.stream.synchronize()?;
+                    }
                     Ok(())
                 })(refs);
                 refs.arena.restore(lm_mark);
                 lm_res?;
+
+                if zero_sync_device_chain {
+                    continue;
+                }
 
                 let local_ids_u32: Vec<u32> = h_local_ids.iter().map(|&id| id.max(0) as u32).collect();
                 let winners =
@@ -2581,26 +2723,56 @@ impl Qwen4MtpGpuDrafter {
 
         refs.arena.restore(step_mark);
 
-        if res.is_ok() {
+        let mut drafts = res?;
+        if zero_sync_device_chain {
+            self.supergraph
+                .record_shared_width(batch_size, k_steps + 1, h);
+            if batch_size <= SPEC_DEVICE_CHAIN_MAX_BATCH {
+                let chain_slots: Vec<u32> = norm_slots.iter().map(|&s| s as u32).collect();
+                let _ = self.supergraph.device_chain.begin_device_draft(
+                    batch_size,
+                    k_steps,
+                    &chain_slots,
+                    self.supergraph.d_draft_tokens_out.as_ptr() as usize,
+                    true,
+                );
+            }
+            let n_draft_bytes = batch_size * k_steps * 4;
+            unsafe {
+                refs.runtime.memcpy_d2h_async(
+                    &mut self.supergraph.h_draft_tokens_pin.as_mut_slice()[..n_draft_bytes],
+                    self.supergraph.d_draft_tokens_out.as_ptr(),
+                    refs.stream,
+                )?;
+            }
+            refs.stream.synchronize()?;
+            let draft_i32: &[i32] =
+                bytemuck::cast_slice(&self.supergraph.h_draft_tokens_pin.as_slice()[..n_draft_bytes]);
             for b in 0..batch_size {
-                let slot = norm_slots[b];
-                self.mtp_last_base_len[slot] = base_lens[b];
-                self.mtp_last_base_ring[slot] = base_rings[b];
-                self.mtp_kv_lens[slot] = ((base_lens[b] as usize) + 1).min(win) as u32;
-                self.mtp_ring_pos[slot] = (((base_rings[b] as usize) + 1) % win) as u32;
-                self.mtp_has_pending_drafts[slot] = true;
-                self.mtp_last_pos[slot] = next_positions[b];
-                self.mtp_has_pending_seam[slot] = false;
+                for step in 0..k_steps {
+                    drafts[b][step] = draft_i32[b * k_steps + step].max(0) as u32;
+                }
             }
         }
-        res
+
+        for b in 0..batch_size {
+            let slot = norm_slots[b];
+            self.mtp_last_base_len[slot] = base_lens[b];
+            self.mtp_last_base_ring[slot] = base_rings[b];
+            self.mtp_kv_lens[slot] = ((base_lens[b] as usize) + 1).min(win) as u32;
+            self.mtp_ring_pos[slot] = (((base_rings[b] as usize) + 1) % win) as u32;
+            self.mtp_has_pending_drafts[slot] = true;
+            self.mtp_last_pos[slot] = next_positions[b];
+            self.mtp_has_pending_seam[slot] = false;
+        }
+        Ok(drafts)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sm75_core::{ModelArch, ParallelTopology};
+    use sm75_core::ParallelTopology;
     use sm75_cuda::{CudaRuntime, DEFAULT_MOCK_T10_MEM_BYTES};
     use std::collections::BTreeMap;
 
@@ -2793,5 +2965,52 @@ mod tests {
             "w8a8"
         );
         assert_eq!(select_mtp4_lm_head_dispatch_kind(None, 4), "fp16");
+    }
+
+    #[test]
+    fn mtp4_rejects_muse_glimmer_arch_with_dflash2_guidance() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            model_path: "/nonexistent/muse".to_string(),
+            ..Default::default()
+        };
+        let err = Qwen4MtpGpuDrafter::load(&cfg, 4, 0, 1, 0, &rt, 4)
+            .expect_err("Muse MTP4 load must fail cleanly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Muse-Glimmer-1.5-30B") && msg.contains("DFlash-2"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn mtp4_supergraph_shared_workspace_and_b1_to_b4_device_chain() {
+        let rt = CudaRuntime::new_mock(4, DEFAULT_MOCK_T10_MEM_BYTES);
+        let mut sg = Mtp4SuperGraphState::new(&rt, 4, 4, MTP_HC_HIDDEN, MTP_HIDDEN_SIZE, 4).unwrap();
+        let initial_bytes = sg.vram_bytes();
+        assert!(sg.peer_gather_cap_elems >= 4 * 4 * MTP_HIDDEN_SIZE);
+
+        // Recording both MTP3 (`verify_width=4`) and MTP4 (`verify_width=5`) across `B=1..4`
+        // reuses the exact same fixed-address workspace with zero extra VRAM allocation.
+        for b in 1..=SPEC_DEVICE_CHAIN_MAX_BATCH {
+            for &w in &[4usize, 5] {
+                sg.record_shared_width(b, w, MTP_HIDDEN_SIZE);
+            }
+        }
+        assert_eq!(sg.shared_records.len(), 8);
+        assert_eq!(sg.vram_bytes(), initial_bytes);
+
+        let slots = [0u32, 1, 2, 3];
+        let spec = sg
+            .device_chain
+            .begin_device_draft(4, 4, &slots, 0x2000_0000, true)
+            .unwrap();
+        assert_eq!(spec.batch_size, 4);
+        assert_eq!(spec.verify_width, 5);
+        assert!(sg.device_chain.chain_to_verify(4, 5, &slots));
+        sg.device_chain.finish_verify_cycle(3);
+        assert_eq!(sg.device_chain.chained_steps_total(), 1);
+        assert_eq!(sg.device_chain.host_syncs_avoided_total(), 4);
     }
 }

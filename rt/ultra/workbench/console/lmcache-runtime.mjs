@@ -72,7 +72,7 @@ export function checkLMCacheDisk(profile, {prepare = false, plan = lmcachePlan(p
 }
 
 export async function probeLMCache() {
-  throw Error('Pure-RT Ultra 内置原生 Tier-2 CPU KV 卸载，不支持外部 LMCache 服务');
+  throw Error('已内置原生 CPU KV 卸载，不支持外部 LMCache 服务');
 }
 
 export async function preflightLMCache(profile, {standalone = false, probe = probeLMCache, platform = process.platform, ownedPorts = []} = {}) {

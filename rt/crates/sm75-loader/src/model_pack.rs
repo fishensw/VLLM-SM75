@@ -70,6 +70,7 @@ fn model_arch_tag(arch: ModelArch) -> &'static str {
     match arch {
         ModelArch::Qwen4Moe35BA3B => "qwen4_moe_35b_a3b",
         ModelArch::Qwen38Dense27B => "qwen38_dense_27b",
+        ModelArch::MuseGlimmer15_30B => "muse_glimmer_1_5_30b",
     }
 }
 

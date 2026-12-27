@@ -59,7 +59,7 @@
     "--reasoning-parser",
     "qwen3",
     "--limit-mm-per-prompt",
-    "{\"image\":8,\"video\":0,\"audio\":0}",
+    "{\"image\":64,\"video\":2,\"audio\":0}",
     "--speculative-config",
     "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":3}",
     "--compilation-config",

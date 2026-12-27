@@ -31,7 +31,7 @@ use std::sync::{Arc, Once};
 pub const DEFAULT_MOCK_T10_MEM_BYTES: usize = 16 * 1024 * 1024 * 1024;
 pub const HOST_BUFFER_ALIGNMENT: usize = 256;
 
-const DEFAULT_CUBLASLT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_CUBLASLT_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUBLASLT_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CUBLASLT_CACHE_ENTRIES: usize = 1024;
 const CUBLASLT_HEURISTIC_CANDIDATES: usize = 8;
@@ -1679,7 +1679,21 @@ impl CublasHandle {
         Ok(())
     }
 
-    /// Row-major `C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]` in FP16 with FP32 accumulate.
+    /// True when cuBLASLt or `cublasGemmEx` INT8 Tensor Core execution is available on this handle.
+    #[inline]
+    pub fn is_int8_tensor_core_available(&self) -> bool {
+        self.raw.is_null()
+            || self.runtime.cublas_lt.is_some()
+            || self
+                .runtime
+                .cublas
+                .as_ref()
+                .and_then(|api| api.gemm_ex)
+                .is_some()
+    }
+
+    /// Row-major `C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]` in FP16 with FP32 accumulate
+    /// on the currently bound cuBLAS stream.
     ///
     /// Uses cached `cublasLtMatmul` with `CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK = NONE | COMPUTE_TYPE`
     /// (#2010) to prevent SM75 FP16 in-place Split-K corruption, falling back to `cublasGemmEx`
@@ -1698,6 +1712,56 @@ impl CublasHandle {
         b: *const c_void,
         beta: f32,
         c: *mut c_void,
+    ) -> Result<()> {
+        let stream_raw = self.current_stream.load(Ordering::Acquire);
+        self.gemm_f16_row_major_nt_raw_stream(m, n, k, alpha, a, b, beta, c, stream_raw, None)
+    }
+
+    /// Explicit-stream variant of [`Self::gemm_f16_row_major_nt`] (`CUBLAS_COMPUTE_32F`) for
+    /// 2-stream Prefill overlap without mutating the handle stream when cuBLASLt is active.
+    ///
+    /// # Safety
+    /// `a`, `b`, `c` must point to valid device FP16 tensors of matching shapes on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16_row_major_nt_on_stream(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const c_void,
+        b: *const c_void,
+        beta: f32,
+        c: *mut c_void,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        self.gemm_f16_row_major_nt_raw_stream(
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            b,
+            beta,
+            c,
+            stream.raw(),
+            Some(stream),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_f16_row_major_nt_raw_stream(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const c_void,
+        b: *const c_void,
+        beta: f32,
+        c: *mut c_void,
+        stream_raw: *mut c_void,
+        explicit_stream: Option<&CudaStream>,
     ) -> Result<()> {
         if self.raw.is_null() {
             return Ok(());
@@ -1735,7 +1799,6 @@ impl CublasHandle {
                 }
                 let state_ref: &CublasLtState = &state;
                 if let Some(Some(plan)) = state_ref.cache.get(&key) {
-                    let stream_raw = self.current_stream.load(Ordering::Acquire);
                     let (ws_ptr, ws_bytes) = if plan.workspace_size == 0 {
                         (std::ptr::null_mut(), 0usize)
                     } else if let Some(ref ws) = state_ref.workspace {
@@ -1776,6 +1839,9 @@ impl CublasHandle {
             }
         }
 
+        if let Some(stream) = explicit_stream {
+            self.set_stream(stream)?;
+        }
         if let Some(api) = self.runtime.cublas.as_ref() {
             let gemm_ex = api.gemm_ex.ok_or_else(|| Sm75Error::Cuda {
                 code: -1,

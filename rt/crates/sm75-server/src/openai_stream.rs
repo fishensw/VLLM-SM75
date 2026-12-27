@@ -239,6 +239,7 @@ pub(crate) struct ChatSseStreamCtx {
     pub include_usage: bool,
     pub want_logprobs: bool,
     pub prompt_opened_think: bool,
+    pub initial_muse_content: bool,
     pub stop_strings: Vec<String>,
     pub tools: Vec<ToolDefinition>,
     pub has_tools: bool,
@@ -260,6 +261,9 @@ pub(crate) async fn drive_chat_completion_sse(
         .with_tool_parsing(ctx.has_tools)
         .with_initial_thinking(ctx.prompt_opened_think)
         .with_call_id_prefix(ctx.call_prefix);
+    if ctx.initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
     let mut sent_role = false;
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
@@ -683,6 +687,7 @@ mod tests {
             include_usage: true,
             want_logprobs: false,
             prompt_opened_think: false,
+            initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
@@ -919,6 +924,7 @@ mod tests {
             include_usage: true,
             want_logprobs: false,
             prompt_opened_think: false,
+            initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
@@ -1005,6 +1011,7 @@ mod tests {
             include_usage: true,
             want_logprobs: false,
             prompt_opened_think: false,
+            initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
@@ -1023,5 +1030,184 @@ mod tests {
             *cancelled_to.lock().unwrap(),
             vec!["chatcmpl-timeout".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn chat_sse_streams_muse_glimmer_atem_reasoning_content_and_tool_calls() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let cfg = Sm75Config {
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            ..Default::default()
+        };
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let telemetry = RequestTelemetryObserver::with_submitted_at(
+            exec.metrics(),
+            Instant::now(),
+            8,
+        );
+        let ctx = ChatSseStreamCtx {
+            completion_id: "chatcmpl-muse".to_string(),
+            call_prefix: "call_muse".to_string(),
+            model_name: "Muse-Glimmer-1.5-30B".to_string(),
+            created: 1,
+            include_usage: true,
+            want_logprobs: false,
+            prompt_opened_think: false,
+            initial_muse_content: false,
+            stop_strings: Vec::new(),
+            tools: vec![ToolDefinition::function(
+                "get_weather",
+                "Weather",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}
+                }),
+            )],
+            has_tools: true,
+            parser_kind: ParserKind::MuseGlimmer,
+            tokenizer: Arc::clone(&tok),
+            executor: exec,
+            deadline: None,
+        };
+        let payload = concat!(
+            " to=self<|message|>Plan weather lookup.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking...<|eom|>",
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n",
+            "<atem:parameter name=\"days\">2</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=user<|message|>Done!<|eot|>"
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+        let ids = tok.encode(payload, true);
+        let total = ids.len();
+        let mut emitted = 0usize;
+        for chunk in ids.chunks(5) {
+            emitted += chunk.len();
+            tx.send(TokenDelta {
+                seq_id: 1,
+                request_id: "chatcmpl-muse".to_string(),
+                token_ids: chunk.to_vec(),
+                finished: emitted >= total,
+                finish_reason: (emitted >= total).then(|| "stop".to_string()),
+                prompt_tokens: 8,
+                completion_tokens: emitted as u32,
+                cached_tokens: 0,
+                token_logprobs: Vec::new(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        drive_chat_completion_sse(ctx, rx, sse_tx, telemetry).await;
+        let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let resp = axum::response::IntoResponse::into_response(axum::response::Sse::new(stream));
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_body = String::from_utf8(bytes.to_vec()).unwrap();
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut finish_reason = None;
+        let mut saw_done = false;
+        for line in sse_body.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let chunk: ChatCompletionChunk = serde_json::from_str(data).unwrap();
+            for choice in chunk.choices {
+                if let Some(r) = choice.delta.reasoning_content {
+                    reasoning.push_str(&r);
+                }
+                if let Some(c) = choice.delta.content {
+                    content.push_str(&c);
+                }
+                if let Some(tcs) = choice.delta.tool_calls {
+                    tool_calls.extend(tcs);
+                }
+                if choice.finish_reason.is_some() {
+                    finish_reason = choice.finish_reason;
+                }
+            }
+        }
+
+        assert_eq!(reasoning, "Plan weather lookup.");
+        assert_eq!(content, "Checking...Done!");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].function.name.as_deref(), Some("get_weather"));
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
+        assert_eq!(args["city"], "Tokyo");
+        assert_eq!(args["days"], 2);
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+        assert!(saw_done, "missing [DONE]: {sse_body}");
+        assert!(!sse_body.contains("<|eot|>"), "leaked <|eot|>: {sse_body}");
+        assert!(!sse_body.contains("<|message|>"), "leaked <|message|>: {sse_body}");
+    }
+
+    #[tokio::test]
+    async fn chat_sse_muse_initial_content_preserves_leading_to_equals() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let cfg = Sm75Config {
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            ..Default::default()
+        };
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let telemetry = RequestTelemetryObserver::with_submitted_at(
+            exec.metrics(),
+            Instant::now(),
+            4,
+        );
+        let ctx = ChatSseStreamCtx {
+            completion_id: "chatcmpl-muse-prefill".to_string(),
+            call_prefix: "call_mp".to_string(),
+            model_name: "Muse-Glimmer-1.5-30B".to_string(),
+            created: 1,
+            include_usage: false,
+            want_logprobs: false,
+            prompt_opened_think: false,
+            initial_muse_content: true,
+            stop_strings: Vec::new(),
+            tools: Vec::new(),
+            has_tools: false,
+            parser_kind: ParserKind::MuseGlimmer,
+            tokenizer: Arc::clone(&tok),
+            executor: exec,
+            deadline: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "chatcmpl-muse-prefill".to_string(),
+            token_ids: tok.encode("to=Alice<|message|>hello<|eot|>", true),
+            finished: true,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: 4,
+            completion_tokens: 16,
+            cached_tokens: 0,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        drop(tx);
+
+        drive_chat_completion_sse(ctx, rx, sse_tx, telemetry).await;
+        let dumped = drain_events(sse_rx).await;
+        assert!(dumped.contains("to=Alice<|message|>hello"), "content misparsed as header: {dumped}");
+        assert!(!dumped.contains("reasoning_content"), "unexpected reasoning: {dumped}");
     }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvPoolKind {
-    /// Main QSA (10L) or Full Attention (16L) KV pages (FP16 / FP8 / NVFP4 144B).
+    /// Main QSA (10L) or Full Attention (16L / 13L Global) KV pages (FP16 / FP8 / NVFP4).
     MainAttention,
     /// QSA MQA Indexer K pages (FP16 [16, 4, 128] = 16 KiB/page instead of padded 36-72 KiB!).
     QsaIndexer,
@@ -12,6 +12,8 @@ pub enum KvPoolKind {
     GdnRecurrent,
     /// PLE/Engram dilated conv states + optional DFlash2/DSpark draft KV ring.
     AuxStateAndDraft,
+    /// Fixed FP16 sliding-window attention ring buffer (e.g. Muse-Glimmer 39L SWA-2048).
+    SwaRing,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -11,10 +11,11 @@
 //!   and 2-level `node_group_id` on 8×T10 `TP8+DCP4`, `pix_group_size=2` Switchtec pairs on 4×T10
 //!   and `DP=2 × TP4` islands) with peer-access enablement.
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use sm75_core::{
-    ForwardOutput, GrammarMaskHook, KvBlockDmaOp, ModelArch, PackCacheStatus, Pool3OpKind, Result,
-    SamplingParams, SequenceStep, Sm75Config, Sm75Error, StepPlan, DEFAULT_PLE_PAD_TOKEN_ID,
+    DecodedImage, ForwardOutput, GrammarMaskHook, KvBlockDmaOp, ModelArch, PackCacheStatus,
+    Pool3OpKind, Result, SamplingParams, SequenceStep, Sm75Config, Sm75Error, StepPlan,
+    DEFAULT_PLE_PAD_TOKEN_ID,
 };
 use sm75_cuda::{
     BlockingSyncGuard, CudaRuntime, NcclComm, P2pTopologyMatrix, ThreadLocalCudaGraph,
@@ -23,6 +24,9 @@ use sm75_loader::PinnedEngramTable;
 use sm75_models::{
     build_model, build_real_model, KvPoolAddrs, ModelExecutionContext, RealPleDiskTable,
     Sm75AotLibrary, TpSyncState,
+};
+use sm75_vision::{
+    spawn_preencode_vision, Qwen3VisionTransformer, VisionEmbedCache, VisionPreencodeHandle,
 };
 use std::any::Any;
 use std::collections::HashSet;
@@ -475,6 +479,22 @@ pub struct InFlightStep {
     is_precapture: bool,
 }
 
+/// Bias applied to `state_slot` when forwarding a Pool 3 checkpoint bank slot
+/// (`ckpt_slot >= 0` -> `-2 - ckpt_slot <= -2`) through `ModelForward::export_ssd_v5_checkpoint`
+/// without altering `sm75-core`'s trait signature. Runners that reject `state_slot < 0` fail
+/// closed with `Ok(false)` rather than reading a mismatched live sequence slot.
+pub const POOL3_CKPT_STATE_SLOT_BIAS: i32 = -2;
+
+/// Encode a non-negative Pool 3 checkpoint bank slot into a negative `state_slot` sentinel
+/// (`0 -> -2`, `1 -> -3`, ...). Returns `None` for negative inputs or `i32` underflow.
+#[inline]
+pub fn encode_pool3_ckpt_state_slot(ckpt_slot: i32) -> Option<i32> {
+    if ckpt_slot < 0 {
+        return None;
+    }
+    POOL3_CKPT_STATE_SLOT_BIAS.checked_sub(ckpt_slot)
+}
+
 #[derive(Clone)]
 enum WorkerCommand {
     Step {
@@ -483,6 +503,27 @@ enum WorkerCommand {
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
     ExecuteKvBlockDma(Arc<Vec<KvBlockDmaOp>>),
+    AttachSharedSsdV5 {
+        shared: Arc<dyn Any + Send + Sync>,
+    },
+    ExportSsdV5 {
+        identity_key: String,
+        checkpoint_key: String,
+        token_len: u32,
+        is_on_grid: bool,
+        block_ids: Vec<i32>,
+        state_slot: i32,
+        swa_ring_slot: i32,
+        is_pool3_ckpt_slot: bool,
+    },
+    RestoreSsdV5 {
+        identity_key: String,
+        checkpoint_key: String,
+        token_len: u32,
+        block_ids: Vec<i32>,
+        state_slot: i32,
+        swa_ring_slot: i32,
+    },
 }
 
 struct BroadcastPayload {
@@ -494,6 +535,8 @@ struct BroadcastPayload {
     rank0_output: Option<ForwardOutput>,
     pool3_completed: Option<usize>,
     kv_dma_bytes_per_op: Vec<usize>,
+    ssd_exported_any: bool,
+    ssd_restored_tokens: Option<u32>,
     first_error: Option<String>,
 }
 
@@ -545,6 +588,8 @@ impl BroadcastState {
                 rank0_output: None,
                 pool3_completed: None,
                 kv_dma_bytes_per_op: Vec::new(),
+                ssd_exported_any: false,
+                ssd_restored_tokens: None,
                 first_error: None,
             }),
             work_cv: Condvar::new(),
@@ -1111,6 +1156,7 @@ pub struct WorkerPool {
     min_allocated_kv_blocks: Option<u64>,
     kv_block_payload_bytes_per_rank: usize,
     pack_cache_status: Option<PackCacheStatus>,
+    vision_embed_cache: RwLock<Option<Arc<VisionEmbedCache>>>,
     worker_spin_us: u64,
     shut_down: AtomicBool,
 }
@@ -1420,6 +1466,7 @@ impl WorkerPool {
             min_allocated_kv_blocks,
             kv_block_payload_bytes_per_rank,
             pack_cache_status,
+            vision_embed_cache: RwLock::new(None),
             worker_spin_us,
             shut_down: AtomicBool::new(false),
         };
@@ -1465,6 +1512,7 @@ impl WorkerPool {
         }
 
         let before = self.total_graph_captures();
+        let has_gdn = config.geometry().num_gdn_layers > 0;
         for (num_seqs, toks_per_seq, greedy) in shapes {
             let sampling = if greedy {
                 SamplingParams {
@@ -1493,7 +1541,8 @@ impl WorkerPool {
                     is_final_prefill_chunk: true,
                     block_table: vec![0i32],
                     slot_mapping: (4i64..(4 + toks_per_seq) as i64).collect(),
-                    gdn_state_slot: s as i32,
+                    gdn_state_slot: if has_gdn { s as i32 } else { -1 },
+                    swa_ring_slot: if has_gdn { -1 } else { s as i32 },
                     ckpt_offset: -1,
                     ckpt_slot: -1,
                     prev_accepted_slot_idx: 0,
@@ -1506,6 +1555,7 @@ impl WorkerPool {
                     },
                     sampling: sampling.clone(),
                     vision_token_positions: Vec::new(),
+                    mrope_position_delta: 0,
                 });
             }
             let plan = StepPlan {
@@ -1601,6 +1651,8 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
         guard.first_error = None;
         self.shared.generation.store(next_gen, Ordering::Release);
         self.shared.work_cv.notify_all();
@@ -1699,6 +1751,8 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
         guard.first_error = None;
         self.shared.generation.store(next_gen, Ordering::Release);
         self.shared.work_cv.notify_all();
@@ -1781,6 +1835,8 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op = vec![0usize; ops.len()];
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
         guard.first_error = None;
         self.shared.generation.store(next_gen, Ordering::Release);
         self.shared.work_cv.notify_all();
@@ -1817,6 +1873,312 @@ impl WorkerPool {
             ));
         }
         Ok(bytes_per_op)
+    }
+
+    /// Broadcast shared L3 V5 SSD store + coordinator handle to every TP rank.
+    pub fn attach_shared_ssd_v5(&self, shared: Arc<dyn Any + Send + Sync>) -> Result<()> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool::attach_shared_ssd_v5 called after shutdown".to_string(),
+            ));
+        }
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = self
+                .shared
+                .mu
+                .lock()
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown {
+            return Err(Sm75Error::Internal(
+                "WorkerPool is shutting down".to_string(),
+            ));
+        }
+        if guard.poisoned || self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = guard
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::AttachSharedSsdV5 { shared });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+
+        let is_poisoned = guard.poisoned
+            || self.shared.poisoned.load(Ordering::Acquire)
+            || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
+        let aborted = guard.shutdown && guard.completed_ranks < self.shared.world_size;
+        let err = guard.first_error.take();
+        guard.command = None;
+        drop(guard);
+
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        if is_poisoned {
+            return Err(Sm75Error::Internal(format!(
+                "WorkerPool poisoned during attach_shared_ssd_v5 generation {next_gen}"
+            )));
+        }
+        if aborted {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shut down during attach_shared_ssd_v5".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Broadcast non-blocking L3 V5 SSD checkpoint export across all TP ranks using a live
+    /// sequence `state_slot` (and/or `swa_ring_slot`).
+    /// Returns `Ok(true)` if any rank admitted the export, `Ok(false)` on skip / backpressure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_ssd_v5_checkpoint(
+        &self,
+        identity_key: &str,
+        checkpoint_key: &str,
+        token_len: u32,
+        is_on_grid: bool,
+        block_ids: &[i32],
+        state_slot: i32,
+        swa_ring_slot: i32,
+    ) -> Result<bool> {
+        self.export_ssd_v5_checkpoint_with_slot_kind(
+            identity_key,
+            checkpoint_key,
+            token_len,
+            is_on_grid,
+            block_ids,
+            state_slot,
+            swa_ring_slot,
+            false,
+        )
+    }
+
+    /// Broadcast non-blocking L3 V5 SSD checkpoint export across all TP ranks, distinguishing
+    /// a Pool 3 checkpoint bank slot (`is_pool3_ckpt_slot = true`, encoded via
+    /// [`encode_pool3_ckpt_state_slot`] so un-updated runners fail closed with `Ok(false)` instead
+    /// of reading the wrong live slot) from a live sequence `gdn_state_slot` (`false`).
+    /// Returns `Ok(true)` if any rank admitted the export, `Ok(false)` on skip / backpressure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_ssd_v5_checkpoint_with_slot_kind(
+        &self,
+        identity_key: &str,
+        checkpoint_key: &str,
+        token_len: u32,
+        is_on_grid: bool,
+        block_ids: &[i32],
+        state_slot: i32,
+        swa_ring_slot: i32,
+        is_pool3_ckpt_slot: bool,
+    ) -> Result<bool> {
+        if is_pool3_ckpt_slot && encode_pool3_ckpt_state_slot(state_slot).is_none() {
+            return Ok(false);
+        }
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool::export_ssd_v5_checkpoint called after shutdown".to_string(),
+            ));
+        }
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = self
+                .shared
+                .mu
+                .lock()
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown {
+            return Err(Sm75Error::Internal(
+                "WorkerPool is shutting down".to_string(),
+            ));
+        }
+        if guard.poisoned || self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = guard
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::ExportSsdV5 {
+            identity_key: identity_key.to_string(),
+            checkpoint_key: checkpoint_key.to_string(),
+            token_len,
+            is_on_grid,
+            block_ids: block_ids.to_vec(),
+            state_slot,
+            swa_ring_slot,
+            is_pool3_ckpt_slot,
+        });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+
+        let is_poisoned = guard.poisoned
+            || self.shared.poisoned.load(Ordering::Acquire)
+            || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
+        let aborted = guard.shutdown && guard.completed_ranks < self.shared.world_size;
+        let err = guard.first_error.take();
+        let exported = guard.ssd_exported_any;
+        guard.command = None;
+        drop(guard);
+
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        if is_poisoned {
+            return Err(Sm75Error::Internal(format!(
+                "WorkerPool poisoned during export_ssd_v5_checkpoint generation {next_gen}"
+            )));
+        }
+        if aborted {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shut down during export_ssd_v5_checkpoint".to_string(),
+            ));
+        }
+        Ok(exported)
+    }
+
+    /// Broadcast L3 V5 SSD checkpoint restore across all TP ranks.
+    /// Returns the minimum restored token count across all ranks (`0` on miss / skip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_ssd_v5_checkpoint(
+        &self,
+        identity_key: &str,
+        checkpoint_key: &str,
+        token_len: u32,
+        block_ids: &[i32],
+        state_slot: i32,
+        swa_ring_slot: i32,
+    ) -> Result<u32> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(Sm75Error::Internal(
+                "WorkerPool::restore_ssd_v5_checkpoint called after shutdown".to_string(),
+            ));
+        }
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = self
+                .shared
+                .mu
+                .lock()
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let mut guard = self.shared.mu.lock();
+        if guard.shutdown {
+            return Err(Sm75Error::Internal(
+                "WorkerPool is shutting down".to_string(),
+            ));
+        }
+        if guard.poisoned || self.shared.poisoned.load(Ordering::Acquire) {
+            let msg = guard
+                .first_error
+                .clone()
+                .unwrap_or_else(|| "WorkerPool is poisoned by a worker panic".to_string());
+            return Err(Sm75Error::Internal(msg));
+        }
+
+        let next_gen = guard.generation + 1;
+        guard.generation = next_gen;
+        guard.command = Some(WorkerCommand::RestoreSsdV5 {
+            identity_key: identity_key.to_string(),
+            checkpoint_key: checkpoint_key.to_string(),
+            token_len,
+            block_ids: block_ids.to_vec(),
+            state_slot,
+            swa_ring_slot,
+        });
+        guard.completed_ranks = 0;
+        guard.rank0_output = None;
+        guard.pool3_completed = None;
+        guard.kv_dma_bytes_per_op.clear();
+        guard.ssd_exported_any = false;
+        guard.ssd_restored_tokens = None;
+        guard.first_error = None;
+        self.shared.generation.store(next_gen, Ordering::Release);
+        self.shared.work_cv.notify_all();
+
+        while guard.completed_ranks < self.shared.world_size
+            && !guard.shutdown
+            && !guard.poisoned
+            && !self.shared.poisoned.load(Ordering::Acquire)
+            && self.shared.failed_gen.load(Ordering::Acquire) != next_gen
+        {
+            self.shared.done_cv.wait(&mut guard);
+        }
+
+        let is_poisoned = guard.poisoned
+            || self.shared.poisoned.load(Ordering::Acquire)
+            || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
+        let aborted = guard.shutdown && guard.completed_ranks < self.shared.world_size;
+        let err = guard.first_error.take();
+        let restored = guard.ssd_restored_tokens.unwrap_or(0);
+        guard.command = None;
+        drop(guard);
+
+        if let Some(msg) = err {
+            return Err(Sm75Error::Internal(msg));
+        }
+        if is_poisoned {
+            return Err(Sm75Error::Internal(format!(
+                "WorkerPool poisoned during restore_ssd_v5_checkpoint generation {next_gen}"
+            )));
+        }
+        if aborted {
+            return Err(Sm75Error::Internal(
+                "WorkerPool shut down during restore_ssd_v5_checkpoint".to_string(),
+            ));
+        }
+        Ok(restored)
     }
 
     /// Wait until every GPU worker thread has parked on the idle condvar (0% spin -> P8 idle).
@@ -1923,6 +2285,27 @@ impl WorkerPool {
     /// Rank-0 `.sm75pack` v2 warm-cache status recorded during model load for `/metrics`.
     pub fn pack_cache_status(&self) -> Option<&PackCacheStatus> {
         self.pack_cache_status.as_ref()
+    }
+
+    /// Attach or replace the shared Rank-0 `VisionEmbedCache` used for async ViT pre-encoding.
+    pub fn set_vision_embed_cache(&self, cache: Option<Arc<VisionEmbedCache>>) {
+        *self.vision_embed_cache.write() = cache;
+    }
+
+    /// Retrieve the shared Rank-0 `VisionEmbedCache` attached to this worker pool.
+    pub fn vision_embed_cache(&self) -> Option<Arc<VisionEmbedCache>> {
+        self.vision_embed_cache.read().clone()
+    }
+
+    /// Launch non-blocking Rank-0 ViT pre-encoding backed by this pool's `VisionEmbedCache`.
+    /// Runs strictly once on Rank-0's shared cache instead of duplicating across all TP ranks.
+    pub fn spawn_rank0_preencode_vision(
+        &self,
+        encoder: Arc<Qwen3VisionTransformer>,
+        images: Vec<DecodedImage>,
+    ) -> VisionPreencodeHandle {
+        let cache = self.vision_embed_cache();
+        spawn_preencode_vision(encoder, images, cache)
     }
 
     pub fn total_steps_executed(&self) -> u64 {
@@ -2266,7 +2649,8 @@ fn worker_thread_inner(
         let (plan, grammar_hook) = match cmd {
             WorkerCommand::ExecutePool3Ops(ops) => {
                 let res = model.execute_pool3_ops(&ops);
-                if res.is_err() {
+                let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
+                if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
@@ -2275,6 +2659,18 @@ fn worker_thread_inner(
                         guard.pool3_completed = Some(match guard.pool3_completed {
                             Some(prev) => prev.min(done),
                             None => done,
+                        });
+                    }
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            rank,
+                            device_id,
+                            error = %msg,
+                            "skipping Pool 3 cache op due to CapacityUnavailable"
+                        );
+                        guard.pool3_completed = Some(match guard.pool3_completed {
+                            Some(prev) => prev.min(0),
+                            None => 0,
                         });
                     }
                     Err(err) => {
@@ -2294,7 +2690,8 @@ fn worker_thread_inner(
             }
             WorkerCommand::ExecuteKvBlockDma(ops) => {
                 let res = model.execute_kv_block_dma(&ops);
-                if res.is_err() {
+                let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
+                if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
@@ -2315,6 +2712,169 @@ fn worker_thread_inner(
                                 *dst = dst.saturating_add(src);
                             }
                         }
+                    }
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            rank,
+                            device_id,
+                            error = %msg,
+                            "skipping KV block DMA cache write due to CapacityUnavailable"
+                        );
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::AttachSharedSsdV5 {
+                shared: ssd_shared,
+            } => {
+                let res = model.attach_shared_ssd_v5(Arc::clone(&ssd_shared));
+                let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
+                if res.is_err() && !is_cap_skip {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(()) => {}
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            rank,
+                            device_id,
+                            error = %msg,
+                            "skipping AttachSharedSsdV5 due to CapacityUnavailable"
+                        );
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::ExportSsdV5 {
+                identity_key,
+                checkpoint_key,
+                token_len,
+                is_on_grid,
+                block_ids,
+                state_slot,
+                swa_ring_slot,
+                is_pool3_ckpt_slot,
+            } => {
+                let res = if is_pool3_ckpt_slot {
+                    match encode_pool3_ckpt_state_slot(state_slot) {
+                        Some(encoded_slot) => model.export_ssd_v5_checkpoint(
+                            &identity_key,
+                            &checkpoint_key,
+                            token_len,
+                            is_on_grid,
+                            &block_ids,
+                            encoded_slot,
+                            swa_ring_slot,
+                        ),
+                        None => Ok(false),
+                    }
+                } else {
+                    model.export_ssd_v5_checkpoint(
+                        &identity_key,
+                        &checkpoint_key,
+                        token_len,
+                        is_on_grid,
+                        &block_ids,
+                        state_slot,
+                        swa_ring_slot,
+                    )
+                };
+                let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
+                if res.is_err() && !is_cap_skip {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(admitted) => {
+                        guard.ssd_exported_any |= admitted;
+                    }
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            rank,
+                            device_id,
+                            error = %msg,
+                            "skipping ExportSsdV5 cache write due to CapacityUnavailable"
+                        );
+                    }
+                    Err(err) => {
+                        if guard.first_error.is_none() {
+                            guard.first_error =
+                                Some(format!("rank={rank} dev={device_id}: {err}"));
+                        }
+                    }
+                }
+                guard.completed_ranks += 1;
+                if guard.completed_ranks == shared.world_size {
+                    shared.done_cv.notify_one();
+                }
+                active_gen_cell.store(0, Ordering::Release);
+                panic_guard.set_active_gen(0);
+                continue;
+            }
+            WorkerCommand::RestoreSsdV5 {
+                identity_key,
+                checkpoint_key,
+                token_len,
+                block_ids,
+                state_slot,
+                swa_ring_slot,
+            } => {
+                let res = model.restore_ssd_v5_checkpoint(
+                    &identity_key,
+                    &checkpoint_key,
+                    token_len,
+                    &block_ids,
+                    state_slot,
+                    swa_ring_slot,
+                );
+                let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
+                if res.is_err() && !is_cap_skip {
+                    shared.alloc_barrier.abort_gen(seen_gen);
+                }
+                let mut guard = shared.mu.lock();
+                match res {
+                    Ok(toks) => {
+                        guard.ssd_restored_tokens = Some(match guard.ssd_restored_tokens {
+                            Some(prev) => prev.min(toks),
+                            None => toks,
+                        });
+                    }
+                    Err(Sm75Error::CapacityUnavailable(msg)) => {
+                        tracing::warn!(
+                            rank,
+                            device_id,
+                            error = %msg,
+                            "skipping RestoreSsdV5 due to CapacityUnavailable"
+                        );
+                        guard.ssd_restored_tokens = Some(match guard.ssd_restored_tokens {
+                            Some(prev) => prev.min(0),
+                            None => 0,
+                        });
                     }
                     Err(err) => {
                         if guard.first_error.is_none() {

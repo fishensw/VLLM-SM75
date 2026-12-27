@@ -12,6 +12,8 @@ pub enum Sm75Error {
     Loader(String),
     #[error("KV cache exhausted: {0}")]
     OutOfKvBlocks(String),
+    #[error("capacity unavailable: {0}")]
+    CapacityUnavailable(String),
     #[error("tokenizer error: {0}")]
     Tokenizer(String),
     #[error("vision error: {0}")]

@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# VLLM-SM75-RT v0.2.0.0 Pure-RT Standard Image (Target ~1.05 GB <= 1.4 GB)
-# ZERO Python, ZERO PyTorch, ZERO vLLM — pure Rust `sm75-rt` + AOT SM75 CUDA kernels + CUDA 13.2.1 runtime libs + libnccl2 + nvidia-pstated.
+# VLLM-SM75-RT v0.2.1 Standard Image (Target ~1.15 GB <= 1.40 GB)
+# ZERO Python, ZERO PyTorch, ZERO vLLM — sm75-rt binary + AOT SM75 CUDA kernels + CUDA 13.2.1 runtime libs + libnccl2 + nvidia-pstated + offline ffmpeg/ffprobe.
 #
 # Build context MUST be the repository root:
-#   docker build -f rt/docker/Dockerfile.rt-standard -t vllm-sm75-rt:v0.2.0.0-standard .
+#   docker build -f rt/docker/Dockerfile.rt-standard -t vllm-sm75-rt:v0.2.1-standard .
 #
 # Fast offline Rust (e.g. sm75-rt-dev:latest w/ rustc 1.100.1+ for llguidance 1.11 and optional /cargo-home) + single-model Humming build example:
 #   docker build -f rt/docker/Dockerfile.rt-standard \
@@ -11,7 +11,7 @@
 #     --build-arg RUST_BASE_IMAGE=sm75-rt-dev:latest \
 #     --build-arg CARGO_FLAGS=--offline \
 #     --build-arg HUMMING_PROFILES=qwen4_nvfp4 \
-#     -t vllm-sm75-rt:v0.2.0.0-standard .
+#     -t vllm-sm75-rt:v0.2.1-standard .
 #
 # Optional persistent .sm75pack v2 warm-start cache volume at runtime:
 #   -v /host/sm75-pack:/var/cache/sm75-pack
@@ -19,7 +19,8 @@
 ARG AOT_BASE_IMAGE=vllm-sm75:v0.1.8
 ARG RUST_BASE_IMAGE=rust:1.87-slim-bookworm
 ARG CUDA_RUNTIME_IMAGE=ubuntu:24.04
-ARG VERSION_TAG=v0.2.0.0-standard
+ARG VERSION_TAG=v0.2.1-standard
+ARG SM75_RT_RELEASE_VERSION=0.2.1
 ARG MAX_JOBS=8
 ARG CARGO_FLAGS=
 ARG CARGO_HOME_DIR=
@@ -148,7 +149,7 @@ RUN set -eux; \
       --json-report /build/out/tier0_aot_audit.json
 
 # =============================================================================
-# Stage 2: Pure-Rust `sm75-rt` Release Builder
+# Stage 2: Rust `sm75-rt` Release Builder
 # Works with `rust:1.87-slim-bookworm` and pre-warmed `sm75-rt-dev:latest`
 # (rustc 1.100.1+ supporting llguidance 1.11, optional pre-packaged /cargo-home).
 # =============================================================================
@@ -157,8 +158,10 @@ USER root
 ARG MAX_JOBS
 ARG CARGO_FLAGS
 ARG CARGO_HOME_DIR
+ARG SM75_RT_RELEASE_VERSION=0.2.1
 
-ENV PATH="/root/.cargo/bin:/usr/local/cargo/bin:${PATH}"
+ENV PATH="/root/.cargo/bin:/usr/local/cargo/bin:${PATH}" \
+    SM75_RT_RELEASE_VERSION=${SM75_RT_RELEASE_VERSION}
 
 WORKDIR /build/rt
 
@@ -193,7 +196,35 @@ RUN set -eux; \
       --json-report /build/out/tier0_final_gate.json
 
 # =============================================================================
-# Stage 4: Minimal Pure-RT Runtime Image (~1.05 GB <= 1.4 GB, ZERO Python / PyTorch / vLLM)
+# Stage 3b: Offline Zero-APT ffmpeg + ffprobe Bundle (from AOT_BASE_IMAGE)
+# =============================================================================
+FROM aot-builder AS ffmpeg-pack
+RUN set -eux; \
+    test -x /usr/bin/ffmpeg; \
+    test -x /usr/bin/ffprobe; \
+    mkdir -p /out/ffmpeg/bin /out/ffmpeg/lib; \
+    install -m 0755 /usr/bin/ffmpeg /out/ffmpeg/bin/ffmpeg; \
+    install -m 0755 /usr/bin/ffprobe /out/ffmpeg/bin/ffprobe; \
+    for bin in /usr/bin/ffmpeg /usr/bin/ffprobe; do \
+      ldd "${bin}" | awk '/=> \// {print $3}' | sort -u | while read -r so; do \
+        [ -f "${so}" ] || continue; \
+        base="$(basename "${so}")"; \
+        case "${base}" in \
+          ld-linux*.so*|libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libgcc_s.so.*|libstdc++.so.*|libgomp.so.*|libcuda.so*|libnvidia-*.so*|libcudart.so*|libcublas*.so*|libnccl.so*) \
+            continue ;; \
+        esac; \
+        if [ ! -e "/out/ffmpeg/lib/${base}" ]; then \
+          real="$(readlink -f "${so}")"; \
+          [ -f "${real}" ] || continue; \
+          install -m 0755 "${real}" "/out/ffmpeg/lib/${base}"; \
+        fi; \
+      done; \
+    done; \
+    ls -la /out/ffmpeg/bin; \
+    du -sh /out/ffmpeg /out/ffmpeg/lib
+
+# =============================================================================
+# Stage 4: Minimal SM75-RT Runtime Image (~1.15 GB <= 1.40 GB, ZERO Python / PyTorch / vLLM)
 # =============================================================================
 FROM ${CUDA_RUNTIME_IMAGE} AS final
 USER root
@@ -202,6 +233,7 @@ ARG VERSION_TAG
 # 100% offline-ready runtime layer: ZERO apt-get, ZERO Python, ZERO PyTorch, ZERO vLLM!
 COPY --from=aot-builder /build/out/libgomp.so.1 /usr/local/lib/libgomp.so.1
 COPY --from=aot-builder /build/out/ssl/ /etc/ssl/certs/
+COPY --from=ffmpeg-pack /out/ffmpeg /opt/sm75-ffmpeg
 
 # Copy ONLY verified sm75-rt binary, AOT CUDA .so libraries, minimal CUDA 13.2.1 runtime libs, libnccl.so.2, nvidia-pstated, manifests, and pure-bash pstate hook
 COPY --from=rust-builder /build/out/sm75-rt /usr/local/bin/sm75-rt
@@ -228,7 +260,7 @@ if [[ "${SM75_PSTATE_DISABLE:-0}" == "1" || "${POWER_MODE:-pstate}" != "pstate" 
   exec /usr/local/bin/sm75-rt "$@"
 fi
 case "${1:-}" in
-  doctor|plan|audit-ptx)
+  doctor|plan|audit-ptx|pcie-throughput)
     exec /usr/local/bin/sm75-rt "$@"
     ;;
 esac
@@ -342,6 +374,21 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/sm75-rt /usr/local/bin/nvidia-pstated /opt/vllm-sm75/pstate-supervisor.sh /opt/vllm-sm75/rt-pstate-entrypoint.sh; \
     printf '%s\n' '/usr/local/nvidia/lib64' '/usr/local/nvidia/lib' '/usr/local/lib' > /etc/ld.so.conf.d/sm75-rt.conf; \
     ldconfig; \
+    # Deduplicate bundled ffmpeg shared libraries against base ubuntu:24.04 & /usr/local/lib
+    for so in /opt/sm75-ffmpeg/lib/*; do \
+      [ -e "${so}" ] || continue; \
+      base="$(basename "${so}")"; \
+      if [ -e "/lib/x86_64-linux-gnu/${base}" ] || [ -e "/usr/lib/x86_64-linux-gnu/${base}" ] || [ -e "/usr/local/lib/${base}" ]; then \
+        rm -f "${so}"; \
+      fi; \
+    done; \
+    printf '#!/bin/sh\nLD_LIBRARY_PATH="/opt/sm75-ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec /opt/sm75-ffmpeg/bin/ffmpeg "$@"\n' > /usr/local/bin/ffmpeg; \
+    printf '#!/bin/sh\nLD_LIBRARY_PATH="/opt/sm75-ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec /opt/sm75-ffmpeg/bin/ffprobe "$@"\n' > /usr/local/bin/ffprobe; \
+    chmod 0755 /usr/local/bin/ffmpeg /usr/local/bin/ffprobe; \
+    ! LD_LIBRARY_PATH=/opt/sm75-ffmpeg/lib ldd /opt/sm75-ffmpeg/bin/ffmpeg | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
+    ! LD_LIBRARY_PATH=/opt/sm75-ffmpeg/lib ldd /opt/sm75-ffmpeg/bin/ffprobe | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
+    /usr/local/bin/ffmpeg -version >/dev/null && /usr/local/bin/ffprobe -version >/dev/null; \
+    echo "[VERIFY] OFFLINE_FFMPEG_OK"; \
     # Hard build-time guarantees: ZERO Python, ZERO PyTorch/vLLM linkage, NCCL + CUDA runtime present, valid config check
     ! command -v python3 >/dev/null 2>&1; \
     ! find /usr /opt -maxdepth 4 \( -name 'libtorch*' -o -name 'libc10*' -o -name 'libaten*' \) | grep -q .; \
@@ -388,7 +435,7 @@ ENV SM75_EDITION=rt-standard \
 
 LABEL org.opencontainers.image.title="VLLM-SM75-RT Standard" \
       org.opencontainers.image.version="${VERSION_TAG}" \
-      org.opencontainers.image.description="Pure-Rust + AOT CUDA SM75 inference runtime with bundled libnccl2 (ZERO Python, ZERO PyTorch, ZERO vLLM)" \
+      org.opencontainers.image.description="SM75-RT inference runtime with bundled libnccl2 (ZERO Python, ZERO PyTorch, ZERO vLLM)" \
       org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
       io.vllm-sm75.release="${VERSION_TAG}" \
       io.vllm-sm75.engine="sm75-rt" \

@@ -1,5 +1,6 @@
-//! 3D Interleaved-MRoPE `(T, H, W)` position ID construction for mixed text + up-to-8-image
-//! prompts AND 2D ViT RoPE `(cos, sin)` frequency tables for `head_dim = 72` (Qwen4/Qwen3.8 ViT).
+//! 3D Interleaved-MRoPE `(T, H, W)` position ID construction for mixed text + multi-image
+//! (up to 128 images) prompts AND 2D ViT RoPE `(cos, sin)` frequency tables for `head_dim = 72`
+//! (Qwen4/Qwen3.8 ViT).
 
 use sm75_core::{Result, Sm75Error};
 
@@ -19,6 +20,8 @@ pub const DEFAULT_VISION_START_TOKEN_ID: u32 = 151_652;
 pub const DEFAULT_VISION_END_TOKEN_ID: u32 = 151_653;
 /// Default Qwen3 / Qwen4 `<|image_pad|>` special token ID (override from tokenizer when loaded).
 pub const DEFAULT_IMAGE_PAD_TOKEN_ID: u32 = 151_655;
+/// Default Qwen3 / Qwen4 `<|video_pad|>` special token ID (override from tokenizer when loaded).
+pub const DEFAULT_VIDEO_PAD_TOKEN_ID: u32 = 151_656;
 
 fn validate_grid_thw(grid_thw: &[[u32; 3]], spatial_merge_size: u32) -> Result<()> {
     if spatial_merge_size == 0 {
@@ -42,18 +45,20 @@ fn validate_grid_thw(grid_thw: &[[u32; 3]], spatial_merge_size: u32) -> Result<(
 }
 
 /// Build exact 3D Interleaved-MRoPE `(T, H, W)` position IDs (`[Vec<i32>; 3]`) for a mixed
-/// text + up-to-8-image prompt.
+/// text + multi-image + video prompt matching any visual pad token ID in `pad_token_ids`
+/// (e.g. `&[sp.image_pad, sp.video_pad]`).
 ///
 /// Rules (matching Qwen2.5-VL / Qwen3-VL / Qwen4 `get_rope_index`):
 /// - Text tokens (including `<|vision_start|>` and `<|vision_end|>`) advance `(T, H, W)`
 ///   identically as `(base, base, base)`, then increment `base += 1`.
-/// - Each image's merged visual token span (`<|image_pad|>` repeated `T * (H/m) * (W/m)` times)
-///   populates `T = base + t`, `H = base + row`, `W = base + col` in row-major order over
-///   `(T_merged, H_merged, W_merged)`, then advances `base += max(T_merged, H_merged, W_merged)`.
-pub fn build_mrope_3d_positions(
+/// - Each visual item's merged token span (contiguous identical pad tokens matching an entry in
+///   `pad_token_ids`, repeated `T * (H/m) * (W/m)` times) populates `T = base + t`,
+///   `H = base + row`, `W = base + col` in row-major order over `(T_merged, H_merged, W_merged)`,
+///   then advances `base += max(T_merged, H_merged, W_merged)`.
+pub fn build_mrope_3d_positions_multi(
     token_ids: &[u32],
-    image_token_id: u32,
-    vision_start_token_id: u32,
+    pad_token_ids: &[u32],
+    vision_start_id: u32,
     grid_thw: &[[u32; 3]],
     spatial_merge_size: u32,
 ) -> Result<[Vec<i32>; 3]> {
@@ -70,10 +75,11 @@ pub fn build_mrope_3d_positions(
 
     while i < len {
         let tok = token_ids[i];
-        if tok == image_token_id {
+        if pad_token_ids.contains(&tok) {
+            let active_pad = tok;
             let Some(&[t_grid, h_grid, w_grid]) = grid_thw.get(img_idx) else {
                 return Err(Sm75Error::Vision(format!(
-                    "unexpected image_token_id ({image_token_id}) at token index {i}: only {} grid_thw entries provided",
+                    "unexpected visual pad token_id ({active_pad}) at token index {i}: only {} grid_thw entries provided",
                     grid_thw.len()
                 )));
             };
@@ -85,14 +91,14 @@ pub fn build_mrope_3d_positions(
             if i + expected > len
                 || !token_ids[i..i + expected]
                     .iter()
-                    .all(|&id| id == image_token_id)
+                    .all(|&id| id == active_pad)
             {
                 let mut actual = 0usize;
-                while i + actual < len && token_ids[i + actual] == image_token_id {
+                while i + actual < len && token_ids[i + actual] == active_pad {
                     actual += 1;
                 }
                 return Err(Sm75Error::Vision(format!(
-                    "image[{img_idx}] token span mismatch at index {i}: expected {expected} image_pad tokens for merged grid ({llm_t}, {llm_h}, {llm_w}), found {actual}"
+                    "visual[{img_idx}] token span mismatch at index {i}: expected {expected} pad tokens (id={active_pad}) for merged grid ({llm_t}, {llm_h}, {llm_w}), found {actual}"
                 )));
             }
 
@@ -110,13 +116,13 @@ pub fn build_mrope_3d_positions(
             i += expected;
             img_idx += 1;
         } else {
-            if tok == vision_start_token_id
+            if tok == vision_start_id
                 && i + 1 < len
-                && token_ids[i + 1] == image_token_id
+                && pad_token_ids.contains(&token_ids[i + 1])
                 && img_idx >= grid_thw.len()
             {
                 return Err(Sm75Error::Vision(format!(
-                    "vision_start_token_id ({vision_start_token_id}) at index {i} precedes image_pad with no remaining grid_thw entry"
+                    "vision_start_token_id ({vision_start_id}) at index {i} precedes visual pad with no remaining grid_thw entry"
                 )));
             }
             pos_t.push(base);
@@ -129,12 +135,30 @@ pub fn build_mrope_3d_positions(
 
     if img_idx != grid_thw.len() {
         return Err(Sm75Error::Vision(format!(
-            "grid_thw count mismatch: consumed {img_idx} image(s) from token_ids, but {} grid_thw entries were supplied",
+            "grid_thw count mismatch: consumed {img_idx} visual span(s) from token_ids, but {} grid_thw entries were supplied",
             grid_thw.len()
         )));
     }
 
     Ok([pos_t, pos_h, pos_w])
+}
+
+/// Build exact 3D Interleaved-MRoPE `(T, H, W)` position IDs (`[Vec<i32>; 3]`) for a mixed
+/// text + multi-image (up to 128 images) prompt.
+pub fn build_mrope_3d_positions(
+    token_ids: &[u32],
+    image_token_id: u32,
+    vision_start_token_id: u32,
+    grid_thw: &[[u32; 3]],
+    spatial_merge_size: u32,
+) -> Result<[Vec<i32>; 3]> {
+    build_mrope_3d_positions_multi(
+        token_ids,
+        &[image_token_id],
+        vision_start_token_id,
+        grid_thw,
+        spatial_merge_size,
+    )
 }
 
 /// Build 3D MRoPE `(T, H, W)` position IDs for concatenated merged visual tokens alone
@@ -191,6 +215,27 @@ pub fn compute_mrope_position_delta(mrope_pos_ids: &[Vec<i32>; 3]) -> i32 {
 }
 
 /// Build exact 3D Interleaved-MRoPE `(T, H, W)` position IDs together with the autoregressive
+/// decode `mrope_position_delta = max(pos_ids) + 1 - seq_len`, matching any visual pad token
+/// in `pad_token_ids` (e.g. `&[sp.image_pad, sp.video_pad]`).
+pub fn build_mrope_3d_positions_with_delta_multi(
+    token_ids: &[u32],
+    pad_token_ids: &[u32],
+    vision_start_id: u32,
+    grid_thw: &[[u32; 3]],
+    spatial_merge_size: u32,
+) -> Result<([Vec<i32>; 3], i32)> {
+    let pos = build_mrope_3d_positions_multi(
+        token_ids,
+        pad_token_ids,
+        vision_start_id,
+        grid_thw,
+        spatial_merge_size,
+    )?;
+    let delta = compute_mrope_position_delta(&pos);
+    Ok((pos, delta))
+}
+
+/// Build exact 3D Interleaved-MRoPE `(T, H, W)` position IDs together with the autoregressive
 /// decode `mrope_position_delta = max(pos_ids) + 1 - seq_len`.
 pub fn build_mrope_3d_positions_with_delta(
     token_ids: &[u32],
@@ -199,15 +244,13 @@ pub fn build_mrope_3d_positions_with_delta(
     grid_thw: &[[u32; 3]],
     spatial_merge_size: u32,
 ) -> Result<([Vec<i32>; 3], i32)> {
-    let pos = build_mrope_3d_positions(
+    build_mrope_3d_positions_with_delta_multi(
         token_ids,
-        image_token_id,
+        &[image_token_id],
         vision_start_token_id,
         grid_thw,
         spatial_merge_size,
-    )?;
-    let delta = compute_mrope_position_delta(&pos);
-    Ok((pos, delta))
+    )
 }
 
 /// Seamless 3D MRoPE `(T, H, W)` position for an autoregressive decode token at logical sequence

@@ -32,7 +32,8 @@ export class OnDemandVerifiers {
    channel.on('message',m=>this.message(channel,m));
    channel.on('close',reason=>{
     if(this.channel!==channel)return;this.channel=null;clearInterval(this.heartbeat);this.probeResult=null;
-    for(const {reject,timer}of this.pending.values()){clearTimeout(timer);reject(Error('按需执行启动器连接中断：'+reason));}this.pending.clear();
+    const detail=/ECONNRESET|EPIPE/i.test(String(reason||''))?'宿主机按需执行启动器拒绝了当前容器（容器名或镜像已更新但宿主机启动器仍绑定旧实例，请重新绑定宿主机 benchlocal 实例）':reason;
+    for(const {reject,timer}of this.pending.values()){clearTimeout(timer);reject(Error('按需执行启动器连接中断：'+detail));}this.pending.clear();
     for(const item of this.models.values())item.abort();this.models.clear();
     if(this.runId&&!this.expectedClose)void Promise.resolve().then(()=>this.onFailure('按需执行服务连接中断')).catch(()=>{});
    });

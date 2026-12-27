@@ -1,11 +1,15 @@
 use crate::bpe::Sm75Tokenizer;
-use crate::special::{TOK_IMAGE_PAD, TOK_VISION_END, TOK_VISION_START};
+use crate::special::{
+    TOK_AUDIO_END, TOK_AUDIO_PAD, TOK_AUDIO_START, TOK_IMAGE_PAD, TOK_MUSE_EOM, TOK_MUSE_EOT,
+    TOK_MUSE_IMAGE, TOK_MUSE_IMAGE_END, TOK_MUSE_IMAGE_START, TOK_MUSE_MESSAGE, TOK_MUSE_START,
+    TOK_MUSE_VIDEO, TOK_VIDEO_PAD, TOK_VISION_END, TOK_VISION_START,
+};
 use serde::{Deserialize, Serialize};
 use sm75_core::{Result, Sm75Error};
 use std::collections::HashMap;
 
-/// Maximum multimodal images per prompt supported by VLLM-SM75-RT.
-pub const MAX_IMAGES_PER_PROMPT: usize = 8;
+/// Hard maximum multimodal images per prompt supported by VLLM-SM75-RT.
+pub const MAX_IMAGES_PER_PROMPT: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolFunctionSpec {
@@ -113,16 +117,25 @@ pub struct ChatToolCall {
     pub arguments: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContentPart {
     Text(String),
     /// Placeholder for one image occupying `num_visual_tokens` `<|image_pad|>` tokens.
     Image {
         num_visual_tokens: usize,
     },
+    /// Placeholder for one video as `(midpoint_ts_sec, num_merged_tokens)` frame slices
+    /// matching `processing_qwen4.py`.
+    Video {
+        frame_tokens: Vec<(f32, usize)>,
+    },
+    /// Placeholder for one audio segment occupying `num_audio_tokens` `<|audio_pad|>` tokens.
+    Audio {
+        num_audio_tokens: usize,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     pub role: String,
     pub content: Vec<ContentPart>,
@@ -219,7 +232,7 @@ impl Default for ChatEncodingOptions {
             add_generation_prompt: true,
             prefill_think_open: false,
             tools: Vec::new(),
-            max_images_per_prompt: MAX_IMAGES_PER_PROMPT,
+            max_images_per_prompt: sm75_core::config::DEFAULT_MAX_IMAGES_PER_PROMPT as usize,
             default_image_tokens: 64,
         }
     }
@@ -229,7 +242,8 @@ impl Default for ChatEncodingOptions {
 pub struct EncodedChatPrompt {
     pub token_ids: Vec<u32>,
     pub image_count: usize,
-    /// Exact token offsets of every `<|image_pad|>` token in `token_ids`.
+    /// Exact token offsets of every visual placeholder (`<|image_pad|>`, `<|video_pad|>`,
+    /// or `<|patch|>`) in `token_ids`.
     pub vision_token_positions: Vec<u32>,
 }
 
@@ -373,7 +387,9 @@ fn normalize_messages_qwen4(
 fn trim_content_edges(parts: &mut [ContentPart]) {
     for part in parts.iter_mut() {
         match part {
-            ContentPart::Image { .. } => break,
+            ContentPart::Image { .. }
+            | ContentPart::Video { .. }
+            | ContentPart::Audio { .. } => break,
             ContentPart::Text(s) => {
                 let trimmed = s.trim_start();
                 if trimmed.is_empty() {
@@ -389,7 +405,9 @@ fn trim_content_edges(parts: &mut [ContentPart]) {
     }
     for part in parts.iter_mut().rev() {
         match part {
-            ContentPart::Image { .. } => break,
+            ContentPart::Image { .. }
+            | ContentPart::Video { .. }
+            | ContentPart::Audio { .. } => break,
             ContentPart::Text(s) => {
                 let trimmed = s.trim_end();
                 if trimmed.is_empty() {
@@ -473,8 +491,19 @@ impl<'a> Qwen4ChatEncoder<'a> {
         let sp = self.tokenizer.special_tokens();
         let nl = self.tokenizer.encode_ordinary("\n");
 
-        let mut token_ids = Vec::with_capacity(256 + image_count * opts.default_image_tokens);
-        let mut vision_token_positions = Vec::with_capacity(image_count * opts.default_image_tokens);
+        let video_tokens_est: usize = normalized
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .map(|p| match p {
+                ContentPart::Video { frame_tokens } => {
+                    frame_tokens.iter().map(|&(_, n)| n).sum::<usize>()
+                }
+                _ => 0,
+            })
+            .sum();
+        let vis_est = image_count * opts.default_image_tokens + video_tokens_est;
+        let mut token_ids = Vec::with_capacity(256 + vis_est);
+        let mut vision_token_positions = Vec::with_capacity(vis_est);
 
         let effort_norm = opts
             .reasoning_effort
@@ -523,7 +552,7 @@ impl<'a> Qwen4ChatEncoder<'a> {
         token_ids.extend_from_slice(&nl);
 
         let push_parts =
-            |parts: &[ContentPart], token_ids: &mut Vec<u32>, vis_pos: &mut Vec<u32>| {
+            |parts: &[ContentPart], token_ids: &mut Vec<u32>, vis_pos: &mut Vec<u32>| -> Result<()> {
                 for part in parts {
                     match part {
                         ContentPart::Text(t) => {
@@ -543,8 +572,39 @@ impl<'a> Qwen4ChatEncoder<'a> {
                             }
                             token_ids.push(sp.vision_end);
                         }
+                        ContentPart::Video { frame_tokens } => {
+                            let video_pad = sp.id_of(TOK_VIDEO_PAD).ok_or_else(|| {
+                                Sm75Error::Tokenizer(
+                                    "tokenizer does not define <|video_pad|> special token required for video input"
+                                        .to_string(),
+                                )
+                            })?;
+                            for &(ts_sec, n_tok) in frame_tokens {
+                                let ts_tag = format!("<{:.1} seconds>", ts_sec);
+                                // Strictly ordinary encoding for timestamp tags (anti-injection).
+                                token_ids.extend(self.tokenizer.encode_ordinary(&ts_tag));
+                                token_ids.push(sp.vision_start);
+                                for _ in 0..n_tok {
+                                    vis_pos.push(token_ids.len() as u32);
+                                    token_ids.push(video_pad);
+                                }
+                                token_ids.push(sp.vision_end);
+                            }
+                        }
+                        ContentPart::Audio { num_audio_tokens } => {
+                            if let (Some(a_start), Some(a_pad), Some(a_end)) =
+                                (sp.audio_start, sp.audio_pad, sp.audio_end)
+                            {
+                                token_ids.push(a_start);
+                                for _ in 0..*num_audio_tokens {
+                                    token_ids.push(a_pad);
+                                }
+                                token_ids.push(a_end);
+                            }
+                        }
                     }
                 }
+                Ok(())
             };
 
         for mut msg in normalized {
@@ -552,7 +612,7 @@ impl<'a> Qwen4ChatEncoder<'a> {
             token_ids.extend(self.tokenizer.encode_ordinary(&format!("{}\n", msg.role)));
 
             if msg.role == "tool" {
-                push_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                push_parts(&msg.content, &mut token_ids, &mut vision_token_positions)?;
                 token_ids.extend_from_slice(&nl);
             } else {
                 if msg.role == "assistant" {
@@ -567,7 +627,7 @@ impl<'a> Qwen4ChatEncoder<'a> {
                     trim_content_edges(&mut msg.content);
                 }
 
-                push_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                push_parts(&msg.content, &mut token_ids, &mut vision_token_positions)?;
 
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
                     for tc in &msg.tool_calls {
@@ -633,7 +693,7 @@ pub const DEFAULT_QWEN38_TEMPLATE: &str = concat!(
     "{% else %}",
     "{% if message.role == 'assistant' and message.reasoning_content is defined and message.reasoning_content %}<think>\n{{ message.reasoning_content }}\n</think>\n\n{% endif %}",
     "{% if message.content is string %}{{ message.content }}",
-    "{% else %}{% for part in message.content %}{% if part.type == 'text' %}{{ part.text }}{% elif part.type == 'image' %}{{ part.placeholder }}{% endif %}{% endfor %}{% endif %}",
+    "{% else %}{% for part in message.content %}{% if part.type == 'text' %}{{ part.text }}{% elif part.type == 'image' %}{{ part.placeholder }}{% elif part.type == 'video' %}{{ part.placeholder }}{% elif part.type == 'audio' %}{{ part.placeholder }}{% endif %}{% endfor %}{% endif %}",
     "{% if message.tool_calls %}{% for tc in message.tool_calls %}\n<tool_call>\n{{ tc | tojson }}\n</tool_call>{% endfor %}{% endif %}",
     "{% endif %}<|im_end|>\n",
     "{% endif -%}",
@@ -1134,6 +1194,14 @@ struct JinjaMessage {
     name: Option<String>,
 }
 
+struct RenderedTemplateInternal {
+    rendered: String,
+    raw_segments: Vec<String>,
+    image_token_counts: Vec<usize>,
+    video_specs: Vec<Vec<(f32, usize)>>,
+    audio_token_counts: Vec<usize>,
+}
+
 /// `minijinja`-based chat template renderer for Qwen3.8 (and custom HF `chat_template.jinja`).
 #[derive(Debug, Clone)]
 pub struct Qwen38ChatTemplate {
@@ -1174,8 +1242,8 @@ impl Qwen38ChatTemplate {
         messages: &[ChatMessage],
         opts: &ChatEncodingOptions,
     ) -> Result<String> {
-        let (rendered, _raw_segments, _img_counts) = self.render_internal(messages, opts, false)?;
-        Ok(rendered)
+        let internal = self.render_internal(messages, opts, false, true)?;
+        Ok(internal.rendered)
     }
 
     fn render_internal(
@@ -1183,11 +1251,14 @@ impl Qwen38ChatTemplate {
         messages: &[ChatMessage],
         opts: &ChatEncodingOptions,
         sentinelize_user_text: bool,
-    ) -> Result<(String, Vec<String>, Vec<usize>)> {
+        emit_audio_parts: bool,
+    ) -> Result<RenderedTemplateInternal> {
         let _ = validate_image_limit(messages, opts.max_images_per_prompt)?;
 
         let mut raw_segments: Vec<String> = Vec::new();
         let mut image_token_counts: Vec<usize> = Vec::new();
+        let mut video_specs: Vec<Vec<(f32, usize)>> = Vec::new();
+        let mut audio_token_counts: Vec<usize> = Vec::new();
         let sentinel_prefix = if sentinelize_user_text {
             let mut nonce = 0u64;
             loop {
@@ -1212,8 +1283,12 @@ impl Qwen38ChatTemplate {
         let jinja_messages: Vec<JinjaMessage> = messages
             .iter()
             .map(|m| {
-                let has_images = m.image_count() > 0;
-                let content = if !has_images {
+                let has_multimodal = m.content.iter().any(|p| match p {
+                    ContentPart::Text(_) => false,
+                    ContentPart::Image { .. } | ContentPart::Video { .. } => true,
+                    ContentPart::Audio { .. } => emit_audio_parts,
+                });
+                let content = if !has_multimodal {
                     serde_json::Value::String(push_raw_segment(
                         &mut raw_segments,
                         &sentinel_prefix,
@@ -1224,8 +1299,8 @@ impl Qwen38ChatTemplate {
                     let parts: Vec<serde_json::Value> = m
                         .content
                         .iter()
-                        .map(|part| match part {
-                            ContentPart::Text(t) => serde_json::json!({
+                        .filter_map(|part| match part {
+                            ContentPart::Text(t) => Some(serde_json::json!({
                                 "type": "text",
                                 "text": push_raw_segment(
                                     &mut raw_segments,
@@ -1233,7 +1308,7 @@ impl Qwen38ChatTemplate {
                                     sentinelize_user_text,
                                     t.clone(),
                                 ),
-                            }),
+                            })),
                             ContentPart::Image { num_visual_tokens } => {
                                 let count = if *num_visual_tokens == 0 {
                                     opts.default_image_tokens.max(1)
@@ -1251,11 +1326,66 @@ impl Qwen38ChatTemplate {
                                     placeholder.push_str(TOK_IMAGE_PAD);
                                 }
                                 placeholder.push_str(TOK_VISION_END);
-                                serde_json::json!({
+                                Some(serde_json::json!({
                                     "type": "image",
                                     "num_tokens": count,
                                     "placeholder": placeholder,
-                                })
+                                }))
+                            }
+                            ContentPart::Video { frame_tokens } => {
+                                video_specs.push(frame_tokens.clone());
+                                let placeholder = if sentinelize_user_text {
+                                    format!("{TOK_VISION_START}{TOK_VIDEO_PAD}{TOK_VISION_END}")
+                                } else {
+                                    let total_pads: usize =
+                                        frame_tokens.iter().map(|&(_, n)| n).sum();
+                                    let mut ph = String::with_capacity(
+                                        frame_tokens.len()
+                                            * (18 + TOK_VISION_START.len() + TOK_VISION_END.len())
+                                            + total_pads * TOK_VIDEO_PAD.len(),
+                                    );
+                                    for &(ts_sec, n_tok) in frame_tokens {
+                                        let _ = std::fmt::write(
+                                            &mut ph,
+                                            format_args!("<{:.1} seconds>{}", ts_sec, TOK_VISION_START),
+                                        );
+                                        for _ in 0..n_tok {
+                                            ph.push_str(TOK_VIDEO_PAD);
+                                        }
+                                        ph.push_str(TOK_VISION_END);
+                                    }
+                                    ph
+                                };
+                                Some(serde_json::json!({
+                                    "type": "video",
+                                    "placeholder": placeholder,
+                                }))
+                            }
+                            ContentPart::Audio { num_audio_tokens } => {
+                                if !emit_audio_parts {
+                                    return None;
+                                }
+                                audio_token_counts.push(*num_audio_tokens);
+                                let placeholder = if sentinelize_user_text {
+                                    format!("{TOK_AUDIO_START}{TOK_AUDIO_PAD}{TOK_AUDIO_END}")
+                                } else {
+                                    let mut ph = String::with_capacity(
+                                        TOK_AUDIO_START.len()
+                                            + (*num_audio_tokens) * TOK_AUDIO_PAD.len()
+                                            + TOK_AUDIO_END.len(),
+                                    );
+                                    ph.push_str(TOK_AUDIO_START);
+                                    for _ in 0..*num_audio_tokens {
+                                        ph.push_str(TOK_AUDIO_PAD);
+                                    }
+                                    ph.push_str(TOK_AUDIO_END);
+                                    ph
+                                };
+                                Some(serde_json::json!({
+                                    "type": "audio",
+                                    "num_tokens": *num_audio_tokens,
+                                    "placeholder": placeholder,
+                                }))
                             }
                         })
                         .collect();
@@ -1357,7 +1487,13 @@ impl Qwen38ChatTemplate {
             out.push_str("\u{E002}");
             out.push_str(&sentinel_prefix);
         }
-        Ok((out, raw_segments, image_token_counts))
+        Ok(RenderedTemplateInternal {
+            rendered: out,
+            raw_segments,
+            image_token_counts,
+            video_specs,
+            audio_token_counts,
+        })
     }
 
     /// Render the Jinja template and tokenize it safely:
@@ -1365,6 +1501,9 @@ impl Qwen38ChatTemplate {
     /// - Untrusted message text & reasoning strictly use `encode_ordinary` (zero special-token hijacking).
     /// - Single `<|image_pad|>` placeholders emitted by HF `chat_template.jinja` are expanded to
     ///   exact `image_token_counts[i]` copies so `vision_token_positions` aligns 1:1 with `VisionBatch`.
+    /// - Video placeholders expand per frame slice to `<{ts:.1} seconds>` (ordinary text) +
+    ///   `<|vision_start|><|video_pad|>*n_tok<|vision_end|>`.
+    /// - Audio placeholders expand cleanly when audio special tokens exist, and are skipped otherwise.
     pub fn encode(
         &self,
         tokenizer: &Sm75Tokenizer,
@@ -1372,38 +1511,118 @@ impl Qwen38ChatTemplate {
         opts: &ChatEncodingOptions,
     ) -> Result<EncodedChatPrompt> {
         let image_count = validate_image_limit(messages, opts.max_images_per_prompt)?;
-        let (tagged, raw_segments, image_token_counts) =
-            self.render_internal(messages, opts, true)?;
+        let sp = tokenizer.special_tokens();
+        let has_audio_special_tokens =
+            sp.audio_start.is_some() && sp.audio_pad.is_some() && sp.audio_end.is_some();
+        let internal =
+            self.render_internal(messages, opts, true, has_audio_special_tokens)?;
+        let RenderedTemplateInternal {
+            rendered: tagged,
+            raw_segments,
+            image_token_counts,
+            video_specs,
+            audio_token_counts,
+        } = internal;
         let (rendered, sentinel_prefix) = tagged
             .rsplit_once('\u{E002}')
             .ok_or_else(|| Sm75Error::Tokenizer("missing internal sentinel tag".to_string()))?;
 
-        let sp = tokenizer.special_tokens();
         let pad_id = sp.image_pad;
-        let mut token_ids: Vec<u32> = Vec::with_capacity(256 + image_token_counts.iter().sum::<usize>());
-        let mut vision_token_positions: Vec<u32> =
-            Vec::with_capacity(image_token_counts.iter().sum::<usize>());
+        let video_pad_id = if !video_specs.is_empty() {
+            Some(sp.id_of(TOK_VIDEO_PAD).ok_or_else(|| {
+                Sm75Error::Tokenizer(
+                    "tokenizer does not define <|video_pad|> special token required for video input"
+                        .to_string(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let vision_start_id = sp.vision_start;
+        let vision_end_id = sp.vision_end;
+        let audio_pad_id = if has_audio_special_tokens {
+            sp.audio_pad
+        } else {
+            None
+        };
+
+        let vis_est = image_token_counts.iter().sum::<usize>()
+            + video_specs
+                .iter()
+                .flat_map(|v| v.iter())
+                .map(|&(_, n)| n)
+                .sum::<usize>();
+        let mut token_ids: Vec<u32> = Vec::with_capacity(256 + vis_est);
+        let mut vision_token_positions: Vec<u32> = Vec::with_capacity(vis_est);
         let mut img_cursor = 0usize;
+        let mut vid_cursor = 0usize;
+        let mut aud_cursor = 0usize;
+
+        let emit_video_frames = |frames: &[(f32, usize)],
+                                 video_pad: u32,
+                                 tok_ids: &mut Vec<u32>,
+                                 vis_pos: &mut Vec<u32>| {
+            for &(ts_sec, n_tok) in frames {
+                let ts_tag = format!("<{:.1} seconds>", ts_sec);
+                // Strictly ordinary encoding for timestamp tags (anti-injection).
+                tok_ids.extend(tokenizer.encode_ordinary(&ts_tag));
+                tok_ids.push(vision_start_id);
+                for _ in 0..n_tok {
+                    vis_pos.push(tok_ids.len() as u32);
+                    tok_ids.push(video_pad);
+                }
+                tok_ids.push(vision_end_id);
+            }
+        };
 
         let push_template_slice = |tpl_part: &str,
-                                       tok_ids: &mut Vec<u32>,
-                                       vis_pos: &mut Vec<u32>,
-                                       cursor: &mut usize| {
+                                   tok_ids: &mut Vec<u32>,
+                                   vis_pos: &mut Vec<u32>,
+                                   img_cur: &mut usize,
+                                   vid_cur: &mut usize,
+                                   aud_cur: &mut usize| {
             if tpl_part.is_empty() {
                 return;
             }
             let encoded = tokenizer.encode(tpl_part, true);
             let mut i = 0usize;
             while i < encoded.len() {
+                if let Some(v_pad) = video_pad_id {
+                    if encoded[i] == vision_start_id
+                        && i + 1 < encoded.len()
+                        && encoded[i + 1] == v_pad
+                        && *vid_cur < video_specs.len()
+                    {
+                        let mut j = i + 1;
+                        while j < encoded.len() && encoded[j] == v_pad {
+                            j += 1;
+                        }
+                        if j < encoded.len() && encoded[j] == vision_end_id {
+                            j += 1;
+                        }
+                        emit_video_frames(&video_specs[*vid_cur], v_pad, tok_ids, vis_pos);
+                        *vid_cur += 1;
+                        i = j;
+                        continue;
+                    }
+                    if encoded[i] == v_pad && *vid_cur < video_specs.len() {
+                        while i < encoded.len() && encoded[i] == v_pad {
+                            i += 1;
+                        }
+                        emit_video_frames(&video_specs[*vid_cur], v_pad, tok_ids, vis_pos);
+                        *vid_cur += 1;
+                        continue;
+                    }
+                }
                 if encoded[i] == pad_id {
                     let run_start = i;
                     while i < encoded.len() && encoded[i] == pad_id {
                         i += 1;
                     }
                     let run_len = i - run_start;
-                    let expand_to = if *cursor < image_token_counts.len() {
-                        let target = image_token_counts[*cursor];
-                        *cursor += 1;
+                    let expand_to = if *img_cur < image_token_counts.len() {
+                        let target = image_token_counts[*img_cur];
+                        *img_cur += 1;
                         target
                     } else {
                         run_len
@@ -1411,6 +1630,23 @@ impl Qwen38ChatTemplate {
                     for _ in 0..expand_to {
                         vis_pos.push(tok_ids.len() as u32);
                         tok_ids.push(pad_id);
+                    }
+                } else if audio_pad_id == Some(encoded[i]) {
+                    let a_pad = encoded[i];
+                    let run_start = i;
+                    while i < encoded.len() && encoded[i] == a_pad {
+                        i += 1;
+                    }
+                    let run_len = i - run_start;
+                    let expand_to = if *aud_cur < audio_token_counts.len() {
+                        let target = audio_token_counts[*aud_cur];
+                        *aud_cur += 1;
+                        target
+                    } else {
+                        run_len
+                    };
+                    for _ in 0..expand_to {
+                        tok_ids.push(a_pad);
                     }
                 } else {
                     tok_ids.push(encoded[i]);
@@ -1422,7 +1658,14 @@ impl Qwen38ChatTemplate {
         let mut rest = rendered;
         while let Some(pos) = rest.find(sentinel_prefix) {
             let before = &rest[..pos];
-            push_template_slice(before, &mut token_ids, &mut vision_token_positions, &mut img_cursor);
+            push_template_slice(
+                before,
+                &mut token_ids,
+                &mut vision_token_positions,
+                &mut img_cursor,
+                &mut vid_cursor,
+                &mut aud_cursor,
+            );
             let after_prefix = &rest[pos + sentinel_prefix.len()..];
             let Some(end_rel) = after_prefix.find('\u{E001}') else {
                 return Err(Sm75Error::Tokenizer(
@@ -1439,11 +1682,24 @@ impl Qwen38ChatTemplate {
             token_ids.extend(tokenizer.encode_ordinary(raw_text));
             rest = &after_prefix[end_rel + '\u{E001}'.len_utf8()..];
         }
-        push_template_slice(rest, &mut token_ids, &mut vision_token_positions, &mut img_cursor);
+        push_template_slice(
+            rest,
+            &mut token_ids,
+            &mut vision_token_positions,
+            &mut img_cursor,
+            &mut vid_cursor,
+            &mut aud_cursor,
+        );
 
         if image_count > 0 && img_cursor != image_token_counts.len() {
             return Err(Sm75Error::Tokenizer(format!(
                 "chat template emitted {img_cursor} <|image_pad|> spans for {image_count} images"
+            )));
+        }
+        if !video_specs.is_empty() && vid_cursor != video_specs.len() {
+            return Err(Sm75Error::Tokenizer(format!(
+                "chat template emitted {vid_cursor} <|video_pad|> spans for {} videos",
+                video_specs.len()
             )));
         }
 
@@ -1452,6 +1708,1175 @@ impl Qwen38ChatTemplate {
             image_count,
             vision_token_positions,
         })
+    }
+}
+
+const MUSE_DEFAULT_CUTOFF_DATE: &str = "2026-02-28";
+const MUSE_DEFAULT_DEFERRED_MODE: &str = "tool_name_and_description";
+const MUSE_IDENTITY_LINE: &str =
+    "You are an open source large language model trained by Meta Superintelligence Labs";
+
+#[inline]
+fn muse_esc(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+#[inline]
+fn muse_esc_header(value: &str) -> String {
+    muse_esc(value).replace('\r', " ").replace('\n', " ")
+}
+
+#[inline]
+fn muse_esc_attr(value: &str) -> String {
+    muse_esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn muse_replace_reasoning_effort_terms(input: &str) -> String {
+    input
+        .replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH")
+}
+
+/// Resolve `reasoning_effort` to `(strength_value, skip_thinking_prefill)`.
+///
+/// Official Muse mapping:
+/// - `low` -> `8`
+/// - `medium` -> `32`
+/// - `high` -> `256`
+/// - `xhigh` -> `512` (default)
+/// - `none` / `off` (or `enable_thinking == false`) -> `8` + optional ` to=user<|message|>` prefill when no tools
+fn muse_resolve_reasoning_strength(opts: &ChatEncodingOptions) -> Result<(u32, bool)> {
+    let raw = opts
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !opts.enable_thinking {
+        return Ok((8, true));
+    }
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("xhigh") => Ok((512, false)),
+        Some("high") => Ok((256, false)),
+        Some("medium") => Ok((32, false)),
+        Some("low") => Ok((8, false)),
+        Some("none") | Some("off") => Ok((8, true)),
+        Some(other) => Err(Sm75Error::InvalidConfig(format!(
+            "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh, none."
+        ))),
+    }
+}
+
+fn muse_fn_line(
+    name: &str,
+    fn_obj: &serde_json::Value,
+    deferred: bool,
+    deferred_render_mode: &str,
+) -> String {
+    let desc = fn_obj
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let name_json = muse_esc(&to_python_json_string(&serde_json::Value::String(
+        name.to_string(),
+    )));
+    if deferred {
+        let ann = if deferred_render_mode == "tool_name_only" {
+            "[deferred: use tool_search to load full schema]".to_string()
+        } else {
+            format!("{desc} [deferred: use tool_search to load full schema]")
+        };
+        let desc_json = muse_esc(&to_python_json_string(&serde_json::Value::String(ann)));
+        return format!(
+            "\n{{\"name\": {name_json}, \"description\": {desc_json}, \"defer_loading\": true}}"
+        );
+    }
+
+    let desc_json = muse_esc(&to_python_json_string(&serde_json::Value::String(
+        desc.to_string(),
+    )));
+    let p_val = fn_obj.get("parameters");
+    let p_str = match p_val {
+        None | Some(serde_json::Value::Null) => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()
+        }
+        Some(serde_json::Value::Object(map)) if map.is_empty() => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()
+        }
+        Some(serde_json::Value::Object(map)) if !map.contains_key("additionalProperties") => {
+            let j = to_python_json_string(p_val.unwrap());
+            format!("{}, \"additionalProperties\": false}}", &j[..j.len() - 1])
+        }
+        Some(other) => to_python_json_string(other),
+    };
+    let p_esc = muse_esc(&p_str);
+    format!("\n{{\"name\": {name_json}, \"description\": {desc_json}, \"parameters\": {p_esc}}}")
+}
+
+fn muse_json_truthy(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(n)) => n.as_f64().map_or(false, |f| f != 0.0),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+fn muse_render_tool_defs(tools: &[serde_json::Value], deferred_render_mode: &str) -> String {
+    let mut out = String::new();
+    out.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    out.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+    out.push_str("Here are the functions available in JSONSchema format:\n");
+
+    let mut td_meta = String::new();
+    let mut td_fns = String::new();
+    let mut td_loose = false;
+
+    for tool in tools {
+        let tool_type = tool.get("type").and_then(serde_json::Value::as_str);
+        if tool_type == Some("namespace") {
+            let ns_deferred = muse_json_truthy(tool.get("defer_loading"));
+            let ns_name = tool
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut ns_desc = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let members = tool
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let mut flag_t = false;
+            let mut flag_f = false;
+            for m in members {
+                let mfn = m.get("function").unwrap_or(m);
+                let is_explicit_false =
+                    matches!(mfn.get("defer_loading"), Some(serde_json::Value::Bool(false)));
+                flag_t = flag_t || !is_explicit_false;
+                flag_f = flag_f || is_explicit_false;
+            }
+            if ns_deferred {
+                ns_desc = if deferred_render_mode == "tool_name_only" {
+                    "[deferred: use tool_search to load descriptions and schemas]".to_string()
+                } else if !ns_desc.is_empty() {
+                    format!("{ns_desc} [deferred: use tool_search to discover functions]")
+                } else {
+                    "[deferred: use tool_search to discover functions]".to_string()
+                };
+            }
+            let ns_name_json = muse_esc(&to_python_json_string(&serde_json::Value::String(
+                ns_name.to_string(),
+            )));
+            let ns_desc_json = muse_esc(&to_python_json_string(&serde_json::Value::String(
+                ns_desc,
+            )));
+            td_meta.push_str(&format!(
+                "\n{{\"name\": {ns_name_json}, \"description\": {ns_desc_json}{}",
+                if ns_deferred {
+                    ", \"has_deferred_functions\": true}"
+                } else {
+                    "}"
+                }
+            ));
+            for m in members {
+                let mfn = m.get("function").unwrap_or(m);
+                let explicit_false =
+                    matches!(mfn.get("defer_loading"), Some(serde_json::Value::Bool(false)));
+                let eager = flag_t && flag_f && explicit_false;
+                if !ns_deferred || eager || deferred_render_mode == "tool_name_only" {
+                    let m_name = mfn
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let m_deferred = if ns_deferred {
+                        !eager
+                    } else {
+                        muse_json_truthy(mfn.get("defer_loading"))
+                    };
+                    td_fns.push_str(&muse_fn_line(
+                        &format!("{ns_name}.{m_name}"),
+                        mfn,
+                        m_deferred,
+                        deferred_render_mode,
+                    ));
+                }
+            }
+        } else {
+            let fn_obj = tool.get("function").unwrap_or(tool);
+            if !td_loose {
+                td_meta.push_str("\n{\"name\": \"\", \"description\": \"\"}");
+                td_loose = true;
+            }
+            let fn_name = fn_obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let deferred = muse_json_truthy(fn_obj.get("defer_loading"));
+            td_fns.push_str(&muse_fn_line(
+                fn_name,
+                fn_obj,
+                deferred,
+                deferred_render_mode,
+            ));
+        }
+    }
+
+    out.push_str("// Tool metadata");
+    out.push_str(&td_meta);
+    out.push_str("\n// Function schemas");
+    out.push_str(&td_fns);
+    out.push_str("\n\n");
+    out.push_str("Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+    out.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+    out.push_str("to=example_tool_name_1.example_function_name_1\n\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n");
+    out.push_str("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n");
+    out.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("to=example_tool_name_2.example_function_name_2\n\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n");
+    out.push_str("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n");
+    out.push_str("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n");
+    out.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("Tool Use Constraints:\n");
+    out.push_str("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    out
+}
+
+fn muse_render_valid_recipients(tools: &[serde_json::Value]) -> String {
+    let mut recipients = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut out = String::new();
+    out.push_str("Use the appropriate recipient for each message:\n\n");
+    out.push_str("- \"self\": private reasoning and tool planning.\n");
+    out.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+
+    if !tools.is_empty() {
+        let mut first_loose: Option<String> = None;
+        let mut names: Vec<String> = Vec::new();
+        for tool in tools {
+            if tool.get("type").and_then(serde_json::Value::as_str) == Some("namespace") {
+                let ns_name = tool
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                names.push(format!("{ns_name}.*"));
+            } else if first_loose.is_none() {
+                let fn_obj = tool.get("function").unwrap_or(tool);
+                let fn_name = fn_obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                first_loose = Some(fn_name.to_string());
+                names.push(format!("[func_name] (e.g., {fn_name})"));
+            }
+        }
+        names.sort();
+        names.dedup();
+        for name in names {
+            recipients.push(format!("\"{}\"", muse_esc_header(&name)));
+        }
+        out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+
+    recipients.push("\"user\"".to_string());
+    out.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+    out.push_str(&format!("\n# Valid recipients: {}.", recipients.join(", ")));
+    out
+}
+
+fn muse_render_atem_call(name: &str, arguments: &serde_json::Value) -> Result<String> {
+    let owned_parsed = match arguments {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(serde_json::Value::Object(serde_json::Map::new()))
+            } else {
+                Some(serde_json::from_str::<serde_json::Value>(trimmed).map_err(|e| {
+                    Sm75Error::InvalidConfig(format!(
+                        "Muse tool_call arguments string is not valid JSON object for '{name}': {e}"
+                    ))
+                })?)
+            }
+        }
+        _ => None,
+    };
+    let map = match arguments {
+        serde_json::Value::Object(m) => m,
+        serde_json::Value::String(_) => owned_parsed
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                Sm75Error::InvalidConfig(format!(
+                    "Muse tool_call.function.arguments must be an object for '{name}'"
+                ))
+            })?,
+        _ => {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "Muse tool_call.function.arguments must be an object for '{name}'"
+            )));
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+    out.push_str(&muse_esc_attr(name));
+    out.push_str("\">\n");
+    for (k, v) in map {
+        out.push_str("<atem:parameter name=\"");
+        out.push_str(&muse_esc_attr(k));
+        out.push_str("\">");
+        match v {
+            serde_json::Value::Bool(true) => out.push_str("true"),
+            serde_json::Value::Bool(false) => out.push_str("false"),
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                out.push_str(&muse_esc(&to_python_json_string(v)));
+            }
+            serde_json::Value::String(s) => out.push_str(&muse_esc(s)),
+            serde_json::Value::Number(n) => out.push_str(&muse_esc(&n.to_string())),
+        }
+        out.push_str("</atem:parameter>\n");
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    Ok(out)
+}
+
+fn muse_tool_def_to_json(tool: &ToolDefinition) -> serde_json::Value {
+    if tool.r#type == "namespace" {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "type".to_string(),
+            serde_json::Value::String("namespace".to_string()),
+        );
+        for (k, v) in &tool.extra {
+            obj.insert(k.clone(), v.clone());
+        }
+        return serde_json::Value::Object(obj);
+    }
+    tool_to_schema_value(tool)
+}
+
+fn muse_resolve_tool_name(messages: &[ChatMessage], msg: &ChatMessage) -> Result<String> {
+    if let Some(name) = msg.name.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(name.to_string());
+    }
+    let tcid = msg.tool_call_id.as_deref().filter(|s| !s.is_empty());
+    if let Some(id) = tcid {
+        for m in messages {
+            for tc in &m.tool_calls {
+                if tc.id.as_deref() == Some(id) && !tc.name.is_empty() {
+                    return Ok(tc.name.clone());
+                }
+            }
+        }
+        return Ok(id.to_string());
+    }
+    Err(Sm75Error::InvalidConfig(
+        "tool message has no name and no matching tool_call_id".to_string(),
+    ))
+}
+
+fn muse_resolve_tool_name_json(
+    messages: &[serde_json::Value],
+    msg: &serde_json::Value,
+) -> Result<String> {
+    if let Some(name) = msg
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(name.to_string());
+    }
+    let tcid = msg
+        .get("tool_call_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(id) = tcid {
+        for m in messages {
+            if let Some(tcs) = m.get("tool_calls").and_then(serde_json::Value::as_array) {
+                for tc in tcs {
+                    if tc.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+                        if let Some(name) = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Ok(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(id.to_string());
+    }
+    Err(Sm75Error::InvalidConfig(
+        "tool message has no name and no matching tool_call_id".to_string(),
+    ))
+}
+
+enum MuseEmitOp<'a> {
+    Start,
+    Message,
+    Eom,
+    Eot,
+    Video,
+    Patch,
+    Text(&'a str),
+}
+
+fn muse_push_op(
+    tok: &Sm75Tokenizer,
+    op: MuseEmitOp<'_>,
+    token_ids: &mut Vec<u32>,
+    vision_token_positions: &mut Vec<u32>,
+) {
+    let sp = tok.special_tokens();
+    match op {
+        MuseEmitOp::Start => {
+            if let Some(id) = sp.msg_start.or_else(|| sp.id_of(TOK_MUSE_START)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_START));
+            }
+        }
+        MuseEmitOp::Message => {
+            if let Some(id) = sp.msg_sep.or_else(|| sp.id_of(TOK_MUSE_MESSAGE)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_MESSAGE));
+            }
+        }
+        MuseEmitOp::Eom => {
+            if let Some(id) = sp.eom.or_else(|| sp.id_of(TOK_MUSE_EOM)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_EOM));
+            }
+        }
+        MuseEmitOp::Eot => {
+            if let Some(id) = sp.eot.or_else(|| sp.id_of(TOK_MUSE_EOT)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_EOT));
+            }
+        }
+        MuseEmitOp::Video => {
+            if let Some(id) = sp.video_token.or_else(|| sp.id_of(TOK_MUSE_VIDEO)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_VIDEO));
+            }
+        }
+        MuseEmitOp::Patch => {
+            vision_token_positions.push(token_ids.len() as u32);
+            if let Some(id) = sp.image_patch.or_else(|| sp.id_of(TOK_MUSE_IMAGE)) {
+                token_ids.push(id);
+            } else {
+                token_ids.extend(tok.encode_ordinary(TOK_MUSE_IMAGE));
+            }
+        }
+        MuseEmitOp::Text(s) => {
+            token_ids.extend(tok.encode_ordinary(s));
+        }
+    }
+}
+
+/// Faithful pure-Rust renderer and token-space encoder for the official
+/// `Muse-Glimmer-1.5-30B` ATEM `chat_template.jinja`.
+#[derive(Debug, Clone)]
+pub struct MuseGlimmerChatTemplate {
+    cutoff_date: String,
+    current_date: Option<String>,
+    deferred_render_mode: String,
+    response_format: Option<serde_json::Value>,
+    bos_token: Option<String>,
+    prepend_bos: bool,
+}
+
+impl Default for MuseGlimmerChatTemplate {
+    fn default() -> Self {
+        Self {
+            cutoff_date: MUSE_DEFAULT_CUTOFF_DATE.to_string(),
+            current_date: None,
+            deferred_render_mode: MUSE_DEFAULT_DEFERRED_MODE.to_string(),
+            response_format: None,
+            bos_token: None,
+            prepend_bos: true,
+        }
+    }
+}
+
+impl MuseGlimmerChatTemplate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_cutoff_date(mut self, date: impl Into<String>) -> Self {
+        self.cutoff_date = date.into();
+        self
+    }
+
+    pub fn with_current_date(mut self, date: Option<String>) -> Self {
+        self.current_date = date;
+        self
+    }
+
+    pub fn with_deferred_render_mode(mut self, mode: impl Into<String>) -> Self {
+        self.deferred_render_mode = mode.into();
+        self
+    }
+
+    pub fn with_response_format(mut self, response_format: Option<serde_json::Value>) -> Self {
+        self.response_format = response_format;
+        self
+    }
+
+    pub fn with_bos_token(mut self, bos_token: impl Into<String>) -> Self {
+        self.bos_token = Some(bos_token.into());
+        self
+    }
+
+    pub fn with_prepend_bos(mut self, prepend_bos: bool) -> Self {
+        self.prepend_bos = prepend_bos;
+        self
+    }
+
+    fn build_system_body(
+        &self,
+        instructions: Option<&str>,
+        tools_json: &[serde_json::Value],
+        response_format: Option<&serde_json::Value>,
+        strength: u32,
+    ) -> String {
+        let mut parts = vec![
+            MUSE_IDENTITY_LINE.to_string(),
+            format!("Knowledge cutoff: {}.", self.cutoff_date),
+        ];
+        if let Some(cd) = self.current_date.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("Current date: {cd}."));
+        }
+        let instr_rewritten = instructions
+            .filter(|s| !s.is_empty())
+            .map(muse_replace_reasoning_effort_terms);
+        if let Some(instr) = instr_rewritten.as_deref() {
+            parts.push(instr.to_string());
+        }
+        if !tools_json.is_empty() {
+            let defs = muse_render_tool_defs(tools_json, &self.deferred_render_mode);
+            parts.push(defs.trim().to_string());
+        }
+        let rf = response_format.or(self.response_format.as_ref());
+        if let Some(schema) = rf
+            .filter(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("json_schema"))
+            .and_then(|v| v.get("json_schema"))
+            .and_then(|v| v.get("schema"))
+            .filter(|v| v.is_object())
+        {
+            parts.push(format!(
+                "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                muse_esc(&to_python_json_string(schema))
+            ));
+        }
+        let instr_lower = instr_rewritten
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        if !instr_lower.contains("reasoning strength:") {
+            parts.push(format!("Reasoning strength: {strength}."));
+        }
+        parts.push(
+            muse_render_valid_recipients(tools_json)
+                .trim()
+                .to_string(),
+        );
+        parts.join("\n\n")
+    }
+
+    fn render_parts_string(parts: &[ContentPart], default_image_tokens: usize) -> String {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                ContentPart::Text(t) => out.push_str(&muse_esc(t)),
+                ContentPart::Image { num_visual_tokens } => {
+                    let count = if *num_visual_tokens == 0 {
+                        default_image_tokens.max(1)
+                    } else {
+                        *num_visual_tokens
+                    };
+                    for _ in 0..count {
+                        out.push_str(TOK_MUSE_IMAGE);
+                    }
+                }
+                ContentPart::Video { frame_tokens } => {
+                    for &(_ts_sec, n_tok) in frame_tokens {
+                        out.push_str(TOK_MUSE_VIDEO);
+                        for _ in 0..n_tok {
+                            out.push_str(TOK_MUSE_IMAGE);
+                        }
+                    }
+                }
+                ContentPart::Audio { .. } => {}
+            }
+        }
+        out
+    }
+
+    fn render_json_content_string(content: Option<&serde_json::Value>) -> String {
+        let Some(content) = content else {
+            return String::new();
+        };
+        if let Some(s) = content.as_str() {
+            return muse_esc(s);
+        }
+        if let Some(arr) = content.as_array() {
+            let mut out = String::new();
+            for part in arr {
+                let ptype = part
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                match ptype {
+                    "image" | "input_image" | "image_url" => out.push_str(TOK_MUSE_IMAGE),
+                    "video" | "input_video" | "video_url" => out.push_str(TOK_MUSE_VIDEO),
+                    "text" | "input_text" | "output_text" => {
+                        if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                            out.push_str(&muse_esc(t));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        String::new()
+    }
+
+    /// Render `ChatMessage` slice into a Muse ATEM prompt string.
+    pub fn render(
+        &self,
+        messages: &[ChatMessage],
+        opts: &ChatEncodingOptions,
+    ) -> Result<String> {
+        let _ = validate_image_limit(messages, opts.max_images_per_prompt)?;
+        let (strength, skip_thinking) = muse_resolve_reasoning_strength(opts)?;
+        let tools_json: Vec<serde_json::Value> =
+            opts.tools.iter().map(muse_tool_def_to_json).collect();
+
+        let (instructions, rest) = match messages.first() {
+            Some(m) if matches!(m.role.as_str(), "system" | "developer") => (
+                Some(Self::render_parts_string(
+                    &m.content,
+                    opts.default_image_tokens,
+                )),
+                &messages[1..],
+            ),
+            _ => (None, messages),
+        };
+
+        let mut out = String::with_capacity(512);
+        if let Some(bos) = &self.bos_token {
+            out.push_str(bos);
+        }
+        out.push_str(TOK_MUSE_START);
+        out.push_str("system");
+        out.push_str(TOK_MUSE_MESSAGE);
+        out.push_str(&self.build_system_body(
+            instructions.as_deref(),
+            &tools_json,
+            None,
+            strength,
+        ));
+        out.push_str(TOK_MUSE_EOT);
+
+        for (idx, msg) in rest.iter().enumerate() {
+            let end_token = if idx + 1 < rest.len() && rest[idx + 1].role == msg.role {
+                TOK_MUSE_EOM
+            } else {
+                TOK_MUSE_EOT
+            };
+            match msg.role.as_str() {
+                "system" | "developer" => {
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str(&msg.role);
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    out.push_str(&Self::render_parts_string(
+                        &msg.content,
+                        opts.default_image_tokens,
+                    ));
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "user" => {
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str("user");
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    out.push_str(&Self::render_parts_string(
+                        &msg.content,
+                        opts.default_image_tokens,
+                    ));
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "tool" => {
+                    let tname = muse_resolve_tool_name(messages, msg)?;
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str("tool ");
+                    out.push_str(&muse_esc_header(&tname));
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    out.push_str("<tool_output name=\"");
+                    out.push_str(&muse_esc_attr(&tname));
+                    out.push_str("\">\n");
+                    out.push_str(&Self::render_parts_string(
+                        &msg.content,
+                        opts.default_image_tokens,
+                    ));
+                    out.push_str("\n</tool_output>");
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "assistant" => {
+                    let reasoning = msg.reasoning_content.as_deref().filter(|s| !s.is_empty());
+                    if let Some(r) = reasoning {
+                        out.push_str(TOK_MUSE_START);
+                        out.push_str("assistant to=self");
+                        out.push_str(TOK_MUSE_MESSAGE);
+                        out.push_str(&muse_esc(r));
+                        out.push_str(TOK_MUSE_EOM);
+                    }
+                    let body = Self::render_parts_string(&msg.content, opts.default_image_tokens);
+                    if !msg.tool_calls.is_empty() {
+                        if !body.is_empty() {
+                            out.push_str(TOK_MUSE_START);
+                            out.push_str("assistant to=commentary");
+                            out.push_str(TOK_MUSE_MESSAGE);
+                            out.push_str(&body);
+                            out.push_str(TOK_MUSE_EOM);
+                        }
+                        for (tc_i, tc) in msg.tool_calls.iter().enumerate() {
+                            out.push_str(TOK_MUSE_START);
+                            out.push_str("assistant to=");
+                            out.push_str(&muse_esc_header(&tc.name));
+                            out.push_str(TOK_MUSE_MESSAGE);
+                            out.push_str(&muse_render_atem_call(&tc.name, &tc.arguments)?);
+                            out.push_str(if tc_i + 1 == msg.tool_calls.len() {
+                                end_token
+                            } else {
+                                TOK_MUSE_EOM
+                            });
+                        }
+                    } else if !body.is_empty() || reasoning.is_none() {
+                        out.push_str(TOK_MUSE_START);
+                        out.push_str("assistant to=user");
+                        out.push_str(TOK_MUSE_MESSAGE);
+                        out.push_str(&body);
+                        out.push_str(TOK_MUSE_EOT);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if opts.add_generation_prompt {
+            out.push_str(TOK_MUSE_START);
+            out.push_str("assistant");
+            if tools_json.is_empty() && skip_thinking {
+                out.push_str(" to=user");
+                out.push_str(TOK_MUSE_MESSAGE);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Encode `ChatMessage` slice directly into token IDs with strict anti-injection isolation:
+    /// framing & multimodal markers are pushed via special IDs when registered, while all
+    /// caller-supplied text is escaped via `esc()` and encoded strictly with `encode_ordinary`.
+    pub fn encode(
+        &self,
+        tokenizer: &Sm75Tokenizer,
+        messages: &[ChatMessage],
+        opts: &ChatEncodingOptions,
+    ) -> Result<EncodedChatPrompt> {
+        let image_count = validate_image_limit(messages, opts.max_images_per_prompt)?;
+        let (strength, skip_thinking) = muse_resolve_reasoning_strength(opts)?;
+        let tools_json: Vec<serde_json::Value> =
+            opts.tools.iter().map(muse_tool_def_to_json).collect();
+
+        let sp = tokenizer.special_tokens();
+        let video_tokens_est: usize = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .map(|p| match p {
+                ContentPart::Video { frame_tokens } => {
+                    frame_tokens.iter().map(|&(_, n)| n).sum::<usize>()
+                }
+                _ => 0,
+            })
+            .sum();
+        let vis_est = image_count * opts.default_image_tokens + video_tokens_est;
+        let mut token_ids = Vec::with_capacity(256 + vis_est);
+        let mut vision_token_positions = Vec::with_capacity(vis_est);
+
+        if self.prepend_bos {
+            if let Some(bos_id) = sp.bos {
+                token_ids.push(bos_id);
+            } else if let Some(bos) = &self.bos_token {
+                token_ids.extend(tokenizer.encode(bos, true));
+            }
+        }
+
+        let (instructions, rest) = match messages.first() {
+            Some(m) if matches!(m.role.as_str(), "system" | "developer") => (
+                Some(Self::render_parts_string(
+                    &m.content,
+                    opts.default_image_tokens,
+                )),
+                &messages[1..],
+            ),
+            _ => (None, messages),
+        };
+
+        let sys_body = self.build_system_body(instructions.as_deref(), &tools_json, None, strength);
+        muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+        muse_push_op(tokenizer, MuseEmitOp::Text("system"), &mut token_ids, &mut vision_token_positions);
+        muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+        muse_push_op(tokenizer, MuseEmitOp::Text(&sys_body), &mut token_ids, &mut vision_token_positions);
+        muse_push_op(tokenizer, MuseEmitOp::Eot, &mut token_ids, &mut vision_token_positions);
+
+        let emit_parts = |parts: &[ContentPart],
+                          tok_ids: &mut Vec<u32>,
+                          vis_pos: &mut Vec<u32>| {
+            for part in parts {
+                match part {
+                    ContentPart::Text(t) => {
+                        let escaped = muse_esc(t);
+                        muse_push_op(tokenizer, MuseEmitOp::Text(&escaped), tok_ids, vis_pos);
+                    }
+                    ContentPart::Image { num_visual_tokens } => {
+                        let count = if *num_visual_tokens == 0 {
+                            opts.default_image_tokens.max(1)
+                        } else {
+                            *num_visual_tokens
+                        };
+                        let sp_img = tokenizer.special_tokens();
+                        if let Some(id) = sp_img
+                            .image_start
+                            .or_else(|| sp_img.id_of(TOK_MUSE_IMAGE_START))
+                        {
+                            tok_ids.push(id);
+                        }
+                        for _ in 0..count {
+                            muse_push_op(tokenizer, MuseEmitOp::Patch, tok_ids, vis_pos);
+                        }
+                        if let Some(id) = sp_img
+                            .image_end
+                            .or_else(|| sp_img.id_of(TOK_MUSE_IMAGE_END))
+                        {
+                            tok_ids.push(id);
+                        }
+                    }
+                    ContentPart::Video { frame_tokens } => {
+                        for &(_ts_sec, n_tok) in frame_tokens {
+                            muse_push_op(tokenizer, MuseEmitOp::Video, tok_ids, vis_pos);
+                            for _ in 0..n_tok {
+                                muse_push_op(tokenizer, MuseEmitOp::Patch, tok_ids, vis_pos);
+                            }
+                        }
+                    }
+                    ContentPart::Audio { .. } => {}
+                }
+            }
+        };
+
+        for (idx, msg) in rest.iter().enumerate() {
+            let same_next = idx + 1 < rest.len() && rest[idx + 1].role == msg.role;
+            match msg.role.as_str() {
+                "system" | "developer" => {
+                    muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Text(&msg.role), &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                    emit_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Eot, &mut token_ids, &mut vision_token_positions);
+                }
+                "user" => {
+                    muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Text("user"), &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                    emit_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Eot, &mut token_ids, &mut vision_token_positions);
+                }
+                "tool" => {
+                    let tname = muse_resolve_tool_name(messages, msg)?;
+                    let hdr_name = muse_esc_header(&tname);
+                    let attr_name = muse_esc_attr(&tname);
+                    muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Text("tool "), &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Text(&hdr_name), &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                    let open_tag = format!("<tool_output name=\"{attr_name}\">\n");
+                    muse_push_op(tokenizer, MuseEmitOp::Text(&open_tag), &mut token_ids, &mut vision_token_positions);
+                    emit_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Text("\n</tool_output>"), &mut token_ids, &mut vision_token_positions);
+                    muse_push_op(tokenizer, MuseEmitOp::Eot, &mut token_ids, &mut vision_token_positions);
+                }
+                "assistant" => {
+                    let reasoning = msg.reasoning_content.as_deref().filter(|s| !s.is_empty());
+                    if let Some(r) = reasoning {
+                        let esc_r = muse_esc(r);
+                        muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Text("assistant to=self"), &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Text(&esc_r), &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Eom, &mut token_ids, &mut vision_token_positions);
+                    }
+                    let has_body = msg.content.iter().any(|p| match p {
+                        ContentPart::Text(t) => !t.is_empty(),
+                        ContentPart::Image { .. } => true,
+                        ContentPart::Video { frame_tokens } => !frame_tokens.is_empty(),
+                        ContentPart::Audio { .. } => false,
+                    });
+                    if !msg.tool_calls.is_empty() {
+                        if has_body {
+                            muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Text("assistant to=commentary"), &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                            emit_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Eom, &mut token_ids, &mut vision_token_positions);
+                        }
+                        for (tc_i, tc) in msg.tool_calls.iter().enumerate() {
+                            let hdr = format!("assistant to={}", muse_esc_header(&tc.name));
+                            let atem = muse_render_atem_call(&tc.name, &tc.arguments)?;
+                            muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Text(&hdr), &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                            muse_push_op(tokenizer, MuseEmitOp::Text(&atem), &mut token_ids, &mut vision_token_positions);
+                            let op = if tc_i + 1 == msg.tool_calls.len() && !same_next {
+                                MuseEmitOp::Eot
+                            } else {
+                                MuseEmitOp::Eom
+                            };
+                            muse_push_op(tokenizer, op, &mut token_ids, &mut vision_token_positions);
+                        }
+                    } else if has_body || reasoning.is_none() {
+                        muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Text("assistant to=user"), &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+                        emit_parts(&msg.content, &mut token_ids, &mut vision_token_positions);
+                        muse_push_op(tokenizer, MuseEmitOp::Eot, &mut token_ids, &mut vision_token_positions);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if opts.add_generation_prompt {
+            muse_push_op(tokenizer, MuseEmitOp::Start, &mut token_ids, &mut vision_token_positions);
+            muse_push_op(tokenizer, MuseEmitOp::Text("assistant"), &mut token_ids, &mut vision_token_positions);
+            if tools_json.is_empty() && skip_thinking {
+                muse_push_op(tokenizer, MuseEmitOp::Text(" to=user"), &mut token_ids, &mut vision_token_positions);
+                muse_push_op(tokenizer, MuseEmitOp::Message, &mut token_ids, &mut vision_token_positions);
+            }
+        }
+
+        Ok(EncodedChatPrompt {
+            token_ids,
+            image_count,
+            vision_token_positions,
+        })
+    }
+
+    /// Render raw OpenAI/ATEM JSON messages, tools (including `namespace` & `defer_loading`),
+    /// and optional `response_format` JSON schema into a Muse ATEM prompt string.
+    ///
+    /// Supports `image`/`input_image`/`image_url` (`<|patch|>`), `video`/`input_video`/`video_url`
+    /// (`<|video|>`), `render_timestamp` + `timestamp`, `recipient`, `end_turn`, and `reasoning`.
+    pub fn render_from_json(
+        &self,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+        opts: &ChatEncodingOptions,
+        response_format: Option<&serde_json::Value>,
+    ) -> Result<String> {
+        let (strength, skip_thinking) = muse_resolve_reasoning_strength(opts)?;
+        let (instructions, rest) = match messages.first() {
+            Some(m)
+                if matches!(
+                    m.get("role").and_then(serde_json::Value::as_str),
+                    Some("system" | "developer")
+                ) =>
+            {
+                (
+                    Some(Self::render_json_content_string(m.get("content"))),
+                    &messages[1..],
+                )
+            }
+            _ => (None, messages),
+        };
+
+        let mut out = String::with_capacity(512);
+        if let Some(bos) = &self.bos_token {
+            out.push_str(bos);
+        }
+        out.push_str(TOK_MUSE_START);
+        out.push_str("system");
+        out.push_str(TOK_MUSE_MESSAGE);
+        out.push_str(&self.build_system_body(
+            instructions.as_deref(),
+            tools,
+            response_format,
+            strength,
+        ));
+        out.push_str(TOK_MUSE_EOT);
+
+        for (idx, msg) in rest.iter().enumerate() {
+            let role = msg
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let next_role = rest
+                .get(idx + 1)
+                .and_then(|m| m.get("role"))
+                .and_then(serde_json::Value::as_str);
+            let end_token = if next_role == Some(role) {
+                TOK_MUSE_EOM
+            } else {
+                TOK_MUSE_EOT
+            };
+            match role {
+                "system" | "developer" => {
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str(role);
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    out.push_str(&Self::render_json_content_string(msg.get("content")));
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "user" => {
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str("user");
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    if muse_json_truthy(msg.get("render_timestamp")) {
+                        if let Some(ts) = msg
+                            .get("timestamp")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.push('[');
+                            out.push_str(&muse_esc_header(ts));
+                            out.push_str("] ");
+                        }
+                    }
+                    out.push_str(&Self::render_json_content_string(msg.get("content")));
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "tool" => {
+                    let tname = muse_resolve_tool_name_json(messages, msg)?;
+                    out.push_str(TOK_MUSE_START);
+                    out.push_str("tool ");
+                    out.push_str(&muse_esc_header(&tname));
+                    out.push_str(TOK_MUSE_MESSAGE);
+                    out.push_str("<tool_output name=\"");
+                    out.push_str(&muse_esc_attr(&tname));
+                    out.push_str("\">\n");
+                    out.push_str(&Self::render_json_content_string(msg.get("content")));
+                    out.push_str("\n</tool_output>");
+                    out.push_str(TOK_MUSE_EOT);
+                }
+                "assistant" => {
+                    let reasoning = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if let Some(r) = reasoning {
+                        out.push_str(TOK_MUSE_START);
+                        out.push_str("assistant to=self");
+                        out.push_str(TOK_MUSE_MESSAGE);
+                        out.push_str(&muse_esc(r));
+                        out.push_str(TOK_MUSE_EOM);
+                    }
+                    let body = Self::render_json_content_string(msg.get("content"));
+                    let tcs = msg
+                        .get("tool_calls")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|a| !a.is_empty());
+                    if let Some(tcs) = tcs {
+                        if !body.is_empty() {
+                            out.push_str(TOK_MUSE_START);
+                            out.push_str("assistant to=commentary");
+                            out.push_str(TOK_MUSE_MESSAGE);
+                            out.push_str(&body);
+                            out.push_str(TOK_MUSE_EOM);
+                        }
+                        for (tc_i, tc) in tcs.iter().enumerate() {
+                            let fn_obj = tc.get("function").unwrap_or(tc);
+                            let name = fn_obj
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let args = fn_obj
+                                .get("arguments")
+                                .unwrap_or(&serde_json::Value::Null);
+                            out.push_str(TOK_MUSE_START);
+                            out.push_str("assistant to=");
+                            out.push_str(&muse_esc_header(name));
+                            out.push_str(TOK_MUSE_MESSAGE);
+                            out.push_str(&muse_render_atem_call(name, args)?);
+                            out.push_str(if tc_i + 1 == tcs.len() {
+                                end_token
+                            } else {
+                                TOK_MUSE_EOM
+                            });
+                        }
+                    } else if !body.is_empty() || reasoning.is_none() {
+                        let recipient = msg
+                            .get("recipient")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("user");
+                        let end_turn = match recipient {
+                            "user" => true,
+                            "self" | "commentary" => false,
+                            _ => msg
+                                .get("end_turn")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        out.push_str(TOK_MUSE_START);
+                        out.push_str("assistant to=");
+                        out.push_str(&muse_esc_header(recipient));
+                        out.push_str(TOK_MUSE_MESSAGE);
+                        out.push_str(&body);
+                        out.push_str(if end_turn { TOK_MUSE_EOT } else { TOK_MUSE_EOM });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if opts.add_generation_prompt {
+            out.push_str(TOK_MUSE_START);
+            out.push_str("assistant");
+            if tools.is_empty() && skip_thinking {
+                out.push_str(" to=user");
+                out.push_str(TOK_MUSE_MESSAGE);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2110,5 +3535,245 @@ mod tests {
             "<|im_start|>tool\nR2\n<|im_end|>\n",
             "<|im_start|>tool\nRN\n<|im_end|>\n"
         )));
+    }
+
+    #[test]
+    fn muse_glimmer_reasoning_effort_four_tiers_and_none_prefill() {
+        let tpl = MuseGlimmerChatTemplate::default();
+        let tok = Sm75Tokenizer::fallback_muse();
+        let msgs = vec![ChatMessage::user("Hello")];
+
+        for (effort, expected_strength) in [
+            (None, 512),
+            (Some("low"), 8),
+            (Some("MEDIUM"), 32),
+            (Some("high"), 256),
+            (Some("xhigh"), 512),
+        ] {
+            let opts = ChatEncodingOptions {
+                reasoning_effort: effort.map(str::to_string),
+                add_generation_prompt: true,
+                ..Default::default()
+            };
+            let rendered = tpl.render(&msgs, &opts).unwrap();
+            assert!(rendered.starts_with("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."));
+            assert!(
+                rendered.contains(&format!("Reasoning strength: {expected_strength}.")),
+                "effort={effort:?}: {rendered}"
+            );
+            assert!(rendered.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."));
+            assert!(rendered.ends_with("<|start|>assistant"));
+
+            let enc = tpl.encode(&tok, &msgs, &opts).unwrap();
+            assert_eq!(enc.token_ids.first().copied(), Some(200_000));
+            assert!(enc.token_ids.contains(&200_001));
+        }
+
+        // reasoning_effort="none" without tools prefills ` to=user<|message|>` to skip thinking.
+        let none_opts = ChatEncodingOptions {
+            reasoning_effort: Some("none".to_string()),
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        let none_rendered = tpl.render(&msgs, &none_opts).unwrap();
+        assert!(none_rendered.contains("Reasoning strength: 8."));
+        assert!(none_rendered.ends_with("<|start|>assistant to=user<|message|>"));
+
+        // With tools present, reasoning_effort="none" does NOT force ` to=user<|message|>`.
+        let none_with_tools = ChatEncodingOptions {
+            reasoning_effort: Some("none".to_string()),
+            tools: vec![ToolDefinition::function("ping", "Ping", serde_json::json!({}))],
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        let rendered_wt = tpl.render(&msgs, &none_with_tools).unwrap();
+        assert!(rendered_wt.ends_with("<|start|>assistant"));
+
+        // Invalid reasoning_effort errors cleanly.
+        let bad_opts = ChatEncodingOptions {
+            reasoning_effort: Some("ultra".to_string()),
+            ..Default::default()
+        };
+        assert!(tpl.render(&msgs, &bad_opts).is_err());
+
+        // Existing `Reasoning strength:` in system instructions suppresses duplicate line and rewrites effort terms.
+        let sys_msgs = vec![
+            ChatMessage::system("Follow Reasoning effort strictly.\nReasoning strength: 64."),
+            ChatMessage::user("Hi"),
+        ];
+        let sys_rendered = tpl.render(&sys_msgs, &ChatEncodingOptions::default()).unwrap();
+        assert!(sys_rendered.contains("Follow Reasoning strength strictly."));
+        assert_eq!(sys_rendered.matches("Reasoning strength:").count(), 1);
+    }
+
+    #[test]
+    fn muse_glimmer_esc_multimodal_multiturn_tools_and_namespaces() {
+        let tpl = MuseGlimmerChatTemplate::default()
+            .with_response_format(Some(serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            })));
+        let tok = Sm75Tokenizer::fallback_muse();
+
+        let tools_json = vec![
+            serde_json::json!({
+                "type": "namespace",
+                "name": "math",
+                "description": "Math helpers",
+                "defer_loading": true,
+                "tools": [
+                    {
+                        "name": "add",
+                        "description": "Add two ints",
+                        "defer_loading": false,
+                        "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}
+                    },
+                    {
+                        "name": "mul",
+                        "description": "Mul two ints",
+                        "defer_loading": true
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Weather lookup",
+                    "parameters": {}
+                }
+            }),
+        ];
+
+        let json_msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "render_timestamp": true,
+                "timestamp": "Mon 2026-12-25 10:00 UTC",
+                "content": [
+                    {"type": "text", "text": "Look <|eot|> <image> <video> "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "video", "url": "v.mp4"}
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Plan <|eom|> carefully",
+                "content": "Calling both tools now.",
+                "tool_calls": [
+                    {
+                        "id": "tc_1",
+                        "function": {
+                            "name": "math.add",
+                            "arguments": {"a": 2, "meta": {"tag": "x"}, "flag": true, "empty": null}
+                        }
+                    },
+                    {
+                        "id": "tc_2",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": {"city": "  Tokyo\n", "expr": "a < b && c > d"}
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "tc_1",
+                "content": "5"
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "All done."
+            }),
+        ];
+
+        let rendered = tpl
+            .render_from_json(&json_msgs, &tools_json, &ChatEncodingOptions::default(), None)
+            .unwrap();
+        // esc() neutralizes user injection & bare placeholders while real media parts render special tags.
+        assert!(rendered.contains("[Mon 2026-12-25 10:00 UTC] Look < |eot|> < image> < video> <|patch|><|video|>"));
+        // Deferred namespace keeps explicit eager function full schema and defers others.
+        assert!(rendered.contains("\"has_deferred_functions\": true"));
+        assert!(rendered.contains("\"name\": \"math.add\""));
+        assert!(rendered.contains("\"additionalProperties\": false"));
+        assert!(!rendered.contains("\"name\": \"math.mul\""));
+        assert!(rendered.contains("{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"));
+        // Valid recipients sorted code-point order.
+        assert!(rendered.contains(
+            "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"math.*\", \"user\"."
+        ));
+        // JSON schema response format.
+        assert!(rendered.contains("In your final response to the user's latest message the output must adhere to the following json schema:"));
+        // Multi-turn assistant reasoning -> commentary -> parallel ATEM calls -> tool_output (resolved by tool_call_id) -> final user answer.
+        assert!(rendered.contains("<|start|>assistant to=self<|message|>Plan < |eom|> carefully<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=commentary<|message|>Calling both tools now.<|eom|>"));
+        assert!(rendered.contains(concat!(
+            "<|start|>assistant to=math.add<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"math.add\">\n",
+            "<atem:parameter name=\"a\">2</atem:parameter>\n",
+            "<atem:parameter name=\"meta\">{\"tag\": \"x\"}</atem:parameter>\n",
+            "<atem:parameter name=\"flag\">true</atem:parameter>\n",
+            "<atem:parameter name=\"empty\">null</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eom|>"
+        )));
+        assert!(rendered.contains(concat!(
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">  Tokyo\n</atem:parameter>\n",
+            "<atem:parameter name=\"expr\">a < b && c > d</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        )));
+        assert!(rendered.contains(
+            "<|start|>tool math.add<|message|><tool_output name=\"math.add\">\n5\n</tool_output><|eot|>"
+        ));
+        assert!(rendered.contains("<|start|>assistant to=user<|message|>All done.<|eot|>"));
+
+        // Verify token-space encode() maps images to <|patch|> (200092) and records exact offsets.
+        let mut a = ChatMessage::assistant("On it.");
+        a.reasoning_content = Some("Need lookup.".to_string());
+        a.tool_calls = vec![ChatToolCall {
+            id: Some("c9".to_string()),
+            name: "lookup".to_string(),
+            arguments: serde_json::json!({"q": "x <|eot|> y"}),
+        }];
+        let enc_msgs = vec![
+            ChatMessage::user_parts(vec![
+                ContentPart::Text("Check <|eot|> ".to_string()),
+                ContentPart::Image { num_visual_tokens: 3 },
+            ]),
+            a,
+            ChatMessage::tool("c9", "found"),
+        ];
+        let enc = tpl
+            .encode(
+                &tok,
+                &enc_msgs,
+                &ChatEncodingOptions {
+                    tools: vec![ToolDefinition::function("lookup", "Lookup", serde_json::json!({}))],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(enc.image_count, 1);
+        assert_eq!(enc.vision_token_positions.len(), 3);
+        let first_patch = enc.vision_token_positions[0] as usize;
+        assert_eq!(enc.token_ids[first_patch - 1], 200_080);
+        assert_eq!(enc.token_ids[first_patch + 3], 200_081);
+        for &pos in &enc.vision_token_positions {
+            assert_eq!(enc.token_ids[pos as usize], 200_092);
+        }
+        assert_eq!(
+            enc.token_ids.iter().filter(|&&id| id == 200_080).count(),
+            1
+        );
+        assert_eq!(
+            enc.token_ids.iter().filter(|&&id| id == 200_081).count(),
+            1
+        );
+        // Only structural EOT tokens (system, user, assistant last tool call, tool) become 200001.
+        assert_eq!(enc.token_ids.iter().filter(|&&id| id == 200_001).count(), 4);
     }
 }

@@ -2270,6 +2270,11 @@ select:focus-visible {
 body {margin:0;}
 #consoleSidebar {box-sizing:border-box;display:flex;flex-direction:column;width:var(--sm75-sidebar-width);height:100dvh;padding:18px 14px;gap:0;}
 #consoleSidebar .brand {flex:none;margin:0 0 14px;white-space:nowrap;}
+#consoleSidebar .brand img {flex:none;border-radius:8px;}
+.brand-lockup {display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;line-height:1.15;}
+.brand-name {font-size:calc(16px * var(--ui-fs, 1));font-weight:750;letter-spacing:0.01em;color:var(--text);}
+.brand-version {display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:calc(11px * var(--ui-fs, 1));font-weight:650;letter-spacing:0.04em;line-height:1.35;color:var(--blue);background:var(--active);border:1px solid rgba(103,158,254,.42);white-space:nowrap;}
+:root[data-sm75-color-mode="light"] .brand-version {border-color:rgba(43,74,146,.32);}
 #consoleSidebar #nav {flex:none;margin:0;gap:2px;}
 #consoleSidebar #nav button {min-height:34px;padding:7px 12px;}
 #workspaceSidebar {flex:1;min-height:0;margin-top:16px;overflow:hidden;}
@@ -2544,9 +2549,27 @@ body > main > #harness:not([hidden]) {padding:0;}
 /* SM75 four-card editor */
 #scenarioCards {container-type:inline-size;color:var(--ink);font-size:calc(14px * var(--ui-fs,1));margin:8px 0 24px}
 #scenarioCards [hidden]{display:none!important}
+#scenarioCards .rc-runbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;padding:10px 14px;margin:0 0 12px;border:1px solid var(--line);border-radius:11px;background:var(--card);font-size:.92em}
+#scenarioCards .rc-runbar-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--muted)}
+#scenarioCards .rc-runbar-dot.is-ready{background:var(--green);box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 20%,transparent)}
+#scenarioCards .rc-runbar-dot.is-loading{background:var(--amber);box-shadow:0 0 0 3px color-mix(in srgb,var(--amber) 22%,transparent)}
+#scenarioCards .rc-runbar-name{color:var(--ink)}
+#scenarioCards .rc-runbar-state{font-weight:600;color:var(--green)}
+#scenarioCards .rc-runbar-dot.is-loading ~ .rc-runbar-state{color:var(--amber)}
+#scenarioCards .rc-runbar-meta{color:var(--muted);min-width:0;overflow-wrap:anywhere}
+#scenarioCards .rc-runbar-stop{margin-left:auto}
 #scenarioCards .rc-grid,#scenarioCards .rc-fields,#scenarioCards .rc-compare{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-#scenarioCards .rc-grid button{padding:16px;display:flex;flex-direction:column;align-items:stretch;gap:9px;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:12px;min-width:0;white-space:normal;overflow-wrap:anywhere;color:var(--ink)}
-#scenarioCards .rc-grid button[aria-pressed=true]{background:var(--active)!important;border-color:var(--primary)!important;box-shadow:inset 0 0 0 1px var(--primary)}
+#scenarioCards .rc-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+#scenarioCards .rc-card{padding:15px 16px;display:flex;flex-direction:column;align-items:stretch;gap:8px;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:12px;min-width:0;white-space:normal;overflow-wrap:anywhere;color:var(--ink);transition:border-color 120ms ease,background-color 120ms ease}
+#scenarioCards .rc-card.rc-running{border-color:color-mix(in srgb,var(--green) 72%,var(--line))}
+#scenarioCards .rc-card.rc-selected{background:var(--active);border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+#scenarioCards .rc-card-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:auto;padding-top:6px;border-top:1px dashed color-mix(in srgb,var(--line) 75%,transparent)}
+#scenarioCards .rc-card-btn{padding:5px 10px;min-height:30px;font-size:.86em;border-radius:7px;border:1px solid var(--line);background:var(--field);color:var(--ink);cursor:pointer;white-space:nowrap}
+#scenarioCards .rc-card-btn:hover:not(:disabled){filter:brightness(1.06)}
+#scenarioCards .rc-card-apply:not(:disabled){background:var(--primary)!important;border-color:var(--primary)!important;color:var(--on-primary)!important;font-weight:600}
+#scenarioCards .rc-card-apply:disabled{background:color-mix(in srgb,var(--green) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--green) 42%,var(--line))!important;color:var(--green)!important;font-weight:600;cursor:default;opacity:1}
+#scenarioCards .rc-card-stop{margin-left:auto}
+#scenarioCards .rc-mm-hint{margin:2px 0 12px}
 #scenarioCards .rc-tag,#scenarioCards .rc-title,#scenarioCards .rc-row,#scenarioCards .rc-label{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 #scenarioCards .rc-tag,#scenarioCards .rc-label{justify-content:space-between}
 #scenarioCards .rc-live{color:var(--green)}
@@ -2574,9 +2597,6 @@ body > main > #harness:not([hidden]) {padding:0;}
 #scenarioCards .rc-core3{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start}
 #scenarioCards .rc-core2{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
 #scenarioCards .rc-section-title{font-size:.92em;font-weight:600;color:var(--muted);margin:14px 0 8px;padding-top:10px;border-top:1px solid var(--line)}
-#scenarioCards .rc-sm75-banner{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0 4px;padding:9px 12px;border-radius:9px;background:color-mix(in srgb,var(--green) 14%,var(--bg));border:1px solid color-mix(in srgb,var(--green) 38%,var(--line));font-size:.92em;line-height:1.45}
-#scenarioCards .rc-sm75-dot{color:var(--green);font-weight:700}
-#scenarioCards .rc-sm75-list{color:var(--muted);font-size:.92em}
 #scenarioCards .rc-card-meta{font-size:.9em;color:var(--muted);line-height:1.45}
 #scenarioCards .rc-badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px}
 #scenarioCards .rc-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:.8em;line-height:1.5;font-weight:600;border:1px solid var(--line)}
@@ -2625,7 +2645,7 @@ body > main > #harness:not([hidden]) {padding:0;}
 #scenarioCards pre{max-height:280px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
 #scenarioCards [data-field=draftModel]{min-width:100%}
 @container (max-width:880px){#scenarioCards .rc-grid,#scenarioCards .rc-fields,#scenarioCards .rc-core2,#scenarioCards .rc-core3,#scenarioCards .rc-tpl-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@container (max-width:560px){#scenarioCards .rc-compare,#scenarioCards .rc-fields,#scenarioCards .rc-core4,#scenarioCards .rc-core3,#scenarioCards .rc-core2,#scenarioCards .rc-tpl-grid{grid-template-columns:1fr}#scenarioCards .rc-panel,#scenarioCards .rc-grid button{padding:12px}#scenarioCards .rc-grid{gap:8px}#scenarioCards .rc-actions button{flex:1 0 44%}}
+@container (max-width:560px){#scenarioCards .rc-compare,#scenarioCards .rc-fields,#scenarioCards .rc-core4,#scenarioCards .rc-core3,#scenarioCards .rc-core2,#scenarioCards .rc-tpl-grid{grid-template-columns:1fr}#scenarioCards .rc-panel,#scenarioCards .rc-card{padding:12px}#scenarioCards .rc-grid{grid-template-columns:1fr;gap:8px}#scenarioCards .rc-actions button{flex:1 0 44%}}
 /* sm75-live-metrics-v2 */
 /* SM75 toolbar: keep DSH's view tabs out of the title's flex allocation. */
 #appHeader #workspaceToolbar {min-width:0;flex:1 1 0;overflow:visible}
@@ -2764,11 +2784,38 @@ body > main > #harness:not([hidden]) {padding:0;}
   background: var(--field);
   cursor: pointer;
 }
-#chat .chat-thumb-btn img {
+#chat .chat-thumb-item.is-video {
+  width: 96px;
+}
+#chat .chat-thumb-btn img,
+#chat .chat-thumb-btn video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+#chat .chat-video-badge {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 10px;
+  line-height: 1.35;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+#chat .chat-thumb-item.is-processing .chat-thumb-btn {
+  display: grid;
+  place-items: center;
+  color: var(--dsw-alias-label-secondary, var(--muted));
+  font-size: 11px;
 }
 #chat .chat-thumb-remove {
   position: absolute;
@@ -2838,6 +2885,47 @@ body > main > #harness:not([hidden]) {padding:0;}
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+#chat .chat-composer-tools {
+  flex-wrap: wrap;
+}
+#chat #pickChatVideos.ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--line));
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, var(--muted));
+  font-size: calc(12.5px * var(--ui-fs, 1));
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+#chat #pickChatVideos.ghost:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, var(--field));
+  color: var(--dsw-alias-label-primary, var(--ink));
+}
+#chat #pickChatVideos.ghost:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+#chat .chat-modality-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--line));
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, var(--muted));
+  font-size: calc(11.5px * var(--ui-fs, 1));
+  line-height: 1;
+  white-space: nowrap;
 }
 #chat .chat-composer-trailing {
   flex: none;
@@ -3090,6 +3178,33 @@ body > main > #harness:not([hidden]) {padding:0;}
   height: 100%;
   object-fit: cover;
   display: block;
+}
+#chat .chat-msg-video-card {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 240px;
+}
+#chat .chat-msg-video-card .chat-msg-thumb {
+  position: relative;
+  width: 156px;
+  height: 88px;
+}
+#chat .chat-msg-video-card video {
+  display: block;
+  width: 220px;
+  max-height: 140px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--line));
+  background: #000000;
+}
+#chat .chat-msg-video-meta {
+  font-size: calc(11.5px * var(--ui-fs, 1));
+  color: var(--dsw-alias-label-secondary, var(--muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 #chat .chat-msg-text {
   white-space: pre-wrap;

@@ -115,6 +115,14 @@ impl ModeloptMixedRecipe {
                     nvfp4_group_size: 16,
                 }
             }
+            CheckpointKind::MuseGlimmerNvfp4 => {
+                // NVFP4 W4A16 (group_size=16) + Ephemeral Vision (vision/visual protected FP16)
+                // + Hybrid 39L SWA-2048 / 13L Global NoPE KV.
+                let mut recipe = Self::default_for_scheme(QuantScheme::Nvfp4Mixed);
+                recipe.quant_method = "modelopt_fp4".to_string();
+                recipe.nvfp4_group_size = 16;
+                recipe
+            }
             CheckpointKind::DSparkDraft => Self {
                 quant_method: "none".to_string(),
                 default_quant_precision: LayerPrecision::Bf16,

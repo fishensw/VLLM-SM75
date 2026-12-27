@@ -59,6 +59,7 @@ use sm75_loader::{
 use sm75_vision::{
     build_mrope_cos_sin_cache, flatten_mrope_3d_positions, Qwen3VisionTransformer,
     DEFAULT_IMAGE_PAD_TOKEN_ID, DEFAULT_QWEN4_MROPE_SECTION, DEFAULT_VISION_START_TOKEN_ID,
+    MAX_VISION_IMAGES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -1231,6 +1232,299 @@ fn q38_int8_chunk_rows(cap_elems: usize, k: usize) -> usize {
     }
 }
 
+/// Contract C-203: Hard cap on per-slice device staging allocation for multi-image vision H2D
+/// scatter and DeepStack injection (`<= 32 MiB`), ensuring 64..=128 high-res images (`640+ MiB`)
+/// never exhaust `StaticArena`.
+pub const Q38_VISION_STAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Compute bounded visual-token rows per H2D staging slice so total aligned staging bytes
+/// (`rows * (row_bytes + extra_bytes_per_row)` plus `StaticArena` 256 B alignment headroom)
+/// stay strictly `<= Q38_VISION_STAGE_MAX_BYTES` (`32 MiB`) and fit inside `avail_bytes`.
+#[inline]
+pub(crate) fn q38_vision_stage_chunk_rows(
+    row_bytes: usize,
+    extra_bytes_per_row: usize,
+    avail_bytes: usize,
+) -> usize {
+    let per_row = row_bytes.saturating_add(extra_bytes_per_row);
+    if per_row == 0 {
+        return 1;
+    }
+    let align_pad = if extra_bytes_per_row > 0 { 512 } else { 256 };
+    let cap = if avail_bytes > 0 {
+        Q38_VISION_STAGE_MAX_BYTES.min(avail_bytes)
+    } else {
+        Q38_VISION_STAGE_MAX_BYTES
+    };
+    let usable = cap.saturating_sub(align_pad);
+    (usable / per_row).max(1)
+}
+
+/// Collect chunk-relative `(vis_row, global_tok_pos)` pairs for every sequence in `plan`.
+///
+/// Advances `vis_row` strictly once per entry in `seq.vision_token_positions` so any filtered
+/// out-of-range position cannot shift subsequent visual embedding rows. Returns empty on
+/// text-only tail chunks (`vision_token_positions.is_empty()`).
+pub(crate) fn q38_collect_vision_scatter_ops(
+    plan: &StepPlan,
+    h_cu_seqlens: &[i32],
+    total_tokens: usize,
+) -> Vec<(usize, i32)> {
+    let mut ops = Vec::new();
+    let mut vis_cursor = 0usize;
+    for (s_idx, seq) in plan.sequences.iter().enumerate() {
+        let base_i32 = h_cu_seqlens.get(s_idx).copied().unwrap_or(0);
+        let seq_len = seq.token_ids.len();
+        for &rel_p in &seq.vision_token_positions {
+            let vis_row = vis_cursor;
+            vis_cursor += 1;
+            let rel_u = rel_p as usize;
+            if base_i32 >= 0 && rel_u < seq_len {
+                if let Some(g_u) = (base_i32 as usize).checked_add(rel_u) {
+                    if g_u < total_tokens && g_u <= i32::MAX as usize {
+                        ops.push((vis_row, g_u as i32));
+                    }
+                }
+            }
+        }
+    }
+    ops
+}
+
+/// Scatter `patch_embeds_f16` rows into `d_residual` (`[total_tokens, h]` FP16) using a bounded
+/// `<= 32 MiB` `StaticArena` staging slice and coalesced D2D copies on `stream`.
+///
+/// All H2D and D2D operations are enqueued strictly in FIFO order on `stream`, so reusing the
+/// single `<= 32 MiB` staging slice across iterations and restoring `arena` afterward requires
+/// zero `cudaMalloc` and zero host synchronization stalls.
+unsafe fn q38_scatter_vision_embeds_bounded(
+    runtime: &CudaRuntime,
+    stream: &CudaStream,
+    arena: &mut StaticArena,
+    d_residual: *mut c_void,
+    patch_embeds_f16: &[u16],
+    scatter_ops: &[(usize, i32)],
+    h: usize,
+) -> Result<()> {
+    if h == 0 || patch_embeds_f16.is_empty() || scatter_ops.is_empty() {
+        return Ok(());
+    }
+    let total_vis_rows = patch_embeds_f16.len() / h;
+    if total_vis_rows == 0 {
+        return Ok(());
+    }
+    let valid_end = scatter_ops.partition_point(|&(vr, _)| vr < total_vis_rows);
+    if valid_end == 0 {
+        return Ok(());
+    }
+    let ops = &scatter_ops[..valid_end];
+    let row_bytes = h * 2;
+    let max_chunk_rows = q38_vision_stage_chunk_rows(row_bytes, 0, arena.remaining_bytes());
+    let span_rows = ops
+        .last()
+        .map(|&(vr, _)| vr + 1)
+        .unwrap_or(0)
+        .saturating_sub(ops[0].0)
+        .max(1);
+    let stage_rows = span_rows.min(max_chunk_rows).max(1);
+
+    let vmark = arena.checkpoint();
+    let d_vis = arena.alloc(stage_rows * row_bytes)?;
+
+    let mut op_idx = 0usize;
+    while op_idx < ops.len() {
+        let slice_vis_start = ops[op_idx].0;
+        let slice_vis_limit = slice_vis_start
+            .saturating_add(stage_rows)
+            .min(total_vis_rows);
+
+        let mut op_end = op_idx;
+        let mut last_vis_row = slice_vis_start;
+        while op_end < ops.len() && ops[op_end].0 < slice_vis_limit {
+            last_vis_row = ops[op_end].0;
+            op_end += 1;
+        }
+        let copy_rows = (last_vis_row - slice_vis_start) + 1;
+        let src_start = slice_vis_start * h;
+        let src_end = (slice_vis_start + copy_rows) * h;
+
+        runtime.memcpy_h2d_async(
+            d_vis.as_mut_ptr(),
+            bytemuck::cast_slice(&patch_embeds_f16[src_start..src_end]),
+            stream,
+        )?;
+
+        let mut k = op_idx;
+        while k < op_end {
+            let (vr0, dst0_i32) = ops[k];
+            let dst0 = dst0_i32 as usize;
+            let mut span = 1usize;
+            while k + span < op_end
+                && ops[k + span].0 == vr0 + span
+                && ops[k + span].1 as usize == dst0 + span
+            {
+                span += 1;
+            }
+            runtime.memcpy_d2d_async(
+                (d_residual as *mut u8).add(dst0 * row_bytes) as *mut c_void,
+                (d_vis.as_ptr() as *const u8).add((vr0 - slice_vis_start) * row_bytes)
+                    as *const c_void,
+                span * row_bytes,
+                stream,
+            )?;
+            k += span;
+        }
+        op_idx = op_end;
+    }
+
+    arena.restore(vmark);
+    Ok(())
+}
+
+/// Inject DeepStack visual residual rows (`ds_f16`) into `d_residual` in bounded `<= 32 MiB`
+/// `StaticArena` staging slices (`d_ds` + `d_idx`) on `stream`.
+unsafe fn q38_inject_deepstack_bounded(
+    runtime: &CudaRuntime,
+    aot: &Sm75AotLibrary,
+    stream: &CudaStream,
+    arena: &mut StaticArena,
+    d_residual: *mut c_void,
+    ds_f16: &[u16],
+    scatter_ops: &[(usize, i32)],
+    h: usize,
+) -> Result<bool> {
+    if h == 0 || ds_f16.is_empty() || scatter_ops.is_empty() {
+        return Ok(false);
+    }
+    let total_ds_rows = ds_f16.len() / h;
+    if total_ds_rows == 0 {
+        return Ok(false);
+    }
+    let valid_end = scatter_ops.partition_point(|&(vr, _)| vr < total_ds_rows);
+    if valid_end == 0 {
+        return Ok(false);
+    }
+    let ops = &scatter_ops[..valid_end];
+    let row_bytes = h * 2;
+    let max_chunk_rows = q38_vision_stage_chunk_rows(
+        row_bytes,
+        std::mem::size_of::<i32>(),
+        arena.remaining_bytes(),
+    );
+    let stage_rows = ops.len().min(max_chunk_rows).max(1);
+
+    let dmark = arena.checkpoint();
+    let d_ds = arena.alloc(stage_rows * row_bytes)?;
+    let d_idx = arena.alloc_typed::<i32>(stage_rows)?;
+    let mut h_idx_chunk = Vec::with_capacity(stage_rows);
+
+    let mut op_idx = 0usize;
+    while op_idx < ops.len() {
+        let vr0 = ops[op_idx].0;
+        let mut cur_rows = 1usize;
+        while op_idx + cur_rows < ops.len()
+            && cur_rows < stage_rows
+            && ops[op_idx + cur_rows].0 == vr0 + cur_rows
+        {
+            cur_rows += 1;
+        }
+        h_idx_chunk.clear();
+        for &(_, gpos) in &ops[op_idx..op_idx + cur_rows] {
+            h_idx_chunk.push(gpos);
+        }
+        let src_start = vr0 * h;
+        let src_end = (vr0 + cur_rows) * h;
+
+        runtime.memcpy_h2d_async(
+            d_ds.as_mut_ptr(),
+            bytemuck::cast_slice(&ds_f16[src_start..src_end]),
+            stream,
+        )?;
+        runtime.memcpy_h2d_async(
+            d_idx.as_mut_ptr(),
+            bytemuck::cast_slice(&h_idx_chunk),
+            stream,
+        )?;
+        aot.vit_deepstack_inject_fp16(
+            d_residual,
+            d_ds.as_ptr(),
+            d_idx.as_ptr() as *const i32,
+            cur_rows as i32,
+            h as i32,
+            stream.raw(),
+        )?;
+        op_idx += cur_rows;
+    }
+
+    arena.restore(dmark);
+    Ok(true)
+}
+
+/// Assemble step-level `[3 * total_tokens]` flattened 3D MRoPE coordinates from `plan.vision`
+/// and 1D token positions `h_pos`.
+///
+/// - Exact full-batch match (`mrope_pos_ids[0..3].len() == total_tokens`): covers single-sequence
+///   chunked prefill AND text-only tail chunks after images (`vision_token_positions.is_empty()`,
+///   `patch_embeds_f16.is_empty()`, `mrope_pos_ids[0..3].len() == total_tokens`).
+/// - Mixed prefill + decode step (`mrope_pos_ids[0..3].len() == seq.token_ids.len() < total_tokens`):
+///   maps the unique multimodal prefill sequence to its 3D coordinates and fills all other tokens
+///   with `(pos, pos, pos)` (mathematically identical to 1D RoPE under Interleaved-MRoPE).
+pub(crate) fn q38_build_step_mrope_3d_positions(
+    plan: &StepPlan,
+    h_pos: &[i32],
+    row_offsets: &[usize],
+) -> Result<Option<Vec<i32>>> {
+    let total_tokens = h_pos.len();
+    if total_tokens == 0 {
+        return Ok(None);
+    }
+    let Some(ref vb) = plan.vision else {
+        return Ok(None);
+    };
+    let m0 = vb.mrope_pos_ids[0].len();
+    if m0 == 0 || vb.mrope_pos_ids[1].len() != m0 || vb.mrope_pos_ids[2].len() != m0 {
+        return Ok(None);
+    }
+    if m0 == total_tokens {
+        return Ok(Some(flatten_mrope_3d_positions(&vb.mrope_pos_ids)?));
+    }
+    if m0 < total_tokens {
+        let mut owner: Option<usize> = None;
+        let mut vis_matches = 0usize;
+        for (s_idx, seq) in plan.sequences.iter().enumerate() {
+            if !seq.vision_token_positions.is_empty() && seq.token_ids.len() == m0 {
+                owner = Some(s_idx);
+                vis_matches += 1;
+            }
+        }
+        if vis_matches != 1 {
+            owner = None;
+            let mut prefill_matches = 0usize;
+            for (s_idx, seq) in plan.sequences.iter().enumerate() {
+                if seq.is_prefill && seq.token_ids.len() == m0 {
+                    owner = Some(s_idx);
+                    prefill_matches += 1;
+                }
+            }
+            if prefill_matches != 1 {
+                return Ok(None);
+            }
+        }
+        if let Some(s_idx) = owner {
+            if let Some(&base) = row_offsets.get(s_idx) {
+                if base.saturating_add(m0) <= total_tokens {
+                    let mut merged = [h_pos.to_vec(), h_pos.to_vec(), h_pos.to_vec()];
+                    for axis in 0..3 {
+                        merged[axis][base..base + m0].copy_from_slice(&vb.mrope_pos_ids[axis]);
+                    }
+                    return Ok(Some(flatten_mrope_3d_positions(&merged)?));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[inline]
 unsafe fn q38_linear_f16_nt(
     cublas: &CublasHandle,
@@ -1967,6 +2261,7 @@ struct Q38DecodeGraphIO {
     max_blocks_per_seq: usize,
     d_token_ids: DeviceBuffer,
     d_positions: DeviceBuffer,
+    d_rope_positions: DeviceBuffer,
     d_slot_mapping: DeviceBuffer,
     d_cu_seqlens: DeviceBuffer,
     d_state_indices: DeviceBuffer,
@@ -2013,6 +2308,7 @@ impl Q38DecodeGraphIO {
     ) -> Result<Self> {
         let mut d_token_ids = runtime.alloc_device(Q38_MAX_DECODE_GRAPH_TOKENS * 4)?;
         let mut d_positions = runtime.alloc_device(Q38_MAX_DECODE_GRAPH_TOKENS * 4)?;
+        let mut d_rope_positions = runtime.alloc_device(Q38_MAX_DECODE_GRAPH_TOKENS * 4)?;
         let mut d_slot_mapping = runtime.alloc_device(Q38_MAX_DECODE_GRAPH_TOKENS * 8)?;
         let mut d_cu_seqlens = runtime.alloc_device((Q38_MAX_DECODE_GRAPH_SEQS + 1) * 4)?;
         let mut d_state_indices = runtime.alloc_device(Q38_MAX_DECODE_GRAPH_SEQS * 4)?;
@@ -2045,6 +2341,7 @@ impl Q38DecodeGraphIO {
 
         d_token_ids.zero_async(stream)?;
         d_positions.zero_async(stream)?;
+        d_rope_positions.zero_async(stream)?;
         d_slot_mapping.zero_async(stream)?;
         d_cu_seqlens.zero_async(stream)?;
         d_state_indices.zero_async(stream)?;
@@ -2083,6 +2380,7 @@ impl Q38DecodeGraphIO {
             max_blocks_per_seq: max_blocks_per_seq.max(1),
             d_token_ids,
             d_positions,
+            d_rope_positions,
             d_slot_mapping,
             d_cu_seqlens,
             d_state_indices,
@@ -2171,7 +2469,11 @@ struct Q38StepView {
     compute_lse: bool,
     extract_k: usize,
     d_token_ids: *const i32,
+    /// Linear KV token positions (kept separate from `d_rope_positions`).
+    #[allow(dead_code)]
     d_positions: *const i32,
+    /// RoPE-only I32 positions (`(pos + mrope_position_delta).max(0)`); aliases `d_positions` on pure-text eager steps.
+    d_rope_positions: *const i32,
     d_slot_mapping: *const i64,
     d_cu_seqlens: *const i32,
     d_state_indices: *const i32,
@@ -2267,7 +2569,7 @@ pub struct Qwen38FullGpuRunner {
     gdn_pools: Vec<Q38GdnPool>,
     kv_pools: Vec<Q38KvPool>,
     pool3_bank: Q38Pool3CheckpointBank,
-    // Optional 8-image ViT (`out_hidden_size = 5120`) + lazy 3D Interleaved-MRoPE table
+    // Optional multi-image ViT (up to MAX_VISION_IMAGES=128, `out_hidden_size = 5120`) + lazy 3D Interleaved-MRoPE table
     vision_prefix: Option<String>,
     vision_encoder: Mutex<Option<Qwen3VisionTransformer>>,
     mrope_cos_sin_cache: Option<DeviceBuffer>,
@@ -4125,7 +4427,7 @@ fn try_write_qwen38_pack(
 impl Qwen38FullGpuRunner {
     /// Frozen Contract `C-R2.2`: Load real `Qwen3.8-27B-FP8` or `Qwen3.8-27B-NVFP4` weights
     /// onto one TP rank, auto-sizing the unlocked KV cache pool and attaching optional
-    /// `DSpark-7` / `MTP3/4` speculative drafters and 8-image ViT (`out_hidden_size = 5120`).
+    /// `DSpark-7` / `MTP3/4` speculative drafters and multi-image ViT (up to 128 images, `out_hidden_size = 5120`).
     pub fn load_from_checkpoint(ctx: ModelExecutionContext) -> Result<Self> {
         let t0 = Instant::now();
         let config = ctx.config.clone();
@@ -4199,6 +4501,11 @@ impl Qwen38FullGpuRunner {
 
         let checkpoint_kind = match det.kind {
             CheckpointKind::Qwen38Nvfp4 | CheckpointKind::Qwen38Fp8 => det.kind,
+            CheckpointKind::MuseGlimmerNvfp4 => {
+                return Err(Sm75Error::InvalidConfig(
+                    "Qwen38FullGpuRunner cannot load MuseGlimmerNvfp4 checkpoint; use MuseGlimmerGpuRunner".to_string(),
+                ));
+            }
             _ => {
                 if has_nvfp4_weight(&inspector, &format!("{lp}layers.0.mlp.gate_proj.weight")) {
                     CheckpointKind::Qwen38Nvfp4
@@ -4680,7 +4987,7 @@ impl Qwen38FullGpuRunner {
                 device_id,
                 vision_prefix.as_deref(),
                 meta.hidden_size,
-                config.max_images_per_prompt,
+                config.max_images_per_prompt.clamp(1, MAX_VISION_IMAGES),
             )?
         } else {
             None
@@ -5126,7 +5433,7 @@ impl Qwen38FullGpuRunner {
             self.device_id,
             self.vision_prefix.as_deref(),
             self.meta.hidden_size,
-            self.config.max_images_per_prompt.max(1),
+            self.config.max_images_per_prompt.clamp(1, MAX_VISION_IMAGES),
         )?;
         Ok(())
     }
@@ -5165,7 +5472,13 @@ impl Qwen38FullGpuRunner {
     }
 
     fn ensure_mrope_cos_sin_cache(&mut self, needed_max_pos: usize) -> Result<*const f32> {
-        let req_len = needed_max_pos.max(4096).next_power_of_two().min(QWEN38_MAX_POS);
+        let max_cap = (self.geom.max_position_embeddings as usize)
+            .max(QWEN38_MAX_POS)
+            .min(1_048_576);
+        let req_len = needed_max_pos
+            .clamp(4096, max_cap)
+            .next_power_of_two()
+            .min(max_cap);
         if self.mrope_cos_sin_cache.is_none() || self.mrope_cache_max_pos < req_len {
             let host_cache = build_mrope_cos_sin_cache(
                 req_len,
@@ -5422,7 +5735,7 @@ impl Qwen38FullGpuRunner {
     }
 
     /// Execute the full 64-layer `Qwen3.8-27B` GPU forward pass (48 GDN + 16 FullAttn + 64 MLP +
-    /// optional 8-image ViT / DeepStack / 3D MRoPE / Pool3 GDN export / DSpark-7 & MTP taps + `lm_head`).
+    /// optional multi-image ViT / DeepStack / 3D MRoPE / Pool3 GDN export / DSpark-7 & MTP taps + `lm_head`).
     unsafe fn run_transformer_gpu(
         &mut self,
         cublas: &CublasHandle,
@@ -5451,29 +5764,23 @@ impl Qwen38FullGpuRunner {
         let d_local_out = self.arena.alloc(total_tokens * h * 2)?;
         let d_scratch_red = self.arena.alloc(total_tokens * h * 2)?;
 
-        // 1. Vocab-Parallel Embedding Lookup + AllReduce + optional 1..=8-image ViT replacement.
+        // 1. Vocab-Parallel Embedding Lookup + AllReduce + optional multi-image ViT replacement.
+        // Text-only tail chunks after images carry `plan.vision` (with 3D MRoPE) and empty
+        // `vision_token_positions` / `patch_embeds_f16`: skip scatter while still applying 3D MRoPE.
         let vision_batch_opt = if view.in_cuda_graph {
             None
         } else {
             eager.and_then(|em| em.plan.vision.as_ref())
         };
-        let has_vision_embeds = vision_batch_opt.is_some_and(|vb| !vb.patch_embeds_f16.is_empty());
-        let vision_global_positions: Vec<i32> = if has_vision_embeds {
+        let vision_scatter_ops: Vec<(usize, i32)> = if vision_batch_opt.is_some() {
             let em = eager.expect("eager meta required for vision injection");
-            let mut pos = Vec::new();
-            for (s_idx, seq) in em.plan.sequences.iter().enumerate() {
-                let base = em.h_cu_seqlens[s_idx];
-                for &rel_p in &seq.vision_token_positions {
-                    let g = base + rel_p as i32;
-                    if (g as usize) < total_tokens {
-                        pos.push(g);
-                    }
-                }
-            }
-            pos
+            q38_collect_vision_scatter_ops(em.plan, em.h_cu_seqlens, total_tokens)
         } else {
             Vec::new()
         };
+        let has_vision_embeds = vision_batch_opt
+            .is_some_and(|vb| !vb.patch_embeds_f16.is_empty())
+            && !vision_scatter_ops.is_empty();
 
         let embed_dst = if self.tp <= 1 {
             d_residual.as_mut_ptr()
@@ -5501,36 +5808,16 @@ impl Qwen38FullGpuRunner {
             )?;
         }
         if has_vision_embeds {
-            let vb = vision_batch_opt.unwrap();
-            let n_vis = (vb.patch_embeds_f16.len() / h).min(vision_global_positions.len());
-            if n_vis > 0 {
-                let vmark = self.arena.checkpoint();
-                let row_bytes = h * 2;
-                let d_vis = self.arena.alloc(n_vis * row_bytes)?;
-                self.runtime.memcpy_h2d_async(
-                    d_vis.as_mut_ptr(),
-                    bytemuck::cast_slice(&vb.patch_embeds_f16[..n_vis * h]),
+            if let Some(vb) = vision_batch_opt {
+                q38_scatter_vision_embeds_bounded(
+                    &self.runtime,
                     &self.stream,
+                    &mut self.arena,
+                    d_residual.as_mut_ptr(),
+                    &vb.patch_embeds_f16,
+                    &vision_scatter_ops,
+                    h,
                 )?;
-                let mut idx = 0usize;
-                while idx < n_vis {
-                    let dst_tok = vision_global_positions[idx] as usize;
-                    let mut span = 1usize;
-                    while idx + span < n_vis
-                        && vision_global_positions[idx + span] as usize == dst_tok + span
-                    {
-                        span += 1;
-                    }
-                    self.runtime.memcpy_d2d_async(
-                        (d_residual.as_mut_ptr() as *mut u8).add(dst_tok * row_bytes)
-                            as *mut c_void,
-                        (d_vis.as_ptr() as *const u8).add(idx * row_bytes) as *const c_void,
-                        span * row_bytes,
-                        &self.stream,
-                    )?;
-                    idx += span;
-                }
-                self.arena.restore(vmark);
             }
         }
 
@@ -5590,37 +5877,24 @@ impl Qwen38FullGpuRunner {
         let mut dspark_tap_idx = 0usize;
 
         for layer_idx in 0..num_layers {
-            // Optional DeepStack injection on matching transformer layers.
+            // Optional DeepStack injection on matching transformer layers (bounded <= 32 MiB staging).
             if let Some(vb) = vision_batch_opt {
-                if !vision_global_positions.is_empty() {
+                if !vision_scatter_ops.is_empty() {
                     if let Some((_, ds_f16)) = vb
                         .deepstack_embeds
                         .iter()
                         .find(|(l, d)| *l as usize == layer_idx && !d.is_empty())
                     {
-                        let n_ds = (ds_f16.len() / h).min(vision_global_positions.len());
-                        if n_ds > 0 {
-                            let dmark = self.arena.checkpoint();
-                            let d_ds = self.arena.alloc(n_ds * h * 2)?;
-                            let d_idx = self.arena.alloc_typed::<i32>(n_ds)?;
-                            self.runtime.memcpy_h2d_async(
-                                d_ds.as_mut_ptr(),
-                                bytemuck::cast_slice(&ds_f16[..n_ds * h]),
-                                &self.stream,
-                            )?;
-                            self.runtime.memcpy_h2d_async(
-                                d_idx.as_mut_ptr(),
-                                bytemuck::cast_slice(&vision_global_positions[..n_ds]),
-                                &self.stream,
-                            )?;
-                            self.aot.vit_deepstack_inject_fp16(
-                                d_residual.as_mut_ptr(),
-                                d_ds.as_ptr(),
-                                d_idx.as_ptr() as *const i32,
-                                n_ds as i32,
-                                h as i32,
-                                self.stream.raw(),
-                            )?;
+                        if q38_inject_deepstack_bounded(
+                            &self.runtime,
+                            &self.aot,
+                            &self.stream,
+                            &mut self.arena,
+                            d_residual.as_mut_ptr(),
+                            ds_f16,
+                            &vision_scatter_ops,
+                            h,
+                        )? {
                             let can_fuse_ds_norm_i8 = !view.in_cuda_graph
                                 && total_tokens > 8
                                 && (h % INT8_GROUP_SIZE) == 0
@@ -5660,7 +5934,6 @@ impl Qwen38FullGpuRunner {
                                 )?;
                                 normed_int8_ready = false;
                             }
-                            self.arena.restore(dmark);
                         }
                     }
                 }
@@ -6682,7 +6955,7 @@ impl Qwen38FullGpuRunner {
                         self.aot.qsa_neox_partial_rope_fp16(
                             d_q_ptr,
                             d_k_ptr,
-                            view.d_positions,
+                            view.d_rope_positions,
                             total_tokens as i64,
                             q_h as i32,
                             kv_h as i32,
@@ -8365,6 +8638,7 @@ impl ModelForward for Qwen38FullGpuRunner {
 
         let mut h_tok = Vec::with_capacity(total_tokens);
         let mut h_pos = Vec::with_capacity(total_tokens);
+        let mut h_rope_pos = Vec::with_capacity(total_tokens);
         let mut h_sm = Vec::with_capacity(total_tokens);
         let mut h_cu = Vec::with_capacity(num_seqs + 1);
         let mut h_st = Vec::with_capacity(num_seqs);
@@ -8420,8 +8694,10 @@ impl ModelForward for Qwen38FullGpuRunner {
                 });
                 let dcp_slot =
                     compute_q38_dcp_slot(self.dcp, self.dcp_rank, &seq.block_table, pos, g_slot);
+                let rope_pos = crate::rope_pos_with_delta(pos, seq.mrope_position_delta);
                 h_tok.push(tok as i32);
                 h_pos.push(pos);
+                h_rope_pos.push(rope_pos);
                 h_sm.push(dcp_slot);
                 h_t2r.push(slot as i32);
                 let local_vis = compute_q38_dcp_local_vis_len(pos, self.dcp, self.dcp_rank);
@@ -8480,6 +8756,11 @@ impl ModelForward for Qwen38FullGpuRunner {
             self.runtime.memcpy_h2d_async(
                 self.graph_io.d_positions.raw_mut_ptr(),
                 bytemuck::cast_slice(&h_pos),
+                &self.stream,
+            )?;
+            self.runtime.memcpy_h2d_async(
+                self.graph_io.d_rope_positions.raw_mut_ptr(),
+                bytemuck::cast_slice(&h_rope_pos),
                 &self.stream,
             )?;
             self.runtime.memcpy_h2d_async(
@@ -8559,6 +8840,7 @@ impl ModelForward for Qwen38FullGpuRunner {
             extract_k: Q38_STOCHASTIC_EXTRACT_K,
             d_token_ids: self.graph_io.d_token_ids.as_ptr() as *const i32,
             d_positions: self.graph_io.d_positions.as_ptr() as *const i32,
+            d_rope_positions: self.graph_io.d_rope_positions.as_ptr() as *const i32,
             d_slot_mapping: self.graph_io.d_slot_mapping.as_ptr() as *const i64,
             d_cu_seqlens: self.graph_io.d_cu_seqlens.as_ptr() as *const i32,
             d_state_indices: self.graph_io.d_state_indices.as_ptr() as *const i32,
@@ -8723,8 +9005,14 @@ impl ModelForward for Qwen38FullGpuRunner {
             .unwrap_or(1)
             .max(1);
 
+        let any_nonzero_mrope_delta = plan.sequences.iter().any(|s| s.mrope_position_delta != 0);
         let mut h_tok = Vec::with_capacity(total_tokens);
         let mut h_pos = Vec::with_capacity(total_tokens);
+        let mut h_rope_pos = if any_nonzero_mrope_delta {
+            Vec::with_capacity(total_tokens)
+        } else {
+            Vec::new()
+        };
         let mut h_sm = Vec::with_capacity(total_tokens);
         let mut h_cu = Vec::with_capacity(num_seqs + 1);
         let mut h_st = Vec::with_capacity(num_seqs);
@@ -8816,6 +9104,9 @@ impl ModelForward for Qwen38FullGpuRunner {
                     compute_q38_dcp_slot(self.dcp, self.dcp_rank, &seq.block_table, pos, g_slot);
                 h_tok.push(tok as i32);
                 h_pos.push(pos);
+                if any_nonzero_mrope_delta {
+                    h_rope_pos.push(crate::rope_pos_with_delta(pos, seq.mrope_position_delta));
+                }
                 h_sm.push(dcp_slot);
                 h_t2r.push(slot as i32);
                 let local_vis = compute_q38_dcp_local_vis_len(pos, self.dcp, self.dcp_rank);
@@ -8881,6 +9172,11 @@ impl ModelForward for Qwen38FullGpuRunner {
 
         let d_tok = self.arena.alloc_typed::<i32>(total_tokens)?;
         let d_pos = self.arena.alloc_typed::<i32>(total_tokens)?;
+        let d_rope_pos = if any_nonzero_mrope_delta {
+            Some(self.arena.alloc_typed::<i32>(total_tokens)?)
+        } else {
+            None
+        };
         let d_sm = self.arena.alloc_typed::<i64>(total_tokens)?;
         let d_cu = self.arena.alloc_typed::<i32>(num_seqs + 1)?;
         let d_st = self.arena.alloc_typed::<i32>(num_seqs)?;
@@ -8993,12 +9289,15 @@ impl ModelForward for Qwen38FullGpuRunner {
             std::ptr::null_mut()
         };
 
-        let (d_mrope_pos_3d_ptr, d_mrope_cos_sin_ptr) = if let Some(ref vb) = plan.vision {
-            if vb.mrope_pos_ids[0].len() == total_tokens
-                && vb.mrope_pos_ids[1].len() == total_tokens
-                && vb.mrope_pos_ids[2].len() == total_tokens
+        let h_mrope_base_pos = if any_nonzero_mrope_delta {
+            &h_rope_pos
+        } else {
+            &h_pos
+        };
+        let (d_mrope_pos_3d_ptr, d_mrope_cos_sin_ptr) =
+            if let Some(flat_3d) =
+                q38_build_step_mrope_3d_positions(plan, h_mrope_base_pos, &row_offsets)?
             {
-                let flat_3d = flatten_mrope_3d_positions(&vb.mrope_pos_ids)?;
                 let max_p = flat_3d.iter().copied().max().unwrap_or(0).max(0) as usize + 1;
                 let cache_ptr = self.ensure_mrope_cos_sin_cache(max_p)?;
                 let d_m = self.arena.alloc_typed::<i32>(flat_3d.len())?;
@@ -9012,14 +9311,16 @@ impl ModelForward for Qwen38FullGpuRunner {
                 (d_m.as_ptr() as *const i32, cache_ptr)
             } else {
                 (std::ptr::null(), std::ptr::null())
-            }
-        } else {
-            (std::ptr::null(), std::ptr::null())
-        };
+            };
 
         // Pack & upload step metadata via pinned buffer.
         let b_tok = total_tokens * 4;
         let b_pos = total_tokens * 4;
+        let b_rope_pos = if any_nonzero_mrope_delta {
+            total_tokens * 4
+        } else {
+            0
+        };
         let b_sm = total_tokens * 8;
         let b_cu = (num_seqs + 1) * 4;
         let b_st = num_seqs * 4;
@@ -9032,6 +9333,7 @@ impl ModelForward for Qwen38FullGpuRunner {
         let mut off = 0usize;
         let o_tok = off; off = align8(off + b_tok);
         let o_pos = off; off = align8(off + b_pos);
+        let o_rope_pos = off; off = align8(off + b_rope_pos);
         let o_sm = off; off = align8(off + b_sm);
         let o_cu = off; off = align8(off + b_cu);
         let o_st = off; off = align8(off + b_st);
@@ -9046,6 +9348,10 @@ impl ModelForward for Qwen38FullGpuRunner {
             let m = self.eager_pins.meta_buf.as_mut_slice();
             m[o_tok..o_tok + b_tok].copy_from_slice(bytemuck::cast_slice(&h_tok));
             m[o_pos..o_pos + b_pos].copy_from_slice(bytemuck::cast_slice(&h_pos));
+            if b_rope_pos > 0 {
+                m[o_rope_pos..o_rope_pos + b_rope_pos]
+                    .copy_from_slice(bytemuck::cast_slice(&h_rope_pos));
+            }
             m[o_sm..o_sm + b_sm].copy_from_slice(bytemuck::cast_slice(&h_sm));
             m[o_cu..o_cu + b_cu].copy_from_slice(bytemuck::cast_slice(&h_cu));
             m[o_st..o_st + b_st].copy_from_slice(bytemuck::cast_slice(&h_st));
@@ -9061,6 +9367,13 @@ impl ModelForward for Qwen38FullGpuRunner {
                 .memcpy_h2d_async(d_tok.as_mut_ptr(), &m[o_tok..o_tok + b_tok], &self.stream)?;
             self.runtime
                 .memcpy_h2d_async(d_pos.as_mut_ptr(), &m[o_pos..o_pos + b_pos], &self.stream)?;
+            if let Some(ref d_rp) = d_rope_pos {
+                self.runtime.memcpy_h2d_async(
+                    d_rp.as_mut_ptr(),
+                    &m[o_rope_pos..o_rope_pos + b_rope_pos],
+                    &self.stream,
+                )?;
+            }
             self.runtime
                 .memcpy_h2d_async(d_sm.as_mut_ptr(), &m[o_sm..o_sm + b_sm], &self.stream)?;
             self.runtime
@@ -9082,6 +9395,11 @@ impl ModelForward for Qwen38FullGpuRunner {
                 .memcpy_h2d_async(d_bt.as_mut_ptr(), &m[o_bt..o_bt + b_bt], &self.stream)?;
         }
 
+        let d_rope_pos_ptr = d_rope_pos
+            .as_ref()
+            .map(|b| b.as_ptr() as *const i32)
+            .unwrap_or(d_pos.as_ptr() as *const i32);
+
         let view = Q38StepView {
             total_tokens,
             num_seqs,
@@ -9099,6 +9417,7 @@ impl ModelForward for Qwen38FullGpuRunner {
             extract_k,
             d_token_ids: d_tok.as_ptr() as *const i32,
             d_positions: d_pos.as_ptr() as *const i32,
+            d_rope_positions: d_rope_pos_ptr,
             d_slot_mapping: d_sm.as_ptr() as *const i64,
             d_cu_seqlens: d_cu.as_ptr() as *const i32,
             d_state_indices: d_st.as_ptr() as *const i32,
@@ -9942,5 +10261,254 @@ mod qwen38_full_tests {
         // Small capacities yielding `< 64` rows preserve exact raw count without rounding to 0.
         assert_eq!(q38_int8_chunk_rows(32 * 5120, 5120), 32);
         assert_eq!(q38_int8_chunk_rows(17 * 5120, 5120), 17);
+    }
+
+    #[test]
+    fn q38_c203_bounded_32mib_vision_scatter_and_tail_chunk_mrope() {
+        use sm75_core::SequenceStep;
+
+        // 1. Staging chunk math stays strictly `<= 32 MiB` (incl. 256 B StaticArena alignment)
+        //    for both patch_embeds (`extra=0`) and DeepStack (`extra=4`), even for 64+ high-res images.
+        let h = 5120usize;
+        let row_bytes = h * 2; // 10_240 B
+        let vis_rows = q38_vision_stage_chunk_rows(row_bytes, 0, 256 * 1024 * 1024);
+        assert_eq!(vis_rows, 3276);
+        assert!(vis_rows * row_bytes <= Q38_VISION_STAGE_MAX_BYTES);
+        assert!(((vis_rows * row_bytes + 255) & !255) <= Q38_VISION_STAGE_MAX_BYTES);
+
+        let ds_rows = q38_vision_stage_chunk_rows(row_bytes, 4, 256 * 1024 * 1024);
+        assert_eq!(ds_rows, 3275);
+        let ds_aligned = ((ds_rows * row_bytes + 255) & !255) + ((ds_rows * 4 + 255) & !255);
+        assert!(ds_aligned <= Q38_VISION_STAGE_MAX_BYTES);
+
+        // Tight arena remaining budget (`4 MiB`) automatically shrinks staging slice to fit.
+        let tight_avail = 4 * 1024 * 1024;
+        let tight_ds_rows = q38_vision_stage_chunk_rows(row_bytes, 4, tight_avail);
+        let tight_ds_aligned =
+            ((tight_ds_rows * row_bytes + 255) & !255) + ((tight_ds_rows * 4 + 255) & !255);
+        assert!(tight_ds_aligned <= tight_avail);
+
+        // 2. Text-only tail chunk after images: empty `patch_embeds_f16` & `vision_token_positions`,
+        //    full chunk-length `mrope_pos_ids[0..3]` -> skips scatter while STILL preserving 3D MRoPE.
+        let tail_len = 32usize;
+        let tail_mrope: [Vec<i32>; 3] = [
+            (100..100 + tail_len as i32).collect(),
+            (100..100 + tail_len as i32).collect(),
+            (100..100 + tail_len as i32).collect(),
+        ];
+        let tail_plan = StepPlan {
+            step_id: 2,
+            sequences: vec![SequenceStep {
+                seq_id: 7,
+                token_ids: vec![42; tail_len],
+                context_len: 132,
+                is_prefill: true,
+                is_final_prefill_chunk: true,
+                vision_token_positions: Vec::new(),
+                ..Default::default()
+            }],
+            total_tokens: tail_len as u32,
+            is_pure_decode: false,
+            spec_k: 0,
+            vision: Some(VisionBatch {
+                num_images: 0,
+                tokens_per_image: Vec::new(),
+                grid_thw: Vec::new(),
+                patch_embeds_f16: Vec::new(),
+                deepstack_embeds: Vec::new(),
+                mrope_pos_ids: tail_mrope.clone(),
+                mrope_position_delta: 0,
+                mm_block_hashes: Vec::new(),
+            }),
+        };
+        let tail_ops = q38_collect_vision_scatter_ops(&tail_plan, &[0, tail_len as i32], tail_len);
+        assert!(tail_ops.is_empty());
+        let h_pos_tail: Vec<i32> = (100..100 + tail_len as i32).collect();
+        let flat_tail = q38_build_step_mrope_3d_positions(&tail_plan, &h_pos_tail, &[0])
+            .unwrap()
+            .expect("text-only tail chunk must retain 3D MRoPE");
+        assert_eq!(flat_tail, flatten_mrope_3d_positions(&tail_mrope).unwrap());
+
+        // 3. Mixed batch (1 decode seq + 1 multimodal prefill tail chunk) merges 1D decode pos
+        //    as `(pos, pos, pos)` alongside the prefill chunk's 3D MRoPE coordinates.
+        let mixed_plan = StepPlan {
+            step_id: 3,
+            sequences: vec![
+                SequenceStep {
+                    seq_id: 1,
+                    token_ids: vec![9],
+                    context_len: 51,
+                    is_prefill: false,
+                    is_final_prefill_chunk: true,
+                    vision_token_positions: Vec::new(),
+                    ..Default::default()
+                },
+                tail_plan.sequences[0].clone(),
+            ],
+            total_tokens: (1 + tail_len) as u32,
+            is_pure_decode: false,
+            spec_k: 0,
+            vision: tail_plan.vision.clone(),
+        };
+        let mut h_pos_mixed = vec![50i32];
+        h_pos_mixed.extend_from_slice(&h_pos_tail);
+        let flat_mixed = q38_build_step_mrope_3d_positions(&mixed_plan, &h_pos_mixed, &[0, 1])
+            .unwrap()
+            .expect("mixed decode + multimodal prefill chunk must apply 3D MRoPE");
+        assert_eq!(flat_mixed.len(), 3 * (1 + tail_len));
+        // Decode token 0 has identical (t, h, w) = (50, 50, 50).
+        assert_eq!(flat_mixed[0], 50);
+        assert_eq!(flat_mixed[1 + tail_len], 50);
+        assert_eq!(flat_mixed[2 * (1 + tail_len)], 50);
+
+        // 4. End-to-end MockCpu StaticArena bounded scatter: 4000 visual tokens (`40 MiB` > `32 MiB`)
+        //    scattered across non-contiguous chunk-relative positions inside a tight `80 MiB` arena
+        //    succeeds with `<= 32 MiB` staging peak and bit-exact destination rows!
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let stream = rt.create_stream().unwrap();
+        let total_toks = 4096usize;
+        let mut arena = StaticArena::new(&rt, 80 * 1024 * 1024).unwrap();
+        let d_residual = arena.alloc(total_toks * row_bytes).unwrap(); // 40 MiB
+        unsafe {
+            rt.memset_zero_async(d_residual.as_mut_ptr(), total_toks * row_bytes, &stream)
+                .unwrap();
+        }
+        let n_vis = 4000usize; // 40 MiB > 32 MiB -> forces 2 bounded H2D slices!
+        let mut vis_positions = Vec::with_capacity(n_vis);
+        for i in 0..n_vis {
+            // Insert a 16-token text gap halfway through to test multi-run D2D coalescing.
+            let pos = if i < 2000 { 4 + i } else { 20 + i };
+            vis_positions.push(pos as u32);
+        }
+        let mut patch_embeds_f16 = vec![0u16; n_vis * h];
+        for r in 0..n_vis {
+            let tag = ((r + 1) & 0xFFFF) as u16;
+            patch_embeds_f16[r * h] = tag;
+            patch_embeds_f16[r * h + h - 1] = tag ^ 0x5A5A;
+        }
+        let scatter_plan = StepPlan {
+            step_id: 4,
+            sequences: vec![SequenceStep {
+                seq_id: 9,
+                token_ids: vec![1; total_toks],
+                context_len: total_toks as u32,
+                is_prefill: true,
+                is_final_prefill_chunk: false,
+                vision_token_positions: vis_positions.clone(),
+                ..Default::default()
+            }],
+            total_tokens: total_toks as u32,
+            is_pure_decode: false,
+            spec_k: 0,
+            vision: None,
+        };
+        let ops = q38_collect_vision_scatter_ops(&scatter_plan, &[0, total_toks as i32], total_toks);
+        assert_eq!(ops.len(), n_vis);
+        let used_before = arena.used_bytes();
+        unsafe {
+            q38_scatter_vision_embeds_bounded(
+                &rt,
+                &stream,
+                &mut arena,
+                d_residual.as_mut_ptr(),
+                &patch_embeds_f16,
+                &ops,
+                h,
+            )
+            .unwrap();
+        }
+        assert_eq!(arena.used_bytes(), used_before);
+        assert!(arena.peak_used_bytes() - used_before <= Q38_VISION_STAGE_MAX_BYTES);
+
+        let mut host_res = vec![0u16; total_toks * h];
+        unsafe {
+            rt.memcpy_d2h_async(
+                bytemuck::cast_slice_mut(&mut host_res),
+                d_residual.as_ptr(),
+                &stream,
+            )
+            .unwrap();
+        }
+        // Verify text tokens stayed 0 and boundary/straddling visual tokens are bit-exact.
+        assert_eq!(host_res[0], 0);
+        assert_eq!(host_res[2008 * h], 0);
+        for check_r in [0usize, 1999, 2000, 3275, 3276, 3999] {
+            let dst = vis_positions[check_r] as usize;
+            let tag = ((check_r + 1) & 0xFFFF) as u16;
+            assert_eq!(host_res[dst * h], tag);
+            assert_eq!(host_res[dst * h + h - 1], tag ^ 0x5A5A);
+        }
+        // Verify MAX_VISION_IMAGES clamp supports 64 & 128 without any legacy 8-image cap.
+        assert_eq!(64u32.clamp(1, MAX_VISION_IMAGES), 64);
+        assert_eq!(128u32.clamp(1, MAX_VISION_IMAGES), 128);
+    }
+
+    #[test]
+    fn q38_c301_decode_mrope_delta_and_mixed_batch_continuity() {
+        // Verify Qwen3.8 mixed batch preserves `(pos + delta).max(0)` on concurrent multimodal
+        // decode tokens while keeping linear KV positions untouched and prefill 3D MRoPE intact.
+        let tail_len = 8usize;
+        let tail_mrope: [Vec<i32>; 3] = [
+            (20..20 + tail_len as i32).collect(),
+            (20..20 + tail_len as i32).collect(),
+            (20..20 + tail_len as i32).collect(),
+        ];
+        let decode_linear_pos = 120i32;
+        let decode_delta = -45i32;
+        let decode_rope_pos = crate::rope_pos_with_delta(decode_linear_pos, decode_delta);
+        assert_eq!(decode_rope_pos, 75);
+        assert_eq!(crate::rope_pos_with_delta(10, -45), 0);
+        assert_eq!(crate::rope_pos_with_delta(120, 0), 120);
+
+        let mixed_plan = StepPlan {
+            step_id: 9,
+            sequences: vec![
+                sm75_core::step::SequenceStep {
+                    seq_id: 1,
+                    token_ids: vec![77],
+                    context_len: (decode_linear_pos + 1) as u32,
+                    is_prefill: false,
+                    is_final_prefill_chunk: true,
+                    mrope_position_delta: decode_delta,
+                    ..Default::default()
+                },
+                sm75_core::step::SequenceStep {
+                    seq_id: 2,
+                    token_ids: vec![88; tail_len],
+                    context_len: 40,
+                    is_prefill: true,
+                    is_final_prefill_chunk: true,
+                    ..Default::default()
+                },
+            ],
+            total_tokens: (1 + tail_len) as u32,
+            is_pure_decode: false,
+            spec_k: 0,
+            vision: Some(VisionBatch {
+                num_images: 0,
+                tokens_per_image: Vec::new(),
+                grid_thw: Vec::new(),
+                patch_embeds_f16: Vec::new(),
+                deepstack_embeds: Vec::new(),
+                mrope_pos_ids: tail_mrope,
+                mrope_position_delta: -12,
+                mm_block_hashes: Vec::new(),
+            }),
+        };
+        let mut h_rope_mixed = vec![decode_rope_pos];
+        h_rope_mixed.extend(32..32 + tail_len as i32);
+        let flat = q38_build_step_mrope_3d_positions(&mixed_plan, &h_rope_mixed, &[0, 1])
+            .unwrap()
+            .expect("mixed decode-with-delta + multimodal prefill must build 3D MRoPE");
+        let n = 1 + tail_len;
+        assert_eq!(flat.len(), 3 * n);
+        // Decode token 0 uses `(75, 75, 75)` = `(pos + delta)` across all 3 axes.
+        assert_eq!(flat[0], 75);
+        assert_eq!(flat[n], 75);
+        assert_eq!(flat[2 * n], 75);
+        // Prefill chunk tokens 1..=8 keep their exact 3D MRoPE coordinates (`20..28`).
+        assert_eq!(flat[1], 20);
+        assert_eq!(flat[n + 1], 20);
+        assert_eq!(flat[2 * n + 1], 20);
     }
 }

@@ -22,7 +22,7 @@ Covers:
       sm75_dflash2_swa_attn_scaled_fp16 (window=2048, kv_len=16/512/131072, q_len=8, causal=0/1)
       sm75_topk_vocab_fp16 (vocab=62080, M=1/7/8, K=1/4/8, bit-exact tie-break + latency)
 
-Usage (on SM75 acceptance host):
+Usage (on 4x Tesla T10 acceptance host):
   python3 rt/tests/test_r1b_int8_parity.py /work [--humming-so PATH] [--skip-bench]
 """
 from __future__ import annotations

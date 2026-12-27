@@ -5,7 +5,9 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 
 const consoleDir = process.argv[3] ? path.resolve(process.argv[3]) : "/opt/sm75-workbench/console";
 const rulesMod = await import(pathToFileURL(path.join(consoleDir, "public/card-rules.mjs")).href);
-const {CARDS, LEGACY_IDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict, ensureSm75Optimizations} = rulesMod;
+const adapterMod = await import(pathToFileURL(path.join(consoleDir, "dual_engine_adapter.mjs")).href);
+const {CARDS, LEGACY_IDS, identify, selectionOf, resolveCard, validateCard, recommend, conflict, ensureSm75Optimizations, formatSm75RtPreview, recommendedMaxImagesPerPrompt, recommendedVideoConfig} = rulesMod;
+const {buildSm75RtLaunchPlan} = adapterMod;
 
 const dir = process.argv[2] ?? fileURLToPath(new URL("../profiles/", import.meta.url));
 const raw = fs.readdirSync(dir).filter(n => n.endsWith(".json")).map(n =>
@@ -18,9 +20,10 @@ const spec = p => JSON.parse(get(p, "--speculative-config"));
 const [long, multi, q38Long, q38Multi] = CARDS.map(c => c.id);
 const build = (id, changes) => resolveCard(expanded, id, changes);
 
-assert.deepEqual(CARDS.map(p => p.id), ["qwen4-35b-a3b-long","qwen4-35b-a3b-multi","qwen38-27b-long","qwen38-27b-multi"]);
-assert.equal(raw.length, 14);
-assert.deepEqual([...LEGACY_IDS].sort(), raw.map(p => p.id).sort());
+assert.deepEqual(CARDS.map(p => p.id), ["qwen4-35b-a3b-long","qwen4-35b-a3b-multi","qwen38-27b-long","qwen38-27b-multi","muse-glimmer-1.5-30b-long","muse-glimmer-1.5-30b-multi"]);
+assert.equal(raw.length, 16);
+assert.equal(LEGACY_IDS.length, 14);
+assert.deepEqual([...LEGACY_IDS, "muse-glimmer-1.5-30b-long", "muse-glimmer-1.5-30b-multi"].sort(), raw.map(p => p.id).sort());
 for (const p of expanded) {
   const cardId = identify(p);
   const c = CARDS.find(c => c.id === cardId);
@@ -32,7 +35,18 @@ for (const p of expanded) {
     const copy = resolveCard(base, cardId, s);
     const canonicalCopy = resolveCard(base, cardId, selectionOf(copy));
     assert.deepEqual(canonicalCopy.args, copy.args, p.id + " canonical idempotency");
-    assert.deepEqual(copy.env, p.env, p.id);
+    const expectedEnv = c.model === "qwen4"
+      ? {SM75_ENABLE_P2P_DMA: "auto", SM75_PREFILL_WS_MB: "auto", ...p.env}
+      : {...p.env};
+    if (copy.env.SM75_VISION !== undefined && expectedEnv.SM75_VISION === undefined) {
+      assert.equal(copy.env.SM75_VISION, "ephemeral", p.id + " default SM75_VISION must be ephemeral");
+      expectedEnv.SM75_VISION = "ephemeral";
+    }
+    if (copy.env.SM75_PLE_RAM_MODE !== undefined && expectedEnv.SM75_PLE_RAM_MODE === undefined) {
+      assert.equal(copy.env.SM75_PLE_RAM_MODE, "auto", p.id + " default SM75_PLE_RAM_MODE must be auto");
+      expectedEnv.SM75_PLE_RAM_MODE = "auto";
+    }
+    assert.deepEqual(copy.env, expectedEnv, p.id);
     assert.deepEqual(copy.binds, p.binds);
     assert.deepEqual(copy.power, p.power);
     assert.deepEqual(selectionOf(copy), s, p.id);
@@ -63,7 +77,7 @@ for (const card of CARDS) {
     assert.equal(selectionOf(p).threshold, expectedThreshold);
     assert.equal(p.args.filter(x=>x==="--max-num-seqs").length, 1);
   }
-  for(const method of ["none","mtp",...(card.model==="qwen38"?["dspark"]:[])]) {
+  for(const method of ["none",...(card.model==="muse_glimmer"?[]:["mtp"]),...(card.model==="qwen38"?["dspark"]:[])]) {
     const p = build(card.id,{seqs:4,method});
     assert.equal(selectionOf(p).seqs,4);
     assert.equal(selectionOf(p).method,method);
@@ -78,21 +92,37 @@ const prod256 = build(multi, {context: 262144});
 const legacy = expanded.find(x=>x.id==="qwen4-35b-a3b-fp8-tp4-dflash2-256k");
 assert.equal(prod256.engineRuntime, "sm75-rt");
 assert.deepEqual(selectionOf(prod256), selectionOf(legacy));
-assert.deepEqual(prod256.env, legacy.env);
+const expectedProd256Env = {SM75_ENABLE_P2P_DMA: "auto", SM75_PREFILL_WS_MB: "auto", ...legacy.env};
+if (prod256.env.SM75_VISION !== undefined && expectedProd256Env.SM75_VISION === undefined) {
+  assert.equal(prod256.env.SM75_VISION, "ephemeral");
+  expectedProd256Env.SM75_VISION = "ephemeral";
+}
+if (prod256.env.SM75_PLE_RAM_MODE !== undefined && expectedProd256Env.SM75_PLE_RAM_MODE === undefined) {
+  assert.equal(prod256.env.SM75_PLE_RAM_MODE, "auto");
+  expectedProd256Env.SM75_PLE_RAM_MODE = "auto";
+}
+assert.deepEqual(prod256.env, expectedProd256Env);
 const four = build(multi, {weight:"nvfp4",seqs:4});
 const two = build(multi, {weight:"nvfp4",seqs:2});
+const fourNvKv = build(multi, {weight:"nvfp4",seqs:4,kv:"nvfp4"});
+const twoNvKv = build(multi, {weight:"nvfp4",seqs:2,kv:"nvfp4"});
 const shared = build(multi, {weight:"nvfp4",seqs:2,kv:"fp8"});
 const fp8Fit = build(multi, {weight:"nvfp4",seqs:4,kv:"fp8"});
-assert.deepEqual([four,two,shared,fp8Fit].map(p=>{
+assert.deepEqual([four,two,fourNvKv,twoNvKv,shared,fp8Fit].map(p=>{
   const {seqs,kv,context,batch,threshold}=selectionOf(p);
   return [seqs,kv,context,batch,threshold,p.env.SM75_FIT_FP8_PER_SEQ];
-}), [[4,"nvfp4",-1,5120,1920,undefined],[2,"nvfp4",-1,5120,2560,undefined],
+}), [[4,"fp8",-1,5120,1920,"1"],[2,"fp8",-1,5120,2560,"1"],
+     [4,"nvfp4",-1,5120,1920,undefined],[2,"nvfp4",-1,5120,2560,undefined],
      [2,"fp8",-1,5120,2560,"1"],[4,"fp8",-1,5120,1920,"1"]]);
-// All Qwen4 & Qwen3.8 methods (dflash, mtp, none, dspark) default to auto-max context (-1)
+// All Qwen4 & Qwen3.8 methods (dflash, mtp, none, dspark) default to FP8 KV and auto-max context (-1); NVFP4 KV stays optional
 for (const method of ["dflash", "mtp", "none"]) {
   const q4Nv = build(multi, {weight: "nvfp4", method, seqs: 4});
-  assert.equal(selectionOf(q4Nv).kv, "nvfp4");
+  assert.equal(selectionOf(q4Nv).kv, "fp8");
   assert.equal(selectionOf(q4Nv).context, -1);
+  assert.equal(q4Nv.env.SM75_FIT_FP8_PER_SEQ, "1");
+  const q4NvOpt = build(multi, {weight: "nvfp4", method, kv: "nvfp4", seqs: 4});
+  assert.equal(selectionOf(q4NvOpt).kv, "nvfp4");
+  assert.equal(selectionOf(q4NvOpt).context, -1);
   const q4Fp8 = build(multi, {weight: "fp8", method, seqs: 4});
   assert.equal(selectionOf(q4Fp8).kv, "fp8");
   assert.equal(selectionOf(q4Fp8).context, -1);
@@ -122,14 +152,15 @@ assert.deepEqual(spec(build(q38Multi,{method:"mtp"})),{method:"qwen3_5_mtp",num_
 assert.deepEqual(spec(build(multi,{method:"mtp"})),{method:"mtp",num_speculative_tokens:4});
 assert.equal(spec(build(q38Long,{method:"dspark"})).draft_sample_method,"probabilistic");
 assert.equal(spec(build(q38Long,{method:"dflash"})).draft_sample_method,"greedy");
-assert.equal(recommend(multi,{weight:"nvfp4",method:"none"}).resolvedKV,"nvfp4");
+assert.equal(recommend(multi,{weight:"nvfp4",method:"none"}).resolvedKV,"fp8");
+assert.equal(recommend(multi,{weight:"nvfp4",method:"none",kv:"nvfp4"}).resolvedKV,"nvfp4");
 assert.equal(recommend(multi,{weight:"nvfp4",method:"none",cache:"lmcache"}).resolvedKV,"fp8");
 for (const c of CARDS) {
   const off=build(c.id,{method:"none",cache:"none"});
   assert.equal(get(off,"--speculative-config"),null);
   assert.equal(get(off,"--kv-offloading-size"),"0");
   assert.equal(get(off,"--kv-offloading-backend"),null);
-  assert.equal(get(off,"--kv-cache-dtype"),c.model==="qwen4"&&c.defaults.weight==="nvfp4"?"nvfp4":"fp8");
+  assert.equal(get(off,"--kv-cache-dtype"),"fp8");
   assert.equal(off.defaultDraftModel,undefined);
 }
 for (const weight of ["fp8", "nvfp4"]) {
@@ -361,7 +392,7 @@ assert.equal(legacyQ38.env.VLLM_SM75_PROFILE, "auto");
 assert.equal(JSON.parse(get(legacyQ38, "--additional-config")).gdn_prefill_backend, "triton");
 assert.ok(!legacyQ38.args.includes("--enable-expert-parallel"));
 
-// Pure-RT Ultra engine invariants: sm75-rt ONLY, denseQuant/lmHeadQuant defaults & overrides, vllm/unknown rejected, LMCache conflict
+// SM75-RT Ultra engine invariants: sm75-rt ONLY, denseQuant/lmHeadQuant defaults & overrides, vllm/unknown rejected, LMCache conflict
 for (const c of CARDS) {
   const defCard = build(c.id);
   assert.equal(defCard.engineRuntime, "sm75-rt", c.id + " must default to sm75-rt");
@@ -377,11 +408,331 @@ for (const c of CARDS) {
 assert.ok(conflict(long, {denseQuant: "bogus"}));
 assert.ok(conflict(long, {lmHeadQuant: "bogus"}));
 assert.ok(conflict(long, {engineRuntime: "vllm"}));
-assert.throws(() => build(long, {engineRuntime: "vllm"}), /Pure-RT Ultra/);
+assert.throws(() => build(long, {engineRuntime: "vllm"}), /仅支持 sm75-rt/);
 assert.ok(conflict(long, {engineRuntime: "sm75-rt", cache: "lmcache", method: "none", kv: "fp8"}));
 assert.throws(() => build(long, {engineRuntime: "sm75-rt", cache: "lmcache", method: "none", kv: "fp8", lmcache: {cpuGiB: 8}}), /LMCache/);
 assert.throws(() => validateCard({...build(multi, {engineRuntime: "sm75-rt"}), lmcache: {enabled: true}}), /LMCache/);
 assert.ok(conflict(long, {engineRuntime: "unknown-rt"}));
 assert.throws(() => build(long, {engineRuntime: "unknown-rt"}), /未知或不支持的推理引擎运行时/);
 
-console.log("PASS: Pure-RT Ultra v0.2.2 4 cards, 14 legacy argv/env round trips, TP/DP matrix, explicit 0/1/0 preservation, Qwen4 TP8 EP4/8 + Qwen3.8 TP8 DCP4, VRAM tiers, sm75-rt only, dense/lm_head quant, global SM75 defaults, method switches, validation and cache conflicts.");
+// Gate 1.5 QA-N P1: Muse-Glimmer allows DCP=1 only and rejects DCP=2
+assert.equal(conflict("muse-glimmer-1.5-30b-long", {tp: 4, dcp: 1}), null);
+assert.ok(conflict("muse-glimmer-1.5-30b-long", {tp: 4, dcp: 2}));
+assert.throws(() => build("muse-glimmer-1.5-30b-long", {tp: 4, dcp: 2}), /DCP=1/);
+
+// Storage & vision controls (V5 SSD cache, Disk-PLE/RAM-PLE, Chunk-12K / Muse-2048 lock, Unified Vision)
+const ssdDir = "/var/cache/sm75-ssd";
+const q4SsdOff = build(multi, {ssdCacheDir: ""});
+assert.ok(!selectionOf(q4SsdOff).ssdCacheDir);
+assert.equal(get(q4SsdOff, "--ssd-cache-dir"), null);
+assert.equal(q4SsdOff.env.SM75_SSD_CACHE_DIR, undefined);
+
+const q4SsdOn = build(multi, {ssdCacheDir: ssdDir, ssdCacheMaxGb: 256});
+assert.equal(selectionOf(q4SsdOn).ssdCacheDir, ssdDir);
+assert.equal(selectionOf(q4SsdOn).ssdCacheMaxGb, 256);
+assert.strictEqual(validateCard(q4SsdOn), q4SsdOn);
+assert.ok(conflict(multi, {ssdCacheDir: ssdDir, ssdCacheMaxGb: 0}));
+assert.throws(() => build(multi, {ssdCacheDir: ssdDir, ssdCacheMaxGb: -1}));
+
+for (const [mode, expectedPleEnv] of [["auto", "auto"], ["ram", "ram"], ["disk", "mmap"]]) {
+  const pleCard = build(multi, {pleRamMode: mode});
+  assert.equal(selectionOf(pleCard).pleRamMode, mode);
+  assert.equal(pleCard.env.SM75_PLE_RAM_MODE, expectedPleEnv);
+  assert.strictEqual(validateCard(pleCard), pleCard);
+}
+assert.ok(conflict(multi, {pleRamMode: "swap"}));
+assert.throws(() => build(multi, {pleRamMode: "swap"}));
+
+const q4ChunkAuto = build(multi, {prefillChunkMode: "auto"});
+assert.equal(selectionOf(q4ChunkAuto).prefillChunkMode, "auto");
+assert.strictEqual(validateCard(q4ChunkAuto), q4ChunkAuto);
+const q4Chunk12k = build(multi, {prefillChunkMode: "12288"});
+assert.equal(selectionOf(q4Chunk12k).prefillChunkMode, "12288");
+assert.equal(get(q4Chunk12k, "--max-num-batched-tokens"), "12288");
+assert.strictEqual(validateCard(q4Chunk12k), q4Chunk12k);
+const q4Chunk5k = build(multi, {prefillChunkMode: "5120"});
+assert.equal(selectionOf(q4Chunk5k).prefillChunkMode, "5120");
+assert.equal(get(q4Chunk5k, "--max-num-batched-tokens"), "5120");
+assert.ok(conflict(multi, {prefillChunkMode: "99999"}));
+assert.throws(() => build(multi, {prefillChunkMode: "99999"}));
+
+for (const museId of ["muse-glimmer-1.5-30b-long", "muse-glimmer-1.5-30b-multi"]) {
+  const museCard = build(museId);
+  assert.equal(get(museCard, "--max-num-batched-tokens"), "2048");
+  assert.ok(!museCard.args.includes("--prefill-chunk-12k"));
+  const badChunk = conflict(museId, {prefillChunkMode: "12288"});
+  if (badChunk) {
+    assert.throws(() => build(museId, {prefillChunkMode: "12288"}));
+  } else {
+    const clamped = build(museId, {prefillChunkMode: "12288"});
+    assert.equal(get(clamped, "--max-num-batched-tokens"), "2048");
+    assert.ok(!clamped.args.includes("--prefill-chunk-12k"));
+  }
+}
+
+for (const cardId of [long, multi, "muse-glimmer-1.5-30b-long", "muse-glimmer-1.5-30b-multi"]) {
+  const visDef = build(cardId);
+  assert.equal(selectionOf(visDef).visionResidencyMode, "ephemeral");
+  assert.equal(selectionOf(visDef).imageEmbedCacheMb, 2048);
+}
+for (const mode of ["ephemeral", "resident", "off"]) {
+  const visCard = build(multi, {visionResidencyMode: mode, imageEmbedCacheMb: 4096});
+  assert.equal(selectionOf(visCard).visionResidencyMode, mode);
+  assert.equal(selectionOf(visCard).imageEmbedCacheMb, 4096);
+  assert.strictEqual(validateCard(visCard), visCard);
+}
+assert.ok(conflict(multi, {visionResidencyMode: "lazy"}));
+assert.throws(() => build(multi, {visionResidencyMode: "lazy"}));
+assert.ok(conflict(multi, {imageEmbedCacheMb: -1}));
+assert.throws(() => build(multi, {imageEmbedCacheMb: -1}));
+
+const argvFlag = (argv, flag) => {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 ? argv[idx + 1] : null;
+};
+
+// Option A hardware-aware image & video defaults (no OOM across 11g/16g/24g & TP/seqs).
+assert.equal(recommendedMaxImagesPerPrompt("qwen4", {tp: 4, vramTier: "16g", seqs: 1}), 64);
+assert.equal(recommendedMaxImagesPerPrompt("qwen4", {tp: 4, vramTier: "16g", seqs: 2}), 64);
+assert.equal(recommendedMaxImagesPerPrompt("qwen4", {tp: 4, vramTier: "16g", seqs: 4}), 32);
+assert.equal(recommendedMaxImagesPerPrompt("qwen38", {tp: 4, vramTier: "16g", seqs: 2}), 64);
+assert.equal(recommendedMaxImagesPerPrompt("qwen38", {tp: 4, vramTier: "16g", seqs: 4}), 32);
+assert.equal(recommendedMaxImagesPerPrompt("muse_glimmer", {tp: 4, vramTier: "16g", seqs: 1}), 32);
+assert.equal(recommendedMaxImagesPerPrompt("muse_glimmer", {tp: 4, vramTier: "16g", seqs: 4}), 16);
+assert.equal(recommendedMaxImagesPerPrompt("qwen4", {tp: 4, vramTier: "11g", seqs: 1}), 32);
+assert.equal(recommendedMaxImagesPerPrompt("qwen38", {tp: 4, vramTier: "11g", seqs: 4}), 32);
+assert.equal(recommendedMaxImagesPerPrompt("muse_glimmer", {tp: 4, vramTier: "11g", seqs: 1}), 16);
+assert.equal(recommendedMaxImagesPerPrompt("qwen4", {tp: 8, vramTier: "24g", seqs: 1}), 128);
+assert.equal(recommendedMaxImagesPerPrompt("qwen38", {tp: 8, vramTier: "24g", seqs: 4}), 128);
+assert.equal(recommendedMaxImagesPerPrompt("muse_glimmer", {tp: 8, vramTier: "24g", seqs: 1}), 96);
+
+assert.deepEqual(recommendedVideoConfig("qwen4", {tp: 4, vramTier: "16g", seqs: 1}), {maxVideos: 2, videoFps: 2, videoMaxFrames: 32});
+assert.deepEqual(recommendedVideoConfig("qwen4", {tp: 4, vramTier: "16g", seqs: 4}), {maxVideos: 2, videoFps: 2, videoMaxFrames: 16});
+assert.deepEqual(recommendedVideoConfig("qwen38", {tp: 4, vramTier: "16g", seqs: 2}), {maxVideos: 2, videoFps: 2, videoMaxFrames: 32});
+assert.deepEqual(recommendedVideoConfig("qwen38", {tp: 4, vramTier: "16g", seqs: 4}), {maxVideos: 2, videoFps: 2, videoMaxFrames: 16});
+assert.equal(recommendedVideoConfig("muse_glimmer", {tp: 4, vramTier: "16g", seqs: 1}).maxVideos, 0);
+assert.equal(recommendedVideoConfig("muse_glimmer", {tp: 8, vramTier: "24g", seqs: 1}).maxVideos, 0);
+
+const expectedCardMediaDefaults = {
+  "qwen4-35b-a3b-long": {images: "64", videos: "2", fps: "2", frames: "32"},
+  "qwen4-35b-a3b-multi": {images: "32", videos: "2", fps: "2", frames: "16"},
+  "qwen38-27b-long": {images: "64", videos: "2", fps: "2", frames: "32"},
+  "qwen38-27b-multi": {images: "64", videos: "2", fps: "2", frames: "32"},
+  "muse-glimmer-1.5-30b-long": {images: "32", videos: "0", fps: null, frames: null},
+  "muse-glimmer-1.5-30b-multi": {images: "16", videos: "0", fps: null, frames: null},
+};
+for (const c of CARDS) {
+  const cardProf = build(c.id);
+  const exp = expectedCardMediaDefaults[c.id];
+  const preview = formatSm75RtPreview(cardProf);
+  const plan = buildSm75RtLaunchPlan(cardProf, {bin: "/usr/local/bin/sm75-rt"});
+  assert.equal(argvFlag(preview, "--max-images-per-prompt"), exp.images, `${c.id} preview --max-images-per-prompt`);
+  assert.equal(argvFlag(plan.args, "--max-images-per-prompt"), exp.images, `${c.id} plan --max-images-per-prompt`);
+  assert.equal(plan.metadata.maxImagesPerPrompt, Number(exp.images), `${c.id} metadata.maxImagesPerPrompt`);
+  assert.equal(argvFlag(preview, "--max-videos-per-prompt"), exp.videos, `${c.id} preview --max-videos-per-prompt`);
+  assert.equal(argvFlag(plan.args, "--max-videos-per-prompt"), exp.videos, `${c.id} plan --max-videos-per-prompt`);
+  assert.equal(argvFlag(preview, "--video-fps"), exp.fps, `${c.id} preview --video-fps`);
+  assert.equal(argvFlag(plan.args, "--video-fps"), exp.fps, `${c.id} plan --video-fps`);
+  assert.equal(argvFlag(preview, "--video-max-frames"), exp.frames, `${c.id} preview --video-max-frames`);
+  assert.equal(argvFlag(plan.args, "--video-max-frames"), exp.frames, `${c.id} plan --video-max-frames`);
+  assert.equal(plan.metadata.maxVideosPerPrompt, Number(exp.videos), `${c.id} metadata.maxVideosPerPrompt`);
+}
+
+// Explicit custom multimodal limits round-trip + buildSm75RtLaunchPlan metadata/CLI flags.
+for (const [img, vid, fps, frames] of [
+  [1, 0, 0.25, 4],
+  [16, 1, 1.5, 16],
+  [64, 4, 4, 64],
+  [128, 8, 8, 128],
+]) {
+  const mmCustom = build(multi, {
+    maxImagesPerPrompt: img,
+    maxVideosPerPrompt: vid,
+    videoFps: fps,
+    videoMaxFrames: frames,
+  });
+  const sel = selectionOf(mmCustom);
+  assert.equal(sel.maxImagesPerPrompt, img);
+  assert.equal(sel.maxVideosPerPrompt, vid);
+  assert.equal(sel.videoFps, fps);
+  assert.equal(sel.videoMaxFrames, frames);
+  assert.strictEqual(validateCard(mmCustom), mmCustom);
+  const mmRt = build(multi, sel);
+  assert.deepEqual(
+    [selectionOf(mmRt).maxImagesPerPrompt, selectionOf(mmRt).maxVideosPerPrompt, selectionOf(mmRt).videoFps, selectionOf(mmRt).videoMaxFrames],
+    [img, vid, fps, frames],
+  );
+  const mmLim = JSON.parse(get(mmCustom, "--limit-mm-per-prompt"));
+  assert.equal(mmLim.image, img);
+  assert.equal(mmLim.video, vid);
+  const prev = formatSm75RtPreview(mmCustom);
+  const plan = buildSm75RtLaunchPlan(mmCustom, {bin: "/usr/local/bin/sm75-rt"});
+  assert.equal(argvFlag(prev, "--max-images-per-prompt"), String(img));
+  assert.equal(argvFlag(plan.args, "--max-images-per-prompt"), String(img));
+  assert.equal(plan.metadata.maxImagesPerPrompt, img);
+  assert.equal(plan.metadata.maxVideosPerPrompt, vid);
+  assert.equal(plan.metadata.videoFps, fps);
+  assert.equal(plan.metadata.videoMaxFrames, frames);
+  if (vid > 0) {
+    assert.equal(argvFlag(prev, "--max-videos-per-prompt"), String(vid));
+    assert.equal(argvFlag(plan.args, "--max-videos-per-prompt"), String(vid));
+    assert.equal(argvFlag(prev, "--video-fps"), String(fps));
+    assert.equal(argvFlag(plan.args, "--video-fps"), String(fps));
+    assert.equal(argvFlag(prev, "--video-max-frames"), String(frames));
+    assert.equal(argvFlag(plan.args, "--video-max-frames"), String(frames));
+  } else {
+    assert.equal(argvFlag(prev, "--max-videos-per-prompt"), "0");
+    assert.equal(argvFlag(plan.args, "--max-videos-per-prompt"), "0");
+    assert.equal(argvFlag(prev, "--video-fps"), null);
+    assert.equal(argvFlag(plan.args, "--video-fps"), null);
+    assert.equal(argvFlag(prev, "--video-max-frames"), null);
+    assert.equal(argvFlag(plan.args, "--video-max-frames"), null);
+  }
+}
+
+// Bounds validation for custom multimodal image/video parameters.
+for (const badSel of [
+  {maxImagesPerPrompt: 0},
+  {maxImagesPerPrompt: 129},
+  {maxImagesPerPrompt: 1.5},
+  {maxImagesPerPrompt: -1},
+  {maxVideosPerPrompt: -1},
+  {maxVideosPerPrompt: 9},
+  {maxVideosPerPrompt: 2.5},
+  {videoFps: 0.24},
+  {videoFps: 8.1},
+  {videoFps: 0},
+  {videoFps: -1},
+  {videoMaxFrames: 3},
+  {videoMaxFrames: 129},
+  {videoMaxFrames: 8.5},
+]) {
+  assert.ok(conflict(multi, badSel), `expected conflict for ${JSON.stringify(badSel)}`);
+  assert.throws(() => build(multi, badSel), `expected build() throw for ${JSON.stringify(badSel)}`);
+}
+
+// Gate 1.5 QA-N regressions (4 P1 fixes)
+
+// 1. Qwen4 TP8 (9216/10240) & 24G (6400/11520) default batches omitted under auto, upgraded to 12288 under '12288'.
+for (const [cardId, sel, label] of [
+  [multi, {weight: "fp8", method: "dflash", tp: 8}, "TP8 FP8 9216"],
+  [long, {weight: "nvfp4", method: "none", kv: "nvfp4", tp: 8}, "TP8 NVFP4 10240"],
+  [multi, {weight: "fp8", method: "dflash", tp: 4, totalMiB: 24576}, "24G TP4 FP8 6400"],
+  [long, {weight: "nvfp4", method: "none", kv: "nvfp4", tp: 8, totalMiB: 24576}, "24G TP8 NVFP4 11520"],
+]) {
+  const autoProf = build(cardId, sel);
+  assert.equal(argvFlag(formatSm75RtPreview(autoProf), "--max-num-batched-tokens"), null, `${label} must omit default batch under auto`);
+  const chunk12kProf = structuredClone(autoProf);
+  delete chunk12kProf.cardEditor;
+  chunk12kProf.prefillChunkMode = "12288";
+  assert.equal(argvFlag(formatSm75RtPreview(chunk12kProf), "--max-num-batched-tokens"), "12288", `${label} must upgrade to 12288 under prefillChunkMode=12288`);
+}
+
+// 2. cardEditor-stripped prefillChunkMode=12288 profile keeps prefillChunkMode without pinning manual.batch=12288.
+const chunk12kBare = structuredClone(build(multi, {prefillChunkMode: "12288"}));
+delete chunk12kBare.cardEditor;
+assert.equal(selectionOf(chunk12kBare).prefillChunkMode, "12288");
+assert.equal(argvFlag(formatSm75RtPreview(chunk12kBare), "--max-num-batched-tokens"), "12288");
+
+// 3. --limit-mm-per-prompt '{"image":0}' enables --vision off while keeping Option A recommended image count; >128 clamps to 128.
+const makeRuleMmProf = (imageCount, cardId = multi) => {
+  const p = structuredClone(build(cardId));
+  delete p.disableVision;
+  delete p.visionResidencyMode;
+  delete p.maxImagesPerPrompt;
+  if (p.env) delete p.env.SM75_VISION;
+  p.args = p.args.filter((tok, idx, arr) => {
+    if (tok === "--max-images-per-prompt" || tok === "--max-videos-per-prompt" || tok === "--video-fps" || tok === "--video-max-frames" || tok === "--vision" || tok === "--limit-mm-per-prompt") return false;
+    if (idx > 0 && (arr[idx - 1] === "--max-images-per-prompt" || arr[idx - 1] === "--max-videos-per-prompt" || arr[idx - 1] === "--video-fps" || arr[idx - 1] === "--video-max-frames" || arr[idx - 1] === "--vision" || arr[idx - 1] === "--limit-mm-per-prompt")) return false;
+    return true;
+  });
+  p.args.push("--limit-mm-per-prompt", JSON.stringify({image: imageCount}));
+  return p;
+};
+const mmZeroMultiPrev = formatSm75RtPreview(makeRuleMmProf(0, multi));
+const mmZeroMultiPlan = buildSm75RtLaunchPlan(makeRuleMmProf(0, multi), {bin: "/usr/local/bin/sm75-rt"});
+assert.equal(argvFlag(mmZeroMultiPrev, "--vision"), "off");
+assert.equal(argvFlag(mmZeroMultiPlan.args, "--vision"), "off");
+assert.equal(argvFlag(mmZeroMultiPrev, "--max-images-per-prompt"), "32");
+assert.equal(argvFlag(mmZeroMultiPlan.args, "--max-images-per-prompt"), "32");
+assert.equal(argvFlag(mmZeroMultiPrev, "--max-videos-per-prompt"), "0");
+assert.equal(argvFlag(mmZeroMultiPlan.args, "--max-videos-per-prompt"), "0");
+assert.equal(argvFlag(mmZeroMultiPrev, "--video-fps"), null);
+assert.equal(argvFlag(mmZeroMultiPlan.args, "--video-fps"), null);
+assert.equal(argvFlag(mmZeroMultiPrev, "--video-max-frames"), null);
+assert.equal(argvFlag(mmZeroMultiPlan.args, "--video-max-frames"), null);
+assert.equal(mmZeroMultiPlan.metadata.visionEnabled, false);
+assert.equal(mmZeroMultiPlan.metadata.maxVideosPerPrompt, 0);
+const mmZeroLongPrev = formatSm75RtPreview(makeRuleMmProf(0, long));
+assert.equal(argvFlag(mmZeroLongPrev, "--vision"), "off");
+assert.equal(argvFlag(mmZeroLongPrev, "--max-images-per-prompt"), "64");
+assert.equal(argvFlag(mmZeroLongPrev, "--max-videos-per-prompt"), "0");
+assert.equal(argvFlag(mmZeroLongPrev, "--video-fps"), null);
+assert.equal(argvFlag(mmZeroLongPrev, "--video-max-frames"), null);
+assert.equal(argvFlag(formatSm75RtPreview(makeRuleMmProf(256, multi)), "--max-images-per-prompt"), "128");
+
+// 4. ensureSm75Optimizations(..., {upgradeDefaults: true}) upgrades legacy --limit-mm-per-prompt image: 8 / 16 to Option A default (64 for seqs=1, 32 for seqs=4).
+for (const legacyImg of [8, 16]) {
+  const up = ensureSm75Optimizations({
+    id: `personal-mm-${legacyImg}`,
+    personal: true,
+    format: "nvfp4",
+    args: ["/models/Qwen4-35B-A3B-NVFP4", "--dtype", "half", "--tensor-parallel-size", "4", "--limit-mm-per-prompt", JSON.stringify({image: legacyImg})],
+    env: {},
+  }, {upgradeDefaults: true});
+  assert.equal(JSON.parse(get(up, "--limit-mm-per-prompt")).image, 64, `upgradeDefaults must raise legacy image:${legacyImg} (seqs=1) to 64`);
+  const up4 = ensureSm75Optimizations({
+    id: `personal-mm-4seq-${legacyImg}`,
+    personal: true,
+    format: "nvfp4",
+    args: ["/models/Qwen4-35B-A3B-NVFP4", "--dtype", "half", "--tensor-parallel-size", "4", "--max-num-seqs", "4", "--limit-mm-per-prompt", JSON.stringify({image: legacyImg})],
+    env: {},
+  }, {upgradeDefaults: true});
+  assert.equal(JSON.parse(get(up4, "--limit-mm-per-prompt")).image, 32, `upgradeDefaults must raise legacy image:${legacyImg} (seqs=4) to 32`);
+}
+
+// Contract C-405: Qwen4 auto Chunk-12K omits --max-num-batched-tokens and defaults to --kv-cache-dtype fp8,
+// while --ssd-cache-dir /var/cache/sm75-ssd maps cleanly with zero forbidden clutter or LAN IP leaks.
+const c405LanIpRe = new RegExp("\\b10\\.76\\.6\\.\\d+\\b");
+const c405ClutterRe = new RegExp([
+  "PAIR_SPLIT_KV", "zstd", "pinned_slots", "read_threads",
+  "/mnt/" + "cache", "vllm-" + "7200", "t10-" + "oc",
+  "Pure-" + "Rust", "纯 " + "Rust",
+].join("|"), "i");
+for (const cardId of [long, multi]) {
+  for (const weight of ["fp8", "nvfp4"]) {
+    const autoBase = build(cardId, {weight, prefillChunkMode: "auto"});
+    assert.equal(selectionOf(autoBase).kv, "fp8", `${cardId}/${weight} must default to FP8 KV`);
+    assert.equal(selectionOf(autoBase).prefillChunkMode, "auto");
+    const autoPrev = formatSm75RtPreview(autoBase);
+    const autoPlan = buildSm75RtLaunchPlan(autoBase, {bin: "/usr/local/bin/sm75-rt"});
+    assert.equal(argvFlag(autoPrev, "--max-num-batched-tokens"), null, `${cardId}/${weight} preview auto Chunk-12K must omit --max-num-batched-tokens`);
+    assert.equal(argvFlag(autoPlan.args, "--max-num-batched-tokens"), null, `${cardId}/${weight} plan auto Chunk-12K must omit --max-num-batched-tokens`);
+    assert.equal(argvFlag(autoPrev, "--kv-cache-dtype"), "fp8", `${cardId}/${weight} preview must pass --kv-cache-dtype fp8 by default`);
+    assert.equal(argvFlag(autoPlan.args, "--kv-cache-dtype"), "fp8", `${cardId}/${weight} plan must pass --kv-cache-dtype fp8 by default`);
+
+    const nvOpt = build(cardId, {weight, kv: "nvfp4", prefillChunkMode: "auto"});
+    assert.equal(argvFlag(formatSm75RtPreview(nvOpt), "--kv-cache-dtype"), "nvfp4");
+    assert.equal(argvFlag(buildSm75RtLaunchPlan(nvOpt, {bin: "/usr/local/bin/sm75-rt"}).args, "--kv-cache-dtype"), "nvfp4");
+    assert.equal(argvFlag(buildSm75RtLaunchPlan(nvOpt, {bin: "/usr/local/bin/sm75-rt"}).args, "--max-num-batched-tokens"), null);
+
+    const ssdAuto = build(cardId, {weight, prefillChunkMode: "auto", ssdCacheDir: "/var/cache/sm75-ssd", ssdCacheMaxGb: 256});
+    const ssdPrev = formatSm75RtPreview(ssdAuto);
+    const ssdPlan = buildSm75RtLaunchPlan(ssdAuto, {bin: "/usr/local/bin/sm75-rt"});
+    assert.equal(argvFlag(ssdPrev, "--max-num-batched-tokens"), null, `${cardId}/${weight}+SSD preview must omit --max-num-batched-tokens`);
+    assert.equal(argvFlag(ssdPlan.args, "--max-num-batched-tokens"), null, `${cardId}/${weight}+SSD plan must omit --max-num-batched-tokens`);
+    assert.equal(argvFlag(ssdPrev, "--kv-cache-dtype"), "fp8");
+    assert.equal(argvFlag(ssdPlan.args, "--kv-cache-dtype"), "fp8");
+    assert.equal(argvFlag(ssdPrev, "--ssd-cache-dir"), "/var/cache/sm75-ssd");
+    assert.equal(argvFlag(ssdPlan.args, "--ssd-cache-dir"), "/var/cache/sm75-ssd");
+    assert.equal(argvFlag(ssdPrev, "--ssd-cache-max-gb"), "256");
+    assert.equal(argvFlag(ssdPlan.args, "--ssd-cache-max-gb"), "256");
+    assert.equal(ssdPlan.env.SM75_SSD_CACHE_DIR, "/var/cache/sm75-ssd");
+    for (const blob of [ssdPrev.join(" "), ssdPlan.args.join(" "), JSON.stringify(ssdPlan.env), JSON.stringify(ssdPlan.displayCommand)]) {
+      assert.ok(!c405ClutterRe.test(blob), `${cardId}/${weight}+SSD leaked forbidden clutter: ${blob}`);
+      assert.ok(!c405LanIpRe.test(blob), `${cardId}/${weight}+SSD leaked LAN IP: ${blob}`);
+    }
+  }
+}
+
+console.log("PASS: SM75-RT Ultra v0.2.1 6 cards, 16 legacy/builtin argv/env round trips, TP/DP matrix, explicit 0/1/0 preservation, Qwen4 TP8 EP4/8 + Qwen3.8 TP8 DCP4, VRAM tiers, sm75-rt only, dense/lm_head quant, global SM75 defaults, method switches, validation, cache conflicts, Option A image/video defaults & custom round-trips, --limit-mm-per-prompt image:0 -> --vision off, C-405 auto Chunk-12K/FP8 KV/SSD hygiene, and SSD V5 / PLE / Chunk-12K (Muse-2048 lock) / unified vision controls.");

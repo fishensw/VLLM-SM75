@@ -72,6 +72,7 @@ pub(crate) struct ResponsesSseStreamCtx {
     pub history_turns: Vec<ChatMessage>,
     pub prompt_tokens_est: u32,
     pub prompt_opened_think: bool,
+    pub initial_muse_content: bool,
     pub tools: Vec<ToolDefinition>,
     pub parser_kind: ParserKind,
     pub tokenizer: Arc<Sm75Tokenizer>,
@@ -234,6 +235,9 @@ pub(crate) async fn drive_responses_sse(
         .with_tool_parsing(!ctx.tools.is_empty())
         .with_initial_thinking(ctx.prompt_opened_think)
         .with_call_id_prefix(ctx.call_prefix.clone());
+    if ctx.initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
 
     let mut emitter = SeqEmitter::new(sse_tx);
     let initial_resp = ctx
@@ -659,6 +663,7 @@ mod tests {
             history_turns: vec![ChatMessage::user("hi")],
             prompt_tokens_est: 12,
             prompt_opened_think,
+            initial_muse_content: false,
             tools: Vec::new(),
             parser_kind: ParserKind::Qwen4,
             tokenizer: Arc::clone(tok),
@@ -933,6 +938,7 @@ mod tests {
             history_turns: vec![ChatMessage::user("hi")],
             prompt_tokens_est: 1024,
             prompt_opened_think: false,
+            initial_muse_content: false,
             tools: Vec::new(),
             parser_kind: ParserKind::Qwen4,
             tokenizer: Arc::clone(&tok),
@@ -951,5 +957,100 @@ mod tests {
             .unwrap();
         assert_eq!(*cancelled.lock().unwrap(), vec!["resp_hangup".to_string()]);
         assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn responses_sse_streams_muse_glimmer_reasoning_message_and_function_call() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let store = Arc::new(ResponsesStore::new());
+        let cfg = Sm75Config {
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            ..Default::default()
+        };
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let telemetry =
+            RequestTelemetryObserver::with_submitted_at(exec.metrics(), Instant::now(), 10);
+        let ctx = ResponsesSseStreamCtx {
+            response_id: "resp_muse".to_string(),
+            item_prefix: "museitem".to_string(),
+            call_prefix: "call_muse".to_string(),
+            meta: ResponsesMetadataSnapshot {
+                id: "resp_muse".to_string(),
+                created_at: 1_700_000_000,
+                model: "Muse-Glimmer-1.5-30B".to_string(),
+                instructions: None,
+                previous_response_id: None,
+                max_output_tokens: Some(128),
+                parallel_tool_calls: true,
+                reasoning: json!({"effort": "xhigh", "summary": null}),
+                store: true,
+                temperature: 1.0,
+                text: json!({"format": {"type": "text"}}),
+                tool_choice: json!("auto"),
+                tools: Vec::new(),
+                top_p: 0.95,
+                metadata: json!({}),
+            },
+            store_enabled: true,
+            history_turns: vec![ChatMessage::user("check file")],
+            prompt_tokens_est: 10,
+            prompt_opened_think: false,
+            initial_muse_content: false,
+            tools: vec![sm75_tokenizer::ToolDefinition::function(
+                "read_file",
+                "Read a file",
+                json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            )],
+            parser_kind: ParserKind::MuseGlimmer,
+            tokenizer: Arc::clone(&tok),
+            executor: exec,
+            responses_store: Arc::clone(&store),
+            deadline: None,
+        };
+        let payload = concat!(
+            " to=self<|message|>Plan read.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Opening file.<|eom|>",
+            "<|start|>assistant to=read_file<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"read_file\">\n",
+            "<atem:parameter name=\"path\">lib.rs</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "resp_muse".to_string(),
+            token_ids: tok.encode(payload, true),
+            finished: true,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: 10,
+            completion_tokens: 30,
+            cached_tokens: 0,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        drop(tx);
+
+        drive_responses_sse(ctx, rx, sse_tx, telemetry).await;
+        let dumped = drain_events(sse_rx).await;
+        for needle in [
+            "response.created",
+            "response.output_item.added",
+            "Plan read.",
+            "Opening file.",
+            "response.output_text.delta",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "lib.rs",
+            "response.completed",
+        ] {
+            assert!(dumped.contains(needle), "missing {needle}: {dumped}");
+        }
+        assert!(!dumped.contains("response.failed"));
+        assert!(!dumped.contains("<|eot|>"));
+        let hist = store.get_history("resp_muse").unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[1].reasoning_content.as_deref(), Some("Plan read."));
+        assert_eq!(hist[1].tool_calls.len(), 1);
     }
 }

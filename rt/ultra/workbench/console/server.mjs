@@ -24,7 +24,8 @@ import { validateSampling } from "./sampling.mjs";
 import { modelSamplingDefaults } from "./sampling-defaults.mjs";
 import { deleteModelFiles } from "./model-delete.mjs";
 import { OriginalTests, injectFrameAppearance } from "./original-tests.mjs";
-import { chatConfig } from "./chat-config.mjs";
+import * as chatConfigMod from "./chat-config.mjs";
+const { chatConfig } = chatConfigMod;
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,6 +44,7 @@ import { Telemetry } from "./telemetry.mjs";
 import { Store, presets, applyPreset } from "./store.mjs";
 import { Standalone, writeHarnessFile } from "./standalone.mjs";
 import { searchModels } from "./model-search.mjs";
+const DEFAULT_SM75_VERSION = "v0.2.1-ultra";
 import { JobLedger } from "./job-ledger.mjs";
 const exec = promisify(execFile),
   here = path.dirname(fileURLToPath(import.meta.url));
@@ -321,7 +323,7 @@ async function launchDownload(repo, provider, options = {}) {
     `${modelRoot}:/downloads`,
     "--entrypoint",
     process.env.SM75_TOOLS_PYTHON || "python3",
-    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75-rt:v0.2.0.0-ultra",
+    process.env.SM75_DEFAULT_IMAGE || "vllm-sm75-rt:" + DEFAULT_SM75_VERSION,
     "-c",
     script,
     repo,
@@ -770,7 +772,7 @@ async function benchModelContext(requireReady=false) {
   let spec={},config={};
   try{spec=JSON.parse(argValue(p.args,'--speculative-config')||'{}');}catch{}
   try{config=JSON.parse(fs.readFileSync(path.join(p.args[0],'config.json'),'utf8'));}catch{}
-  const baseSnapshot={engine:'SM75-RT (Rust + AOT CUDA) / '+(process.env.SM75_VERSION||'v0.2.0.0-ultra'),kv:argValue(p.args,'--kv-cache-dtype'),context:data.data?.[0]?.max_model_len ?? resolvedWindow(p) ?? argValue(p.args,'--max-model-len'),dcp:argValue(p.args,'--decode-context-parallel-size'),maxSeqs:argValue(p.args,'--max-num-seqs'),
+  const baseSnapshot={engine:'SM75-RT / '+(process.env.SM75_VERSION||DEFAULT_SM75_VERSION),kv:argValue(p.args,'--kv-cache-dtype'),context:data.data?.[0]?.max_model_len ?? resolvedWindow(p) ?? argValue(p.args,'--max-model-len'),dcp:argValue(p.args,'--decode-context-parallel-size'),maxSeqs:argValue(p.args,'--max-num-seqs'),
     tp:argValue(p.args,'--tensor-parallel-size'),quantization:argValue(p.args,'--quantization')||config.quantization_config?.quant_method||'auto',
     speculation:{method:spec.method||'none',tokens:spec.num_speculative_tokens||0,draft:spec.model?path.basename(spec.model):null}};
   const snapshot=tagBenchmarkMetadata({snapshot:baseSnapshot},{
@@ -926,6 +928,53 @@ async function buildLiveSummaryPayload(requested) {
       ? standalone.powerState() : null,
   };
 }
+function resolveMediaLimits(p) {
+  const cfg = chatConfig(p);
+  const input = Array.isArray(cfg.input) ? cfg.input : ["text"];
+  const base = {
+    maxImages: 64,
+    maxVideos: input.includes("video") ? 2 : 0,
+    videoFps: 2,
+    videoMaxFrames: 32,
+    allowImage: input.includes("image"),
+    allowVideo: input.includes("video"),
+    allowAudio: false,
+  };
+  const raw = typeof chatConfigMod.modelMediaLimits === "function"
+    ? chatConfigMod.modelMediaLimits(p)
+    : (cfg.mediaLimits && typeof cfg.mediaLimits === "object" ? cfg.mediaLimits : null);
+  if (!raw || typeof raw !== "object") return base;
+  const allowImage = typeof raw.allowImage === "boolean" ? raw.allowImage : base.allowImage;
+  const allowVideo = typeof raw.allowVideo === "boolean" ? raw.allowVideo : base.allowVideo;
+  const numOr = (value, fallback, min, max) => {
+    if (value === undefined || value === null || value === "") return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.trunc(n))) : fallback;
+  };
+  const maxImages = numOr(raw.maxImages, base.maxImages, 1, 128);
+  const maxVideos = allowVideo ? numOr(raw.maxVideos, 2, 0, 8) : 0;
+  const videoFps = raw.videoFps !== undefined && raw.videoFps !== null && raw.videoFps !== "" && Number.isFinite(Number(raw.videoFps)) && Number(raw.videoFps) > 0
+    ? Number(raw.videoFps)
+    : base.videoFps;
+  const videoMaxFrames = numOr(raw.videoMaxFrames, base.videoMaxFrames, 2, 128);
+  return { maxImages, maxVideos, videoFps, videoMaxFrames, allowImage, allowVideo, allowAudio: false };
+}
+function chatMediaInfo(p) {
+  const mediaLimits = resolveMediaLimits(p);
+  return {
+    modalities: {
+      text: true,
+      image: mediaLimits.allowImage,
+      video: mediaLimits.allowVideo,
+      audio: false,
+    },
+    mediaLimits,
+  };
+}
+function chatConfigResponse(p) {
+  const cfg = chatConfig(p);
+  return { ...cfg, ...chatMediaInfo(p) };
+}
 const server = http.createServer(async (req, res) => {
   try {
     if(await benchLocal.proxy.handle(req,res))return;
@@ -1012,7 +1061,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname === "/api/session" && req.method === "GET") {
       const principal = auth.principal(req);
-      return json(res, { authenticated: !!principal, principal, accountConfigured: !!auth.policy.account });
+      const version = String(process.env.SM75_VERSION || DEFAULT_SM75_VERSION).trim();
+      const activeP = principal ? activeDiagnosticProfile() : null;
+      const media = activeP && Array.isArray(activeP.args) ? chatMediaInfo(activeP) : null;
+      return json(res, {
+        authenticated: !!principal,
+        principal,
+        accountConfigured: !!auth.policy.account,
+        version,
+        ...(media ? { modalities: media.modalities, mediaLimits: media.mediaLimits } : {}),
+      });
     }
     if (u.pathname === "/api/logout" && req.method === "POST") {
       if (!auth.originAllowed(req))
@@ -1095,15 +1153,29 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === "/api/attachments" && req.method === "POST") {
       const p = profile(u.searchParams.get("profile"));
       const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
-      if (!chatConfig(activeP).input.includes("image")) return json(res, {error:"当前模型未启用图片输入"},422);
-      try { return json(res, await attachments.upload(req,p.id)); }
-      catch(error) { return json(res,{error:error.message},400); }
+      const contentType = String(req.headers["content-type"] || "").toLowerCase();
+      const kindParam = String(u.searchParams.get("kind") || "").trim().toLowerCase();
+      if (kindParam && kindParam !== "image" && kindParam !== "video") {
+        return json(res, { error: "不支持的附件类型" }, 400);
+      }
+      if (!kindParam && contentType.startsWith("audio/")) {
+        return json(res, { error: "当前模型不支持音频输入" }, 422);
+      }
+      const kind = kindParam === "video" || contentType.startsWith("video/") ? "video" : "image";
+      const mediaLimits = resolveMediaLimits(activeP);
+      if (kind === "video") {
+        if (!mediaLimits.allowVideo) return json(res, { error: "当前模型未启用视频输入" }, 422);
+      } else if (!mediaLimits.allowImage) {
+        return json(res, { error: "当前模型未启用图片输入" }, 422);
+      }
+      try { return json(res, await attachments.upload(req, p.id, { kind })); }
+      catch(error) { return json(res, { error: error.message }, 400); }
     }
     const attachmentPath = u.pathname.match(/^\/api\/attachments\/([a-f0-9]{32})$/);
     if (attachmentPath && req.method === "GET") {
       try {
         const {meta,data}=attachments.read(attachmentPath[1]);
-        res.writeHead(200,{"Content-Type":meta.mime,"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"});
+        res.writeHead(200,{"Content-Type":meta.mime,"Content-Length":String(data.length),"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"});
         return res.end(data);
       } catch { return json(res,{error:"附件不存在"},404); }
     }
@@ -1578,12 +1650,21 @@ const server = http.createServer(async (req, res) => {
       preflightModel(p,{cards:await gpu()});
       if (standalone || p.backend === "native") preflightCpuKV(p, {capacityOnly:!!standalone?.engine});
       if (!standalone) await preflightLMCache(p,{standalone:false,ownedPorts:[]});
-      else if (p.lmcache?.enabled) throw Error("sm75-rt 内置原生 Tier-2 CPU KV 卸载，请关闭外部 LMCache 服务后再启用");
+      else if (p.lmcache?.enabled) throw Error("已内置原生 CPU KV 卸载，请关闭外部 LMCache 服务后再启用");
       return json(res,{ok:true});
     }
     if (u.pathname === '/api/runtime' && req.method === 'GET') {
       const id = standalone?.engine?.id || null;
-      return json(res,{...getRuntime(standalone?.engine,resolvedWindow),profile:id,launch:standalone?.engine?.launch ?? null,phase:standalone?.engine?.phase || 'stopped',error:standalone?.lastStartError || null});
+      const activeP = activeDiagnosticProfile();
+      const media = activeP && Array.isArray(activeP.args) ? chatMediaInfo(activeP) : null;
+      return json(res, {
+        ...getRuntime(standalone?.engine, resolvedWindow),
+        profile: id,
+        launch: standalone?.engine?.launch ?? null,
+        phase: standalone?.engine?.phase || 'stopped',
+        error: standalone?.lastStartError || null,
+        ...(media ? { modalities: media.modalities, mediaLimits: media.mediaLimits } : {}),
+      });
     }
     if (u.pathname === "/api/power/p8" && req.method === "POST") {
       const cur = standalone?.engine?.id;
@@ -1700,7 +1781,8 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, p.id + ".json");
       if (req.method === "POST") {
-        attachments.validate(b.messages, p.id);
+        const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
+        attachments.validate(b.messages, p.id, resolveMediaLimits(activeP));
         fs.writeFileSync(
           file + ".tmp",
           JSON.stringify({ messages: b.messages, updated: Date.now() }),
@@ -1828,14 +1910,24 @@ const server = http.createServer(async (req, res) => {
       }
       if (action === "chat" && req.method === "POST") {
         const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
+        const mediaLimits = resolveMediaLimits(activeP);
         return await proxy(req, res, activeP, "/v1/chat/completions", {
           ...b,
-          messages: attachments.expand(b.messages,p.id,chatConfig(activeP).input.includes("image")),
+          messages: attachments.expand(
+            b.messages,
+            p.id,
+            mediaLimits.allowImage,
+            mediaLimits.allowVideo,
+            mediaLimits,
+          ),
           stream: true,
           stream_options: { include_usage: true, continuous_usage_stats: true }, /* sm75-live-metrics-v2 */
         });
       }
-      if (action === "chat-config") return json(res, chatConfig(standalone?.engine?.id === p.id ? standalone.engine.profile : p));
+      if (action === "chat-config") {
+        const activeP = standalone?.engine?.id === p.id ? standalone.engine.profile : p;
+        return json(res, chatConfigResponse(activeP));
+      }
       if (action === "models") return await proxy(req, res, p, "/v1/models");
       if (action === "spec") {
         if (req.method === "GET") {

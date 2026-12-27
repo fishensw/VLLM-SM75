@@ -79,6 +79,23 @@ pub const PROMETHEUS_METRIC_GROUPS_V3: [&str; PROMETHEUS_METRIC_GROUP_COUNT] = [
     "sm75_pstate_mode",
 ];
 
+/// Exact count of v0.2.2.0 L3 V5 SSD prefix cache Prometheus extension metric families.
+pub const PROMETHEUS_SSD_KV_METRIC_GROUP_COUNT: usize = 7;
+
+/// Canonical 7-group v0.2.2.0 L3 V5 SSD prefix cache Prometheus extension families.
+///
+/// Emitted alongside the canonical 54 core v3 families so existing
+/// `PROMETHEUS_METRIC_GROUP_COUNT == 54` schema contracts remain backward-compatible.
+pub const PROMETHEUS_SSD_KV_METRIC_GROUPS: [&str; PROMETHEUS_SSD_KV_METRIC_GROUP_COUNT] = [
+    "sm75_ssd_kv_used_bytes",
+    "sm75_ssd_kv_quota_bytes",
+    "sm75_ssd_kv_restore_bytes_total",
+    "sm75_ssd_kv_restore_mib_per_s",
+    "sm75_ssd_kv_hit_tokens_total",
+    "sm75_ssd_kv_skipped_quota_total",
+    "sm75_ssd_kv_d2_defer_timeouts_total",
+];
+
 /// Standard vLLM TTFT histogram bounds in microseconds (22 finite buckets + `+Inf`).
 pub const TTFT_BUCKETS_US: [u64; 22] = [
     1_000,
@@ -501,6 +518,29 @@ impl Default for IslandL2GaugeSlot {
     }
 }
 
+#[derive(Debug)]
+struct IslandSwaGaugeSlot {
+    active: AtomicU64,
+    capacity: AtomicU64,
+    used: AtomicU64,
+    swa_bytes_per_rank: AtomicU64,
+    global_bytes_per_rank: AtomicU64,
+    rollbacks: AtomicU64,
+}
+
+impl Default for IslandSwaGaugeSlot {
+    fn default() -> Self {
+        Self {
+            active: AtomicU64::new(0),
+            capacity: AtomicU64::new(0),
+            used: AtomicU64::new(0),
+            swa_bytes_per_rank: AtomicU64::new(0),
+            global_bytes_per_rank: AtomicU64::new(0),
+            rollbacks: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Lock-free telemetry sink backing Ultra's 54-group Prometheus `/metrics` v3 surface,
 /// `/monitor/summary`, and `/monitor/spec_decode`.
 #[derive(Debug)]
@@ -510,6 +550,7 @@ pub struct EngineMetrics {
     pub kv_cache_usage_permille: AtomicU64,
     island_gauges: [IslandGaugeSlot; MAX_DP_ISLANDS],
     island_l2_gauges: [IslandL2GaugeSlot; MAX_DP_ISLANDS],
+    island_swa_gauges: [IslandSwaGaugeSlot; MAX_DP_ISLANDS],
     pub prompt_tokens_total: AtomicU64,
     pub generation_tokens_total: AtomicU64,
     pub prefix_cache_queries_total: AtomicU64,
@@ -569,6 +610,20 @@ pub struct EngineMetrics {
     pub spec_accounting_accepted_total: AtomicU64,
     pub spec_accounting_delivered_total: AtomicU64,
     pub spec_accounting_verified_total: AtomicU64,
+    // Muse-Glimmer hybrid Pool 1A (SWA-2048 ring) & Pool 1B (Global paged) telemetry
+    pub swa_ring_slots_capacity: AtomicU64,
+    pub swa_ring_slots_used: AtomicU64,
+    pub swa_ring_bytes_per_rank: AtomicU64,
+    pub global_kv_bytes_per_rank: AtomicU64,
+    pub swa_ring_rollbacks_total: AtomicU64,
+    // v0.2.2.0 L3 V5 O_DIRECT SSD prefix cache telemetry (Contract C-107)
+    pub ssd_kv_used_bytes: AtomicU64,
+    pub ssd_kv_quota_bytes: AtomicU64,
+    pub ssd_kv_restore_bytes_total: AtomicU64,
+    pub ssd_kv_restore_mib_per_s_bits: AtomicU64,
+    pub ssd_kv_hit_tokens_total: AtomicU64,
+    pub ssd_kv_skipped_quota_total: AtomicU64,
+    pub ssd_kv_d2_defer_timeouts_total: AtomicU64,
     ttft_hist: AtomicHistogram<22>,
     itl_hist: AtomicHistogram<20>,
     tpot_hist: AtomicHistogram<20>,
@@ -596,6 +651,7 @@ impl Default for EngineMetrics {
             kv_cache_usage_permille: AtomicU64::new(0),
             island_gauges: std::array::from_fn(|_| IslandGaugeSlot::default()),
             island_l2_gauges: std::array::from_fn(|_| IslandL2GaugeSlot::default()),
+            island_swa_gauges: std::array::from_fn(|_| IslandSwaGaugeSlot::default()),
             prompt_tokens_total: AtomicU64::new(0),
             generation_tokens_total: AtomicU64::new(0),
             prefix_cache_queries_total: AtomicU64::new(0),
@@ -653,6 +709,18 @@ impl Default for EngineMetrics {
             spec_accounting_accepted_total: AtomicU64::new(0),
             spec_accounting_delivered_total: AtomicU64::new(0),
             spec_accounting_verified_total: AtomicU64::new(0),
+            swa_ring_slots_capacity: AtomicU64::new(0),
+            swa_ring_slots_used: AtomicU64::new(0),
+            swa_ring_bytes_per_rank: AtomicU64::new(0),
+            global_kv_bytes_per_rank: AtomicU64::new(0),
+            swa_ring_rollbacks_total: AtomicU64::new(0),
+            ssd_kv_used_bytes: AtomicU64::new(0),
+            ssd_kv_quota_bytes: AtomicU64::new(0),
+            ssd_kv_restore_bytes_total: AtomicU64::new(0),
+            ssd_kv_restore_mib_per_s_bits: AtomicU64::new(0),
+            ssd_kv_hit_tokens_total: AtomicU64::new(0),
+            ssd_kv_skipped_quota_total: AtomicU64::new(0),
+            ssd_kv_d2_defer_timeouts_total: AtomicU64::new(0),
             ttft_hist: AtomicHistogram::new(),
             itl_hist: AtomicHistogram::new(),
             tpot_hist: AtomicHistogram::new(),
@@ -681,6 +749,21 @@ pub struct L2StateMetrics {
     pub promotes: u64,
     pub hits: u64,
     pub evictions: u64,
+}
+
+/// L3 V5 `O_DIRECT` SSD prefix cache telemetry snapshot (Contract C-107).
+///
+/// Mirrors `sm75_kvcache::SsdKvMetricsSnapshot` without introducing a crate cycle so
+/// `sm75-engine` updates `MetricsRegistry` and `sm75-server/src/routes.rs` reads it directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SsdKvMetricsSnapshot {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub restore_bytes_total: u64,
+    pub last_restore_mib_per_s: f64,
+    pub hit_tokens_total: u64,
+    pub skipped_quota_total: u64,
+    pub d2_defer_timeouts_total: u64,
 }
 
 /// Model pack-cache startup status snapshot (Contract C-V030-W1).
@@ -850,6 +933,7 @@ impl MetricsRenderContext {
         let arch = match cfg.arch {
             ModelArch::Qwen4Moe35BA3B => "qwen4_moe_35b_a3b",
             ModelArch::Qwen38Dense27B => "qwen38_dense_27b",
+            ModelArch::MuseGlimmer15_30B => "muse_glimmer_1_5_30b",
         };
         let quant = match cfg.quant {
             QuantScheme::Fp8 => "fp8",
@@ -884,7 +968,7 @@ impl MetricsRenderContext {
 
 pub const SM75_RT_RELEASE_VERSION: &str = match option_env!("SM75_RT_RELEASE_VERSION") {
     Some(v) => v,
-    None => "0.2.0.0",
+    None => "0.2.1",
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1371,6 +1455,84 @@ impl EngineMetrics {
             .store(m.evictions, Ordering::Relaxed);
     }
 
+    /// Update Pool 1A SWA ring and Pool 1B Global paged KV metrics for a single DP island.
+    pub fn set_island_swa_gauges(
+        &self,
+        island_idx: usize,
+        capacity: u64,
+        used: u64,
+        swa_bytes_per_rank: u64,
+        global_bytes_per_rank: u64,
+    ) {
+        if island_idx >= MAX_DP_ISLANDS {
+            return;
+        }
+        let slot = &self.island_swa_gauges[island_idx];
+        slot.capacity.store(capacity, Ordering::Relaxed);
+        slot.used.store(used, Ordering::Relaxed);
+        slot.swa_bytes_per_rank
+            .store(swa_bytes_per_rank, Ordering::Relaxed);
+        slot.global_bytes_per_rank
+            .store(global_bytes_per_rank, Ordering::Relaxed);
+        slot.active.store(1, Ordering::Release);
+
+        let (agg_cap, agg_used, max_swa_b, max_glob_b, _) = self.swa_ring_metrics();
+        self.swa_ring_slots_capacity
+            .store(agg_cap, Ordering::Relaxed);
+        self.swa_ring_slots_used.store(agg_used, Ordering::Relaxed);
+        self.swa_ring_bytes_per_rank
+            .store(max_swa_b, Ordering::Relaxed);
+        self.global_kv_bytes_per_rank
+            .store(max_glob_b, Ordering::Relaxed);
+    }
+
+    /// Accumulate rejected draft tokens rolled back in Pool 1A SWA rings on an island.
+    pub fn record_island_swa_ring_rollback(&self, island_idx: usize, rolled_back_tokens: u64) {
+        if rolled_back_tokens == 0 {
+            return;
+        }
+        if island_idx < MAX_DP_ISLANDS {
+            let slot = &self.island_swa_gauges[island_idx];
+            slot.rollbacks
+                .fetch_add(rolled_back_tokens, Ordering::Relaxed);
+            slot.active.store(1, Ordering::Release);
+        }
+        self.swa_ring_rollbacks_total
+            .fetch_add(rolled_back_tokens, Ordering::Relaxed);
+    }
+
+    /// Snapshot `(capacity, used, swa_bytes_per_rank, global_bytes_per_rank, rollbacks_total)`
+    /// aggregated cleanly across active DP islands.
+    pub fn swa_ring_metrics(&self) -> (u64, u64, u64, u64, u64) {
+        let mut any = false;
+        let mut cap = 0u64;
+        let mut used = 0u64;
+        let mut swa_b = 0u64;
+        let mut glob_b = 0u64;
+        let mut rollbacks = 0u64;
+        for slot in &self.island_swa_gauges {
+            if slot.active.load(Ordering::Acquire) != 0 {
+                any = true;
+                cap = cap.saturating_add(slot.capacity.load(Ordering::Relaxed));
+                used = used.saturating_add(slot.used.load(Ordering::Relaxed));
+                swa_b = swa_b.max(slot.swa_bytes_per_rank.load(Ordering::Relaxed));
+                glob_b = glob_b.max(slot.global_bytes_per_rank.load(Ordering::Relaxed));
+                rollbacks = rollbacks.saturating_add(slot.rollbacks.load(Ordering::Relaxed));
+            }
+        }
+        if any {
+            (cap, used, swa_b, glob_b, rollbacks)
+        } else {
+            (
+                self.swa_ring_slots_capacity.load(Ordering::Relaxed),
+                self.swa_ring_slots_used.load(Ordering::Relaxed),
+                self.swa_ring_bytes_per_rank.load(Ordering::Relaxed),
+                self.global_kv_bytes_per_rank.load(Ordering::Relaxed),
+                self.swa_ring_rollbacks_total.load(Ordering::Relaxed),
+            )
+        }
+    }
+
     /// Update L2 pinned-host recurrent state telemetry snapshot.
     /// When per-island L2 slots are active (`DP > 1`), avoids overwriting aggregated counters
     /// with a single island's local snapshot.
@@ -1462,6 +1624,77 @@ impl EngineMetrics {
             delivered: self.spec_accounting_delivered_total.load(Ordering::Relaxed),
             verified: self.spec_accounting_verified_total.load(Ordering::Relaxed),
         }
+    }
+
+    /// Store the latest L3 V5 SSD prefix cache telemetry snapshot (lock-free; sanitizes rate).
+    pub fn record_ssd_kv_metrics(&self, m: &SsdKvMetricsSnapshot) {
+        let rate = sanitize_non_negative(m.last_restore_mib_per_s);
+        self.ssd_kv_used_bytes.store(m.used_bytes, Ordering::Relaxed);
+        self.ssd_kv_quota_bytes
+            .store(m.quota_bytes, Ordering::Relaxed);
+        self.ssd_kv_restore_bytes_total
+            .store(m.restore_bytes_total, Ordering::Relaxed);
+        self.ssd_kv_restore_mib_per_s_bits
+            .store(rate.to_bits(), Ordering::Relaxed);
+        self.ssd_kv_hit_tokens_total
+            .store(m.hit_tokens_total, Ordering::Relaxed);
+        self.ssd_kv_skipped_quota_total
+            .store(m.skipped_quota_total, Ordering::Relaxed);
+        self.ssd_kv_d2_defer_timeouts_total
+            .store(m.d2_defer_timeouts_total, Ordering::Relaxed);
+    }
+
+    /// Read the latest L3 V5 SSD prefix cache telemetry snapshot (lock-free).
+    pub fn ssd_kv_metrics(&self) -> SsdKvMetricsSnapshot {
+        let raw_rate = f64::from_bits(self.ssd_kv_restore_mib_per_s_bits.load(Ordering::Relaxed));
+        SsdKvMetricsSnapshot {
+            used_bytes: self.ssd_kv_used_bytes.load(Ordering::Relaxed),
+            quota_bytes: self.ssd_kv_quota_bytes.load(Ordering::Relaxed),
+            restore_bytes_total: self.ssd_kv_restore_bytes_total.load(Ordering::Relaxed),
+            last_restore_mib_per_s: sanitize_non_negative(raw_rate),
+            hit_tokens_total: self.ssd_kv_hit_tokens_total.load(Ordering::Relaxed),
+            skipped_quota_total: self.ssd_kv_skipped_quota_total.load(Ordering::Relaxed),
+            d2_defer_timeouts_total: self.ssd_kv_d2_defer_timeouts_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Render the 7 v0.2.2.0 L3 V5 SSD prefix cache Prometheus metric families.
+    pub fn render_ssd_kv_prometheus_lines(&self, model_name: &str) -> String {
+        let m = escape_prom_label(model_name);
+        let ssd = self.ssd_kv_metrics();
+        let mut out = String::with_capacity(1024);
+        let _ = write!(
+            out,
+            "# HELP sm75_ssd_kv_used_bytes Current L3 V5 SSD prefix cache disk usage in bytes.\n\
+             # TYPE sm75_ssd_kv_used_bytes gauge\n\
+             sm75_ssd_kv_used_bytes{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # HELP sm75_ssd_kv_quota_bytes Configured L3 V5 SSD prefix cache disk quota in bytes.\n\
+             # TYPE sm75_ssd_kv_quota_bytes gauge\n\
+             sm75_ssd_kv_quota_bytes{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # HELP sm75_ssd_kv_restore_bytes_total Cumulative bytes restored from L3 V5 SSD prefix cache.\n\
+             # TYPE sm75_ssd_kv_restore_bytes_total counter\n\
+             sm75_ssd_kv_restore_bytes_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # HELP sm75_ssd_kv_restore_mib_per_s Last measured L3 V5 SSD prefix cache restore throughput in MiB/s.\n\
+             # TYPE sm75_ssd_kv_restore_mib_per_s gauge\n\
+             sm75_ssd_kv_restore_mib_per_s{{engine=\"0\",model_name=\"{m}\"}} {:.3}\n\
+             # HELP sm75_ssd_kv_hit_tokens_total Cumulative prompt tokens restored from L3 V5 SSD prefix cache.\n\
+             # TYPE sm75_ssd_kv_hit_tokens_total counter\n\
+             sm75_ssd_kv_hit_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # HELP sm75_ssd_kv_skipped_quota_total Cumulative L3 V5 SSD prefix cache writes skipped due to disk quota.\n\
+             # TYPE sm75_ssd_kv_skipped_quota_total counter\n\
+             sm75_ssd_kv_skipped_quota_total{{engine=\"0\",model_name=\"{m}\"}} {}\n\
+             # HELP sm75_ssd_kv_d2_defer_timeouts_total Cumulative D2 staging defer timeouts in the L3 V5 SSD write coordinator.\n\
+             # TYPE sm75_ssd_kv_d2_defer_timeouts_total counter\n\
+             sm75_ssd_kv_d2_defer_timeouts_total{{engine=\"0\",model_name=\"{m}\"}} {}\n",
+            ssd.used_bytes,
+            ssd.quota_bytes,
+            ssd.restore_bytes_total,
+            ssd.last_restore_mib_per_s,
+            ssd.hit_tokens_total,
+            ssd.skipped_quota_total,
+            ssd.d2_defer_timeouts_total,
+        );
+        out
     }
 
     #[inline]
@@ -2338,6 +2571,27 @@ impl EngineMetrics {
             spec_acc.verified,
         );
 
+        let (swa_cap, swa_used, swa_bytes, global_bytes, swa_rollbacks) = self.swa_ring_metrics();
+        if ctx.arch == "muse_glimmer_1_5_30b" || swa_cap > 0 || swa_bytes > 0 || global_bytes > 0 {
+            let _ = write!(
+                out,
+                "# HELP sm75_swa_ring_slots Pool 1A fixed FP16 sliding-window attention ring slot capacity and usage.\n\
+                 # TYPE sm75_swa_ring_slots gauge\n\
+                 sm75_swa_ring_slots{{engine=\"0\",kind=\"capacity\",model_name=\"{m}\"}} {swa_cap}\n\
+                 sm75_swa_ring_slots{{engine=\"0\",kind=\"used\",model_name=\"{m}\"}} {swa_used}\n\
+                 # HELP sm75_hybrid_kv_bytes_per_rank Per-rank GPU memory allocated to SWA ring and global paged KV pools.\n\
+                 # TYPE sm75_hybrid_kv_bytes_per_rank gauge\n\
+                 sm75_hybrid_kv_bytes_per_rank{{engine=\"0\",model_name=\"{m}\",pool=\"swa_ring\"}} {swa_bytes}\n\
+                 sm75_hybrid_kv_bytes_per_rank{{engine=\"0\",model_name=\"{m}\",pool=\"global_paged\"}} {global_bytes}\n\
+                 # HELP sm75_swa_ring_rollbacks_total Cumulative tokens rolled back in Pool 1A SWA rings on draft rejection.\n\
+                 # TYPE sm75_swa_ring_rollbacks_total counter\n\
+                 sm75_swa_ring_rollbacks_total{{engine=\"0\",model_name=\"{m}\"}} {swa_rollbacks}\n"
+            );
+        }
+
+        // v0.2.2.0 L3 V5 O_DIRECT SSD prefix cache extension families (Contract C-107).
+        out.push_str(&self.render_ssd_kv_prometheus_lines(model_name));
+
         out
     }
 
@@ -2857,5 +3111,94 @@ mod tests {
         assert_eq!(l2.promotes, 5);
         assert_eq!(l2.hits, 6);
         assert_eq!(l2.evictions, 1);
+    }
+
+    #[test]
+    fn muse_glimmer_arch_label_and_hybrid_kv_metrics_render_cleanly() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            topology: crate::ParallelTopology {
+                tp: 2,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let ctx = MetricsRenderContext::from_config_and_kv(&cfg, &KvPoolStats::default(), true, false);
+        assert_eq!(ctx.arch, "muse_glimmer_1_5_30b");
+
+        let m = EngineMetrics::default();
+        m.set_island_swa_gauges(0, 4, 2, 163_577_856, 6_000_000_000);
+        m.set_island_swa_gauges(1, 4, 1, 163_577_856, 6_000_000_000);
+        m.record_island_swa_ring_rollback(0, 5);
+        m.record_island_swa_ring_rollback(1, 3);
+        assert_eq!(
+            m.swa_ring_metrics(),
+            (8, 3, 163_577_856, 6_000_000_000, 8)
+        );
+
+        let text = m.render_prometheus_v3_at("Muse-Glimmer-1.5-30B-NVFP4", &ctx, 1);
+        let families = extract_type_families(&text);
+        let unique: HashSet<&str> = families.iter().map(String::as_str).collect();
+        assert_eq!(families.len(), unique.len());
+        assert!(all_sample_values_finite(&text));
+        assert!(text.contains("arch=\"muse_glimmer_1_5_30b\""));
+        assert!(text.contains("sm75_swa_ring_slots{engine=\"0\",kind=\"capacity\",model_name=\"Muse-Glimmer-1.5-30B-NVFP4\"} 8"));
+        assert!(text.contains("sm75_swa_ring_slots{engine=\"0\",kind=\"used\",model_name=\"Muse-Glimmer-1.5-30B-NVFP4\"} 3"));
+        assert!(text.contains("sm75_hybrid_kv_bytes_per_rank{engine=\"0\",model_name=\"Muse-Glimmer-1.5-30B-NVFP4\",pool=\"swa_ring\"} 163577856"));
+        assert!(text.contains("sm75_hybrid_kv_bytes_per_rank{engine=\"0\",model_name=\"Muse-Glimmer-1.5-30B-NVFP4\",pool=\"global_paged\"} 6000000000"));
+        assert!(text.contains("sm75_swa_ring_rollbacks_total{engine=\"0\",model_name=\"Muse-Glimmer-1.5-30B-NVFP4\"} 8"));
+
+        // Ensure Qwen4 default output does not emit Muse SWA ring families when unused.
+        let qwen_text = EngineMetrics::default().render_prometheus("Qwen4");
+        assert!(!qwen_text.contains("sm75_swa_ring_slots"));
+    }
+
+    #[test]
+    fn ssd_kv_v0220_metrics_render_finite_and_unique_without_breaking_v3_54() {
+        let m = MetricsRegistry::default();
+        assert_eq!(PROMETHEUS_METRIC_GROUP_COUNT, 54);
+        assert_eq!(PROMETHEUS_SSD_KV_METRIC_GROUP_COUNT, 7);
+
+        let snap = SsdKvMetricsSnapshot {
+            used_bytes: 12 * 1024 * 1024,
+            quota_bytes: 256 * 1024 * 1024 * 1024,
+            restore_bytes_total: 4 * 1024 * 1024,
+            last_restore_mib_per_s: 3421.75,
+            hit_tokens_total: 98_304,
+            skipped_quota_total: 2,
+            d2_defer_timeouts_total: 1,
+        };
+        m.record_ssd_kv_metrics(&snap);
+        assert_eq!(m.ssd_kv_metrics(), snap);
+
+        let prom = m.render_prometheus("Qwen4-35B-A3B-NVFP4");
+        let families = extract_type_families(&prom);
+        let unique: HashSet<&str> = families.iter().map(String::as_str).collect();
+        assert_eq!(families.len(), unique.len(), "duplicate # TYPE declarations");
+        assert!(all_sample_values_finite(&prom));
+        for group in PROMETHEUS_SSD_KV_METRIC_GROUPS {
+            assert!(unique.contains(group), "missing SSD metric group: {group}");
+            assert!(prom.contains(&format!("# HELP {group} ")));
+        }
+        assert!(prom.contains("sm75_ssd_kv_used_bytes{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 12582912"));
+        assert!(prom.contains("sm75_ssd_kv_quota_bytes{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 274877906944"));
+        assert!(prom.contains("sm75_ssd_kv_restore_bytes_total{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 4194304"));
+        assert!(prom.contains("sm75_ssd_kv_restore_mib_per_s{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 3421.750"));
+        assert!(prom.contains("sm75_ssd_kv_hit_tokens_total{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 98304"));
+        assert!(prom.contains("sm75_ssd_kv_skipped_quota_total{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 2"));
+        assert!(prom.contains("sm75_ssd_kv_d2_defer_timeouts_total{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\"} 1"));
+
+        // Non-finite restore throughput must sanitize to 0.0 instead of emitting NaN/Inf.
+        m.record_ssd_kv_metrics(&SsdKvMetricsSnapshot {
+            last_restore_mib_per_s: f64::NAN,
+            ..snap
+        });
+        assert_eq!(m.ssd_kv_metrics().last_restore_mib_per_s, 0.0);
+        assert!(all_sample_values_finite(&m.render_prometheus("Qwen4")));
     }
 }

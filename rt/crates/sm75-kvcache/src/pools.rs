@@ -15,10 +15,13 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+/// Logical KV block identifier inside `DecoupledKvAllocator`.
+pub type BlockId = i32;
+
 /// Device pointers for one logical KV block across Pool 1 (`MainAttention`) and optional Pool 2 (`QsaIndexer`).
 #[derive(Debug, Clone, Copy)]
 pub struct KvBlockDeviceSlice {
-    pub block_id: i32,
+    pub block_id: BlockId,
     pub main_ptr: *mut c_void,
     pub main_bytes: usize,
     pub indexer_ptr: Option<*mut c_void>,
@@ -28,17 +31,23 @@ pub struct KvBlockDeviceSlice {
 struct PoolGpuBacking {
     runtime: Arc<CudaRuntime>,
     transfer_stream: CudaStream,
+    pool1a_swa_ring: Option<DeviceBuffer>,
     pool1_main: DeviceBuffer,
     pool2_indexer: Option<DeviceBuffer>,
     pool3_gdn: Option<DeviceBuffer>,
     pool4_aux: Option<DeviceBuffer>,
 }
 
-/// Manages allocation and raw GPU backing for all 4 decoupled typed KV pools.
+/// Manages allocation and raw GPU backing for all 4 decoupled typed KV pools (+ optional Pool 1A SWA ring).
 pub struct DecoupledKvAllocator {
     plan: KvCapacityPlan,
-    free_kv_blocks: VecDeque<i32>,
+    free_kv_blocks: VecDeque<BlockId>,
     in_use_kv: Vec<bool>,
+    retired_kv_blocks: VecDeque<(u64, BlockId)>,
+    retired_kv_flags: Vec<bool>,
+    free_swa_ring_slots: VecDeque<i32>,
+    swa_ring_pos: Vec<u64>,
+    swa_ring_in_use: Vec<bool>,
     free_gdn_seq_slots: VecDeque<i32>,
     free_gdn_ckpt_slots: VecDeque<i32>,
     free_ple_slots: VecDeque<i32>,
@@ -51,6 +60,7 @@ impl std::fmt::Debug for DecoupledKvAllocator {
         f.debug_struct("DecoupledKvAllocator")
             .field("total_kv_blocks", &self.plan.pool1_blocks)
             .field("used_kv_blocks", &self.used_kv_blocks)
+            .field("free_swa_ring_slots", &self.free_swa_ring_slots.len())
             .field("free_gdn_seq_slots", &self.free_gdn_seq_slots.len())
             .field("free_gdn_ckpt_slots", &self.free_gdn_ckpt_slots.len())
             .field("has_gpu_backing", &self.backing.is_some())
@@ -63,7 +73,9 @@ impl DecoupledKvAllocator {
     /// capacity verification, scheduler unit tests, or before GPU tensor allocation).
     pub fn new(plan: KvCapacityPlan) -> Self {
         let total_blocks = plan.pool1_blocks as usize;
+        let swa_slots = plan.pool1a_swa_seq_slots as usize;
         let free_kv_blocks: VecDeque<i32> = (0..total_blocks as i32).collect();
+        let free_swa_ring_slots: VecDeque<i32> = (0..swa_slots as i32).collect();
         let free_gdn_seq_slots: VecDeque<i32> = (0..plan.pool3_seq_slots as i32).collect();
         let free_gdn_ckpt_slots: VecDeque<i32> = (0..plan.pool3_ckpt_slots as i32).collect();
         let free_ple_slots: VecDeque<i32> = (0..plan.pool4_ple_slots as i32).collect();
@@ -72,6 +84,11 @@ impl DecoupledKvAllocator {
             plan,
             free_kv_blocks,
             in_use_kv: vec![false; total_blocks],
+            retired_kv_blocks: VecDeque::new(),
+            retired_kv_flags: vec![false; total_blocks],
+            free_swa_ring_slots,
+            swa_ring_pos: vec![0u64; swa_slots],
+            swa_ring_in_use: vec![false; swa_slots],
             free_gdn_seq_slots,
             free_gdn_ckpt_slots,
             free_ple_slots,
@@ -86,6 +103,11 @@ impl DecoupledKvAllocator {
         plan: KvCapacityPlan,
     ) -> Result<Self> {
         let transfer_stream = runtime.create_stream()?;
+        let pool1a_swa_ring = if plan.pool1a_swa_bytes_per_rank > 0 {
+            Some(runtime.alloc_device(plan.pool1a_swa_bytes_per_rank as usize)?)
+        } else {
+            None
+        };
         let pool1_main = runtime.alloc_device(plan.pool1_bytes_per_rank as usize)?;
         let pool2_indexer = if plan.pool2_bytes_per_rank > 0 {
             Some(runtime.alloc_device(plan.pool2_bytes_per_rank as usize)?)
@@ -107,6 +129,7 @@ impl DecoupledKvAllocator {
         alloc.backing = Some(PoolGpuBacking {
             runtime: Arc::clone(runtime),
             transfer_stream,
+            pool1a_swa_ring,
             pool1_main,
             pool2_indexer,
             pool3_gdn,
@@ -154,7 +177,7 @@ impl DecoupledKvAllocator {
         self.backing.is_some()
     }
 
-    /// Raw GPU base pointer for one of the 4 decoupled typed pools.
+    /// Raw GPU base pointer for one of the decoupled typed pools (including Pool 1A `SwaRing`).
     pub fn pool_device_ptr(&self, kind: KvPoolKind) -> Option<*mut c_void> {
         let b = self.backing.as_ref()?;
         match kind {
@@ -162,6 +185,7 @@ impl DecoupledKvAllocator {
             KvPoolKind::QsaIndexer => b.pool2_indexer.as_ref().map(|buf| buf.raw_mut_ptr()),
             KvPoolKind::GdnRecurrent => b.pool3_gdn.as_ref().map(|buf| buf.raw_mut_ptr()),
             KvPoolKind::AuxStateAndDraft => b.pool4_aux.as_ref().map(|buf| buf.raw_mut_ptr()),
+            KvPoolKind::SwaRing => b.pool1a_swa_ring.as_ref().map(|buf| buf.raw_mut_ptr()),
         }
     }
 
@@ -229,16 +253,75 @@ impl DecoupledKvAllocator {
     }
 
     /// Free a logical KV block back to Pool 1 + Pool 2.
-    pub fn free_kv_block(&mut self, block_id: i32) {
+    /// Blocks currently waiting in the deferred retire queue cannot be double-freed.
+    pub fn free_kv_block(&mut self, block_id: BlockId) {
         if block_id < 0 {
             return;
         }
         let idx = block_id as usize;
-        if idx < self.in_use_kv.len() && self.in_use_kv[idx] {
+        if idx < self.in_use_kv.len() && self.in_use_kv[idx] && !self.retired_kv_flags[idx] {
             self.in_use_kv[idx] = false;
             self.used_kv_blocks = self.used_kv_blocks.saturating_sub(1);
             self.free_kv_blocks.push_back(block_id);
         }
+    }
+
+    /// Defer recycling of `block_id` until async compute/DMA reaches `retire_epoch`.
+    /// Prevents reallocating GPU blocks while DMA/CUDA Graph work is still in flight
+    /// without issuing `cudaEventQuery` during graph capture.
+    pub fn free_kv_block_deferred(&mut self, block_id: BlockId, retire_epoch: u64) {
+        if block_id < 0 {
+            return;
+        }
+        let idx = block_id as usize;
+        if idx < self.in_use_kv.len() && self.in_use_kv[idx] && !self.retired_kv_flags[idx] {
+            self.retired_kv_flags[idx] = true;
+            self.retired_kv_blocks.push_back((retire_epoch, block_id));
+        }
+    }
+
+    /// Reclaim all deferred GPU blocks with `retire_epoch <= completed_epoch` back into the free list.
+    /// Returns the number of reclaimed blocks.
+    pub fn reclaim_retired_blocks(&mut self, completed_epoch: u64) -> usize {
+        if self.retired_kv_blocks.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        let mut pending = VecDeque::new();
+        while let Some((epoch, block_id)) = self.retired_kv_blocks.pop_front() {
+            if epoch <= completed_epoch {
+                let idx = block_id as usize;
+                if idx < self.in_use_kv.len() && self.retired_kv_flags[idx] {
+                    self.retired_kv_flags[idx] = false;
+                    if self.in_use_kv[idx] {
+                        self.in_use_kv[idx] = false;
+                        self.used_kv_blocks = self.used_kv_blocks.saturating_sub(1);
+                        self.free_kv_blocks.push_back(block_id);
+                        reclaimed += 1;
+                    }
+                }
+            } else {
+                pending.push_back((epoch, block_id));
+            }
+        }
+        self.retired_kv_blocks = pending;
+        reclaimed
+    }
+
+    /// Number of GPU KV blocks currently fenced awaiting epoch completion.
+    pub fn retired_kv_block_count(&self) -> usize {
+        self.retired_kv_blocks.len()
+    }
+
+    /// Returns `true` iff `block_id` is fenced in the deferred retire queue.
+    pub fn is_kv_block_retired(&self, block_id: BlockId) -> bool {
+        if block_id < 0 {
+            return false;
+        }
+        self.retired_kv_flags
+            .get(block_id as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn is_kv_block_in_use(&self, block_id: i32) -> bool {
@@ -334,6 +417,160 @@ impl DecoupledKvAllocator {
             backing.transfer_stream.synchronize()?;
         }
         Ok(total)
+    }
+
+    /* ---- Pool 1A: Fixed FP16 SWA Ring Slots & Write Cursor Rollback ---- */
+
+    pub fn alloc_swa_ring_slot(&mut self) -> Result<i32> {
+        let slot = self.free_swa_ring_slots.pop_front().ok_or_else(|| {
+            Sm75Error::OutOfKvBlocks(format!(
+                "Pool1A (SwaRing) slots exhausted (0/{} free)",
+                self.plan.pool1a_swa_seq_slots
+            ))
+        })?;
+        let idx = slot as usize;
+        self.swa_ring_in_use[idx] = true;
+        self.swa_ring_pos[idx] = 0;
+        Ok(slot)
+    }
+
+    pub fn free_swa_ring_slot(&mut self, slot: i32) {
+        if slot < 0 {
+            return;
+        }
+        let idx = slot as usize;
+        if idx < self.swa_ring_in_use.len() && self.swa_ring_in_use[idx] {
+            self.swa_ring_in_use[idx] = false;
+            self.swa_ring_pos[idx] = 0;
+            self.free_swa_ring_slots.push_back(slot);
+        }
+    }
+
+    pub fn total_swa_ring_slots(&self) -> usize {
+        self.plan.pool1a_swa_seq_slots as usize
+    }
+
+    pub fn free_swa_ring_slot_count(&self) -> usize {
+        self.free_swa_ring_slots.len()
+    }
+
+    /// Physical SWA ring buffer capacity per sequence (e.g. `2064 = 2048 + 16` for Muse).
+    pub fn swa_ring_cap(&self) -> u32 {
+        self.plan.layout.swa_ring_cap
+    }
+
+    /// Physical SWA ring wrap-around span used for allocation/modulo indexing (`swa_ring_cap`, e.g. `2064`).
+    /// Attention `sliding_window` (`window_left = 2047`) stays `2048` on `ModelGeometry` / `KvPoolLayout`.
+    pub fn swa_ring_window(&self) -> u32 {
+        self.plan.layout.swa_ring_cap
+    }
+
+    pub fn swa_ring_pos(&self, slot: i32) -> Option<u64> {
+        if slot < 0 {
+            return None;
+        }
+        let idx = slot as usize;
+        if *self.swa_ring_in_use.get(idx)? {
+            self.swa_ring_pos.get(idx).copied()
+        } else {
+            None
+        }
+    }
+
+    pub fn swa_ring_head(&self, slot: i32) -> Option<u32> {
+        let pos = self.swa_ring_pos(slot)?;
+        let cap = self
+            .plan
+            .layout
+            .swa_ring_cap
+            .max(self.plan.layout.sliding_window) as u64;
+        Some(if cap > 0 { (pos % cap) as u32 } else { 0 })
+    }
+
+    pub fn advance_swa_ring_pos(&mut self, slot: i32, num_tokens: u64) -> Result<u64> {
+        if slot < 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "invalid SWA ring slot={slot}"
+            )));
+        }
+        let idx = slot as usize;
+        if !self.swa_ring_in_use.get(idx).copied().unwrap_or(false) {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "SWA ring slot={slot} is not allocated"
+            )));
+        }
+        let next = self.swa_ring_pos[idx].saturating_add(num_tokens);
+        self.swa_ring_pos[idx] = next;
+        Ok(next)
+    }
+
+    /// Roll back an active sequence's SWA ring write pointer (e.g. DFlash-2 rejected draft tokens).
+    /// Rejects rolling forward or rolling back farther than `swa_ring_cap` overwritten slots.
+    pub fn rollback_swa_ring_pos(&mut self, slot: i32, target_pos: u64) -> Result<u64> {
+        if slot < 0 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "invalid SWA ring slot={slot}"
+            )));
+        }
+        let idx = slot as usize;
+        if !self.swa_ring_in_use.get(idx).copied().unwrap_or(false) {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "SWA ring slot={slot} is not allocated"
+            )));
+        }
+        let cur = self.swa_ring_pos[idx];
+        if target_pos > cur {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "SWA ring rollback target_pos={target_pos} exceeds current pos={cur} for slot={slot}"
+            )));
+        }
+        let delta = cur - target_pos;
+        let cap = self
+            .plan
+            .layout
+            .swa_ring_cap
+            .max(self.plan.layout.sliding_window) as u64;
+        if cap > 0 && delta > cap {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "SWA ring rollback delta={delta} exceeds swa_ring_cap={cap} for slot={slot}"
+            )));
+        }
+        self.swa_ring_pos[idx] = target_pos;
+        Ok(target_pos)
+    }
+
+    pub fn rollback_swa_ring_by(&mut self, slot: i32, rejected_tokens: u64) -> Result<u64> {
+        let cur = self.swa_ring_pos(slot).ok_or_else(|| {
+            Sm75Error::InvalidConfig(format!("SWA ring slot={slot} is not allocated"))
+        })?;
+        let target = cur.checked_sub(rejected_tokens).ok_or_else(|| {
+            Sm75Error::InvalidConfig(format!(
+                "SWA ring rollback by {rejected_tokens} underflows current pos={cur} for slot={slot}"
+            ))
+        })?;
+        self.rollback_swa_ring_pos(slot, target)
+    }
+
+    /// Raw GPU base pointer & byte size for Pool 1A SWA ring `slot` (`0..pool1a_swa_seq_slots`).
+    pub fn swa_ring_slot_device_ptr(&self, slot: i32) -> Option<(*mut c_void, usize)> {
+        if slot < 0 || (slot as u32) >= self.plan.pool1a_swa_seq_slots {
+            return None;
+        }
+        let backing = self.backing.as_ref()?;
+        let buf = backing.pool1a_swa_ring.as_ref()?;
+        let slot_bytes = self.plan.layout.swa_ring_slot_bytes_per_rank as usize;
+        if slot_bytes == 0 {
+            return None;
+        }
+        let off = (slot as usize) * slot_bytes;
+        if off + slot_bytes > buf.len() {
+            return None;
+        }
+        // SAFETY: Bounds checked against `buf.len()`.
+        Some((
+            unsafe { (buf.raw_mut_ptr() as *mut u8).add(off) as *mut c_void },
+            slot_bytes,
+        ))
     }
 
     /* ---- Pool 3: GDN Recurrent State & Mid-Prefill Checkpoints ---- */
@@ -577,6 +814,20 @@ impl DecoupledKvAllocator {
 
     pub fn alloc_ple_slot(&mut self) -> Option<i32> {
         self.free_ple_slots.pop_front()
+    }
+
+    /// Reserve a specific free Pool 4 PLE slot (matching `gdn_state_slot` during Qwen4 V5 restore).
+    /// Returns `false` if `slot` is out of range or already allocated.
+    pub fn take_ple_slot(&mut self, slot: i32) -> bool {
+        if slot < 0 || (slot as u32) >= self.plan.pool4_ple_slots {
+            return false;
+        }
+        if let Some(pos) = self.free_ple_slots.iter().position(|&s| s == slot) {
+            self.free_ple_slots.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn free_ple_slot(&mut self, slot: i32) {
@@ -1556,5 +1807,109 @@ impl Pool3CheckpointStore {
         }
         let first_required = block_hashes.len().saturating_sub(window_blocks);
         self.dflash_window_lookup_from(block_hashes, 0, first_required)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::{compute_auto_capacity, KvPoolLayout, DEFAULT_PAGE_SIZE};
+    use sm75_core::{KvCacheDType, ModelArch, ParallelTopology, QuantScheme, Sm75Config};
+
+    #[test]
+    fn deferred_kv_block_fence_prevents_premature_reuse_and_reclaims_by_epoch() {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 1,
+            max_model_len: -1,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let layout = KvPoolLayout::compute(&cfg, DEFAULT_PAGE_SIZE);
+        let budget = layout.gdn_slot_bytes_per_rank
+            + layout.ple_slot_bytes_per_rank
+            + layout.decoupled_page_bytes * 3;
+        let plan = compute_auto_capacity(&cfg, budget, DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(plan.pool1_blocks, 3);
+
+        let mut alloc = DecoupledKvAllocator::new(plan);
+        let b0 = alloc.alloc_kv_block().unwrap();
+        let b1 = alloc.alloc_kv_block().unwrap();
+        let b2 = alloc.alloc_kv_block().unwrap();
+        assert!(alloc.alloc_kv_block().is_err());
+
+        // Retire b0 at epoch 10 and b1 at epoch 20 (plus b2 out-of-order at epoch 5).
+        alloc.free_kv_block_deferred(b0, 10);
+        alloc.free_kv_block_deferred(b1, 20);
+        alloc.free_kv_block_deferred(b2, 5);
+        // Double-retire and immediate free on fenced blocks must be ignored!
+        alloc.free_kv_block_deferred(b0, 1);
+        alloc.free_kv_block(b0);
+        assert_eq!(alloc.retired_kv_block_count(), 3);
+        assert_eq!(alloc.free_kv_blocks(), 0);
+        assert_eq!(alloc.used_kv_blocks(), 3);
+        assert!(alloc.alloc_kv_block().is_err());
+
+        // Epoch 4 reclaims nothing.
+        assert_eq!(alloc.reclaim_retired_blocks(4), 0);
+        assert_eq!(alloc.free_kv_blocks(), 0);
+
+        // Epoch 10 reclaims b2 (epoch 5) and b0 (epoch 10), keeping b1 (epoch 20) fenced.
+        assert_eq!(alloc.reclaim_retired_blocks(10), 2);
+        assert_eq!(alloc.retired_kv_block_count(), 1);
+        assert_eq!(alloc.free_kv_blocks(), 2);
+        assert_eq!(alloc.used_kv_blocks(), 1);
+        assert!(alloc.is_kv_block_retired(b1));
+        assert!(!alloc.is_kv_block_retired(b0));
+
+        // Epoch 20 reclaims b1.
+        assert_eq!(alloc.reclaim_retired_blocks(20), 1);
+        assert_eq!(alloc.retired_kv_block_count(), 0);
+        assert_eq!(alloc.free_kv_blocks(), 3);
+        assert_eq!(alloc.used_kv_blocks(), 0);
+    }
+
+    #[test]
+    fn take_ple_slot_prevents_concurrent_collision() {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 4,
+            max_model_len: -1,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let budget = 128 * 1024 * 1024;
+        let mut plan = compute_auto_capacity(&cfg, budget, DEFAULT_PAGE_SIZE).unwrap();
+        plan.pool4_ple_slots = 4;
+
+        let mut alloc = DecoupledKvAllocator::new(plan);
+        assert!(alloc.take_ple_slot(2));
+        // Double-reserve of the same slot must fail cleanly.
+        assert!(!alloc.take_ple_slot(2));
+        assert!(!alloc.take_ple_slot(-1));
+        assert!(!alloc.take_ple_slot(4));
+        // Sequential allocation must skip already-taken slot 2.
+        let s_a = alloc.alloc_ple_slot().unwrap();
+        let s_b = alloc.alloc_ple_slot().unwrap();
+        let s_c = alloc.alloc_ple_slot().unwrap();
+        assert!(alloc.alloc_ple_slot().is_none());
+        assert!([s_a, s_b, s_c].iter().all(|&s| s != 2));
+        // Once freed, slot 2 can be reserved again.
+        alloc.free_ple_slot(2);
+        assert!(alloc.take_ple_slot(2));
     }
 }

@@ -4,18 +4,23 @@
 //! `media_pool`/`media_policy` (guarded by `cfg.vision_enabled`), and `ResponsesStore`
 //! (LRU+TTL bounded ephemeral store honoring `store: false` and `previous_response_id`).
 
-use crate::executor::{adapt_compiled_grammar, CancelOnDrop, ExecutionRequest};
+use crate::executor::{
+    adapt_compiled_grammar, handle_submit_error, CancelOnDrop, ExecutionErrorDisposition,
+    ExecutionRequest, VideoInputSource, DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+};
 use crate::grammar::{resolve_request_constraints_for_parser, ToolChoiceSpec};
-use crate::media_policy::decode_fallback_image_sources;
 use crate::openai_stream::{
     recv_delta_with_deadline, StreamOutcomeTracker, StreamTermination, SSE_CHANNEL_CAPACITY,
 };
 use crate::protocol::{try_resolve_effective_max_tokens, JsonSchemaConfig, ResponseFormat};
 use crate::responses_stream::{drive_responses_sse, ResponsesSseStreamCtx};
 use crate::routes::{
-    encode_chat_prompt, error_response_with_code, is_stripped_control_token, merge_parsed_delta,
-    now_unix_secs, prompt_tail_opened_think, resolved_max_model_len, resolved_request_deadline,
-    RequestTelemetryObserver, ServerState, DEFAULT_IMAGE_TOKENS_FALLBACK,
+    capacity_unavailable_response, decode_collected_media,
+    encode_chat_prompt_with_response_format, error_response_with_code, is_stripped_control_token,
+    merge_parsed_delta, now_unix_secs, prompt_tail_is_muse_content, prompt_tail_opened_think,
+    resolved_max_model_len, resolved_request_deadline, CollectedMediaItem, DecodedMediaBundle,
+    RequestTelemetryObserver, ServerState, AUDIO_UNSUPPORTED_MESSAGE,
+    DEFAULT_IMAGE_TOKENS_FALLBACK,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -403,6 +408,12 @@ pub(crate) fn build_stored_assistant_message(
 enum ParsedInputPart {
     Text(String),
     ImageSource(String),
+    VideoSource {
+        source: VideoInputSource,
+        fps: Option<f32>,
+        max_frames: Option<u32>,
+    },
+    Audio,
 }
 
 fn extract_image_url(val: &Value) -> Result<String> {
@@ -422,6 +433,95 @@ fn extract_image_url(val: &Value) -> Result<String> {
     }
     Err(Sm75Error::InvalidConfig(
         "input_image requires a non-empty image_url string or object".to_string(),
+    ))
+}
+
+fn extract_frames_array(val: &Value) -> Result<Vec<String>> {
+    let Some(arr) = val.as_array() else {
+        return Err(Sm75Error::InvalidConfig(
+            "video frames must be a JSON array of strings".to_string(),
+        ));
+    };
+    let mut frames = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+            Sm75Error::InvalidConfig(format!(
+                "video frame[{idx}] must be a non-empty string URL or data URI"
+            ))
+        })?;
+        frames.push(s.to_string());
+    }
+    Ok(frames)
+}
+
+fn extract_video_source_from_value(
+    val: &Value,
+) -> Result<(VideoInputSource, Option<f32>, Option<u32>)> {
+    let outer_fps = val.get("fps").and_then(Value::as_f64).map(|v| v as f32);
+    let outer_mf = val
+        .get("max_frames")
+        .or_else(|| val.get("num_frames"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+
+    for key in ["video_url", "video", "input_video"] {
+        let Some(field) = val.get(key) else {
+            continue;
+        };
+        if let Some(s) = field.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Ok((
+                    VideoInputSource::DataUrlOrPath(trimmed.to_string()),
+                    outer_fps,
+                    outer_mf,
+                ));
+            }
+        } else if field.is_array() {
+            let frames = extract_frames_array(field)?;
+            return Ok((VideoInputSource::FrameList(frames), outer_fps, outer_mf));
+        } else if let Some(obj) = field.as_object() {
+            let inner_fps = obj.get("fps").and_then(Value::as_f64).map(|v| v as f32);
+            let inner_mf = obj
+                .get("max_frames")
+                .or_else(|| obj.get("num_frames"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let eff_fps = outer_fps.or(inner_fps);
+            let eff_mf = outer_mf.or(inner_mf);
+            if let Some(frames_val) = obj.get("frames") {
+                let frames = extract_frames_array(frames_val)?;
+                return Ok((VideoInputSource::FrameList(frames), eff_fps, eff_mf));
+            }
+            if let Some(u) = obj.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok((
+                    VideoInputSource::DataUrlOrPath(u.to_string()),
+                    eff_fps,
+                    eff_mf,
+                ));
+            }
+        }
+    }
+
+    if let Some(frames_val) = val.get("frames") {
+        let frames = extract_frames_array(frames_val)?;
+        return Ok((VideoInputSource::FrameList(frames), outer_fps, outer_mf));
+    }
+    if let Some(u) = val
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((
+            VideoInputSource::DataUrlOrPath(u.to_string()),
+            outer_fps,
+            outer_mf,
+        ));
+    }
+
+    Err(Sm75Error::InvalidConfig(
+        "input_video requires a non-empty video_url, video, url, or frames field".to_string(),
     ))
 }
 
@@ -454,6 +554,17 @@ fn parse_content_parts(content: Option<&Value>, role_label: &str) -> Result<Vec<
                     }
                     "input_image" | "image_url" => {
                         parts.push(ParsedInputPart::ImageSource(extract_image_url(elem)?));
+                    }
+                    "input_video" | "video_url" | "video" => {
+                        let (source, fps, max_frames) = extract_video_source_from_value(elem)?;
+                        parts.push(ParsedInputPart::VideoSource {
+                            source,
+                            fps,
+                            max_frames,
+                        });
+                    }
+                    "input_audio" | "audio_url" | "audio" => {
+                        parts.push(ParsedInputPart::Audio);
                     }
                     "refusal" => {
                         if let Some(r) = elem.get("refusal").and_then(Value::as_str) {
@@ -494,12 +605,15 @@ enum ParsedInputTurn {
     ReasoningText(String),
 }
 
-fn parse_input_turns(input: Option<&ResponsesInput>) -> Result<(Vec<ParsedInputTurn>, Vec<String>)> {
+fn parse_input_turns(
+    input: Option<&ResponsesInput>,
+) -> Result<(Vec<ParsedInputTurn>, Vec<CollectedMediaItem>, usize)> {
     let mut turns = Vec::new();
-    let mut image_sources = Vec::new();
+    let mut media_items = Vec::new();
+    let mut audio_count = 0usize;
 
     let Some(inp) = input else {
-        return Ok((turns, image_sources));
+        return Ok((turns, media_items, audio_count));
     };
 
     match inp {
@@ -553,13 +667,35 @@ fn parse_input_turns(input: Option<&ResponsesInput>) -> Result<(Vec<ParsedInputT
                         };
                         let parts = parse_content_parts(obj.get("content"), role)?;
                         for p in &parts {
-                            if let ParsedInputPart::ImageSource(src) = p {
-                                if role != "user" {
-                                    return Err(Sm75Error::InvalidConfig(format!(
-                                        "input[{idx}] input_image is only supported for role='user', got role='{raw_role}'"
-                                    )));
+                            match p {
+                                ParsedInputPart::ImageSource(src) => {
+                                    if role != "user" {
+                                        return Err(Sm75Error::InvalidConfig(format!(
+                                            "input[{idx}] input_image is only supported for role='user', got role='{raw_role}'"
+                                        )));
+                                    }
+                                    media_items.push(CollectedMediaItem::Image(src.clone()));
                                 }
-                                image_sources.push(src.clone());
+                                ParsedInputPart::VideoSource {
+                                    source,
+                                    fps,
+                                    max_frames,
+                                } => {
+                                    if role != "user" {
+                                        return Err(Sm75Error::InvalidConfig(format!(
+                                            "input[{idx}] input_video is only supported for role='user', got role='{raw_role}'"
+                                        )));
+                                    }
+                                    media_items.push(CollectedMediaItem::Video {
+                                        source: source.clone(),
+                                        fps: *fps,
+                                        max_frames: *max_frames,
+                                    });
+                                }
+                                ParsedInputPart::Audio => {
+                                    audio_count += 1;
+                                }
+                                ParsedInputPart::Text(_) => {}
                             }
                         }
                         turns.push(ParsedInputTurn::Message {
@@ -615,10 +751,21 @@ fn parse_input_turns(input: Option<&ResponsesInput>) -> Result<(Vec<ParsedInputT
                             })?;
                         let parts = parse_content_parts(obj.get("output"), "function_call_output")?;
                         for p in &parts {
-                            if matches!(p, ParsedInputPart::ImageSource(_)) {
-                                return Err(Sm75Error::InvalidConfig(format!(
-                                    "input[{idx}] input_image is not supported in function_call_output; only role='user' messages may include images"
-                                )));
+                            match p {
+                                ParsedInputPart::ImageSource(_) => {
+                                    return Err(Sm75Error::InvalidConfig(format!(
+                                        "input[{idx}] input_image is not supported in function_call_output; only role='user' messages may include images"
+                                    )));
+                                }
+                                ParsedInputPart::VideoSource { .. } => {
+                                    return Err(Sm75Error::InvalidConfig(format!(
+                                        "input[{idx}] input_video is not supported in function_call_output; only role='user' messages may include videos"
+                                    )));
+                                }
+                                ParsedInputPart::Audio => {
+                                    audio_count += 1;
+                                }
+                                ParsedInputPart::Text(_) => {}
                             }
                         }
                         turns.push(ParsedInputTurn::FunctionCallOutput {
@@ -651,16 +798,18 @@ fn parse_input_turns(input: Option<&ResponsesInput>) -> Result<(Vec<ParsedInputT
         }
     }
 
-    Ok((turns, image_sources))
+    Ok((turns, media_items, audio_count))
 }
 
 fn materialize_input_messages(
     turns: Vec<ParsedInputTurn>,
     image_token_counts: &[usize],
+    video_frame_token_counts: &[Vec<(f32, usize)>],
     default_image_tokens: usize,
 ) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = Vec::with_capacity(turns.len());
     let mut img_idx = 0usize;
+    let mut vid_idx = 0usize;
     let mut pending_reasoning: Option<String> = None;
 
     let mut convert_parts = |parts: Vec<ParsedInputPart>| -> Vec<ContentPart> {
@@ -677,6 +826,17 @@ fn materialize_input_messages(
                     img_idx += 1;
                     ContentPart::Image { num_visual_tokens }
                 }
+                ParsedInputPart::VideoSource { .. } => {
+                    let frame_tokens = video_frame_token_counts
+                        .get(vid_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    vid_idx += 1;
+                    ContentPart::Video { frame_tokens }
+                }
+                ParsedInputPart::Audio => ContentPart::Audio {
+                    num_audio_tokens: 1,
+                },
             })
             .collect()
     };
@@ -769,6 +929,14 @@ fn convert_responses_tools(tools: Option<&[ResponsesTool]>) -> Result<Vec<ToolDe
 
 fn map_prepare_error(err: Sm75Error) -> Response {
     match err {
+        Sm75Error::CapacityUnavailable(msg) => {
+            tracing::warn!(
+                error = %msg,
+                retry_after_secs = DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+                "cache-tier capacity unavailable on /v1/responses; returning HTTP 503"
+            );
+            capacity_unavailable_response(msg, DEFAULT_CAPACITY_RETRY_AFTER_SECS)
+        }
         Sm75Error::Internal(msg) => {
             error_response_with_code(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "server_error", msg)
         }
@@ -829,67 +997,49 @@ pub async fn create_response_handler(
         );
     }
 
-    let (parsed_turns, image_sources) = match parse_input_turns(req.input.as_ref()) {
-        Ok(pair) => pair,
+    let (parsed_turns, collected_media, audio_count) = match parse_input_turns(req.input.as_ref()) {
+        Ok(triple) => triple,
         Err(e) => return map_prepare_error(e),
     };
 
-    let max_images = (cfg.max_images_per_prompt as usize).min(MAX_IMAGES_PER_PROMPT);
-    let (images, mm_block_hashes, image_token_counts) = if image_sources.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        if !cfg.vision_enabled {
-            return error_response_with_code(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "vision_disabled",
-                "vision input is disabled on this server (vision_enabled=false)",
-            );
-        }
-        if image_sources.len() > max_images {
-            return error_response_with_code(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "too_many_images",
-                format!(
-                    "request contains {} images, exceeding max_images_per_prompt={max_images}",
-                    image_sources.len()
-                ),
-            );
-        }
-        for (idx, src) in image_sources.iter().enumerate() {
-            if let Err(e) = state.media_pool.validate_source_policy(src) {
-                return error_response_with_code(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "invalid_image_url",
-                    format!("image[{idx}]: {e}"),
-                );
-            }
-        }
-        let executor = Arc::clone(&state.executor);
-        let media_pool = Arc::clone(&state.media_pool);
-        let permits = image_sources.len();
-        let decoded_res = media_pool
-            .run_blocking_with_permits(permits, move || -> Result<_> {
-                let refs: Vec<&str> = image_sources.iter().map(String::as_str).collect();
-                let (imgs, hashes) = match executor.decode_images_from_sources(&refs, max_images)? {
-                    Some(pair) => pair,
-                    None => decode_fallback_image_sources(&refs, max_images)?,
-                };
-                let counts = executor
-                    .estimate_image_token_counts(&imgs, DEFAULT_IMAGE_TOKENS_FALLBACK)?;
-                Ok((imgs, hashes, counts))
-            })
-            .await;
-        match decoded_res {
-            Ok(triple) => triple,
-            Err(e) => return map_prepare_error(e),
-        }
-    };
+    if audio_count > 0 && !state.executor.has_audio_tower() {
+        return error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "audio_not_supported",
+            AUDIO_UNSUPPORTED_MESSAGE,
+        );
+    }
 
-    let current_msgs =
-        materialize_input_messages(parsed_turns, &image_token_counts, DEFAULT_IMAGE_TOKENS_FALLBACK);
+    let max_images = (cfg.max_images_per_prompt as usize).min(MAX_IMAGES_PER_PROMPT);
+    if !collected_media.is_empty() && !cfg.vision_enabled {
+        return error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "vision_disabled",
+            "vision input is disabled on this server (vision_enabled=false)",
+        );
+    }
+
+    let decoded_media =
+        match decode_collected_media(&state, collected_media, audio_count, None, None).await {
+            Ok(bundle) => bundle,
+            Err(e) => return map_prepare_error(e),
+        };
+    let DecodedMediaBundle {
+        images,
+        media,
+        mm_block_hashes,
+        image_token_counts,
+        video_frame_token_counts,
+    } = decoded_media;
+
+    let current_msgs = materialize_input_messages(
+        parsed_turns,
+        &image_token_counts,
+        &video_frame_token_counts,
+        DEFAULT_IMAGE_TOKENS_FALLBACK,
+    );
 
     let mut history_turns = Vec::with_capacity(prior_turns.len() + current_msgs.len());
     history_turns.extend(prior_turns);
@@ -947,11 +1097,28 @@ pub async fn create_response_handler(
         max_images_per_prompt: max_images,
         default_image_tokens: DEFAULT_IMAGE_TOKENS_FALLBACK,
     };
-    let encoded = match encode_chat_prompt(&state, cfg.arch, prompt_messages, enc_opts).await {
+    let response_format_json = if cfg.arch == sm75_core::ModelArch::MuseGlimmer15_30B {
+        response_format
+            .as_ref()
+            .and_then(|rf| serde_json::to_value(rf).ok())
+    } else {
+        None
+    };
+    let encoded = match encode_chat_prompt_with_response_format(
+        &state,
+        cfg.arch,
+        prompt_messages,
+        enc_opts,
+        response_format_json,
+    )
+    .await
+    {
         Ok(e) => e,
         Err(e) => return map_prepare_error(e),
     };
     let prompt_opened_think = prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer);
+    let initial_muse_content =
+        prompt_tail_is_muse_content(cfg.arch, &encoded.token_ids, &state.tokenizer);
 
     let prepared_constraints = match resolve_request_constraints_for_parser(
         response_format.as_ref(),
@@ -1071,6 +1238,7 @@ pub async fn create_response_handler(
         prompt_token_ids: encoded.token_ids,
         sampling,
         images,
+        media,
         mm_block_hashes,
         vision_token_positions: encoded.vision_token_positions,
         enable_thinking,
@@ -1084,14 +1252,28 @@ pub async fn create_response_handler(
         .submit_with_grammar(exec_req, compiled_grammar)
     {
         Ok(rx) => rx,
-        Err(e) => {
-            return error_response_with_code(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "server_error",
-                e.to_string(),
-            );
-        }
+        Err(e) => match handle_submit_error(&response_id, e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return error_response_with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_request_error",
+                    msg,
+                );
+            }
+            ExecutionErrorDisposition::Internal(msg) => {
+                return error_response_with_code(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "server_error",
+                    msg,
+                );
+            }
+        },
     };
     let mut telemetry = RequestTelemetryObserver::with_submitted_at(
         state.executor.metrics(),
@@ -1112,6 +1294,7 @@ pub async fn create_response_handler(
             history_turns,
             prompt_tokens_est,
             prompt_opened_think,
+            initial_muse_content,
             // `responses_stream` gates tool parsing via `!ctx.tools.is_empty()`, so clear when `!has_tools`.
             tools: if has_tools { tools } else { Vec::new() },
             parser_kind: state.parser_kind,
@@ -1138,6 +1321,9 @@ pub async fn create_response_handler(
         .with_tool_parsing(has_tools)
         .with_initial_thinking(prompt_opened_think)
         .with_call_id_prefix(call_prefix.clone());
+    if initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
 
     let mut reasoning = String::new();
     let mut text = String::new();
@@ -1389,9 +1575,10 @@ mod tests {
         }))
         .unwrap();
 
-        let (turns, imgs) = parse_input_turns(req.input.as_ref()).unwrap();
-        assert!(imgs.is_empty());
-        let msgs = materialize_input_messages(turns, &[], 64);
+        let (turns, media_items, audio_count) = parse_input_turns(req.input.as_ref()).unwrap();
+        assert!(media_items.is_empty());
+        assert_eq!(audio_count, 0);
+        let msgs = materialize_input_messages(turns, &[], &[], 64);
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[1].role, "user");
@@ -1460,9 +1647,10 @@ mod tests {
             {"type": "message", "role": "user", "content": [img_part]}
         ]))
         .unwrap();
-        let (turns, imgs) = parse_input_turns(Some(&user_inp)).unwrap();
+        let (turns, media_items, audio_count) = parse_input_turns(Some(&user_inp)).unwrap();
         assert_eq!(turns.len(), 1);
-        assert_eq!(imgs.len(), 1);
+        assert_eq!(media_items.len(), 1);
+        assert_eq!(audio_count, 0);
     }
 
     #[tokio::test]
@@ -1560,5 +1748,55 @@ mod tests {
         assert_eq!(caps[0].top_k, 28);
         assert_eq!(caps[0].repetition_penalty, 1.06);
         assert!(caps[0].max_tokens > 4096);
+    }
+
+    #[tokio::test]
+    async fn responses_capacity_unavailable_returns_503_with_retry_after() {
+        use crate::executor::RequestExecutor;
+        use sm75_core::{EngineHandle, EngineMetrics, KvPoolStats, Sm75Config, TokenDelta};
+
+        struct CapFailExecutor(crate::executor::EchoMockExecutor);
+        impl EngineHandle for CapFailExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.0.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.0.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.0.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        impl RequestExecutor for CapFailExecutor {
+            fn submit(
+                &self,
+                _req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                Err(Sm75Error::CapacityUnavailable("SSD slots busy".to_string()))
+            }
+        }
+
+        let prep = map_prepare_error(Sm75Error::CapacityUnavailable("staging full".to_string()));
+        assert_eq!(prep.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(prep.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "1");
+
+        let cfg = Sm75Config::default();
+        let tok = Arc::new(sm75_tokenizer::Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(CapFailExecutor(crate::executor::EchoMockExecutor::new(
+            cfg,
+            Arc::clone(&tok),
+        )));
+        let state = Arc::new(ServerState::new(exec, tok));
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hi",
+            "store": false
+        }))
+        .unwrap();
+        let resp = create_response_handler(State(state), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "1");
     }
 }

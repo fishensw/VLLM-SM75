@@ -1,6 +1,7 @@
 //! Pure-Rust multimodal image decoder (JPEG / PNG / WebP, `data:image/<fmt>;base64,...`,
-//! and local filesystem paths / `file://` URLs) enforcing the 8-image per-prompt limit and
-//! deterministic SHA-256 content hashing for multimodal Radix prefix caching (`mm_block_hashes`).
+//! and local filesystem paths / `file://` URLs) enforcing the configurable per-prompt limit
+//! (up to `MAX_VISION_IMAGES = 128`) and deterministic SHA-256 content hashing for multimodal
+//! Radix prefix caching (`mm_block_hashes`).
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -12,8 +13,8 @@ use sm75_core::{DecodedImage, Result, Sm75Error};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-/// Maximum images supported per multimodal prompt (8-image SM75 runtime contract).
-pub const MAX_VISION_IMAGES: u32 = 8;
+/// Hard maximum images supported per multimodal prompt (128-image SM75 runtime ceiling).
+pub const MAX_VISION_IMAGES: u32 = 128;
 
 /// Defensive maximum local image file size accepted by `decode_image_file` (64 MiB).
 pub const MAX_IMAGE_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -103,8 +104,9 @@ pub fn compute_decoded_image_hash(img: &DecodedImage) -> Result<[u8; 32]> {
     Ok(resolve_rgb(img)?.content_hash())
 }
 
-/// Compute deterministic per-image SHA-256 digests (`mm_block_hashes`) for 0..=8 images,
-/// ready for direct injection into `RadixPrefixCache` / `compute_block_hashes` keys.
+/// Compute deterministic per-image SHA-256 digests (`mm_block_hashes`) for
+/// `0..=MAX_VISION_IMAGES` (128) images, ready for direct injection into
+/// `RadixPrefixCache` / `compute_block_hashes` keys.
 pub fn compute_images_mm_block_hashes(images: &[DecodedImage]) -> Result<Vec<[u8; 32]>> {
     validate_image_count(images.len(), MAX_VISION_IMAGES)?;
     let mut hashes = Vec::with_capacity(images.len());
@@ -339,7 +341,7 @@ fn percent_decode_utf8(input: &str) -> Result<String> {
         .map_err(|e| Sm75Error::Vision(format!("non-UTF-8 file URL path '{input}': {e}")))
 }
 
-fn parse_file_url_to_path(url: &str) -> Result<PathBuf> {
+pub(crate) fn parse_file_url_to_path(url: &str) -> Result<PathBuf> {
     let rest = url
         .get(7..)
         .ok_or_else(|| Sm75Error::Vision("invalid file:// image URL".to_string()))?;
@@ -441,9 +443,12 @@ pub fn decode_image_url_or_path(source: &str) -> Result<DecodedImage> {
     decode_image_file(Path::new(trimmed))
 }
 
-/// Decode up to `MAX_VISION_IMAGES` (8) mixed raw-byte / data-URL / local-path inputs.
-pub fn decode_images(inputs: &[ImageInput<'_>]) -> Result<Vec<DecodedImage>> {
-    validate_image_count(inputs.len(), MAX_VISION_IMAGES)?;
+/// Decode up to `min(max_images, MAX_VISION_IMAGES)` mixed raw-byte / data-URL / local-path inputs.
+pub fn decode_images_with_limit(
+    inputs: &[ImageInput<'_>],
+    max_images: u32,
+) -> Result<Vec<DecodedImage>> {
+    validate_image_count(inputs.len(), max_images)?;
     let mut out = Vec::with_capacity(inputs.len());
     for (idx, input) in inputs.iter().enumerate() {
         let img = match *input {
@@ -457,9 +462,17 @@ pub fn decode_images(inputs: &[ImageInput<'_>]) -> Result<Vec<DecodedImage>> {
     Ok(out)
 }
 
-/// Decode up to `MAX_VISION_IMAGES` (8) raw JPEG / PNG / WebP byte slices.
-pub fn decode_image_bytes_batch(inputs: &[&[u8]]) -> Result<Vec<DecodedImage>> {
-    validate_image_count(inputs.len(), MAX_VISION_IMAGES)?;
+/// Decode up to `MAX_VISION_IMAGES` (128) mixed raw-byte / data-URL / local-path inputs.
+pub fn decode_images(inputs: &[ImageInput<'_>]) -> Result<Vec<DecodedImage>> {
+    decode_images_with_limit(inputs, MAX_VISION_IMAGES)
+}
+
+/// Decode up to `min(max_images, MAX_VISION_IMAGES)` raw JPEG / PNG / WebP byte slices.
+pub fn decode_image_bytes_batch_with_limit(
+    inputs: &[&[u8]],
+    max_images: u32,
+) -> Result<Vec<DecodedImage>> {
+    validate_image_count(inputs.len(), max_images)?;
     let mut out = Vec::with_capacity(inputs.len());
     for (idx, bytes) in inputs.iter().enumerate() {
         let img = decode_image_bytes(bytes)
@@ -469,9 +482,17 @@ pub fn decode_image_bytes_batch(inputs: &[&[u8]]) -> Result<Vec<DecodedImage>> {
     Ok(out)
 }
 
-/// Decode up to `MAX_VISION_IMAGES` (8) `data:image/<fmt>;base64,...` data URLs.
-pub fn decode_image_data_urls(urls: &[&str]) -> Result<Vec<DecodedImage>> {
-    validate_image_count(urls.len(), MAX_VISION_IMAGES)?;
+/// Decode up to `MAX_VISION_IMAGES` (128) raw JPEG / PNG / WebP byte slices.
+pub fn decode_image_bytes_batch(inputs: &[&[u8]]) -> Result<Vec<DecodedImage>> {
+    decode_image_bytes_batch_with_limit(inputs, MAX_VISION_IMAGES)
+}
+
+/// Decode up to `min(max_images, MAX_VISION_IMAGES)` `data:image/<fmt>;base64,...` data URLs.
+pub fn decode_image_data_urls_with_limit(
+    urls: &[&str],
+    max_images: u32,
+) -> Result<Vec<DecodedImage>> {
+    validate_image_count(urls.len(), max_images)?;
     let mut out = Vec::with_capacity(urls.len());
     for (idx, url) in urls.iter().enumerate() {
         let img = decode_image_data_url(url)
@@ -481,10 +502,18 @@ pub fn decode_image_data_urls(urls: &[&str]) -> Result<Vec<DecodedImage>> {
     Ok(out)
 }
 
-/// Decode up to `MAX_VISION_IMAGES` (8) mixed `data:image/...;base64,...` URLs, `file://` URLs,
-/// or local image paths (primary batch entry point for OpenAI multimodal API ingestion).
-pub fn decode_image_sources(sources: &[&str]) -> Result<Vec<DecodedImage>> {
-    validate_image_count(sources.len(), MAX_VISION_IMAGES)?;
+/// Decode up to `MAX_VISION_IMAGES` (128) `data:image/<fmt>;base64,...` data URLs.
+pub fn decode_image_data_urls(urls: &[&str]) -> Result<Vec<DecodedImage>> {
+    decode_image_data_urls_with_limit(urls, MAX_VISION_IMAGES)
+}
+
+/// Decode up to `min(max_images, MAX_VISION_IMAGES)` mixed `data:image/...;base64,...` URLs,
+/// `file://` URLs, or local image paths (primary batch entry point for OpenAI multimodal API ingestion).
+pub fn decode_image_sources_with_limit(
+    sources: &[&str],
+    max_images: u32,
+) -> Result<Vec<DecodedImage>> {
+    validate_image_count(sources.len(), max_images)?;
     let mut out = Vec::with_capacity(sources.len());
     for (idx, src) in sources.iter().enumerate() {
         let img = decode_image_url_or_path(src)
@@ -492,6 +521,12 @@ pub fn decode_image_sources(sources: &[&str]) -> Result<Vec<DecodedImage>> {
         out.push(img);
     }
     Ok(out)
+}
+
+/// Decode up to `MAX_VISION_IMAGES` (128) mixed `data:image/...;base64,...` URLs, `file://` URLs,
+/// or local image paths (primary batch entry point for OpenAI multimodal API ingestion).
+pub fn decode_image_sources(sources: &[&str]) -> Result<Vec<DecodedImage>> {
+    decode_image_sources_with_limit(sources, MAX_VISION_IMAGES)
 }
 
 /// Zero-copy view or decoded fallback for a `DecodedImage` passed into preprocessing.

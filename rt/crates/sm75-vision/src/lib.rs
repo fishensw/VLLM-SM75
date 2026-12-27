@@ -1,8 +1,9 @@
-//! Pure-Rust + SM75-AOT 8-Image Multimodal Vision ViT Pipeline (`sm75-vision`).
+//! Pure-Rust + SM75-AOT Multi-Image (up to 128 images) Vision ViT Pipeline (`sm75-vision`).
 //!
 //! - `decode`: Pure-Rust JPEG / PNG / WebP, `data:image/<fmt>;base64,...`, and local path /
-//!   `file://` decoding, 8-image per-prompt enforcement, and deterministic SHA-256 `content_hash`
-//!   computation exposed for OpenAI API ingestion and Radix prefix cache keys.
+//!   `file://` decoding, configurable per-prompt enforcement (up to `MAX_VISION_IMAGES = 128`),
+//!   and deterministic SHA-256 `content_hash` computation exposed for OpenAI API ingestion and
+//!   Radix prefix cache keys.
 //! - `preprocess`: Exact Qwen4 / Qwen3.8 dynamic resolution `smart_resize`, `CatmullRom` bicubic
 //!   resizing, `[0.5, 0.5, 0.5]` / CLIP normalization, `preprocessor_config.json` override support,
 //!   temporal duplication, and `2x2` spatial-merge patchify.
@@ -15,41 +16,84 @@
 //!   exact real-weight FP16 CPU reference execution, and deterministic lightweight CPU/mock fallback.
 
 pub mod decode;
+pub mod embed_cache;
 pub mod mrope;
+pub mod muse_vit;
 pub mod preprocess;
+pub mod video_decode;
 pub mod vit;
 
 pub use decode::{
     compute_decoded_image_hash, compute_image_content_hash, compute_images_mm_block_hashes,
-    decode_image_bytes, decode_image_bytes_batch, decode_image_data_url, decode_image_data_urls,
-    decode_image_file, decode_image_sources, decode_image_url_or_path, decode_images,
-    format_content_hash_hex, from_rgb_bytes, validate_image_count, ImageInput,
-    MAX_IMAGE_FILE_BYTES, MAX_VISION_IMAGES,
+    decode_image_bytes, decode_image_bytes_batch, decode_image_bytes_batch_with_limit,
+    decode_image_data_url, decode_image_data_urls, decode_image_data_urls_with_limit,
+    decode_image_file, decode_image_sources, decode_image_sources_with_limit,
+    decode_image_url_or_path, decode_images, decode_images_with_limit, format_content_hash_hex,
+    from_rgb_bytes, validate_image_count, ImageInput, MAX_IMAGE_FILE_BYTES, MAX_VISION_IMAGES,
+};
+pub use embed_cache::{
+    compute_geom_digest_from_bytes, compute_qwen_geom_digest, compute_qwen_video_geom_digest,
+    mm_disk_cache_dir, parse_image_embed_cache_bytes_env, parse_image_embed_cache_mb,
+    CachedVisionOutput, VisionCacheStats, VisionDiskCacheStats, VisionEmbedCache, VisionEmbedKey,
+    DEFAULT_IMAGE_EMBED_CACHE_MB, DISK_CACHE_SUBDIR, ENV_IMAGE_EMBED_CACHE_MB,
+    VISION_EMBED_DISK_HEADER_BYTES, VISION_EMBED_DISK_MAGIC, VISION_EMBED_DISK_VERSION,
 };
 pub use mrope::{
     apply_interleaved_mrope_3d_f32, apply_vit_rope_2d_f32, build_mrope_3d_positions,
-    build_mrope_3d_positions_with_delta, build_mrope_cos_sin_cache,
+    build_mrope_3d_positions_multi, build_mrope_3d_positions_with_delta,
+    build_mrope_3d_positions_with_delta_multi, build_mrope_cos_sin_cache,
     build_vision_only_mrope_3d_positions, build_vit_rope_2d_cos_sin, compute_mrope_position_delta,
     flatten_mrope_3d_positions, mrope_decode_position, mrope_interleaved_axis,
     DEFAULT_IMAGE_PAD_TOKEN_ID, DEFAULT_LLM_ROPE_THETA, DEFAULT_QWEN3VL_MROPE_SECTION,
-    DEFAULT_QWEN4_MROPE_SECTION, DEFAULT_VISION_END_TOKEN_ID, DEFAULT_VISION_START_TOKEN_ID,
-    DEFAULT_VIT_ROPE_THETA,
+    DEFAULT_QWEN4_MROPE_SECTION, DEFAULT_VIDEO_PAD_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
+    DEFAULT_VISION_START_TOKEN_ID, DEFAULT_VIT_ROPE_THETA,
 };
 pub use preprocess::{
-    estimate_decoded_image_tokens, preprocess_image, smart_resize, PreprocessConfig,
-    PreprocessedImage, MAX_ASPECT_RATIO, QWEN25_SMART_RESIZE_FACTOR, QWEN3_IMAGE_MEAN,
-    QWEN3_IMAGE_STD, QWEN4_DEFAULT_MAX_PIXELS, QWEN4_DEFAULT_MIN_PIXELS,
-    QWEN4_SMART_RESIZE_FACTOR, QWEN_CLIP_IMAGE_MEAN, QWEN_CLIP_IMAGE_STD, QWEN_IMAGE_MEAN,
-    QWEN_IMAGE_STD,
+    estimate_decoded_image_tokens, estimate_muse_image_tokens, estimate_video_frame_tokens,
+    preprocess_image, preprocess_muse_image, preprocess_video_frames, smart_resize,
+    PreprocessConfig, PreprocessedImage, PreprocessedVideoSlice, VideoPreprocessConfig,
+    MAX_ASPECT_RATIO, MUSE_DEFAULT_MAX_PIXELS, MUSE_DEFAULT_MIN_PIXELS, MUSE_IMAGE_MEAN,
+    MUSE_IMAGE_STD, MUSE_MAX_IMAGE_TOKENS, MUSE_MERGE_SIZE, MUSE_PATCH_SIZE, MUSE_PATCH_WIDTH,
+    MUSE_SMART_RESIZE_FACTOR, MUSE_TEMPORAL_PATCH_SIZE, QWEN25_SMART_RESIZE_FACTOR,
+    QWEN3_IMAGE_MEAN, QWEN3_IMAGE_STD, QWEN4_DEFAULT_MAX_PIXELS, QWEN4_DEFAULT_MIN_PIXELS,
+    QWEN4_SMART_RESIZE_FACTOR, QWEN4_VIDEO_DEFAULT_MAX_PIXELS,
+    QWEN4_VIDEO_DEFAULT_MAX_TOKENS_PER_FRAME, QWEN4_VIDEO_DEFAULT_MIN_PIXELS,
+    QWEN_CLIP_IMAGE_MEAN, QWEN_CLIP_IMAGE_STD, QWEN_IMAGE_MEAN, QWEN_IMAGE_STD,
+};
+pub use video_decode::{
+    compute_effective_fps, compute_scaled_video_dims, compute_video_content_hash,
+    decode_video_source, validate_video_count, VideoDecodeConfig, VideoInputSource,
+    DEFAULT_MAX_VIDEO_FILE_BYTES, DEFAULT_VIDEO_DECODE_TIMEOUT_SECS, MAX_VIDEO_SCALED_LONG_SIDE,
+    MAX_VIDEO_SCALED_SHORT_SIDE,
+};
+pub use muse_vit::{
+    bf16_to_f32, build_muse_ij_pos_embeds, build_muse_rope_2d_cos_sin, build_muse_window_layout,
+    compute_muse_geom_digest, compute_muse_model_tag, compute_muse_weights_fingerprint,
+    dequantize_mxfp8_matrix, dequantize_mxfp8_row, dequantize_nvfp4_matrix, dequantize_nvfp4_row,
+    e8m0_to_f32, f32_to_bf16_rne, fold_2x2_channel_first_f32, fp4_e2m1_to_f32, fp8_e4m3fn_to_f32,
+    muse_bidirectional_attention_f32, muse_bidirectional_attention_qkv_f32,
+    muse_ij_pos_embed_interpolate_row, parse_muse_vision_mode, parse_muse_vision_mode_env,
+    MuseDenseWeight, MuseMxfp8Weight, MuseNvfp4Weight, MuseVisionConfig, MuseVisionHostWeights,
+    MuseVisionLayerWeights, MuseVisionMode, MuseVisionTransformer, MuseVisionWeightKeys,
+    MuseWindowLayout, MuseWindowSpan, E2M1_LUT, MUSE_IMAGE_TOKEN_ID, MUSE_VIDEO_TOKEN_ID,
+    MUSE_VISION_ADAPTER_HIDDEN_SIZE, MUSE_VISION_ADAPTER_IN_DIM, MUSE_VISION_HEAD_DIM,
+    MUSE_VISION_HIDDEN_SIZE, MUSE_VISION_INTERMEDIATE_SIZE, MUSE_VISION_NORM_EPS,
+    MUSE_VISION_NUM_HEADS, MUSE_VISION_NUM_LAYERS, MUSE_VISION_OUT_HIDDEN_SIZE,
+    MUSE_VISION_POS_EMB_SIDE, MUSE_VISION_ROPE_THETA,
 };
 pub use vit::{
-    f16_to_f32, f32_to_f16, gelu_exact_f32, gelu_tanh_f32,
-    parse_vision_geometry_from_config_json, vit_bias_act_cpu_f16, vit_deepstack_inject_cpu_f16,
-    vit_layernorm_cpu_f16, vit_layernorm_inplace_cpu_f16, vit_pos_embed_bilinear_cpu_f16,
-    vit_rope_2d_cpu_f16, Qwen3VisionTransformer, VisionGpuWeights, VisionHostWeights,
+    compute_fast_weights_fingerprint, compute_host_weights_fingerprint, compute_qwen_model_tag,
+    effective_vit_arena_bytes, f16_to_f32, f32_to_f16, gelu_exact_f32, gelu_tanh_f32,
+    load_video_preprocess_config, parse_vision_geometry_from_config_json,
+    parse_vision_residency_mode, parse_vision_residency_mode_env, spawn_preencode_media,
+    spawn_preencode_vision, spawn_preencode_vision_sources, vit_bias_act_cpu_f16,
+    vit_deepstack_inject_cpu_f16, vit_layernorm_cpu_f16, vit_layernorm_inplace_cpu_f16,
+    vit_pos_embed_bilinear_cpu_f16, vit_rope_2d_cpu_f16, EphemeralScopeGuard,
+    Qwen3VisionTransformer, QwenVisionHolder, VisionGpuWeights, VisionHostWeights,
     VisionLayerHostWeights, VisionLayerWeights, VisionMergerHostWeights, VisionMergerWeights,
-    VisionWeightKeys, DEFAULT_POS_TABLE_GRID, DEFAULT_VIT_ARENA_BYTES, DEFAULT_VIT_NORM_EPS,
-    VIT_ACT_GELU_EXACT, VIT_ACT_GELU_TANH, VIT_ACT_IDENTITY,
+    VisionPreencodeHandle, VisionResidencyMode, VisionWeightKeys,
+    DEEPSTACK_HIGH_RES_VIT_ARENA_BYTES, DEFAULT_POS_TABLE_GRID, DEFAULT_VIT_ARENA_BYTES,
+    DEFAULT_VIT_NORM_EPS, VIT_ACT_GELU_EXACT, VIT_ACT_GELU_TANH, VIT_ACT_IDENTITY,
 };
 
 #[cfg(test)]
@@ -58,7 +102,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-    use sm75_core::{Sm75Error, VisionEncoder, VisionGeometry};
+    use sm75_core::{DecodedImage, Sm75Error, VisionEncoder, VisionGeometry};
     use sm75_cuda::{CudaRuntime, DEFAULT_MOCK_T10_MEM_BYTES};
     use std::io::Cursor;
 
@@ -179,7 +223,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_png_jpeg_and_base64_data_urls_1_and_8_images_and_reject_9() {
+    fn decode_png_jpeg_and_base64_data_urls_up_to_128_and_reject_129() {
+        assert_eq!(MAX_VISION_IMAGES, 128);
         let rgb_a = make_synthetic_rgb(64, 64, 17);
         let rgb_b = make_synthetic_rgb(96, 64, 91);
 
@@ -223,25 +268,40 @@ mod tests {
             ImageInput::Bytes(&jpg_bytes),
             ImageInput::DataUrl(&jpg_url),
         ];
-        let eight = decode_images(&eight_inputs).unwrap();
-        assert_eq!(eight.len(), MAX_VISION_IMAGES as usize);
+        let eight = decode_images_with_limit(&eight_inputs, 8).unwrap();
+        assert_eq!(eight.len(), 8);
         assert_eq!(eight[0].content_hash, eight[2].content_hash);
         assert_eq!(eight[1].content_hash, eight[3].content_hash);
         assert_ne!(eight[0].content_hash, eight[1].content_hash);
 
-        // 9 images MUST be rejected with Sm75Error::Vision
-        let nine_inputs = [
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-            ImageInput::Bytes(&png_bytes),
-        ];
-        let err = decode_images(&nine_inputs).unwrap_err();
+        // Custom limit 8 rejects 9, while default decode_images accepts 64 and 128
+        let nine_inputs = vec![ImageInput::Bytes(&png_bytes); 9];
+        assert!(matches!(
+            decode_images_with_limit(&nine_inputs, 8),
+            Err(Sm75Error::Vision(_))
+        ));
+        assert_eq!(decode_images(&nine_inputs).unwrap().len(), 9);
+
+        let inputs_64: Vec<ImageInput<'_>> = (0..64)
+            .map(|i| {
+                if i % 2 == 0 {
+                    ImageInput::Bytes(&png_bytes)
+                } else {
+                    ImageInput::DataUrl(&jpg_url)
+                }
+            })
+            .collect();
+        assert_eq!(decode_images(&inputs_64).unwrap().len(), 64);
+
+        let inputs_128 = vec![ImageInput::Bytes(&png_bytes); 128];
+        assert_eq!(
+            decode_images(&inputs_128).unwrap().len(),
+            MAX_VISION_IMAGES as usize
+        );
+
+        // 129 images MUST be rejected with Sm75Error::Vision
+        let inputs_129 = vec![ImageInput::Bytes(&png_bytes); 129];
+        let err = decode_images(&inputs_129).unwrap_err();
         assert!(matches!(err, Sm75Error::Vision(_)));
 
         // Invalid data URL scheme rejected
@@ -312,7 +372,7 @@ mod tests {
             assert_eq!(*h, dec_bytes.content_hash);
         }
 
-        // 9 sources rejected
+        // 9 sources rejected only when caller limits to 8; 16/64/128 accepted; 129 rejected
         let nine_sources = [
             data_url.as_str(),
             path_str.as_str(),
@@ -325,7 +385,19 @@ mod tests {
             file_url.as_str(),
         ];
         assert!(matches!(
-            decode_image_sources(&nine_sources),
+            decode_image_sources_with_limit(&nine_sources, 8),
+            Err(Sm75Error::Vision(_))
+        ));
+        assert_eq!(decode_image_sources(&nine_sources).unwrap().len(), 9);
+
+        let sources_128 = vec![data_url.as_str(); 128];
+        let decoded_128 = decode_image_sources(&sources_128).unwrap();
+        assert_eq!(decoded_128.len(), 128);
+        assert_eq!(compute_images_mm_block_hashes(&decoded_128).unwrap().len(), 128);
+
+        let sources_129 = vec![data_url.as_str(); 129];
+        assert!(matches!(
+            decode_image_sources(&sources_129),
             Err(Sm75Error::Vision(_))
         ));
 
@@ -687,7 +759,7 @@ mod tests {
         assert_eq!(geom.head_dim(), 72);
 
         let vit = Qwen3VisionTransformer::new(geom).unwrap();
-        assert_eq!(vit.max_images_per_prompt(), 8);
+        assert_eq!(vit.max_images_per_prompt(), MAX_VISION_IMAGES);
 
         // 8 images with mixed resolutions: 64x64 -> [1,4,4] (4 tokens), 64x96 -> [1,4,6] (6 tokens)
         let mut images = Vec::with_capacity(8);
@@ -757,10 +829,78 @@ mod tests {
             &batch_repeat.patch_embeds_f16[..]
         );
 
-        // 9 images rejected by VisionEncoder::encode_images
+        // Custom limit 8 rejects 9; default 128 accepts 16 and 64 and rejects 129
         let mut nine = images.clone();
         nine.push(images[0].clone());
-        assert!(matches!(vit.encode_images(&nine), Err(Sm75Error::Vision(_))));
+        let vit_lim8 = Qwen3VisionTransformer::new(vit.geometry().clone())
+            .unwrap()
+            .with_max_images(8)
+            .unwrap();
+        assert!(matches!(vit_lim8.encode_images(&nine), Err(Sm75Error::Vision(_))));
+        assert!(Qwen3VisionTransformer::new(vit.geometry().clone())
+            .unwrap()
+            .with_max_images(129)
+            .is_err());
+
+        let images_16: Vec<DecodedImage> = (0..16).map(|i| images[i % 8].clone()).collect();
+        let batch_16 = vit.encode_images(&images_16).unwrap();
+        assert_eq!(batch_16.num_images, 16);
+        assert_eq!(batch_16.tokens_per_image.len(), 16);
+        assert_eq!(batch_16.mm_block_hashes.len(), 16);
+
+        let images_64: Vec<DecodedImage> = (0..64).map(|i| images[i % 8].clone()).collect();
+        let batch_64 = vit.encode_images(&images_64).unwrap();
+        assert_eq!(batch_64.num_images, 64);
+        assert_eq!(batch_64.tokens_per_image.len(), 64);
+        assert_eq!(batch_64.mm_block_hashes.len(), 64);
+        assert_eq!(batch_64.patch_embeds_f16.len(), 8 * total_tokens * 2048);
+        assert_eq!(batch_64.mrope_pos_ids[0].len(), 8 * total_tokens);
+
+        let images_129: Vec<DecodedImage> = (0..129).map(|i| images[i % 8].clone()).collect();
+        assert!(matches!(
+            vit.encode_images(&images_129),
+            Err(Sm75Error::Vision(_))
+        ));
+
+        // Verify Muse with_max_images accepts 1..=128 and rejects 0 / 129
+        let muse_128 = MuseVisionTransformer::muse_glimmer_default(MuseVisionMode::Ephemeral)
+            .unwrap()
+            .with_max_images(128)
+            .unwrap();
+        assert_eq!(muse_128.max_images_per_prompt(), 128);
+        assert!(MuseVisionTransformer::muse_glimmer_default(MuseVisionMode::Ephemeral)
+            .unwrap()
+            .with_max_images(0)
+            .is_err());
+        assert!(MuseVisionTransformer::muse_glimmer_default(MuseVisionMode::Ephemeral)
+            .unwrap()
+            .with_max_images(129)
+            .is_err());
+
+        // Verify Qwen3.8 3-tap DeepStack ephemeral arena cap auto-bumps 128 MiB -> 192 MiB
+        assert_eq!(DEFAULT_VIT_ARENA_BYTES, 128 * 1024 * 1024);
+        assert_eq!(DEEPSTACK_HIGH_RES_VIT_ARENA_BYTES, 192 * 1024 * 1024);
+        let qwen4_geom = VisionGeometry::qwen_default(2048);
+        assert_eq!(
+            effective_vit_arena_bytes(&qwen4_geom, DEFAULT_VIT_ARENA_BYTES),
+            DEFAULT_VIT_ARENA_BYTES
+        );
+        let mut qwen38_3tap = VisionGeometry::qwen_default(5120);
+        qwen38_3tap.deepstack_visual_indexes = vec![8, 16, 24];
+        assert_eq!(
+            effective_vit_arena_bytes(&qwen38_3tap, DEFAULT_VIT_ARENA_BYTES),
+            DEEPSTACK_HIGH_RES_VIT_ARENA_BYTES
+        );
+        assert_eq!(
+            effective_vit_arena_bytes(&qwen38_3tap, 256 * 1024 * 1024),
+            256 * 1024 * 1024
+        );
+        let mut qwen38_2tap = VisionGeometry::qwen_default(5120);
+        qwen38_2tap.deepstack_visual_indexes = vec![8, 16];
+        assert_eq!(
+            effective_vit_arena_bytes(&qwen38_2tap, DEFAULT_VIT_ARENA_BYTES),
+            DEFAULT_VIT_ARENA_BYTES
+        );
     }
 
     #[test]
@@ -927,6 +1067,9 @@ mod tests {
             spatial_merge_size: 2,
             temporal_patch_size: 2,
             deepstack_visual_indexes: Vec::new(),
+            video_token_id: None,
+            video_min_pixels: 4096,
+            video_max_pixels: 25_165_824,
         };
         let hw_off = make_compact_host_weights(&geom_off, 4, 11, true);
 
@@ -1025,6 +1168,65 @@ mod tests {
             .encode_images_with_prompt_and_delta(&[img_a], &prompt_ids, pad, vs)
             .unwrap();
         assert_eq!(prompt_batch.mrope_pos_ids[0].len(), prompt_ids.len());
+        assert_eq!(prompt_batch.mrope_position_delta, delta);
         assert_eq!(mrope_decode_position(prompt_ids.len(), delta), [6, 6, 6]);
+    }
+
+    #[test]
+    fn mrope_3d_positions_with_delta_multi_mixed_image_and_video_pads() {
+        let vs = DEFAULT_VISION_START_TOKEN_ID;
+        let ve = DEFAULT_VISION_END_TOKEN_ID;
+        let ipad = DEFAULT_IMAGE_PAD_TOKEN_ID;
+        let vpad = DEFAULT_VIDEO_PAD_TOKEN_ID;
+
+        // Prompt: [text, vs, image_pad*4, ve, ts_tok, vs, video_pad*6, ve, ts_tok, vs, video_pad*6, ve, text]
+        let token_ids = vec![
+            10, vs, ipad, ipad, ipad, ipad, ve, 20, vs, vpad, vpad, vpad, vpad, vpad, vpad, ve, 21,
+            vs, vpad, vpad, vpad, vpad, vpad, vpad, ve, 30,
+        ];
+        let grid_thw = vec![[1, 4, 4], [1, 4, 6], [1, 4, 6]];
+
+        let (pos, delta) = build_mrope_3d_positions_with_delta_multi(
+            &token_ids,
+            &[ipad, vpad],
+            vs,
+            &grid_thw,
+            2,
+        )
+        .unwrap();
+        assert_eq!(pos[0].len(), token_ids.len());
+        assert_eq!(pos[1].len(), token_ids.len());
+        assert_eq!(pos[2].len(), token_ids.len());
+        // text(0), vs(1), img[2..6] -> base 2+2=4, ve(4), ts(5), vs(6), vid0[9..15] -> base 7+3=10,
+        // ve(10), ts(11), vs(12), vid1[18..24] -> base 13+3=16, ve(16), text(17) => max_pos = 17.
+        assert_eq!(pos[0][0], 0);
+        assert_eq!(pos[0][2..6], [2, 2, 2, 2]);
+        assert_eq!(pos[1][2..6], [2, 2, 3, 3]);
+        assert_eq!(pos[2][2..6], [2, 3, 2, 3]);
+        assert_eq!(pos[0][9..15], [7, 7, 7, 7, 7, 7]);
+        assert_eq!(pos[1][9..15], [7, 7, 7, 8, 8, 8]);
+        assert_eq!(pos[2][9..15], [7, 8, 9, 7, 8, 9]);
+        assert_eq!(pos[0][25], 17);
+        assert_eq!(delta, 18 - 26);
+        assert_eq!(mrope_decode_position(token_ids.len(), delta), [18, 18, 18]);
+
+        // Reject mixed pad token inside a single span.
+        let bad_mixed = vec![10, vs, ipad, vpad, ipad, ipad, ve];
+        assert!(build_mrope_3d_positions_with_delta_multi(
+            &bad_mixed,
+            &[ipad, vpad],
+            vs,
+            &[[1, 4, 4]],
+            2,
+        )
+        .is_err());
+
+        // Single-pad wrapper delegates identically.
+        let img_only = vec![10, vs, ipad, ipad, ipad, ipad, ve];
+        let a = build_mrope_3d_positions_with_delta(&img_only, ipad, vs, &[[1, 4, 4]], 2).unwrap();
+        let b =
+            build_mrope_3d_positions_with_delta_multi(&img_only, &[ipad], vs, &[[1, 4, 4]], 2)
+                .unwrap();
+        assert_eq!(a, b);
     }
 }

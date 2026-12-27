@@ -127,11 +127,12 @@ static constexpr int32_t kSm75HummingInt8RegistryCount = 0;
 // Optional runtime fallback registry hook so an externally built
 // libhumming_sm75_aot.so can register compiled Humming kernels into a
 // standalone libvllm_sm75_aot.so without recompiling.
-constexpr int32_t kMaxFallbackEntries = 1024;
+// Capacity bumped to 2048 to hold Qwen4 + Qwen3.8 + Muse-Glimmer full catalogs.
+constexpr int32_t kMaxFallbackEntries = 2048;
 Sm75HummingKernelEntry g_fallback_registry[kMaxFallbackEntries];
 int32_t g_fallback_count = 0;
 
-constexpr int32_t kMaxInt8FallbackEntries = 1024;
+constexpr int32_t kMaxInt8FallbackEntries = 2048;
 Sm75HummingInt8KernelEntry g_int8_fallback_registry[kMaxInt8FallbackEntries];
 int32_t g_int8_fallback_count = 0;
 
@@ -223,10 +224,29 @@ const Sm75HummingKernelEntry* lookup_kernel_pass(
             return;
         }
         const uint32_t span = entry_m_span(e);
-        if (best == nullptr || span < best_span ||
-            (span == best_span && preferred_block_m == 0u && key.shape_m >= 33u && e.block_m > best->block_m)) {
+        if (best == nullptr || span < best_span) {
             best = &e;
             best_span = span;
+            return;
+        }
+        if (span == best_span) {
+            // Prefer exact zero-padding K-tile divisibility (e.g. Muse-Glimmer TP8 K=2496 -> bk=64).
+            const bool e_k_exact = (e.block_k > 0u) && ((key.shape_k % e.block_k) == 0u);
+            const bool b_k_exact = (best->block_k > 0u) && ((key.shape_k % best->block_k) == 0u);
+            if (e_k_exact != b_k_exact) {
+                if (e_k_exact) {
+                    best = &e;
+                }
+                return;
+            }
+            // Prefill-only (M >= 33): prefer larger block_m (and larger block_n on tie);
+            // Decode (M <= 32) tile selection remains 100% unchanged!
+            if (preferred_block_m == 0u && key.shape_m >= 33u) {
+                if (e.block_m > best->block_m ||
+                    (e.block_m == best->block_m && e.block_n > best->block_n)) {
+                    best = &e;
+                }
+            }
         }
     };
 
@@ -594,7 +614,8 @@ extern "C" Sm75Status sm75_humming_register_fallback_kernel(
     const uint32_t max_m =
         (block_m >= 64u) ? UINT32_MAX : ((gemm_kind == SM75_HUMMING_DENSE) ? 32u : 256u);
 
-    // Replace existing matching dynamic entry in place if re-registered.
+    // Replace existing matching dynamic entry in place if re-registered
+    // (match block_k too so a bk=64 entry for K=2496 is never clobbered by a padded bk=128 entry).
     for (int32_t i = 0; i < g_fallback_count; ++i) {
         Sm75HummingKernelEntry& e = g_fallback_registry[i];
         if (e.gemm_kind == gemm_kind &&
@@ -604,7 +625,8 @@ extern "C" Sm75Status sm75_humming_register_fallback_kernel(
             e.shape_k == shape_k &&
             e.use_routed_scale == use_routed_scale &&
             e.use_stream_k == use_stream_k &&
-            e.block_m == block_m) {
+            e.block_m == block_m &&
+            e.block_k == block_k) {
             e.min_m = min_m;
             e.max_m = max_m;
             e.block_n = block_n;

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual as same} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {CARDS, LEGACY_IDS, identify, resolveCard, selectionOf, validateCard, ensureSm75Optimizations} from './public/card-rules.mjs';
+import {CARDS, LEGACY_IDS, MUSE_TEMPLATE_IDS, identify, resolveCard, selectionOf, validateCard, ensureSm75Optimizations, detectModelKey, recommendedMaxImagesPerPrompt, recommendedVideoConfig} from './public/card-rules.mjs';
 import {argValue} from './public/context-config.js';
 import {persistProfiles} from './profile-delete.mjs';
 
@@ -13,7 +13,7 @@ export const cardId = id => identify(id) || id;
 const directory = fileURLToPath(new URL('../legacy-profiles/', import.meta.url));
 const copy = structuredClone;
 const key = 'cards-v1';
-export const TEMPLATE_VERSION = 'v0.2.0.0-rt-ultra';
+export const TEMPLATE_VERSION = 'v0.2.1-rt-ultra';
 
 const LEGACY_BATCH_DEFAULTS = new Set([4096, 5120, 5376, 8192, 9216, 10240]);
 const LEGACY_THRESHOLD_DEFAULTS = new Set([0, 1280, 1920, 2048, 2560]);
@@ -34,6 +34,8 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     const isPreBeta9 = rank < betaRank('v0.1.8-beta9');
     const isPreBeta10 = rank < betaRank('v0.1.8-beta10');
     const isPreBeta11 = rank < betaRank('v0.1.8-beta11');
+    const isPreBeta4 = rank < betaRank('v0.2.1-beta4');
+    const isPreFinal021 = rank < betaRank('v0.2.1');
     if (isPreBeta9 && current.id.startsWith('qwen4-') && sel.tp === 4) {
       sel.ep = 4;
     }
@@ -44,6 +46,23 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     if (isPreBeta11 && LEGACY_CONTEXT_DEFAULTS.has(sel.context)) {
       delete sel.context;
     }
+    if (isPreFinal021 && sel.kv === 'nvfp4') {
+      sel.kv = 'fp8';
+    }
+    const hasCustomMaxImages = current.maxImagesPerPrompt != null || argValue(current.args || [], '--max-images-per-prompt') != null;
+    const hasCustomMaxVideos = current.maxVideosPerPrompt != null || argValue(current.args || [], '--max-videos-per-prompt') != null;
+    const hasCustomVideoFps = current.videoFps != null || argValue(current.args || [], '--video-fps') != null;
+    const hasCustomVideoFrames = current.videoMaxFrames != null || argValue(current.args || [], '--video-max-frames') != null;
+    if (isPreBeta4) {
+      if (!hasCustomMaxImages) delete sel.maxImagesPerPrompt;
+      if (!hasCustomMaxVideos) delete sel.maxVideosPerPrompt;
+      if (!hasCustomVideoFps) delete sel.videoFps;
+      if (!hasCustomVideoFrames) delete sel.videoMaxFrames;
+    }
+    if (current.maxImagesPerPrompt != null) sel.maxImagesPerPrompt = current.maxImagesPerPrompt;
+    if (current.maxVideosPerPrompt != null) sel.maxVideosPerPrompt = current.maxVideosPerPrompt;
+    if (current.videoFps != null) sel.videoFps = current.videoFps;
+    if (current.videoMaxFrames != null) sel.videoMaxFrames = current.videoMaxFrames;
     if (sel.cache === 'lmcache') {
       sel.cache = 'native';
       delete sel.lmcache;
@@ -57,6 +76,18 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
     if (current.denseQuant) rebuilt.denseQuant = current.denseQuant;
     if (current.lmHeadQuant) rebuilt.lmHeadQuant = current.lmHeadQuant;
     if (current.disableVision === true) rebuilt.disableVision = true;
+    if (current.ssdCacheDir) rebuilt.ssdCacheDir = current.ssdCacheDir;
+    if (current.ssdCacheMaxGb != null) rebuilt.ssdCacheMaxGb = current.ssdCacheMaxGb;
+    if (current.pleRamMode) rebuilt.pleRamMode = current.pleRamMode;
+    if (current.prefillChunkMode) {
+      rebuilt.prefillChunkMode = current.id.startsWith('muse-glimmer') ? 'locked_2048' : current.prefillChunkMode;
+    }
+    if (current.visionResidencyMode) rebuilt.visionResidencyMode = current.visionResidencyMode;
+    if (current.imageEmbedCacheMb != null) rebuilt.imageEmbedCacheMb = current.imageEmbedCacheMb;
+    if (current.maxImagesPerPrompt != null) rebuilt.maxImagesPerPrompt = current.maxImagesPerPrompt;
+    if (current.maxVideosPerPrompt != null) rebuilt.maxVideosPerPrompt = current.maxVideosPerPrompt;
+    if (current.videoFps != null) rebuilt.videoFps = current.videoFps;
+    if (current.videoMaxFrames != null) rebuilt.videoMaxFrames = current.videoMaxFrames;
     rebuilt.engineRuntime = 'sm75-rt';
     if (current.args?.[0] && current.args[0] !== '${MODEL}') rebuilt.args[0] = current.args[0];
     const hfOv = argValue(current.args || [], '--hf-overrides');
@@ -71,10 +102,37 @@ function refreshBuiltinCard(base, current, normalize, fromVersion = '') {
       if (idx >= 0) rebuilt.args[idx + 1] = visionArg;
       else rebuilt.args.push('--vision', visionArg);
     }
+    for (const c107Flag of ['--ssd-cache-dir', '--ssd-cache-max-gb', '--prefill-chunk-12k', '--image-embed-cache-mb', '--max-images-per-prompt', '--max-videos-per-prompt', '--video-fps', '--video-max-frames']) {
+      if (current.id.startsWith('muse-glimmer') && c107Flag === '--prefill-chunk-12k') continue;
+      if (c107Flag === '--max-images-per-prompt' && current.maxImagesPerPrompt != null) continue;
+      if (c107Flag === '--max-videos-per-prompt' && current.maxVideosPerPrompt != null) continue;
+      if (c107Flag === '--video-fps' && current.videoFps != null) continue;
+      if (c107Flag === '--video-max-frames' && current.videoMaxFrames != null) continue;
+      if ((c107Flag === '--video-fps' || c107Flag === '--video-max-frames') && !rebuilt.args.includes('--max-videos-per-prompt')) continue;
+      const fVal = argValue(current.args || [], c107Flag);
+      if (fVal != null && String(fVal).trim() !== '') {
+        const idx = rebuilt.args.indexOf(c107Flag);
+        if (idx >= 0) rebuilt.args[idx + 1] = String(fVal);
+        else rebuilt.args.push(c107Flag, String(fVal));
+      }
+    }
     rebuilt.env = {...rebuilt.env};
     if (current.env && typeof current.env === 'object') {
       for (const [k, v] of Object.entries(current.env)) {
-        if (k === 'VLLM_SM75_OVERRIDES' || k === 'SM75_VISION' || k.startsWith('NCCL_')) {
+        if (
+          k === 'VLLM_SM75_OVERRIDES' ||
+          k === 'SM75_VISION' ||
+          k === 'SM75_SSD_CACHE_DIR' ||
+          k === 'SM75_PLE_RAM_MODE' ||
+          k === 'SM75_PREFILL_CHUNK_12K' ||
+          k === 'SM75_IMAGE_EMBED_CACHE_MB' ||
+          k === 'SM75_MOE_PREFILL_ACCUM' ||
+          k === 'SM75_ENABLE_P2P_DMA' ||
+          k === 'SM75_PREFILL_WS_MB' ||
+          k === 'SM75_SPEC_ADAPTIVE' ||
+          k.startsWith('NCCL_')
+        ) {
+          if (current.id.startsWith('muse-glimmer') && k === 'SM75_PREFILL_CHUNK_12K') continue;
           rebuilt.env[k] = v;
         }
       }
@@ -128,7 +186,7 @@ function upgradeStoredTemplates(store, settings) {
 }
 
 export function readTemplates(dir=directory) {
-  return LEGACY_IDS.map(id => {
+  return [...LEGACY_IDS, ...MUSE_TEMPLATE_IDS].map(id => {
     const row = JSON.parse(fs.readFileSync(path.join(dir, id+'.json'),'utf8'));
     if (row.id !== id || !row.defaultModel || !row.args?.length) throw Error('模板缺失或无效 '+id);
     row.args = row.args.map(arg => arg.replaceAll('${MODEL}',row.defaultModel)
@@ -175,6 +233,7 @@ export function migrateCards({file,store,base=readTemplates(),rows,normalize=p=>
   const extras=[];
   const retained=[];
   for(const source of base){
+    if(isCard(source.id))continue;
     const candidate=byId.get(source.id);
     if(!candidate)continue;
     const change=difference(source,candidate);
@@ -200,7 +259,7 @@ export function migrateCards({file,store,base=readTemplates(),rows,normalize=p=>
       extras.push({...copy(candidate),id,name:'已保留 · '+candidate.name});
     }
   }
-  const legacy=base.map(row=>restore(row,delta[row.id]));
+  const legacy=base.filter(row=>!isCard(row.id)).map(row=>restore(row,delta[row.id]));
   const alias=id=>legacy.find(row=>row.id===id && !removed(id) && !removed(cardId(id)));
   const needsTemplateUpgrade = state?.templateVersion !== TEMPLATE_VERSION;
   const upgraded=[];
@@ -285,25 +344,74 @@ export function getPin(store,profiles,env,alias){
   return null;
 }
 
+function effectiveMediaLimits(p){
+  if(!p)return {maxImagesPerPrompt:null,maxVideosPerPrompt:null,videoFps:null,videoMaxFrames:null};
+  const args=Array.isArray(p.args)?p.args:[];
+  const modelKey=detectModelKey(p)||'qwen38';
+  const tp=Number(argValue(args,'--tensor-parallel-size'))||4;
+  const seqs=Number(argValue(args,'--max-num-seqs'))||1;
+  const recImg=recommendedMaxImagesPerPrompt(modelKey,{tp,seqs,weight:p.format});
+  const recVid=recommendedVideoConfig(modelKey,{tp,seqs,weight:p.format});
+  let mm={};
+  try{
+    const raw=argValue(args,'--limit-mm-per-prompt');
+    if(raw)mm=JSON.parse(raw)||{};
+  }catch{}
+  const cliVis=String(argValue(args,'--vision')??'').trim().toLowerCase();
+  const envVis=String(p.env?.SM75_VISION??'').trim().toLowerCase();
+  const propVis=String(p.visionResidencyMode??'').trim().toLowerCase();
+  const mmImgRaw=mm?.image;
+  const mmImg=typeof mmImgRaw==='object'&&mmImgRaw!==null?Number(mmImgRaw.count):mmImgRaw!=null&&mmImgRaw!==''?Number(mmImgRaw):null;
+  const mmVidRaw=mm?.video;
+  const mmVid=typeof mmVidRaw==='object'&&mmVidRaw!==null?Number(mmVidRaw.count):mmVidRaw!=null&&mmVidRaw!==''?Number(mmVidRaw):null;
+  const visionOff=p.disableVision===true||p.vision==='off'||p.vision===false
+    ||['off','0','false','no','disabled'].includes(cliVis)
+    ||['off','0','false','no','disabled'].includes(propVis)
+    ||['0','off','false','no','disabled'].includes(envVis)
+    ||mmImg===0;
+  const directImg=argValue(args,'--max-images-per-prompt');
+  const rawImg=directImg!=null&&directImg!==''?Number(directImg):p.maxImagesPerPrompt!=null?Number(p.maxImagesPerPrompt):mmImg;
+  const directVid=argValue(args,'--max-videos-per-prompt');
+  const rawVid=directVid!=null&&directVid!==''?Number(directVid):p.maxVideosPerPrompt!=null?Number(p.maxVideosPerPrompt):mmVid;
+  const directFps=argValue(args,'--video-fps');
+  const rawFps=directFps!=null&&directFps!==''?Number(directFps):p.videoFps!=null?Number(p.videoFps):null;
+  const directFrames=argValue(args,'--video-max-frames');
+  const rawFrames=directFrames!=null&&directFrames!==''?Number(directFrames):p.videoMaxFrames!=null?Number(p.videoMaxFrames):null;
+  const maxImagesPerPrompt=visionOff?0:(Number.isSafeInteger(rawImg)&&rawImg>=1?Math.min(128,rawImg):recImg);
+  const maxVideosPerPrompt=visionOff?0:(Number.isSafeInteger(rawVid)&&rawVid>=0?Math.min(8,rawVid):recVid.maxVideos);
+  const videoFps=Number.isFinite(rawFps)&&rawFps>0?Math.min(8,Math.max(0.25,rawFps)):recVid.videoFps;
+  const videoMaxFrames=Number.isSafeInteger(rawFrames)&&rawFrames>0?Math.min(128,Math.max(4,rawFrames)):recVid.videoMaxFrames;
+  return {maxImagesPerPrompt,maxVideosPerPrompt,videoFps,videoMaxFrames};
+}
+
 export function getRuntime(engine,resolved){
   const ready=engine?.phase==='ready';
   const match=ready && engine.launch?.capacity?.match(/GPU KV cache size: ([\d,]+) tokens/);
   const p=engine?.profile;
+  const media=effectiveMediaLimits(p);
   let active=null;
   if(p){
-    const {id,name,format,modelFamily,port,power,env,args,denseQuant,lmHeadQuant}=p;
+    const {id,name,format,modelFamily,port,power,env,args,denseQuant,lmHeadQuant,ssdCacheDir,ssdCacheMaxGb,pleRamMode,prefillChunkMode,visionResidencyMode,imageEmbedCacheMb}=p;
     active={id,name,format,modelFamily,port,power,
       engineRuntime:'sm75-rt',
       ...(denseQuant ? {denseQuant} : {}),
       ...(lmHeadQuant ? {lmHeadQuant} : {}),
+      ...(ssdCacheDir ? {ssdCacheDir} : {}),
+      ...(ssdCacheMaxGb != null ? {ssdCacheMaxGb} : {}),
+      ...(pleRamMode ? {pleRamMode} : {}),
+      ...(prefillChunkMode ? {prefillChunkMode} : {}),
+      ...(visionResidencyMode ? {visionResidencyMode} : {}),
+      ...(imageEmbedCacheMb != null ? {imageEmbedCacheMb} : {}),
+      ...media,
       args,
       env:Object.fromEntries(Object.entries(env||{}).filter(([k])=>
-        /^(SM75_FP8_WINDOWS|SM75_FOUR_WAY_PREFILL|SM75_FIT_FP8_PER_SEQ|SM75_DENSE_QUANT|SM75_LM_HEAD_QUANT|VLLM_KV_CACHE_LAYOUT|VLLM_SM75_PROFILE|VLLM_SM75_OVERRIDES)$/.test(k)))};
+        /^(SM75_FP8_WINDOWS|SM75_FOUR_WAY_PREFILL|SM75_FIT_FP8_PER_SEQ|SM75_DENSE_QUANT|SM75_LM_HEAD_QUANT|SM75_VISION|SM75_SSD_CACHE_DIR|SM75_PLE_RAM_MODE|SM75_PREFILL_CHUNK_12K|SM75_IMAGE_EMBED_CACHE_MB|SM75_MOE_PREFILL_ACCUM|SM75_ENABLE_P2P_DMA|SM75_PREFILL_WS_MB|SM75_SPEC_ADAPTIVE|VLLM_KV_CACHE_LAYOUT|VLLM_SM75_PROFILE|VLLM_SM75_OVERRIDES)$/.test(k)))};
   }
   const activeRuntime='sm75-rt';
   const requestedRuntime='sm75-rt';
   return {runningProfile:active, maxModelLen:ready?(resolved(p)??(Number(argValue(p.args,'--max-model-len'))>0?Number(argValue(p.args,'--max-model-len')):null)):null,
     kvPoolTokens:match?Number(match[1].replaceAll(',','')):null,
+    ...media,
     engineRuntime:activeRuntime,
     requestedRuntime,
     fallbackUsed:false,

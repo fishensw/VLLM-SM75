@@ -1,7 +1,8 @@
-//! Model graph orchestration (`Qwen4ExpModel`, `Qwen35Model`) and full speculative
-//! decoding suite (`MtpDrafter`, `DFlash2Drafter`, `DSparkDrafter`) for VLLM-SM75-RT.
+//! Model graph orchestration (`Qwen4ExpModel`, `Qwen35Model`, `MuseGlimmerModel`) and full
+//! speculative decoding suite (`MtpDrafter`, `DFlash2Drafter`, `DSparkDrafter`) for VLLM-SM75-RT.
 
 pub mod context;
+pub mod muse_glimmer;
 pub mod qwen35;
 pub mod qwen4;
 pub mod qwen4_full;
@@ -14,6 +15,10 @@ pub mod spec_mtp;
 pub use context::{
     KvPoolAddrs, LayerExecRecord, ModelExecutionContext, P2pScratchBuffers, StepExecTrace,
     TpSyncState, DEFAULT_MOCK_ARENA_BYTES, DEFAULT_REAL_ARENA_BYTES, P2P_MAX_DECODE_TOKENS,
+};
+pub use muse_glimmer::{
+    compute_muse_tp_shard_layout, MuseGlimmerGpuRunner, MuseGlimmerModel, MuseGlimmerPackMeta,
+    MuseRuntimeMeta, MuseTpShardLayout, MUSE_DFLASH2_TARGET_LAYERS,
 };
 pub use qwen35::{Qwen35Model, Qwen38FullGpuRunner, QWEN38_AUX_TARGET_LAYERS};
 pub use qwen4::{Qwen4ExpModel, QWEN4_DFLASH2_TARGET_LAYERS, QWEN4_PLE_LAYERS};
@@ -41,8 +46,19 @@ use sm75_cuda::CudaRuntime;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const SUPPORTED_ARCH_COUNT: usize = 2;
-pub const SUPPORTED_REAL_MODEL_COUNT: usize = 4;
+pub const SUPPORTED_ARCH_COUNT: usize = 3;
+pub const SUPPORTED_REAL_MODEL_COUNT: usize = 5;
+
+/// Apply autoregressive 3D MRoPE decode offset (`mrope_position_delta`) to a linear token
+/// position for RoPE kernels ONLY.
+///
+/// KV cache slots, `vis_len`, `seq_lens`, and QSA compressed-K ring/block addressing MUST stay
+/// on linear token positions (`start_pos + j`). Clamped to `[0, i32::MAX]` so negative deltas
+/// never underflow, and bit-exact identity (`pos`) when `mrope_position_delta == 0`.
+#[inline]
+pub fn rope_pos_with_delta(pos: i32, mrope_position_delta: i32) -> i32 {
+    ((pos as i64) + (mrope_position_delta as i64)).clamp(0, i32::MAX as i64) as i32
+}
 
 /// Loaded real-weight GPU model runner paired with its allocated VRAM ledger.
 pub struct LoadedRealModel {
@@ -86,11 +102,14 @@ pub fn arch_and_quant_for_checkpoint(kind: CheckpointKind) -> Option<(ModelArch,
         CheckpointKind::Qwen4Fp8 => Some((ModelArch::Qwen4Moe35BA3B, QuantScheme::Fp8)),
         CheckpointKind::Qwen38Fp8 => Some((ModelArch::Qwen38Dense27B, QuantScheme::Fp8)),
         CheckpointKind::Qwen38Nvfp4 => Some((ModelArch::Qwen38Dense27B, QuantScheme::Nvfp4Mixed)),
+        CheckpointKind::MuseGlimmerNvfp4 => {
+            Some((ModelArch::MuseGlimmer15_30B, QuantScheme::Nvfp4Mixed))
+        }
         CheckpointKind::DSparkDraft | CheckpointKind::Unknown => None,
     }
 }
 
-/// True when `(arch, quant)` corresponds to one of the 4 supported real-weight production models.
+/// True when `(arch, quant)` corresponds to one of the 5 supported real-weight production models.
 pub fn is_supported_real_model(arch: ModelArch, quant: QuantScheme) -> bool {
     matches!(
         (arch, quant),
@@ -98,6 +117,7 @@ pub fn is_supported_real_model(arch: ModelArch, quant: QuantScheme) -> bool {
             | (ModelArch::Qwen4Moe35BA3B, QuantScheme::Fp8)
             | (ModelArch::Qwen38Dense27B, QuantScheme::Fp8)
             | (ModelArch::Qwen38Dense27B, QuantScheme::Nvfp4Mixed)
+            | (ModelArch::MuseGlimmer15_30B, QuantScheme::Nvfp4Mixed)
     )
 }
 
@@ -152,6 +172,18 @@ pub fn build_real_model(ctx: ModelExecutionContext) -> Result<LoadedRealModel> {
                 kv_vram_bytes,
             })
         }
+        ModelArch::MuseGlimmer15_30B => {
+            let runner = MuseGlimmerGpuRunner::load_from_checkpoint(ctx)?;
+            let allocated_kv_blocks = runner.allocated_kv_blocks();
+            let weights_vram_bytes = runner.weights_vram_bytes();
+            let kv_vram_bytes = runner.kv_vram_bytes();
+            Ok(LoadedRealModel {
+                model: Box::new(runner),
+                allocated_kv_blocks,
+                weights_vram_bytes,
+                kv_vram_bytes,
+            })
+        }
     }
 }
 
@@ -160,6 +192,7 @@ pub fn build_model(ctx: ModelExecutionContext) -> Result<Box<dyn ModelForward>> 
     match ctx.config.arch {
         ModelArch::Qwen4Moe35BA3B => Ok(Box::new(Qwen4ExpModel::new(ctx)?)),
         ModelArch::Qwen38Dense27B => Ok(Box::new(Qwen35Model::new(ctx)?)),
+        ModelArch::MuseGlimmer15_30B => Ok(Box::new(MuseGlimmerModel::new(ctx)?)),
     }
 }
 
@@ -355,6 +388,7 @@ mod tests {
                 vec![0, 0, 0, 1, 1, 2],
                 vec![0, 0, 1, 0, 1, 2],
             ],
+            mrope_position_delta: 0,
             mm_block_hashes: vec![[0x42u8; 32]],
         };
 
@@ -733,11 +767,25 @@ mod tests {
                 assert_eq!(drafter.as_ref().map(|d| d.method_name()), expected_name);
             }
         }
+        // Also verify MuseGlimmer15_30B builds cleanly via factory `build_model`.
+        let mut muse_cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        muse_cfg.normalize_and_validate().unwrap();
+        let muse_model = build_model(
+            ModelExecutionContext::new(muse_cfg, 0, 0, Arc::clone(&rt), None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(muse_model.geometry().arch, ModelArch::MuseGlimmer15_30B);
     }
 
     #[test]
     fn four_model_checkpoint_auto_route_mapping() {
-        assert_eq!(SUPPORTED_REAL_MODEL_COUNT, 4);
+        assert_eq!(SUPPORTED_ARCH_COUNT, 3);
+        assert_eq!(SUPPORTED_REAL_MODEL_COUNT, 5);
         assert_eq!(
             arch_and_quant_for_checkpoint(CheckpointKind::Qwen4Nvfp4),
             Some((ModelArch::Qwen4Moe35BA3B, QuantScheme::Nvfp4Mixed))
@@ -754,6 +802,10 @@ mod tests {
             arch_and_quant_for_checkpoint(CheckpointKind::Qwen38Nvfp4),
             Some((ModelArch::Qwen38Dense27B, QuantScheme::Nvfp4Mixed))
         );
+        assert_eq!(
+            arch_and_quant_for_checkpoint(CheckpointKind::MuseGlimmerNvfp4),
+            Some((ModelArch::MuseGlimmer15_30B, QuantScheme::Nvfp4Mixed))
+        );
         assert_eq!(arch_and_quant_for_checkpoint(CheckpointKind::DSparkDraft), None);
         assert_eq!(arch_and_quant_for_checkpoint(CheckpointKind::Unknown), None);
 
@@ -762,5 +814,13 @@ mod tests {
                 assert!(is_supported_real_model(arch, quant));
             }
         }
+        assert!(is_supported_real_model(
+            ModelArch::MuseGlimmer15_30B,
+            QuantScheme::Nvfp4Mixed
+        ));
+        assert!(!is_supported_real_model(
+            ModelArch::MuseGlimmer15_30B,
+            QuantScheme::Fp8
+        ));
     }
 }

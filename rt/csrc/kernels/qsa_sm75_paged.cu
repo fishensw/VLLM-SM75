@@ -188,7 +188,7 @@ qsa_sparse_paged_gqa_splitk_wmma_kernel(
     long long stride_gate_row, long long stride_gate_head,
     int num_rows, int num_cache_blocks, int num_requests,
     int TOPK, int PAGE_SIZE, int PAGE_TABLE_WIDTH,
-    int GROUP_SIZE, int NUM_QUERY_HEADS, int NUM_SPLITS, int NUM_TILES) {
+    int GROUP_SIZE, int NUM_QUERY_HEADS, int NUM_SPLITS, int REQ_SPLITS, int NUM_TILES) {
     __shared__ __align__(16) half Q_smem[QSA_BLOCK_M][QSA_STRIDE];
     __shared__ __align__(16) half KV_smem[QSA_BLOCK_N][QSA_STRIDE];
     __shared__ __align__(16) float scratch[4][QSA_BLOCK_M][QSA_BLOCK_N];
@@ -393,14 +393,45 @@ qsa_sparse_paged_gqa_splitk_wmma_kernel(
                                   ? row_max_smem[lane] + log2f(norm)
                                   : -INFINITY;
             p_lse[partial_row * NUM_QUERY_HEADS + first_head + lane] = lse;
+            if (split_id == 0) {
+                for (int s = NUM_SPLITS; s < REQ_SPLITS; ++s) {
+                    const long long pad_row = static_cast<long long>(s) * num_rows + row;
+                    p_lse[pad_row * NUM_QUERY_HEADS + first_head + lane] = -INFINITY;
+                }
+            }
         }
     }
 }
 
 // Pure CUDA replacement for Triton _qsa_merge_splitk_kernel.
 // Grid = (rows, heads), Block = 256 threads (1 thread per head_dim element d in 0..255).
-// Supports up to 64 splits in SMEM with 0 B local memory.
-constexpr int QSA_MAX_SPLITS = 64;
+// Supports up to 128 splits in SMEM (512 B) with 0 B local memory.
+constexpr int QSA_MAX_SPLITS = 128;
+
+int g_qsa_sm_count_cache[64] = {};
+
+inline int resolve_qsa_sm_count_cached(cudaStream_t cu_stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        return (g_qsa_sm_count_cache[0] > 0) ? g_qsa_sm_count_cache[0] : 56;
+    }
+    const int slot = dev & 63;
+    if (g_qsa_sm_count_cache[slot] > 0) {
+        return g_qsa_sm_count_cache[slot];
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return (g_qsa_sm_count_cache[0] > 0) ? g_qsa_sm_count_cache[0] : 56;
+    }
+    int sm_count = 0;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        sm_count > 0) {
+        g_qsa_sm_count_cache[slot] = sm_count;
+        return sm_count;
+    }
+    return (g_qsa_sm_count_cache[0] > 0) ? g_qsa_sm_count_cache[0] : 56;
+}
 
 template <bool RETURN_LSE>
 __global__ void qsa_merge_splitk_kernel(
@@ -424,22 +455,26 @@ __global__ void qsa_merge_splitk_kernel(
     const int head = blockIdx.y;
     const int d = threadIdx.x; // 0..255
 
-    // Warp 0 reduces LSE across splits (num_splits <= 64)
+    // Warp 0 reduces LSE across splits (num_splits <= 128, strictly scalar regs -> 0 B LMEM)
     if (d < 32) {
-        float l0 = (d < num_splits)
-                       ? partial_lse[(static_cast<long long>(d) * num_rows + row) * num_heads + head]
-                       : -INFINITY;
-        float l1 = (d + 32 < num_splits)
-                       ? partial_lse[(static_cast<long long>(d + 32) * num_rows + row) * num_heads + head]
-                       : -INFINITY;
-        float local_max = fmaxf(l0, l1);
-        float max_lse = shfl_xor_max(local_max);
+        const long long lse_step = static_cast<long long>(num_rows) * num_heads;
+        const long long lse_base = static_cast<long long>(row) * num_heads + head;
+        const float l0 = (d < num_splits) ? partial_lse[static_cast<long long>(d) * lse_step + lse_base] : -INFINITY;
+        const float l1 = (d + 32 < num_splits) ? partial_lse[static_cast<long long>(d + 32) * lse_step + lse_base] : -INFINITY;
+        const float l2 = (d + 64 < num_splits) ? partial_lse[static_cast<long long>(d + 64) * lse_step + lse_base] : -INFINITY;
+        const float l3 = (d + 96 < num_splits) ? partial_lse[static_cast<long long>(d + 96) * lse_step + lse_base] : -INFINITY;
+        const float local_max = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+        const float max_lse = shfl_xor_max(local_max);
         const bool has_values = (max_lse > -INFINITY);
-        float w0 = (d < num_splits && has_values) ? exp2f(l0 - max_lse) : 0.0f;
-        float w1 = (d + 32 < num_splits && has_values) ? exp2f(l1 - max_lse) : 0.0f;
+        const float w0 = (d < num_splits && has_values) ? exp2f(l0 - max_lse) : 0.0f;
+        const float w1 = (d + 32 < num_splits && has_values) ? exp2f(l1 - max_lse) : 0.0f;
+        const float w2 = (d + 64 < num_splits && has_values) ? exp2f(l2 - max_lse) : 0.0f;
+        const float w3 = (d + 96 < num_splits && has_values) ? exp2f(l3 - max_lse) : 0.0f;
         if (d < num_splits) s_weights[d] = w0;
         if (d + 32 < num_splits) s_weights[d + 32] = w1;
-        float denom = shfl_xor_sum(w0 + w1);
+        if (d + 64 < num_splits) s_weights[d + 64] = w2;
+        if (d + 96 < num_splits) s_weights[d + 96] = w3;
+        const float denom = shfl_xor_sum((w0 + w1) + (w2 + w3));
         if (d == 0) {
             s_lse_max = max_lse;
             s_denom = denom;
@@ -533,10 +568,23 @@ extern "C" Sm75Status sm75_qsa_paged_wmma(
         return SM75_ERR_INVALID_ARG;
     }
 
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    // 56-SM wave alignment for t=1 single-kv-head decode: avoid 64 -> 56+8 (or 128 -> 112+16) tail wave.
+    int eff_splits = args->num_splits;
+    if (args->rows == 1 && args->kv_heads == 1 && eff_splits > 1) {
+        const int sm_count = resolve_qsa_sm_count_cached(cu_stream);
+        if (sm_count >= 2) {
+            if (eff_splits > sm_count && eff_splits <= 64) {
+                eff_splits = sm_count;
+            } else if (eff_splits > 2 * sm_count && eff_splits <= QSA_MAX_SPLITS) {
+                eff_splits = 2 * sm_count;
+            }
+        }
+    }
+
     const dim3 grid(static_cast<unsigned int>(args->rows),
                     static_cast<unsigned int>(args->kv_heads),
-                    static_cast<unsigned int>(args->num_splits));
-    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+                    static_cast<unsigned int>(eff_splits));
 
 #define LAUNCH_QSA(FMT, LSE)                                                     \
     qsa_sparse_paged_gqa_splitk_wmma_kernel<FMT, LSE><<<grid, 128, 0, cu_stream>>>( \
@@ -561,7 +609,7 @@ extern "C" Sm75Status sm75_qsa_paged_wmma(
         args->stride_gate_row, args->stride_gate_head,                           \
         args->rows, args->num_blocks, args->num_requests,                        \
         args->sel_width, args->page_size, args->table_width,                     \
-        group_size, args->heads, args->num_splits, num_tiles)
+        group_size, args->heads, eff_splits, args->num_splits, num_tiles)
 
     if (args->return_lse) {
         if (args->kv_format == SM75_QSA_KV_NVFP4) {

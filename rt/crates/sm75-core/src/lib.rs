@@ -6,10 +6,11 @@ pub mod step;
 pub mod traits;
 
 pub use config::{
-    parse_lm_head_certify_env, parse_vision_env, DenseQuantMode, KvCacheDType, LmHeadQuantMode,
-    ModelArch, ModelGeometry, ParallelTopology, QuantScheme, Sm75Config, SpecMode, VisionGeometry,
-    DEFAULT_INT8_SQNR_MIN_DB, DEFAULT_LM_HEAD_CERTIFY_QPN4, DEFAULT_PREFILL_STALL_BUDGET_MS,
-    DEFAULT_PURE_PHASE_INTERLEAVE, DEFAULT_VISION_ENABLED,
+    parse_lm_head_certify_env, parse_vision_env, DenseQuantMode, KvCacheDType, LayerAttnKind,
+    LmHeadQuantMode, ModelArch, ModelGeometry, ParallelTopology, QuantScheme, Sm75Config,
+    SpecMode, VisionGeometry, DEFAULT_INT8_SQNR_MIN_DB, DEFAULT_LM_HEAD_CERTIFY_QPN4,
+    DEFAULT_PREFILL_STALL_BUDGET_MS, DEFAULT_PURE_PHASE_INTERLEAVE, DEFAULT_VISION_ENABLED,
+    MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP,
 };
 pub use error::{Result, Sm75Error};
 pub use kv::{KvPoolKind, KvPoolStats};

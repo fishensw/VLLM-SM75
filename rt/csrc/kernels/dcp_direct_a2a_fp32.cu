@@ -1362,6 +1362,72 @@ static Sm75Status validate_dcp_common_args(const Sm75DirectDcpArgs* args) {
     return SM75_OK;
 }
 
+__device__ __forceinline__ float dcp2_ex2_f32(float x) {
+    float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y;
+}
+__host__ inline bool dcp2_ptr_array_is_device(const void* ptr) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    return attr.type == cudaMemoryTypeDevice;
+}
+template <bool HAS_GATE>
+__device__ __forceinline__ uint32_t dcp2_merge_h2_u32(uint32_t lu, uint32_t ru, uint32_t gu, float wl, float wr) {
+    const float2 a = __half22float2(u32_to_half2(lu)), b = __half22float2(u32_to_half2(ru));
+    float y0 = fmaf(wl, a.x, wr * b.x), y1 = fmaf(wl, a.y, wr * b.y);
+    if constexpr (HAS_GATE) {
+        const float2 g = __half22float2(u32_to_half2(gu));
+        y0 *= __frcp_rn(1.0f + dcp2_ex2_f32(-g.x * 1.4426950408889634f));
+        y1 *= __frcp_rn(1.0f + dcp2_ex2_f32(-g.y * 1.4426950408889634f));
+    }
+    return half2_to_u32(__float22half2_rn(make_float2(y0, y1)));
+}
+template <bool HAS_GATE>
+__global__ void __launch_bounds__(128, 4)
+dcp2_a2a_lse_reduce_fp16_gated_kernel(
+    void* const* peer_o_dev, float* const* peer_lse_dev, const void* o_loc_h, const void* o_rem_h,
+    const float* l_loc_h, const float* l_rem_h, const __half* __restrict__ gate_fp16, __half* __restrict__ out_fp16,
+    int32_t dcp_rank, int32_t row_start, int32_t active_rows, int32_t num_q_heads, int32_t heads_per_rank, int32_t head_dim) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t linear = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+    if (linear >= static_cast<int64_t>(active_rows) * heads_per_rank) return;
+    const int32_t row = row_start + static_cast<int32_t>(linear / heads_per_rank);
+    const int32_t h_local = static_cast<int32_t>(linear % heads_per_rank), h_global = dcp_rank * heads_per_rank + h_local;
+    const __half *o_loc = static_cast<const __half*>(o_loc_h ? o_loc_h : peer_o_dev[dcp_rank]), *o_rem = static_cast<const __half*>(o_rem_h ? o_rem_h : peer_o_dev[1 - dcp_rank]);
+    const float *l_loc = l_loc_h ? l_loc_h : peer_lse_dev[dcp_rank], *l_rem = l_rem_h ? l_rem_h : peer_lse_dev[1 - dcp_rank];
+    float wl = 0.0f, wr = 0.0f;
+    if (lane == 0) {
+        const int64_t lo = (static_cast<int64_t>(row) * num_q_heads + h_global) * 2;
+        const float m0 = __ldg(l_loc + lo), s0 = __ldg(l_loc + lo + 1), m1 = __ldcg(l_rem + lo), s1 = __ldcg(l_rem + lo + 1);
+        const bool v0 = (s0 > 0.0f) && isfinite(m0) && (m0 > -1.0e30f), v1 = (s1 > 0.0f) && isfinite(m1) && (m1 > -1.0e30f);
+        if (v0 && v1) {
+            const float mx = fmaxf(m0, m1), a0 = s0 * dcp2_ex2_f32(m0 - mx), a1 = s1 * dcp2_ex2_f32(m1 - mx), dn = a0 + a1;
+            if (dn > 0.0f) { const float inv = __frcp_rn(dn); wl = a0 * inv; wr = a1 * inv; }
+        } else if (v0) { wl = 1.0f; } else if (v1) { wr = 1.0f; }
+    }
+    wl = __shfl_sync(0xffffffffu, wl, 0); wr = __shfl_sync(0xffffffffu, wr, 0);
+    const int64_t ib = (static_cast<int64_t>(row) * num_q_heads + h_global) * head_dim, ob = (static_cast<int64_t>(row) * heads_per_rank + h_local) * head_dim;
+    const bool vec8 = ((head_dim & 7) == 0) && (((reinterpret_cast<uintptr_t>(o_loc + ib) | reinterpret_cast<uintptr_t>(o_rem + ib) |
+        reinterpret_cast<uintptr_t>(out_fp16 + ob) | (HAS_GATE ? reinterpret_cast<uintptr_t>(gate_fp16 + ob) : 0u)) & 15u) == 0u);
+    if (vec8) {
+        const uint4 *olv = reinterpret_cast<const uint4*>(o_loc + ib), *orv = reinterpret_cast<const uint4*>(o_rem + ib), *gv = HAS_GATE ? reinterpret_cast<const uint4*>(gate_fp16 + ob) : nullptr;
+        uint4* dv = reinterpret_cast<uint4*>(out_fp16 + ob);
+        for (int32_t v = lane; v < (head_dim >> 3); v += 32) {
+            const uint4 a = (wl > 0.0f) ? __ldg(olv + v) : make_uint4(0u, 0u, 0u, 0u), b = (wr > 0.0f) ? __ldcg(orv + v) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 g = HAS_GATE ? __ldg(gv + v) : make_uint4(0u, 0u, 0u, 0u);
+            dv[v] = make_uint4(dcp2_merge_h2_u32<HAS_GATE>(a.x, b.x, g.x, wl, wr), dcp2_merge_h2_u32<HAS_GATE>(a.y, b.y, g.y, wl, wr),
+                               dcp2_merge_h2_u32<HAS_GATE>(a.z, b.z, g.z, wl, wr), dcp2_merge_h2_u32<HAS_GATE>(a.w, b.w, g.w, wl, wr));
+        }
+    } else {
+        const unsigned short* or16 = reinterpret_cast<const unsigned short*>(o_rem + ib);
+        for (int32_t d = lane; d < head_dim; d += 32) {
+            float y = fmaf(wl, (wl > 0.0f) ? __half2float(__ldg(o_loc + ib + d)) : 0.0f,
+                           wr * ((wr > 0.0f) ? __half2float(__ushort_as_half(__ldcg(or16 + d))) : 0.0f));
+            if constexpr (HAS_GATE) y *= __frcp_rn(1.0f + dcp2_ex2_f32(-__half2float(__ldg(gate_fp16 + ob + d)) * 1.4426950408889634f));
+            out_fp16[ob + d] = __float2half_rn(y);
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" Sm75Status sm75_dcp_direct_a2a_lse_reduce(
@@ -1405,4 +1471,28 @@ extern "C" Sm75Status sm75_dcp_direct_a2a_lse_reduce_gated_fp16(
         return dispatch_dcp_by_lse_dtype<3>(args, output_gate, out_fp16, cu_stream);
     }
     return SM75_ERR_INVALID_ARG;
+}
+
+extern "C" Sm75Status sm75_dcp2_a2a_lse_reduce_fp16_gated(
+    void* const* peer_o_fp16, float* const* peer_lse_f32_2, const void* gate_fp16, void* out_fp16,
+    int32_t dcp_rank, int32_t num_queries, int32_t num_q_heads, int32_t head_dim,
+    int32_t group_offset, int32_t group_count, Sm75Stream stream) {
+    if (!peer_o_fp16 || !peer_lse_f32_2 || !out_fp16 || dcp_rank < 0 || dcp_rank > 1 ||
+        num_queries < 0 || num_q_heads <= 0 || (num_q_heads & 1) != 0 || head_dim <= 0 || group_offset < 0) return SM75_ERR_INVALID_ARG;
+    const int32_t row_start = group_offset * 4;
+    if (num_queries == 0 || row_start >= num_queries) return SM75_OK;
+    int32_t row_end = num_queries;
+    if (group_count > 0) { const int64_t e = static_cast<int64_t>(group_offset + group_count) * 4; if (e < row_end) row_end = static_cast<int32_t>(e); }
+    const int32_t active_rows = row_end - row_start;
+    if (active_rows <= 0) return SM75_OK;
+    const bool o_dev = dcp2_ptr_array_is_device(peer_o_fp16), l_dev = dcp2_ptr_array_is_device(peer_lse_f32_2);
+    const void *o_loc_h = o_dev ? nullptr : peer_o_fp16[dcp_rank], *o_rem_h = o_dev ? nullptr : peer_o_fp16[1 - dcp_rank];
+    const float *l_loc_h = l_dev ? nullptr : peer_lse_f32_2[dcp_rank], *l_rem_h = l_dev ? nullptr : peer_lse_f32_2[1 - dcp_rank];
+    if ((!o_dev && (!o_loc_h || !o_rem_h)) || (!l_dev && (!l_loc_h || !l_rem_h))) return SM75_ERR_INVALID_ARG;
+    const int32_t hpr = num_q_heads >> 1;
+    const unsigned int blocks = static_cast<unsigned int>((static_cast<int64_t>(active_rows) * hpr + 3) / 4);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    if (gate_fp16) dcp2_a2a_lse_reduce_fp16_gated_kernel<true><<<blocks, 128, 0, cu_stream>>>(peer_o_fp16, peer_lse_f32_2, o_loc_h, o_rem_h, l_loc_h, l_rem_h, static_cast<const __half*>(gate_fp16), static_cast<__half*>(out_fp16), dcp_rank, row_start, active_rows, num_q_heads, hpr, head_dim);
+    else dcp2_a2a_lse_reduce_fp16_gated_kernel<false><<<blocks, 128, 0, cu_stream>>>(peer_o_fp16, peer_lse_f32_2, o_loc_h, o_rem_h, l_loc_h, l_rem_h, nullptr, static_cast<__half*>(out_fp16), dcp_rank, row_start, active_rows, num_q_heads, hpr, head_dim);
+    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }

@@ -8,7 +8,8 @@ import {pathToFileURL} from 'node:url';
 const root = resolve(process.argv[2] || '/opt/sm75-workbench/console');
 const load = name => import(pathToFileURL(resolve(root, name)).href);
 const {liveSummary} = await load('live-summary.mjs');
-const {metrics, Telemetry, summarizeV030} = await load('telemetry.mjs');
+const telemetryMod = await load('telemetry.mjs');
+const {metrics, Telemetry, summarizeV030} = telemetryMod;
 const ui = await load('public/live-summary.js');
 
 const n = 1800000000000;
@@ -194,12 +195,16 @@ assert.equal(metrics.hasBuckets(seqRows.at(-1).m), true);
 assert.equal(metrics.hasBuckets(seqRows[1].m), false);
 assert.equal(metrics.sum(seqRows[1].m, 'prompt_tokens_total'), 500);
 
-// 10. Source hygiene assertions (incl. OOM prevention guards & pure-RT sm75_rt_info / CPU KV).
+// 10. Source hygiene assertions (incl. OOM prevention guards & SM75-RT sm75_rt_info / CPU KV).
 const headerSrc = readFileSync(resolve(root, 'public/live-summary.js'), 'utf8');
 assert(headerSrc.includes('sm75-native-metrics-v3'));
 assert(headerSrc.includes('SM75-RT'));
 assert(!headerSrc.includes('compactRate(data[key])'));
 assert(headerSrc.includes('setTimeout(tick, 1000)'));
+const STALE_VERSIONS = ['v0.2.2.0', 'v0.2.0.0', 'v0.2.1-beta3'];
+for (const staleVer of STALE_VERSIONS) {
+  assert(!headerSrc.includes(staleVer), `live-summary.js must not hardcode stale ${staleVer}`);
+}
 const dashSrc = readFileSync(resolve(root, '../dashboard/dashboard.html'), 'utf8');
 assert(dashSrc.includes('sm75-native-metrics-v3'));
 assert(dashSrc.includes('sm75_rt_info'));
@@ -218,7 +223,7 @@ const appSrc = readFileSync(resolve(root, 'public/app.js'), 'utf8');
 assert(appSrc.includes('appliedFrames'));
 assert(appSrc.includes('isRelevantMount'));
 const rtOffload = metrics.offloadStats(
-  metrics.parsePrometheus('vllm:cpu_kv_offload_restored_bytes_total 8388608\nvllm:cpu_kv_offload_saved_bytes_total 16777216\nsm75_rt_info{version="v0.2.0-ultra"} 1\n'),
+  metrics.parsePrometheus('vllm:cpu_kv_offload_restored_bytes_total 8388608\nvllm:cpu_kv_offload_saved_bytes_total 16777216\nsm75_rt_info{version="v0.2.1-ultra"} 1\n'),
   metrics.parsePrometheus('vllm:cpu_kv_offload_restored_bytes_total 8388608\nvllm:cpu_kv_offload_saved_bytes_total 16777216\n'),
 );
 assert.equal(rtOffload.enabled, true);
@@ -341,6 +346,7 @@ const makeNode = (tag) => {
 };
 const mockDoc = {
   createElement(tag) { const n = makeNode(tag); n.ownerDocument = mockDoc; return n; },
+  getElementById(id) { return id === 'sm75VersionBadge' ? { textContent: 'RT v0.2.1' } : null; },
 };
 const cardHost = mockDoc.createElement('div');
 const diagCalls = [];
@@ -355,6 +361,12 @@ const v030Ui = ui.mountV030MonitorCard(cardHost, {
   },
 });
 const allNodes = cardHost.querySelectorAll(() => true);
+const cardTitleEl = allNodes.find(x => x.tagName === 'STRONG');
+assert(cardTitleEl, 'monitor card title must exist');
+for (const staleVer of STALE_VERSIONS) {
+  assert(!cardTitleEl.textContent.includes(staleVer), `monitor card title must not hardcode stale ${staleVer}`);
+}
+assert.equal(cardTitleEl.textContent, 'SM75-RT v0.2.1 运行状态与诊断');
 const byMetric = (k) => allNodes.find(x => x.dataset.v030Metric === k);
 const byDiag = (k) => allNodes.find(x => x.dataset.diag === k);
 const diagStatusEl = allNodes.find(x => x.dataset.v030DiagStatus !== undefined);
@@ -384,7 +396,7 @@ try {
   const dpObsRows = [];
   for (let i = 0; i < 20; i++) {
     const dpProm = [
-      'sm75_rt_info{arch="qwen4_moe_35b_a3b",dcp="2",dp="2",engine="0",ep="2",kv_dtype="nvfp4",metrics_version="3",model_name="Qwen4",quant="nvfp4_mixed",runtime="sm75-rt",spec_method="dflash2",tp="2",version="v0.2.2-ultra"} 1',
+      'sm75_rt_info{arch="qwen4_moe_35b_a3b",dcp="2",dp="2",engine="0",ep="2",kv_dtype="nvfp4",metrics_version="3",model_name="Qwen4",quant="nvfp4_mixed",runtime="sm75-rt",spec_method="dflash2",tp="2",version="v0.2.1-ultra"} 1',
       'vllm:num_requests_running{engine="0",model_name="Qwen4"} 3',
       'vllm:num_requests_waiting{engine="0",model_name="Qwen4"} 0',
       `vllm:kv_cache_usage_perc{engine="0",model_name="Qwen4"} ${(0.20 + (i % 3) * 0.02).toFixed(2)}`,
@@ -418,4 +430,77 @@ try {
   rmSync(dpTelDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 25});
 }
 
-console.log('Pure-RT /metrics v3, sm75_rt_info, DP=2 multi-island stability, v0.3.0 L2/pack/spec metrics, monitor card, CPU offload diagnostics & OOM prevention tests passed.');
+// 13. L3 V5 SSD Prometheus telemetry (all 7 sm75_ssd_kv_* metrics).
+const ssdMetricFixtures = {
+  sm75_ssd_kv_used_bytes: 12884901888,
+  sm75_ssd_kv_quota_bytes: 274877906944,
+  sm75_ssd_kv_restore_bytes_total: 4294967296,
+  sm75_ssd_kv_restore_mib_per_s: 1942.75,
+  sm75_ssd_kv_hit_tokens_total: 524288,
+  sm75_ssd_kv_skipped_quota_total: 3,
+  sm75_ssd_kv_d2_defer_timeouts_total: 1,
+};
+const ssdMetricNames = Object.keys(ssdMetricFixtures);
+const telemetrySrc = readFileSync(resolve(root, 'telemetry.mjs'), 'utf8');
+for (const name of ssdMetricNames) {
+  assert.ok(telemetrySrc.includes(name), `telemetry.mjs must declare ${name}`);
+}
+const ssdTelDir = mkdtempSync(join(tmpdir(), 'sm75-tel-v0220-ssd-'));
+try {
+  const ssdTel = new Telemetry(ssdTelDir);
+  const ssdProm = [
+    'sm75_rt_info{arch="qwen4_moe_35b_a3b",engine="0",metrics_version="3",version="v0.2.1-ultra"} 1',
+    'vllm:num_requests_running{engine="0",model_name="Qwen4"} 1',
+    'vllm:num_requests_waiting{engine="0",model_name="Qwen4"} 0',
+    'vllm:kv_cache_usage_perc{engine="0",model_name="Qwen4"} 0.35',
+    ...Object.entries(ssdMetricFixtures).map(
+      ([name, val]) => `${name}{engine="0",model_name="Qwen4"} ${val}`,
+    ),
+  ].join('\n');
+  const ssdObs = ssdTel.observe('qwen4-ssd', ssdProm, n);
+  for (const [name, expected] of Object.entries(ssdMetricFixtures)) {
+    assert.ok(Array.isArray(ssdObs.m[name]) && ssdObs.m[name].length === 1, `missing ${name} in obs.m`);
+    assert.equal(ssdObs.m[name][0].value, expected, `unexpected value for ${name}`);
+  }
+  const ssdSummary = typeof telemetryMod.summarizeSsdKv === 'function'
+    ? telemetryMod.summarizeSsdKv(ssdObs.m)
+    : typeof telemetryMod.summarizeV0220 === 'function'
+      ? telemetryMod.summarizeV0220(ssdObs.m)?.ssd_kv ?? telemetryMod.summarizeV0220(ssdObs.m)
+      : summarizeV030(ssdObs.m)?.ssd_kv ?? null;
+  if (ssdSummary) {
+    const pick = keys => keys.map(k => ssdSummary[k]).find(v => v !== undefined);
+    assert.equal(pick(['used_bytes', 'usedBytes']), ssdMetricFixtures.sm75_ssd_kv_used_bytes);
+    assert.equal(pick(['quota_bytes', 'quotaBytes']), ssdMetricFixtures.sm75_ssd_kv_quota_bytes);
+    assert.equal(pick(['restore_bytes_total', 'restoreBytesTotal', 'restoreBytes']), ssdMetricFixtures.sm75_ssd_kv_restore_bytes_total);
+    assert.equal(pick(['restore_mib_per_s', 'restoreMibPerS', 'restoreMiBps']), ssdMetricFixtures.sm75_ssd_kv_restore_mib_per_s);
+    assert.equal(pick(['hit_tokens_total', 'hitTokensTotal', 'hitTokens']), ssdMetricFixtures.sm75_ssd_kv_hit_tokens_total);
+    assert.equal(pick(['skipped_quota_total', 'skippedQuotaTotal', 'skippedQuota']), ssdMetricFixtures.sm75_ssd_kv_skipped_quota_total);
+    assert.equal(pick(['d2_defer_timeouts_total', 'd2DeferTimeoutsTotal', 'd2DeferTimeouts']), ssdMetricFixtures.sm75_ssd_kv_d2_defer_timeouts_total);
+  }
+  const ssdZeroProm = [
+    'vllm:num_requests_running{engine="0",model_name="Qwen4"} 0',
+    ...ssdMetricNames.map(name => `${name}{engine="0",model_name="Qwen4"} 0`),
+  ].join('\n');
+  const ssdZeroObs = ssdTel.observe('qwen4-ssd-zero', ssdZeroProm, n + 1000);
+  for (const name of ssdMetricNames) {
+    assert.equal(ssdZeroObs.m[name]?.[0]?.value, 0, `zero default broken for ${name}`);
+  }
+  // Multi-island DP=2 preserves separate engine series for SSD KV counters.
+  const ssdMultiProm = [
+    'vllm:num_requests_running{engine="0",model_name="Qwen4"} 1',
+    'vllm:num_requests_running{engine="1",model_name="Qwen4"} 1',
+    'sm75_ssd_kv_used_bytes{engine="0",model_name="Qwen4"} 4096',
+    'sm75_ssd_kv_used_bytes{engine="1",model_name="Qwen4"} 8192',
+    'sm75_ssd_kv_restore_mib_per_s{engine="0",model_name="Qwen4"} 1900.5',
+    'sm75_ssd_kv_hit_tokens_total{engine="0",model_name="Qwen4"} 65536',
+  ].join('\n');
+  const ssdMultiObs = ssdTel.observe('qwen4-ssd-dp2', ssdMultiProm, n + 2000);
+  assert.equal(ssdMultiObs.m.sm75_ssd_kv_used_bytes.length, 2);
+  assert.equal(ssdMultiObs.m.sm75_ssd_kv_restore_mib_per_s[0].value, 1900.5);
+  assert.equal(ssdMultiObs.m.sm75_ssd_kv_hit_tokens_total[0].value, 65536);
+} finally {
+  await new Promise(r => setTimeout(r, 30));
+  rmSync(ssdTelDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 25});
+}
+
+console.log('SM75-RT v0.2.1 /metrics v3, sm75_rt_info, DP=2 multi-island stability, v0.3.0 L2/pack/spec metrics, 7 sm75_ssd_kv_* metrics, monitor card title hygiene, CPU offload diagnostics & OOM prevention tests passed.');

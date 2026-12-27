@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "release": "0.2.1",
+  "status": "stable",
+  "publication": {
+    "repository": "https://github.com/fishensw/VLLM-SM75",
+    "tag": "v0.2.1",
+    "releaseUrl": "https://github.com/fishensw/VLLM-SM75/releases/tag/v0.2.1",
+    "scope": "source-code-and-validation-artifacts",
+    "containerImagesPublished": false
+  },
+  "version": "0.2.1",
+  "source_tag": "v0.2.1",
+  "build_date": "2026-12-27",
+  "distribution": "Build recipes and validation data. Tags and image IDs identify local Docker builds verified on 4x Tesla T10 at factory stock clocks (plus 8-GPU offline certification). GPU overclocking is not included or enabled by default.",
+  "target": "linux/amd64, NVIDIA Turing SM75 (1-GPU, 2-GPU, 4-GPU & 8-GPU)",
+  "acknowledgements": [
+    "https://github.com/ztxz16/fastllm/pull/797 (SM75 prefill optimization inspiration)"
+  ],
+  "runtime": {
+    "engine": "sm75-rt (standalone SM75 AOT CUDA engine)",
+    "sm75_rt": "0.2.1",
+    "cuda": "13.2.1",
+    "default_kv_cache_dtype": "fp8",
+    "optional_kv_cache_dtypes": [
+      "nvfp4",
+      "fp16"
+    ],
+    "default_cpu_kv_offload_gib": 16,
+    "default_ssd_cache_enabled": false,
+    "default_gpu_overclocking": false,
+    "python_ml_stack": "none (zero PyTorch / vLLM / FlashInfer in rt images)",
+    "legacy_python_track": "docker/v0.1.8/ synchronized with v0.1.8 stable"
+  },
+  "images": {
+    "standard": {
+      "tag": "vllm-sm75-rt:v0.2.1-standard",
+      "local_image_id": "sha256:efbfdc1dcf046f50eaee2d6e4d3968a8b84d030700bde7ac4af762de090f2b4f",
+      "size_bytes": 1264794582,
+      "sm75_rt_sha256": "8f4f2b83eb3321151eb882743f8f54fdc26ec387c74653886b516dbc81d2fa36",
+      "aot_lib_sha256": "d2917c1f0f7631df002f4fea219a91beffb6196a171f3d42f1d5e764ed7d271a",
+      "aot_kernels": 833,
+      "humming_kernels": 629,
+      "max_smem_bytes": 47360,
+      "lmem_bytes": 0,
+      "stack_bytes": 0,
+      "offline_ffmpeg": "6.1.1",
+      "context_inputs": 165,
+      "context_hash": "18f2cd71a04edb4804319990b44e45527d57fd68bed11d4e3b6e71be7b2c2e59"
+    },
+    "ultra": {
+      "tag": "vllm-sm75-rt:v0.2.1-ultra",
+      "local_image_id": "sha256:3e349dcd71d902bbaa0d3deb46316787ac0bce049faeb164a4b4dcf082ffb49b",
+      "size_bytes": 4298243216,
+      "base": "vllm-sm75-rt:v0.2.1-standard",
+      "sm75_rt_sha256": "8f4f2b83eb3321151eb882743f8f54fdc26ec387c74653886b516dbc81d2fa36",
+      "aot_lib_sha256": "d2917c1f0f7631df002f4fea219a91beffb6196a171f3d42f1d5e764ed7d271a",
+      "node": "24.24.0",
+      "dsh": "0.2.2-rc.5",
+      "workbench": "0.2.1",
+      "cards": 6,
+      "supported_tp": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "supported_dp": [
+        1,
+        2,
+        4
+      ],
+      "context_inputs": 419,
+      "context_hash": "28f8432a566e77597cd2df41a76a481bb6a11dd73a2e850347d83df7ab2412bc"
+    }
+  }
+}

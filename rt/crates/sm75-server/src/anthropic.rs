@@ -7,27 +7,31 @@ use crate::anthropic_stream::{
     drive_anthropic_messages_sse, find_stop_cut_with_match, map_anthropic_stop_reason,
     AnthropicSseStreamCtx,
 };
-use crate::executor::{CancelOnDrop, ExecutionRequest};
+use crate::executor::{
+    handle_submit_error, CancelOnDrop, ExecutionErrorDisposition, ExecutionRequest,
+    VideoInputSource, DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+};
 use crate::grammar::{
     resolve_request_constraints_for_parser, PreparedRequestConstraints, ToolChoiceSpec,
 };
-use crate::media_policy::decode_fallback_image_sources;
 use crate::openai_stream::{
     recv_delta_with_deadline, StreamOutcomeTracker, StreamTermination, SSE_CHANNEL_CAPACITY,
 };
 use crate::protocol::try_resolve_effective_max_tokens;
 use crate::routes::{
-    encode_chat_prompt, is_stripped_control_token, merge_parsed_delta, prompt_tail_opened_think,
-    resolved_max_model_len, resolved_request_deadline, RequestTelemetryObserver, ServerState,
-    DEFAULT_IMAGE_TOKENS_FALLBACK,
+    decode_collected_media, encode_chat_prompt, is_stripped_control_token, merge_parsed_delta,
+    prompt_tail_is_muse_content, prompt_tail_opened_think, resolved_max_model_len,
+    resolved_request_deadline, CollectedMediaItem, DecodedMediaBundle, RequestTelemetryObserver,
+    ServerState, DEFAULT_IMAGE_TOKENS_FALLBACK,
 };
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sm75_core::step::MediaInput;
 use sm75_core::{DecodedImage, Result, SamplingParams, Sm75Error};
 use sm75_tokenizer::{
     ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart, StreamOutputParser,
@@ -75,6 +79,21 @@ fn anthropic_error_response(
     message: impl Into<String>,
 ) -> Response {
     (status, Json(AnthropicErrorResponse::new(err_type, message))).into_response()
+}
+
+fn anthropic_capacity_unavailable_response(
+    message: impl Into<String>,
+    retry_after_secs: u64,
+) -> Response {
+    let mut resp = anthropic_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capacity_unavailable",
+        message,
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 /// One block inside an Anthropic `system` array.
@@ -133,6 +152,40 @@ impl AnthropicImageSource {
     }
 }
 
+/// Video source inside an Anthropic `video` content block.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AnthropicVideoSource {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+    Frames { frames: Vec<String> },
+}
+
+impl AnthropicVideoSource {
+    /// Convert to a `VideoInputSource` validated and decoded by `media_policy` / `RequestExecutor`.
+    pub fn to_video_input_source(&self) -> Result<VideoInputSource> {
+        match self {
+            Self::Base64 { media_type, data } => {
+                let mt = media_type.trim();
+                let fmt = if mt.is_empty() { "video/mp4" } else { mt };
+                Ok(VideoInputSource::DataUrlOrPath(format!(
+                    "data:{fmt};base64,{data}"
+                )))
+            }
+            Self::Url { url } => {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    return Err(Sm75Error::InvalidConfig(
+                        "Anthropic video source URL must not be empty".to_string(),
+                    ));
+                }
+                Ok(VideoInputSource::DataUrlOrPath(trimmed.to_string()))
+            }
+            Self::Frames { frames } => Ok(VideoInputSource::FrameList(frames.clone())),
+        }
+    }
+}
+
 /// Nested content inside an Anthropic `tool_result` block.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -141,8 +194,8 @@ pub enum AnthropicToolResultContent {
     Blocks(Vec<AnthropicContentBlock>),
 }
 
-/// Supported Anthropic content blocks (`text`, `image`, `thinking`, `redacted_thinking`,
-/// `tool_use`, `tool_result`).
+/// Supported Anthropic content blocks (`text`, `image`, `video`, `audio`, `input_audio`,
+/// `thinking`, `redacted_thinking`, `tool_use`, `tool_result`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnthropicContentBlock {
@@ -151,6 +204,26 @@ pub enum AnthropicContentBlock {
     },
     Image {
         source: AnthropicImageSource,
+    },
+    Video {
+        #[serde(default)]
+        source: Option<AnthropicVideoSource>,
+        #[serde(default)]
+        frames: Option<Vec<String>>,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default)]
+        max_frames: Option<u32>,
+    },
+    Audio {
+        #[serde(default)]
+        #[allow(dead_code)]
+        source: Option<Value>,
+    },
+    InputAudio {
+        #[serde(default)]
+        #[allow(dead_code)]
+        input_audio: Option<Value>,
     },
     Thinking {
         thinking: String,
@@ -383,6 +456,7 @@ pub struct AnthropicPromptInput {
     pub prompt_token_ids: Vec<u32>,
     pub vision_token_positions: Vec<u32>,
     pub images: Vec<DecodedImage>,
+    pub media: Vec<MediaInput>,
     pub mm_block_hashes: Vec<[u8; 32]>,
     pub tools: Vec<ToolDefinition>,
     pub tool_choice: ToolChoiceSpec,
@@ -395,49 +469,65 @@ pub struct AnthropicPromptInput {
     pub prepared_constraints: PreparedRequestConstraints,
 }
 
-fn push_image_source(
-    sources: &mut Vec<String>,
-    src: &AnthropicImageSource,
-    limit: usize,
+fn collect_anthropic_block_media(
+    blk: &AnthropicContentBlock,
+    items: &mut Vec<CollectedMediaItem>,
+    audio_count: &mut usize,
 ) -> Result<()> {
-    if sources.len() >= limit {
-        return Err(Sm75Error::InvalidConfig(format!(
-            "request exceeds max_images_per_prompt={limit}"
-        )));
+    match blk {
+        AnthropicContentBlock::Image { source } => {
+            items.push(CollectedMediaItem::Image(source.to_media_source_uri()));
+        }
+        AnthropicContentBlock::Video {
+            source,
+            frames,
+            fps,
+            max_frames,
+        } => {
+            let video_source = if let Some(src) = source {
+                src.to_video_input_source()?
+            } else if let Some(f) = frames {
+                VideoInputSource::FrameList(f.clone())
+            } else {
+                return Err(Sm75Error::InvalidConfig(
+                    "Anthropic video block requires 'source' or 'frames'".to_string(),
+                ));
+            };
+            items.push(CollectedMediaItem::Video {
+                source: video_source,
+                fps: *fps,
+                max_frames: *max_frames,
+            });
+        }
+        AnthropicContentBlock::Audio { .. } | AnthropicContentBlock::InputAudio { .. } => {
+            *audio_count += 1;
+        }
+        AnthropicContentBlock::ToolResult {
+            content: Some(AnthropicToolResultContent::Blocks(inner)),
+            ..
+        } => {
+            for sub in inner {
+                collect_anthropic_block_media(sub, items, audio_count)?;
+            }
+        }
+        _ => {}
     }
-    sources.push(src.to_media_source_uri());
     Ok(())
 }
 
-fn collect_anthropic_image_sources(
+fn collect_anthropic_media_items(
     messages: &[AnthropicMessage],
-    max_images: usize,
-) -> Result<Vec<String>> {
-    let limit = max_images.min(MAX_IMAGES_PER_PROMPT);
-    let mut sources = Vec::new();
+) -> Result<(Vec<CollectedMediaItem>, usize)> {
+    let mut items = Vec::new();
+    let mut audio_count = 0usize;
     for msg in messages {
         if let AnthropicMessageContent::Blocks(blocks) = &msg.content {
             for blk in blocks {
-                match blk {
-                    AnthropicContentBlock::Image { source } => {
-                        push_image_source(&mut sources, source, limit)?;
-                    }
-                    AnthropicContentBlock::ToolResult {
-                        content: Some(AnthropicToolResultContent::Blocks(inner)),
-                        ..
-                    } => {
-                        for sub in inner {
-                            if let AnthropicContentBlock::Image { source } = sub {
-                                push_image_source(&mut sources, source, limit)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                collect_anthropic_block_media(blk, &mut items, &mut audio_count)?;
             }
         }
     }
-    Ok(sources)
+    Ok((items, audio_count))
 }
 
 fn convert_anthropic_tools(tools: Option<&[AnthropicTool]>) -> Result<Vec<ToolDefinition>> {
@@ -480,9 +570,22 @@ fn next_image_part(
     ContentPart::Image { num_visual_tokens }
 }
 
+fn next_video_part(
+    video_frame_token_counts: &[Vec<(f32, usize)>],
+    vid_idx: &mut usize,
+) -> ContentPart {
+    let frame_tokens = video_frame_token_counts
+        .get(*vid_idx)
+        .cloned()
+        .unwrap_or_default();
+    *vid_idx += 1;
+    ContentPart::Video { frame_tokens }
+}
+
 fn build_chat_messages_from_anthropic(
     req: &AnthropicMessagesRequest,
     image_token_counts: &[usize],
+    video_frame_token_counts: &[Vec<(f32, usize)>],
     default_image_tokens: usize,
 ) -> Result<Vec<ChatMessage>> {
     let mut out = Vec::with_capacity(req.messages.len() + 1);
@@ -494,6 +597,7 @@ fn build_chat_messages_from_anthropic(
     }
 
     let mut img_idx = 0usize;
+    let mut vid_idx = 0usize;
     for msg in &req.messages {
         let role = msg.role.trim().to_ascii_lowercase();
         match role.as_str() {
@@ -514,6 +618,18 @@ fn build_chat_messages_from_anthropic(
                                     &mut img_idx,
                                     default_image_tokens,
                                 ));
+                            }
+                            AnthropicContentBlock::Video { .. } => {
+                                pending_user_parts.push(next_video_part(
+                                    video_frame_token_counts,
+                                    &mut vid_idx,
+                                ));
+                            }
+                            AnthropicContentBlock::Audio { .. }
+                            | AnthropicContentBlock::InputAudio { .. } => {
+                                pending_user_parts.push(ContentPart::Audio {
+                                    num_audio_tokens: 1,
+                                });
                             }
                             AnthropicContentBlock::ToolResult {
                                 tool_use_id,
@@ -548,6 +664,18 @@ fn build_chat_messages_from_anthropic(
                                                             &mut img_idx,
                                                             default_image_tokens,
                                                         ));
+                                                    }
+                                                    AnthropicContentBlock::Video { .. } => {
+                                                        tool_parts.push(next_video_part(
+                                                            video_frame_token_counts,
+                                                            &mut vid_idx,
+                                                        ));
+                                                    }
+                                                    AnthropicContentBlock::Audio { .. }
+                                                    | AnthropicContentBlock::InputAudio { .. } => {
+                                                        tool_parts.push(ContentPart::Audio {
+                                                            num_audio_tokens: 1,
+                                                        });
                                                     }
                                                     _ => {}
                                                 }
@@ -598,6 +726,18 @@ fn build_chat_messages_from_anthropic(
                                     &mut img_idx,
                                     default_image_tokens,
                                 ));
+                            }
+                            AnthropicContentBlock::Video { .. } => {
+                                parts.push(next_video_part(
+                                    video_frame_token_counts,
+                                    &mut vid_idx,
+                                ));
+                            }
+                            AnthropicContentBlock::Audio { .. }
+                            | AnthropicContentBlock::InputAudio { .. } => {
+                                parts.push(ContentPart::Audio {
+                                    num_audio_tokens: 1,
+                                });
                             }
                             AnthropicContentBlock::Thinking { thinking, .. } => {
                                 if !thinking.is_empty() {
@@ -656,36 +796,21 @@ pub async fn prepare_anthropic_prompt(
 
     let cfg = state.executor.config();
     let max_images = (cfg.max_images_per_prompt as usize).min(MAX_IMAGES_PER_PROMPT);
-    let image_sources = collect_anthropic_image_sources(&req.messages, max_images)?;
+    let (collected_media, audio_count) = collect_anthropic_media_items(&req.messages)?;
+    let DecodedMediaBundle {
+        images,
+        media,
+        mm_block_hashes,
+        image_token_counts,
+        video_frame_token_counts,
+    } = decode_collected_media(state, collected_media, audio_count, None, None).await?;
 
-    let (images, mm_block_hashes, image_token_counts) = if image_sources.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        for (idx, src) in image_sources.iter().enumerate() {
-            state
-                .media_pool
-                .validate_source_policy(src)
-                .map_err(|e| Sm75Error::Vision(format!("image[{idx}]: {e}")))?;
-        }
-        let executor = Arc::clone(&state.executor);
-        let media_pool = Arc::clone(&state.media_pool);
-        let permits = image_sources.len();
-        media_pool
-            .run_blocking_with_permits(permits, move || -> Result<_> {
-                let refs: Vec<&str> = image_sources.iter().map(String::as_str).collect();
-                let (imgs, hashes) = match executor.decode_images_from_sources(&refs, max_images)? {
-                    Some(pair) => pair,
-                    None => decode_fallback_image_sources(&refs, max_images)?,
-                };
-                let counts = executor
-                    .estimate_image_token_counts(&imgs, DEFAULT_IMAGE_TOKENS_FALLBACK)?;
-                Ok((imgs, hashes, counts))
-            })
-            .await?
-    };
-
-    let messages =
-        build_chat_messages_from_anthropic(req, &image_token_counts, DEFAULT_IMAGE_TOKENS_FALLBACK)?;
+    let messages = build_chat_messages_from_anthropic(
+        req,
+        &image_token_counts,
+        &video_frame_token_counts,
+        DEFAULT_IMAGE_TOKENS_FALLBACK,
+    )?;
 
     let (enable_thinking, thinking_budget) = match &req.thinking {
         Some(cfg) => cfg.resolve()?,
@@ -731,6 +856,7 @@ pub async fn prepare_anthropic_prompt(
         prompt_token_ids: encoded.token_ids,
         vision_token_positions: encoded.vision_token_positions,
         images,
+        media,
         mm_block_hashes,
         tools,
         tool_choice,
@@ -746,6 +872,14 @@ pub async fn prepare_anthropic_prompt(
 
 fn map_prepare_error(err: Sm75Error) -> Response {
     match err {
+        Sm75Error::CapacityUnavailable(msg) => {
+            tracing::warn!(
+                error = %msg,
+                retry_after_secs = DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+                "cache-tier capacity unavailable on /v1/messages; returning HTTP 503"
+            );
+            anthropic_capacity_unavailable_response(msg, DEFAULT_CAPACITY_RETRY_AFTER_SECS)
+        }
         Sm75Error::Internal(msg) => anthropic_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "api_error",
@@ -857,11 +991,15 @@ pub async fn anthropic_messages_handler(
         .unwrap_or_else(|| cfg.served_model_name.clone());
     let stream_mode = req.stream.unwrap_or(false);
 
+    let initial_muse_content =
+        prompt_tail_is_muse_content(cfg.arch, &input.prompt_token_ids, &state.tokenizer);
+
     let exec_req = ExecutionRequest {
         request_id: message_id.clone(),
         prompt_token_ids: input.prompt_token_ids,
         sampling,
         images: input.images,
+        media: input.media,
         mm_block_hashes: input.mm_block_hashes,
         vision_token_positions: input.vision_token_positions,
         enable_thinking: input.enable_thinking,
@@ -875,13 +1013,26 @@ pub async fn anthropic_messages_handler(
         .submit_with_grammar(exec_req, compiled_grammar)
     {
         Ok(rx) => rx,
-        Err(e) => {
-            return anthropic_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                e.to_string(),
-            );
-        }
+        Err(e) => match handle_submit_error(&message_id, e) {
+            ExecutionErrorDisposition::RetryableCapacity {
+                message,
+                retry_after_secs,
+            } => return anthropic_capacity_unavailable_response(message, retry_after_secs),
+            ExecutionErrorDisposition::InvalidRequest(msg) => {
+                return anthropic_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    msg,
+                );
+            }
+            ExecutionErrorDisposition::Internal(msg) => {
+                return anthropic_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    msg,
+                );
+            }
+        },
     };
     let mut telemetry = RequestTelemetryObserver::with_submitted_at(
         state.executor.metrics(),
@@ -899,6 +1050,7 @@ pub async fn anthropic_messages_handler(
             model_name,
             prompt_tokens_est,
             prompt_opened_think: input.prompt_opened_think,
+            initial_muse_content,
             stop_sequences,
             tools: input.tools,
             has_tools: input.has_tools,
@@ -925,6 +1077,9 @@ pub async fn anthropic_messages_handler(
         .with_tool_parsing(input.has_tools)
         .with_initial_thinking(input.prompt_opened_think)
         .with_call_id_prefix(call_prefix);
+    if initial_muse_content {
+        parser = parser.with_initial_muse_content(true);
+    }
 
     let mut thinking = String::new();
     let mut text = String::new();
@@ -1292,5 +1447,105 @@ mod tests {
         .unwrap();
         let resp_over = anthropic_messages_handler(State(state), Json(over_req)).await;
         assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn anthropic_capacity_unavailable_returns_503_with_retry_after() {
+        use crate::executor::RequestExecutor;
+        use sm75_core::{EngineHandle, EngineMetrics, KvPoolStats, Sm75Config, TokenDelta};
+
+        struct CapFailExecutor(crate::executor::EchoMockExecutor);
+        impl EngineHandle for CapFailExecutor {
+            fn config(&self) -> &Sm75Config {
+                self.0.config()
+            }
+            fn metrics(&self) -> Arc<EngineMetrics> {
+                self.0.metrics()
+            }
+            fn kv_stats(&self) -> KvPoolStats {
+                self.0.kv_stats()
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        impl RequestExecutor for CapFailExecutor {
+            fn submit(
+                &self,
+                _req: ExecutionRequest,
+            ) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
+                Err(Sm75Error::CapacityUnavailable("SSD slots busy".to_string()))
+            }
+        }
+
+        let prep = map_prepare_error(Sm75Error::CapacityUnavailable("staging full".to_string()));
+        assert_eq!(prep.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(prep.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+        let cfg = Sm75Config::default();
+        let tok = Arc::new(sm75_tokenizer::Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(CapFailExecutor(crate::executor::EchoMockExecutor::new(
+            cfg,
+            Arc::clone(&tok),
+        )));
+        let state = Arc::new(ServerState::new(exec, tok));
+        let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let resp = anthropic_messages_handler(State(state), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn anthropic_supports_video_reading_order_and_rejects_audio_honestly() {
+        let cfg = Sm75Config::default();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let state = Arc::new(ServerState::new(exec, tok));
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let png_url = format!("data:image/png;base64,{png_b64}");
+
+        // Mixed [image, video(frames), image] reading order preserved in prepared.media.
+        let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                    {"type": "video", "source": {"type": "frames", "frames": [png_url.clone(), png_url.clone(), png_url.clone(), png_url]}},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                    {"type": "text", "text": "Compare all three."}
+                ]
+            }]
+        }))
+        .unwrap();
+        let prep = prepare_anthropic_prompt(&state, &req).await.unwrap();
+        assert_eq!(prep.media.len(), 3);
+        assert!(matches!(prep.media[0], MediaInput::Image(_)));
+        assert!(matches!(prep.media[1], MediaInput::Video(_)));
+        assert!(matches!(prep.media[2], MediaInput::Image(_)));
+
+        // Audio block returns crisp HTTP 400 explaining vision-only checkpoint.
+        let audio_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "AAAA"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let resp = anthropic_messages_handler(State(state), Json(audio_req)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("vision-only; no audio_tower weights loaded"),
+            "unexpected audio 400 body: {body}"
+        );
     }
 }

@@ -24,6 +24,118 @@ pub const DEFAULT_AGING_STEP_INTERVAL: u64 = 16;
 /// Default remaining-token credit per waited scheduler step for Aging-SRPT.
 pub const DEFAULT_AGING_TOKENS_PER_STEP: usize = 128;
 
+/// Default hold-off window (ms) for `pr/08` packed multi-request prefill coalescing (`0` disables).
+pub const DEFAULT_PACKED_PREFILL_WAIT_MS: u64 = 120;
+
+/// Default minimum active decode count required before prefill coalescing hold-off activates.
+pub const DEFAULT_PACKED_PREFILL_MIN_DECODE: usize = 4;
+
+/// Default maximum number of fresh prompts packed into one coalesced prefill batch.
+pub const DEFAULT_PACKED_PREFILL_MAX_BATCH: usize = 4;
+
+/// Default token budget ceiling for one coalesced packed prefill batch.
+pub const DEFAULT_PACKED_PREFILL_MAX_TOKENS: usize = 8192;
+
+/// Default minimum prompt token length eligible for packed prefill coalescing.
+pub const DEFAULT_PACKED_PREFILL_MIN_LEN: usize = 128;
+
+/// Configuration for FastLLM `pr/08`-style packed multi-request prefill coalescing hold-off.
+///
+/// When `active_decode >= min_active_decode` and free batch slots `>= 2`, staggered fresh
+/// prompts (`cached == 0 && len >= min_prompt_len`) are held briefly (up to `wait_ms`) while
+/// continuing to run `PureSpecDecode` steps so arrivals coalesce into 1 packed `PurePrefill`
+/// batch (1x MoE weight read). When `active_decode < min_active_decode` (including C=1 / idle
+/// benchmarks), hold-off is strictly **0 ms**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillCoalesceConfig {
+    /// Maximum hold-off window in milliseconds (`SM75_PACKED_PREFILL_WAIT_MS`, default `120`; `0` disables).
+    pub wait_ms: u64,
+    /// Minimum active decode sequences before coalescing activates (`SM75_PACKED_PREFILL_MIN_DECODE`, default `4`).
+    pub min_active_decode: usize,
+    /// Maximum fresh prompts packed in one coalesced batch (`SM75_PACKED_PREFILL_MAX_BATCH`, default `4`).
+    pub max_batch: usize,
+    /// Maximum combined prompt tokens in one coalesced batch (`SM75_PACKED_PREFILL_MAX_TOKENS`, default `8192`).
+    pub max_tokens: usize,
+    /// Minimum prompt length eligible for coalescing (`SM75_PACKED_PREFILL_MIN_LEN`, default `128`).
+    pub min_prompt_len: usize,
+}
+
+impl Default for PrefillCoalesceConfig {
+    fn default() -> Self {
+        Self {
+            wait_ms: DEFAULT_PACKED_PREFILL_WAIT_MS,
+            min_active_decode: DEFAULT_PACKED_PREFILL_MIN_DECODE,
+            max_batch: DEFAULT_PACKED_PREFILL_MAX_BATCH,
+            max_tokens: DEFAULT_PACKED_PREFILL_MAX_TOKENS,
+            min_prompt_len: DEFAULT_PACKED_PREFILL_MIN_LEN,
+        }
+    }
+}
+
+impl PrefillCoalesceConfig {
+    /// Pure testable parser accepting optional raw env strings for all five knobs.
+    pub fn parse_env_values(
+        wait_ms: Option<&str>,
+        min_active_decode: Option<&str>,
+        max_batch: Option<&str>,
+        max_tokens: Option<&str>,
+        min_prompt_len: Option<&str>,
+    ) -> Self {
+        fn parse_u64(raw: Option<&str>, default: u64) -> u64 {
+            raw.and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        }
+        fn parse_usize(raw: Option<&str>, default: usize) -> usize {
+            raw.and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(default)
+        }
+        Self {
+            wait_ms: parse_u64(wait_ms, DEFAULT_PACKED_PREFILL_WAIT_MS),
+            min_active_decode: parse_usize(min_active_decode, DEFAULT_PACKED_PREFILL_MIN_DECODE),
+            max_batch: parse_usize(max_batch, DEFAULT_PACKED_PREFILL_MAX_BATCH),
+            max_tokens: parse_usize(max_tokens, DEFAULT_PACKED_PREFILL_MAX_TOKENS),
+            min_prompt_len: parse_usize(min_prompt_len, DEFAULT_PACKED_PREFILL_MIN_LEN),
+        }
+    }
+
+    /// Read `SM75_PACKED_PREFILL_*` configuration from process environment with clean defaults.
+    pub fn from_env() -> Self {
+        let wait_ms = std::env::var("SM75_PACKED_PREFILL_WAIT_MS").ok();
+        let min_active_decode = std::env::var("SM75_PACKED_PREFILL_MIN_DECODE").ok();
+        let max_batch = std::env::var("SM75_PACKED_PREFILL_MAX_BATCH").ok();
+        let max_tokens = std::env::var("SM75_PACKED_PREFILL_MAX_TOKENS").ok();
+        let min_prompt_len = std::env::var("SM75_PACKED_PREFILL_MIN_LEN").ok();
+        Self::parse_env_values(
+            wait_ms.as_deref(),
+            min_active_decode.as_deref(),
+            max_batch.as_deref(),
+            max_tokens.as_deref(),
+            min_prompt_len.as_deref(),
+        )
+    }
+
+    /// Returns `true` when hold-off coalescing is active (`wait_ms > 0 && max_batch > 1 && max_tokens > 0`).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.wait_ms > 0 && self.max_batch > 1 && self.max_tokens > 0
+    }
+}
+
+/// Decision returned by [`PhaseSchedulerPolicy::evaluate_prefill_coalesce`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillCoalesceDecision {
+    /// Hold-off inactive or conditions unmet; run ordinary scheduler admission & phase policy.
+    Inactive,
+    /// Defer fresh prefill admission and keep issuing `PureSpecDecode` steps while coalescing.
+    DeferPrefill,
+    /// Coalesced threshold (`count >= target_batch`, `tokens >= max_tokens`, or `elapsed >= wait_ms`)
+    /// reached; admit up to `target_batch` prompts and fire `PurePrefill` with lifted `budget_cap`.
+    FirePacked {
+        target_batch: usize,
+        budget_cap: usize,
+    },
+}
+
 /// Minimum/maximum clamped EMA `seconds_per_token` bounds preventing degenerate budgets.
 const MIN_SECONDS_PER_TOKEN: f64 = 1e-8;
 const MAX_SECONDS_PER_TOKEN: f64 = 1.0;
@@ -272,11 +384,14 @@ pub struct PhaseSchedulerPolicy {
     has_prior_step: bool,
     watermark: AdmissionWatermark,
     queue_sorter: QueueSorter,
+    prefill_coalesce: PrefillCoalesceConfig,
+    first_waiting_fresh_prefill_ms: Option<u64>,
 }
 
 impl PhaseSchedulerPolicy {
     pub fn from_config(config: &Sm75Config) -> Self {
         Self::new(config.pure_phase_interleave, config.prefill_stall_budget_ms)
+            .with_prefill_coalesce(PrefillCoalesceConfig::from_env())
     }
 
     pub fn new(pure_phase_interleave: bool, prefill_stall_budget_ms: u32) -> Self {
@@ -291,6 +406,85 @@ impl PhaseSchedulerPolicy {
             has_prior_step: false,
             watermark: AdmissionWatermark::default(),
             queue_sorter: QueueSorter::default(),
+            prefill_coalesce: PrefillCoalesceConfig::default(),
+            first_waiting_fresh_prefill_ms: None,
+        }
+    }
+
+    pub fn with_prefill_coalesce(mut self, cfg: PrefillCoalesceConfig) -> Self {
+        self.prefill_coalesce = cfg;
+        if !cfg.is_enabled() {
+            self.first_waiting_fresh_prefill_ms = None;
+        }
+        self
+    }
+
+    pub fn set_prefill_coalesce(&mut self, cfg: PrefillCoalesceConfig) {
+        self.prefill_coalesce = cfg;
+        if !cfg.is_enabled() {
+            self.first_waiting_fresh_prefill_ms = None;
+        }
+    }
+
+    #[inline]
+    pub fn prefill_coalesce(&self) -> &PrefillCoalesceConfig {
+        &self.prefill_coalesce
+    }
+
+    #[inline]
+    pub fn prefill_coalesce_mut(&mut self) -> &mut PrefillCoalesceConfig {
+        &mut self.prefill_coalesce
+    }
+
+    #[inline]
+    pub fn first_waiting_fresh_prefill_ms(&self) -> Option<u64> {
+        self.first_waiting_fresh_prefill_ms
+    }
+
+    #[inline]
+    pub fn reset_prefill_coalesce_timer(&mut self) {
+        self.first_waiting_fresh_prefill_ms = None;
+    }
+
+    /// Evaluate the `pr/08` packed multi-request prefill coalescing hold-off window at monotonic
+    /// timestamp `now_ms`.
+    pub fn evaluate_prefill_coalesce(
+        &mut self,
+        active_decode: usize,
+        free_batch_slots: usize,
+        waiting_fresh_count: usize,
+        waiting_fresh_tokens: usize,
+        any_ineligible_or_running_prefill: bool,
+        now_ms: u64,
+    ) -> PrefillCoalesceDecision {
+        let cfg = self.prefill_coalesce;
+        if !cfg.is_enabled()
+            || any_ineligible_or_running_prefill
+            || active_decode < cfg.min_active_decode
+            || free_batch_slots < 2
+            || waiting_fresh_count == 0
+        {
+            self.first_waiting_fresh_prefill_ms = None;
+            return PrefillCoalesceDecision::Inactive;
+        }
+
+        let first_ms = *self.first_waiting_fresh_prefill_ms.get_or_insert(now_ms);
+        let elapsed_ms = now_ms.saturating_sub(first_ms);
+        let target_batch = cfg.max_batch.min(free_batch_slots);
+
+        if waiting_fresh_count < target_batch
+            && waiting_fresh_tokens < cfg.max_tokens
+            && elapsed_ms < cfg.wait_ms
+        {
+            PrefillCoalesceDecision::DeferPrefill
+        } else {
+            // Keep `first_waiting_fresh_prefill_ms` armed until the scheduler actually admits
+            // waiting prompts (`reset_prefill_coalesce_timer()`), so watermark-blocked steps
+            // retry immediately instead of stalling another `wait_ms`.
+            PrefillCoalesceDecision::FirePacked {
+                target_batch,
+                budget_cap: cfg.max_tokens,
+            }
         }
     }
 
@@ -578,5 +772,85 @@ mod tests {
         let order: Vec<u64> = cands.iter().map(|c| c.seq_id).collect();
         // 6 (aged-promoted) -> 5 (SJF fast lane <= 256) -> 4 (L1, 64 blk) -> 3 (L1, 32 blk) -> 2 (L2) -> 1 (Cold).
         assert_eq!(order, vec![6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn prefill_coalesce_config_and_policy_window() {
+        let def = PrefillCoalesceConfig::parse_env_values(None, None, None, None, None);
+        assert_eq!(def.wait_ms, 120);
+        assert_eq!(def.min_active_decode, 4);
+        assert_eq!(def.max_batch, 4);
+        assert_eq!(def.max_tokens, 8192);
+        assert_eq!(def.min_prompt_len, 128);
+        assert!(def.is_enabled());
+
+        let off = PrefillCoalesceConfig::parse_env_values(Some("0"), Some("4"), Some("4"), Some("8192"), Some("128"));
+        assert!(!off.is_enabled());
+
+        let mut policy = PhaseSchedulerPolicy::new(true, 150);
+        // C=1 -> strictly Inactive (0 ms hold-off).
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(1, 7, 1, 512, false, 0),
+            PrefillCoalesceDecision::Inactive
+        );
+        assert_eq!(policy.first_waiting_fresh_prefill_ms(), None);
+
+        // C=4, staggered arrivals coalesce until count == max_batch.
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 1, 512, false, 100),
+            PrefillCoalesceDecision::DeferPrefill
+        );
+        assert_eq!(policy.first_waiting_fresh_prefill_ms(), Some(100));
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 3, 1536, false, 180),
+            PrefillCoalesceDecision::DeferPrefill
+        );
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 4, 2048, false, 200),
+            PrefillCoalesceDecision::FirePacked {
+                target_batch: 4,
+                budget_cap: 8192,
+            }
+        );
+        // Timer stays armed until scheduler explicitly calls `reset_prefill_coalesce_timer()`.
+        assert_eq!(policy.first_waiting_fresh_prefill_ms(), Some(100));
+        policy.reset_prefill_coalesce_timer();
+        assert_eq!(policy.first_waiting_fresh_prefill_ms(), None);
+
+        // Hard deadline fires at elapsed >= 120ms.
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 1, 512, false, 1000),
+            PrefillCoalesceDecision::DeferPrefill
+        );
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 1, 512, false, 1119),
+            PrefillCoalesceDecision::DeferPrefill
+        );
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 1, 512, false, 1120),
+            PrefillCoalesceDecision::FirePacked {
+                target_batch: 4,
+                budget_cap: 8192,
+            }
+        );
+        policy.reset_prefill_coalesce_timer();
+
+        // Token cap fires immediately at t=0.
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 4, 2, 8192, false, 5000),
+            PrefillCoalesceDecision::FirePacked {
+                target_batch: 4,
+                budget_cap: 8192,
+            }
+        );
+
+        // `free_batch_slots == 2` caps target_batch to 2.
+        assert_eq!(
+            policy.evaluate_prefill_coalesce(4, 2, 2, 1024, false, 6000),
+            PrefillCoalesceDecision::FirePacked {
+                target_batch: 2,
+                budget_cap: 8192,
+            }
+        );
     }
 }

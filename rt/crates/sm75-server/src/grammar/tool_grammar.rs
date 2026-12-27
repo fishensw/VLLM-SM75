@@ -607,7 +607,8 @@ pub fn compile_tool_grammar(
 /// Compile OpenAI/Anthropic `tools` + `tool_choice` + `parallel_tool_calls` for a specific `ParserKind`.
 ///
 /// Both `ParserKind::Qwen4` and `ParserKind::Qwen3Coder` emit native XML `<tool_call>` Lark grammars
-/// matching `encoding_qwen4.py`.
+/// matching `encoding_qwen4.py`. `ParserKind::MuseGlimmer` validates tool selections and returns
+/// `ToolGrammarPlan::Unconstrained` because Muse ATEM framing is non-strict XML.
 pub fn compile_tool_grammar_for_parser(
     tools: &[ToolDefinition],
     tool_choice: &ToolChoiceSpec,
@@ -618,7 +619,7 @@ pub fn compile_tool_grammar_for_parser(
     match tool_choice {
         ToolChoiceSpec::Auto => Ok(ToolGrammarPlan::Unconstrained),
         ToolChoiceSpec::None => {
-            if tools.is_empty() {
+            if tools.is_empty() || parser_kind == ParserKind::MuseGlimmer {
                 Ok(ToolGrammarPlan::Unconstrained)
             } else {
                 Ok(ToolGrammarPlan::ForbidToolCalls {
@@ -647,6 +648,9 @@ pub fn compile_tool_grammar_for_parser(
                 ParserKind::Qwen4 | ParserKind::Qwen3Coder => {
                     build_xml_tool_call_lark(&selected, allow_parallel)?
                 }
+                ParserKind::MuseGlimmer => {
+                    return Ok(ToolGrammarPlan::Unconstrained);
+                }
             };
             Ok(ToolGrammarPlan::ToolCallJsonSchema {
                 schema,
@@ -667,6 +671,9 @@ pub fn compile_tool_grammar_for_parser(
             let lark_grammar = match parser_kind {
                 ParserKind::Qwen4 | ParserKind::Qwen3Coder => {
                     build_xml_tool_call_lark(&[tool], allow_parallel)?
+                }
+                ParserKind::MuseGlimmer => {
+                    return Ok(ToolGrammarPlan::Unconstrained);
                 }
             };
             Ok(ToolGrammarPlan::ToolCallJsonSchema {
@@ -1040,5 +1047,39 @@ mod tests {
         ] {
             assert!(!accepts(bad), "XML tool grammar must reject: {bad}");
         }
+    }
+
+    #[test]
+    fn muse_glimmer_never_applies_qwen_xml_tool_grammar() {
+        let tools = sample_tools();
+        for choice in [
+            ToolChoiceSpec::Auto,
+            ToolChoiceSpec::None,
+            ToolChoiceSpec::Required,
+            ToolChoiceSpec::Function("get_weather".to_string()),
+        ] {
+            let plan = compile_tool_grammar_for_parser(
+                &tools,
+                &choice,
+                Some(false),
+                ParserKind::MuseGlimmer,
+            )
+            .unwrap();
+            assert_eq!(plan, ToolGrammarPlan::Unconstrained);
+        }
+        assert!(compile_tool_grammar_for_parser(
+            &[],
+            &ToolChoiceSpec::Required,
+            None,
+            ParserKind::MuseGlimmer,
+        )
+        .is_err());
+        assert!(compile_tool_grammar_for_parser(
+            &tools,
+            &ToolChoiceSpec::Function("missing".to_string()),
+            None,
+            ParserKind::MuseGlimmer,
+        )
+        .is_err());
     }
 }

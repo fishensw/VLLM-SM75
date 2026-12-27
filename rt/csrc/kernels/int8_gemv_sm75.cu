@@ -3469,6 +3469,241 @@ void hc_up_gate_mix_gemv_w8a16_unaligned_kernel(
 }
 
 // =========================================================================
+// 9b. Final Track I Prefill Closure: SM75 Tensor-Core m16n8k8 Fused
+//     hc_silu_div(d_down/4) + w_up(INT8 G128) + hc_gate_mix(sigmoid*x_norm/4)
+//     Triggered ONLY by split_k == -1 sentinel in sm75_hc_up_gate_mix_gemv_w8a16.
+//     BM=32, BN=64, BK=64, 4 warps (2x2 warp tiling = 16x32/warp), 0 B LMEM, 0 B STACK.
+//     SMEM = sA[32][264] (16,896 B) + sB[64][72] (9,216 B) = 26,112 B (25.5 KiB -> 2 CTAs/SM!).
+//     When lowrank <= 256 (Qwen4=256), sA is computed ONCE across all 4 HC streams!
+// =========================================================================
+constexpr int kHcTcBM = 32;
+constexpr int kHcTcBN = 64;
+constexpr int kHcTcBK = 64;
+constexpr int kHcTcMaxResK = 256;
+constexpr int kHcTcAStride = kHcTcMaxResK + 8;  // 264 halfs = 528 B (16B-aligned, 0 bank conflicts)
+constexpr int kHcTcBStride = kHcTcBK + 8;       // 72 halfs = 144 B (16B-aligned, 0 bank conflicts)
+constexpr size_t kHcTcSmemBytes =
+    kHcTcBM * kHcTcAStride * sizeof(__half) + kHcTcBN * kHcTcBStride * sizeof(__half);
+static_assert(kHcTcSmemBytes == 26112 && kHcTcSmemBytes <= 28 * 1024,
+              "HC Prefill TC SMEM must be 26,112 B <= 28 KiB for 2 CTAs/SM on SM75");
+
+__device__ __forceinline__ uint32_t hc_tc_smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void hc_tc_ldsm_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(hc_tc_smem_u32(p)));
+}
+
+__device__ __forceinline__ void hc_tc_mma1688_f16(
+    float* d, uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+__device__ __forceinline__ float hc_tc_sigmoid_ptx(float x) {
+    const float nx = fminf(fmaxf(-x * 1.44269504088896340736f, -100.0f), 100.0f);
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(nx));
+    const float denom = 1.0f + e;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(denom));
+    return r * fmaf(-denom, r, 2.0f);
+}
+
+__device__ __forceinline__ uint32_t hc_tc_silu_div4_h2_u32(uint32_t u) {
+    const float2 f = __half22float2(u32_to_half2(u));
+    const float v0 = f.x * 0.25f, v1 = f.y * 0.25f;
+    return half2_to_u32(__floats2half2_rn(v0 * hc_tc_sigmoid_ptx(v0), v1 * hc_tc_sigmoid_ptx(v1)));
+}
+
+__device__ __forceinline__ void hc_tc_load_sa_slice64(
+    const __half* __restrict__ d_down, __half (*sA)[kHcTcAStride],
+    int32_t m0, int32_t M, int32_t lowrank, int32_t k0, int32_t dst_k_off, int tid) {
+    const int g16 = tid >> 3, k_col = (tid & 7) * 8;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int r = step * 16 + g16;
+        uint4 val = zero4;
+        if (m0 + r < M) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+                d_down + static_cast<int64_t>(m0 + r) * lowrank + k0 + k_col));
+            val.x = hc_tc_silu_div4_h2_u32(raw.x);
+            val.y = hc_tc_silu_div4_h2_u32(raw.y);
+            val.z = hc_tc_silu_div4_h2_u32(raw.z);
+            val.w = hc_tc_silu_div4_h2_u32(raw.w);
+        }
+        *reinterpret_cast<uint4*>(&sA[r][dst_k_off + k_col]) = val;
+    }
+}
+
+__device__ __forceinline__ void hc_tc_load_sb_slice64(
+    const int4* __restrict__ w_up_v4, const float* __restrict__ w_up_scale,
+    __half (*sB)[kHcTcBStride], int32_t h0, int32_t hidden_size,
+    int32_t s, int32_t k0, int32_t bs_is_humming_layout, int tid) {
+    const int n_loc = tid & 63, kc_half = tid >> 6;
+    const int64_t N_tot = static_cast<int64_t>(hidden_size) * 4;
+    const int32_t n = s * hidden_size + h0 + n_loc;
+    const int32_t n_bs = map_bscale_n(n, bs_is_humming_layout);
+    const __half2 sc_h2 = __float2half2_rn(
+        __ldg(w_up_scale + static_cast<int64_t>(k0 >> 7) * N_tot + n_bs) * 128.0f);
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const int32_t kc_loc = kc_half * 2 + sub;
+        const int4 w16 = __ldg(w_up_v4 + static_cast<int64_t>((k0 >> 4) + kc_loc) * N_tot + n);
+        __half2 w0, w1, w2, w3, w4, w5, w6, w7;
+        unpack_s8x4_to_h2x2(w16.x, w0, w1);
+        unpack_s8x4_to_h2x2(w16.y, w2, w3);
+        unpack_s8x4_to_h2x2(w16.z, w4, w5);
+        unpack_s8x4_to_h2x2(w16.w, w6, w7);
+        *reinterpret_cast<uint4*>(&sB[n_loc][kc_loc * 16 + 0]) = make_uint4(
+            half2_to_u32(__hmul2(w0, sc_h2)), half2_to_u32(__hmul2(w1, sc_h2)),
+            half2_to_u32(__hmul2(w2, sc_h2)), half2_to_u32(__hmul2(w3, sc_h2)));
+        *reinterpret_cast<uint4*>(&sB[n_loc][kc_loc * 16 + 8]) = make_uint4(
+            half2_to_u32(__hmul2(w4, sc_h2)), half2_to_u32(__hmul2(w5, sc_h2)),
+            half2_to_u32(__hmul2(w6, sc_h2)), half2_to_u32(__hmul2(w7, sc_h2)));
+    }
+}
+
+__device__ __forceinline__ void hc_tc_mma_step64(
+    __half (*sA)[kHcTcAStride], __half (*sB)[kHcTcBStride],
+    float (&gate_acc)[4][4], int32_t m_base_w, int32_t n_base_w,
+    int32_t sa_k_off, int j, int i) {
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        uint32_t a0, a1, a2, a3;
+        hc_tc_ldsm_x4(a0, a1, a2, a3,
+                      &sA[m_base_w + i + (j & 1) * 8][sa_k_off + ks * 16 + (j >> 1) * 8]);
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+            uint32_t b0, b1, b2, b3;
+            hc_tc_ldsm_x4(b0, b1, b2, b3,
+                          &sB[n_base_w + np * 16 + (j >> 1) * 8 + i][ks * 16 + (j & 1) * 8]);
+            hc_tc_mma1688_f16(gate_acc[np * 2 + 0], a0, a1, b0);
+            hc_tc_mma1688_f16(gate_acc[np * 2 + 1], a0, a1, b2);
+            hc_tc_mma1688_f16(gate_acc[np * 2 + 0], a2, a3, b1);
+            hc_tc_mma1688_f16(gate_acc[np * 2 + 1], a2, a3, b3);
+        }
+    }
+}
+
+__device__ __forceinline__ void hc_tc_accum_stream_mix(
+    const __half* __restrict__ x_norm_fp16, const float (&gate_acc)[4][4],
+    float (&mix_acc)[4][4], int32_t m0, int32_t M, int32_t h0, int32_t hidden_size,
+    int32_t s, int32_t m_base_w, int32_t n_base_w, int gq, int tq) {
+    const int64_t H64 = static_cast<int64_t>(hidden_size);
+    const int32_t r0 = m0 + m_base_w + gq, r1 = r0 + 8;
+    const bool v0 = (r0 < M), v1 = (r1 < M);
+    const int64_t base0 = (static_cast<int64_t>(r0) * 4 + s) * H64 + h0 + n_base_w + tq * 2;
+    const int64_t base1 = (static_cast<int64_t>(r1) * 4 + s) * H64 + h0 + n_base_w + tq * 2;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int32_t col_off = nt * 8;
+        if (v0) {
+            const float2 xf = __half22float2(
+                __ldg(reinterpret_cast<const __half2*>(x_norm_fp16 + base0 + col_off)));
+            const float g0 = __half2float(__float2half_rn(gate_acc[nt][0]));
+            const float g1 = __half2float(__float2half_rn(gate_acc[nt][1]));
+            mix_acc[nt][0] = fmaf(hc_tc_sigmoid_ptx(g0), xf.x, mix_acc[nt][0]);
+            mix_acc[nt][1] = fmaf(hc_tc_sigmoid_ptx(g1), xf.y, mix_acc[nt][1]);
+        }
+        if (v1) {
+            const float2 xf = __half22float2(
+                __ldg(reinterpret_cast<const __half2*>(x_norm_fp16 + base1 + col_off)));
+            const float g2 = __half2float(__float2half_rn(gate_acc[nt][2]));
+            const float g3 = __half2float(__float2half_rn(gate_acc[nt][3]));
+            mix_acc[nt][2] = fmaf(hc_tc_sigmoid_ptx(g2), xf.x, mix_acc[nt][2]);
+            mix_acc[nt][3] = fmaf(hc_tc_sigmoid_ptx(g3), xf.y, mix_acc[nt][3]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kGemvThreads, 2)
+void hc_up_gate_mix_prefill_tc_sm75_kernel(
+    const __half* __restrict__ d_down_fp16,
+    const int4* __restrict__ w_up_flat_v4,
+    const float* __restrict__ w_up_scale,
+    const __half* __restrict__ x_norm_fp16,
+    __half* __restrict__ out_block_in_fp16,
+    int32_t M,
+    int32_t hidden_size,
+    int32_t lowrank,
+    int32_t bs_is_humming_layout) {
+    __shared__ __align__(16) __half sA[kHcTcBM][kHcTcAStride];
+    __shared__ __align__(16) __half sB[kHcTcBN][kHcTcBStride];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wp = tid >> 5, lane = tid & 31;
+    const int gq = lane >> 2, tq = lane & 3, j = lane >> 3, i = lane & 7;
+    const int32_t m_base_w = (wp >> 1) * 16, n_base_w = (wp & 1) * 32;
+    const int32_t h0 = static_cast<int32_t>(blockIdx.x) * kHcTcBN;
+    if (h0 >= hidden_size) return;
+    const int64_t H64 = static_cast<int64_t>(hidden_size);
+    const bool resident_a = (lowrank <= kHcTcMaxResK);
+
+    for (int32_t m0 = static_cast<int32_t>(blockIdx.y) * kHcTcBM;
+         m0 < M;
+         m0 += static_cast<int32_t>(gridDim.y) * kHcTcBM) {
+        float mix_acc[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            mix_acc[nt][0] = mix_acc[nt][1] = mix_acc[nt][2] = mix_acc[nt][3] = 0.0f;
+        }
+
+        if (resident_a) {
+            for (int32_t k0 = 0; k0 < lowrank; k0 += kHcTcBK) {
+                hc_tc_load_sa_slice64(d_down_fp16, sA, m0, M, lowrank, k0, k0, tid);
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int32_t s = 0; s < 4; ++s) {
+            float gate_acc[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                gate_acc[nt][0] = gate_acc[nt][1] = gate_acc[nt][2] = gate_acc[nt][3] = 0.0f;
+            }
+            for (int32_t k0 = 0; k0 < lowrank; k0 += kHcTcBK) {
+                if (!resident_a) {
+                    hc_tc_load_sa_slice64(d_down_fp16, sA, m0, M, lowrank, k0, 0, tid);
+                }
+                hc_tc_load_sb_slice64(
+                    w_up_flat_v4, w_up_scale, sB, h0, hidden_size, s, k0, bs_is_humming_layout, tid);
+                __syncthreads();
+                hc_tc_mma_step64(sA, sB, gate_acc, m_base_w, n_base_w, resident_a ? k0 : 0, j, i);
+                __syncthreads();
+            }
+            hc_tc_accum_stream_mix(
+                x_norm_fp16, gate_acc, mix_acc, m0, M, h0, hidden_size, s, m_base_w, n_base_w, gq, tq);
+        }
+
+        const int32_t r0 = m0 + m_base_w + gq, r1 = r0 + 8;
+        const int64_t ob0 = static_cast<int64_t>(r0) * H64 + h0 + n_base_w + tq * 2;
+        const int64_t ob1 = static_cast<int64_t>(r1) * H64 + h0 + n_base_w + tq * 2;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int32_t col_off = nt * 8;
+            if (r0 < M) {
+                *reinterpret_cast<__half2*>(out_block_in_fp16 + ob0 + col_off) =
+                    __floats2half2_rn(mix_acc[nt][0] * 0.25f, mix_acc[nt][1] * 0.25f);
+            }
+            if (r1 < M) {
+                *reinterpret_cast<__half2*>(out_block_in_fp16 + ob1 + col_off) =
+                    __floats2half2_rn(mix_acc[nt][2] * 0.25f, mix_acc[nt][3] * 0.25f);
+            }
+        }
+    }
+}
+
+// =========================================================================
 // 10. Wave R1-B.2 New Fused HC Kernel (3): sm75_hc_combine_norm_to_int8_g128 (Plan A)
 //     Exact parity with qwen4_full_ops.cu:252-336 hc_combine_norm_fp16 (per-stream (1+w) RMSNorm),
 //     plus fused DynamicGroup128 (q_out, s_out) quantization in a single pass for hidden_size <= 4096.
@@ -4672,505 +4907,267 @@ inline void launch_hc_combine_norm_to_int8_g128(
 // =========================================================================
 
 extern "C" Sm75Status sm75_int8_gemv_w8a8_group128(
-    const int8_t* a_int8,
-    const float* a_scale,
-    const int8_t* b_flat,
-    const float* b_scale,
-    void* c_fp16,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t bs_is_humming_layout,
-    Sm75Stream stream) {
-    if (M < 0 || N <= 0 || K <= 0 || (K & 127) != 0) {
+    const int8_t* a_int8, const float* a_scale, const int8_t* b_flat, const float* b_scale,
+    void* c_fp16, int32_t M, int32_t N, int32_t K, int32_t bs_is_humming_layout, Sm75Stream stream) {
+    if (M < 0 || N <= 0 || K <= 0 || (K & 127) != 0) return SM75_ERR_INVALID_ARG;
+    if (bs_is_humming_layout != 0 && (N & 63) != 0) return SM75_ERR_INVALID_ARG;
+    if (a_int8 == nullptr || a_scale == nullptr || b_flat == nullptr || b_scale == nullptr || c_fp16 == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (bs_is_humming_layout != 0 && (N & 63) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (a_int8 == nullptr || a_scale == nullptr || b_flat == nullptr ||
-        b_scale == nullptr || c_fp16 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     __half* c_ptr = reinterpret_cast<__half*>(c_fp16);
-
     if (is_aligned_16(a_int8) && is_aligned_16(b_flat)) {
         const int4* a_v4 = reinterpret_cast<const int4*>(a_int8);
         const int4* b_v4 = reinterpret_cast<const int4*>(b_flat);
         const int32_t bs_aligned_16 = is_aligned_16(b_scale) ? 1 : 0;
-        if (M == 1) {
-            launch_w8a8_gemv_aligned<1>(
-                a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else if (M == 2) {
-            launch_w8a8_gemv_aligned<2>(
-                a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else if (M <= 4) {
-            launch_w8a8_gemv_aligned<4>(
-                a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else {
-            launch_w8a8_gemv_aligned<8>(
-                a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        }
+        if (M == 1) launch_w8a8_gemv_aligned<1>(a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else if (M == 2) launch_w8a8_gemv_aligned<2>(a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else if (M <= 4) launch_w8a8_gemv_aligned<4>(a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else launch_w8a8_gemv_aligned<8>(a_v4, a_scale, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
     } else {
         const unsigned int gx = static_cast<unsigned int>((N + kGemvThreads - 1) / kGemvThreads);
         const unsigned int gy = static_cast<unsigned int>(M <= 65535 ? M : 65535);
         int8_gemv_w8a8_unaligned_kernel<<<dim3(gx, gy), kGemvThreads, 0, cu_stream>>>(
             a_int8, a_scale, b_flat, b_scale, c_ptr, M, N, K, bs_is_humming_layout);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_int8_gemv_w8a16_group128(
-    const void* a_fp16,
-    const int8_t* b_flat,
-    const float* b_scale,
-    void* c_fp16,
-    int32_t M,
-    int32_t N,
-    int32_t K,
-    int32_t bs_is_humming_layout,
-    Sm75Stream stream) {
-    if (M < 0 || N <= 0 || K <= 0 || (K & 127) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (bs_is_humming_layout != 0 && (N & 63) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (a_fp16 == nullptr || b_flat == nullptr || b_scale == nullptr || c_fp16 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* a_fp16, const int8_t* b_flat, const float* b_scale, void* c_fp16,
+    int32_t M, int32_t N, int32_t K, int32_t bs_is_humming_layout, Sm75Stream stream) {
+    if (M < 0 || N <= 0 || K <= 0 || (K & 127) != 0) return SM75_ERR_INVALID_ARG;
+    if (bs_is_humming_layout != 0 && (N & 63) != 0) return SM75_ERR_INVALID_ARG;
+    if (a_fp16 == nullptr || b_flat == nullptr || b_scale == nullptr || c_fp16 == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     __half* c_ptr = reinterpret_cast<__half*>(c_fp16);
-
     if (is_aligned_16(a_fp16) && is_aligned_16(b_flat)) {
         const uint4* a_u4 = reinterpret_cast<const uint4*>(a_fp16);
         const int4* b_v4 = reinterpret_cast<const int4*>(b_flat);
         const int32_t bs_aligned_16 = is_aligned_16(b_scale) ? 1 : 0;
-        if (M == 1) {
-            launch_w8a16_gemv_aligned<1>(
-                a_u4, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else if (M == 2) {
-            launch_w8a16_gemv_aligned<2>(
-                a_u4, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else if (M <= 4) {
-            launch_w8a16_gemv_aligned<4>(
-                a_u4, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        } else {
-            launch_w8a16_gemv_aligned<8>(
-                a_u4, b_v4, b_scale, c_ptr, M, N, K,
-                bs_is_humming_layout, bs_aligned_16, cu_stream);
-        }
+        if (M == 1) launch_w8a16_gemv_aligned<1>(a_u4, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else if (M == 2) launch_w8a16_gemv_aligned<2>(a_u4, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else if (M <= 4) launch_w8a16_gemv_aligned<4>(a_u4, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
+        else launch_w8a16_gemv_aligned<8>(a_u4, b_v4, b_scale, c_ptr, M, N, K, bs_is_humming_layout, bs_aligned_16, cu_stream);
     } else {
         const unsigned int gx = static_cast<unsigned int>((N + kGemvThreads - 1) / kGemvThreads);
         const unsigned int gy = static_cast<unsigned int>(M <= 65535 ? M : 65535);
         int8_gemv_w8a16_unaligned_kernel<<<dim3(gx, gy), kGemvThreads, 0, cu_stream>>>(
-            reinterpret_cast<const __half*>(a_fp16), b_flat, b_scale, c_ptr,
-            M, N, K, bs_is_humming_layout);
+            reinterpret_cast<const __half*>(a_fp16), b_flat, b_scale, c_ptr, M, N, K, bs_is_humming_layout);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_quantize_dynamic_group128_fp16_to_int8(
-    const void* x_fp16,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t K,
-    Sm75Stream stream) {
-    if (M < 0 || K <= 0 || (K & 127) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (x_fp16 == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* x_fp16, int8_t* q_out, float* s_out, int32_t M, int32_t K, Sm75Stream stream) {
+    if (M < 0 || K <= 0 || (K & 127) != 0) return SM75_ERR_INVALID_ARG;
+    if (x_fp16 == nullptr || q_out == nullptr || s_out == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const int64_t total_groups = static_cast<int64_t>(M) * static_cast<int64_t>(K >> 7);
     const int64_t blocks_needed = (total_groups + kQuantWarps - 1) / kQuantWarps;
     const unsigned int gx = static_cast<unsigned int>(blocks_needed <= 65535 ? blocks_needed : 65535);
     const __half* x_ptr = reinterpret_cast<const __half*>(x_fp16);
-
-    if (is_aligned_8(x_fp16) && is_aligned_4(q_out)) {
-        quantize_dynamic_g128_fp16_to_int8_kernel<true><<<gx, kQuantThreads, 0, cu_stream>>>(
-            x_ptr, q_out, s_out, total_groups);
-    } else {
-        quantize_dynamic_g128_fp16_to_int8_kernel<false><<<gx, kQuantThreads, 0, cu_stream>>>(
-            x_ptr, q_out, s_out, total_groups);
-    }
-
+    if (is_aligned_8(x_fp16) && is_aligned_4(q_out))
+        quantize_dynamic_g128_fp16_to_int8_kernel<true><<<gx, kQuantThreads, 0, cu_stream>>>(x_ptr, q_out, s_out, total_groups);
+    else
+        quantize_dynamic_g128_fp16_to_int8_kernel<false><<<gx, kQuantThreads, 0, cu_stream>>>(x_ptr, q_out, s_out, total_groups);
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_rmsnorm_to_int8_g128(
-    const void* x_fp16,
-    const void* norm_weight_fp16,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t K,
-    float eps,
-    int32_t add_unit_offset,
-    Sm75Stream stream) {
-    if (M < 0 || K <= 0 || (K & 127) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (x_fp16 == nullptr || norm_weight_fp16 == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* x_fp16, const void* norm_weight_fp16, int8_t* q_out, float* s_out,
+    int32_t M, int32_t K, float eps, int32_t add_unit_offset, Sm75Stream stream) {
+    if (M < 0 || K <= 0 || (K & 127) != 0) return SM75_ERR_INVALID_ARG;
+    if (x_fp16 == nullptr || norm_weight_fp16 == nullptr || q_out == nullptr || s_out == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const __half* x_ptr = reinterpret_cast<const __half*>(x_fp16);
     const __half* nw_ptr = reinterpret_cast<const __half*>(norm_weight_fp16);
     const bool aligned = is_aligned_8(x_fp16) && is_aligned_8(norm_weight_fp16) && is_aligned_4(q_out);
-
     if (add_unit_offset != 0) {
-        if (aligned) {
-            launch_rmsnorm_to_int8_g128<true, true>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
-        } else {
-            launch_rmsnorm_to_int8_g128<true, false>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
-        }
+        if (aligned) launch_rmsnorm_to_int8_g128<true, true>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
+        else launch_rmsnorm_to_int8_g128<true, false>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
     } else {
-        if (aligned) {
-            launch_rmsnorm_to_int8_g128<false, true>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
-        } else {
-            launch_rmsnorm_to_int8_g128<false, false>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
-        }
+        if (aligned) launch_rmsnorm_to_int8_g128<false, true>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
+        else launch_rmsnorm_to_int8_g128<false, false>(x_ptr, nw_ptr, q_out, s_out, M, K, eps, cu_stream);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_hc_mix_to_int8_g128(
-    const void* streams_in_fp16,
-    const float* alpha_pre,
-    const float* beta_pre,
-    const void* norm_weight_fp16,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t K,
-    int32_t hc_count,
-    float eps,
-    int32_t add_unit_offset,
-    Sm75Stream stream) {
-    if (M < 0 || K <= 0 || (K & 127) != 0 || hc_count <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (streams_in_fp16 == nullptr || alpha_pre == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* streams_in_fp16, const float* alpha_pre, const float* beta_pre,
+    const void* norm_weight_fp16, int8_t* q_out, float* s_out,
+    int32_t M, int32_t K, int32_t hc_count, float eps, int32_t add_unit_offset, Sm75Stream stream) {
+    if (M < 0 || K <= 0 || (K & 127) != 0 || hc_count <= 0) return SM75_ERR_INVALID_ARG;
+    if (streams_in_fp16 == nullptr || alpha_pre == nullptr || q_out == nullptr || s_out == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const __half* in_ptr = reinterpret_cast<const __half*>(streams_in_fp16);
     const bool base_aligned = is_aligned_8(streams_in_fp16) && is_aligned_4(q_out);
-
     if (norm_weight_fp16 == nullptr) {
-        const int32_t num_groups = K >> 7;
-        const int32_t g_blocks = (num_groups + kQuantWarps - 1) / kQuantWarps;
+        const int32_t g_blocks = ((K >> 7) + kQuantWarps - 1) / kQuantWarps;
         const unsigned int gx = static_cast<unsigned int>(M);
         const unsigned int gy = static_cast<unsigned int>(g_blocks <= 65535 ? g_blocks : 65535);
-        if (base_aligned) {
-            hc_mix_only_to_int8_g128_kernel<true><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(
-                in_ptr, alpha_pre, beta_pre, q_out, s_out, M, K, hc_count);
-        } else {
-            hc_mix_only_to_int8_g128_kernel<false><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(
-                in_ptr, alpha_pre, beta_pre, q_out, s_out, M, K, hc_count);
-        }
+        if (base_aligned)
+            hc_mix_only_to_int8_g128_kernel<true><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(in_ptr, alpha_pre, beta_pre, q_out, s_out, M, K, hc_count);
+        else
+            hc_mix_only_to_int8_g128_kernel<false><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(in_ptr, alpha_pre, beta_pre, q_out, s_out, M, K, hc_count);
     } else {
         const __half* nw_ptr = reinterpret_cast<const __half*>(norm_weight_fp16);
         const bool aligned = base_aligned && is_aligned_8(norm_weight_fp16);
         if (add_unit_offset != 0) {
-            if (aligned) {
-                launch_hc_mix_rmsnorm_to_int8_g128<true, true>(
-                    in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
-            } else {
-                launch_hc_mix_rmsnorm_to_int8_g128<true, false>(
-                    in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
-            }
+            if (aligned) launch_hc_mix_rmsnorm_to_int8_g128<true, true>(in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
+            else launch_hc_mix_rmsnorm_to_int8_g128<true, false>(in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
         } else {
-            if (aligned) {
-                launch_hc_mix_rmsnorm_to_int8_g128<false, true>(
-                    in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
-            } else {
-                launch_hc_mix_rmsnorm_to_int8_g128<false, false>(
-                    in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
-            }
+            if (aligned) launch_hc_mix_rmsnorm_to_int8_g128<false, true>(in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
+            else launch_hc_mix_rmsnorm_to_int8_g128<false, false>(in_ptr, alpha_pre, beta_pre, nw_ptr, q_out, s_out, M, K, hc_count, eps, cu_stream);
         }
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_silu_mul_to_int8_g128(
-    const void* gate_up_fp16,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t inter_size,
-    Sm75Stream stream) {
-    if (M < 0 || inter_size <= 0 || (inter_size & 127) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (gate_up_fp16 == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* gate_up_fp16, int8_t* q_out, float* s_out,
+    int32_t M, int32_t inter_size, Sm75Stream stream) {
+    if (M < 0 || inter_size <= 0 || (inter_size & 127) != 0) return SM75_ERR_INVALID_ARG;
+    if (gate_up_fp16 == nullptr || q_out == nullptr || s_out == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const __half* gu_ptr = reinterpret_cast<const __half*>(gate_up_fp16);
-    const int32_t num_groups = inter_size >> 7;
-    const int32_t g_blocks = (num_groups + kQuantWarps - 1) / kQuantWarps;
+    const int32_t g_blocks = ((inter_size >> 7) + kQuantWarps - 1) / kQuantWarps;
     const unsigned int gx = static_cast<unsigned int>(M);
     const unsigned int gy = static_cast<unsigned int>(g_blocks <= 65535 ? g_blocks : 65535);
-
-    if (is_aligned_8(gate_up_fp16) && is_aligned_4(q_out)) {
-        silu_mul_to_int8_g128_kernel<true><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(
-            gu_ptr, q_out, s_out, M, inter_size);
-    } else {
-        silu_mul_to_int8_g128_kernel<false><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(
-            gu_ptr, q_out, s_out, M, inter_size);
-    }
-
+    if (is_aligned_8(gate_up_fp16) && is_aligned_4(q_out))
+        silu_mul_to_int8_g128_kernel<true><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(gu_ptr, q_out, s_out, M, inter_size);
+    else
+        silu_mul_to_int8_g128_kernel<false><<<dim3(gx, gy), kQuantThreads, 0, cu_stream>>>(gu_ptr, q_out, s_out, M, inter_size);
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_int8_repack_flat_weight(
-    const int8_t* src_rowmajor,
-    int8_t* dst_flat,
-    int32_t num_experts,
-    int32_t N,
-    int32_t K,
-    Sm75Stream stream) {
-    if (num_experts <= 0 || N <= 0 || K <= 0 || (K & 15) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (src_rowmajor == nullptr || dst_flat == nullptr || src_rowmajor == dst_flat) {
-        return SM75_ERR_INVALID_ARG;
-    }
-
+    const int8_t* src_rowmajor, int8_t* dst_flat,
+    int32_t num_experts, int32_t N, int32_t K, Sm75Stream stream) {
+    if (num_experts <= 0 || N <= 0 || K <= 0 || (K & 15) != 0) return SM75_ERR_INVALID_ARG;
+    if (src_rowmajor == nullptr || dst_flat == nullptr || src_rowmajor == dst_flat) return SM75_ERR_INVALID_ARG;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const int32_t k_chunks = K >> 4;
-
     if (is_aligned_16(src_rowmajor) && is_aligned_16(dst_flat)) {
         const unsigned int gx = static_cast<unsigned int>((k_chunks + kRepackTile - 1) / kRepackTile);
         const int32_t n_tiles = (N + kRepackTile - 1) / kRepackTile;
         const unsigned int gy = static_cast<unsigned int>(n_tiles <= 65535 ? n_tiles : 65535);
         const unsigned int gz = static_cast<unsigned int>(num_experts <= 65535 ? num_experts : 65535);
         int8_repack_flat_weight_v16_kernel<<<dim3(gx, gy, gz), dim3(kRepackTile, kRepackTile), 0, cu_stream>>>(
-            reinterpret_cast<const int4*>(src_rowmajor),
-            reinterpret_cast<int4*>(dst_flat),
-            num_experts,
-            N,
-            k_chunks);
+            reinterpret_cast<const int4*>(src_rowmajor), reinterpret_cast<int4*>(dst_flat), num_experts, N, k_chunks);
     } else {
-        const int64_t total_chunks =
-            static_cast<int64_t>(num_experts) * static_cast<int64_t>(N) * static_cast<int64_t>(k_chunks);
+        const int64_t total_chunks = static_cast<int64_t>(num_experts) * static_cast<int64_t>(N) * static_cast<int64_t>(k_chunks);
         const int64_t blocks = (total_chunks + 255) / 256;
         const unsigned int gx = static_cast<unsigned int>(blocks <= 65535 ? blocks : 65535);
-        int8_repack_flat_weight_byte_kernel<<<gx, 256, 0, cu_stream>>>(
-            src_rowmajor, dst_flat, num_experts, N, k_chunks);
+        int8_repack_flat_weight_byte_kernel<<<gx, 256, 0, cu_stream>>>(src_rowmajor, dst_flat, num_experts, N, k_chunks);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_hc_down_inj_gemv_w8a16(
-    const void* x_norm_fp16,
-    const int8_t* w_down_flat,
-    const float* w_down_scale,
-    const void* w_inj_fp16,
-    float* down_partial_fp32,
-    void* out_inj_fp16,
-    int32_t M,
-    int32_t hc_hidden,
-    int32_t lowrank,
-    int32_t hc_count,
-    int32_t bs_is_humming_layout,
-    int32_t split_k,
-    Sm75Stream stream) {
-    if (M < 0 || hc_hidden <= 0 || (hc_hidden & 127) != 0 ||
-        lowrank <= 0 || hc_count <= 0 || split_k <= 0) {
+    const void* x_norm_fp16, const int8_t* w_down_flat, const float* w_down_scale,
+    const void* w_inj_fp16, float* down_partial_fp32, void* out_inj_fp16,
+    int32_t M, int32_t hc_hidden, int32_t lowrank, int32_t hc_count,
+    int32_t bs_is_humming_layout, int32_t split_k, Sm75Stream stream) {
+    if (M < 0 || hc_hidden <= 0 || (hc_hidden & 127) != 0 || lowrank <= 0 || hc_count <= 0 || split_k <= 0)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (bs_is_humming_layout != 0 && (lowrank & 63) != 0) {
+    if (bs_is_humming_layout != 0 && (lowrank & 63) != 0) return SM75_ERR_INVALID_ARG;
+    if (x_norm_fp16 == nullptr || w_down_flat == nullptr || w_down_scale == nullptr || down_partial_fp32 == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (x_norm_fp16 == nullptr || w_down_flat == nullptr ||
-        w_down_scale == nullptr || down_partial_fp32 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (w_inj_fp16 != nullptr && out_inj_fp16 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    if (w_inj_fp16 != nullptr && out_inj_fp16 == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const bool do_inj = (w_inj_fp16 != nullptr && out_inj_fp16 != nullptr);
-    const bool aligned = is_aligned_16(x_norm_fp16) && is_aligned_16(w_down_flat) &&
-                         (!do_inj || is_aligned_16(w_inj_fp16));
-
+    const bool aligned = is_aligned_16(x_norm_fp16) && is_aligned_16(w_down_flat) && (!do_inj || is_aligned_16(w_inj_fp16));
     if (aligned) {
         const uint4* x_u4 = reinterpret_cast<const uint4*>(x_norm_fp16);
         const int4* wd_v4 = reinterpret_cast<const int4*>(w_down_flat);
         const uint4* wi_u4 = do_inj ? reinterpret_cast<const uint4*>(w_inj_fp16) : nullptr;
         __half* inj_out = do_inj ? reinterpret_cast<__half*>(out_inj_fp16) : nullptr;
-        if (M == 1) {
-            launch_hc_down_inj_gemv_w8a16_aligned<1>(
-                x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out,
-                M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else if (M == 2) {
-            launch_hc_down_inj_gemv_w8a16_aligned<2>(
-                x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out,
-                M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else if (M <= 4) {
-            launch_hc_down_inj_gemv_w8a16_aligned<4>(
-                x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out,
-                M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else {
-            launch_hc_down_inj_gemv_w8a16_aligned<8>(
-                x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out,
-                M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        }
+        if (M == 1) launch_hc_down_inj_gemv_w8a16_aligned<1>(x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out, M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else if (M == 2) launch_hc_down_inj_gemv_w8a16_aligned<2>(x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out, M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else if (M <= 4) launch_hc_down_inj_gemv_w8a16_aligned<4>(x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out, M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else launch_hc_down_inj_gemv_w8a16_aligned<8>(x_u4, wd_v4, w_down_scale, wi_u4, down_partial_fp32, inj_out, M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
     } else {
         const int32_t total_cols = lowrank + (do_inj ? hc_count : 0);
         const unsigned int gx = static_cast<unsigned int>((total_cols + kGemvThreads - 1) / kGemvThreads);
         const unsigned int gy = static_cast<unsigned int>(split_k <= 65535 ? split_k : 65535);
         const unsigned int gz = static_cast<unsigned int>(M <= 65535 ? M : 65535);
         hc_down_inj_gemv_w8a16_unaligned_kernel<<<dim3(gx, gy, gz), kGemvThreads, 0, cu_stream>>>(
-            reinterpret_cast<const __half*>(x_norm_fp16),
-            w_down_flat,
-            w_down_scale,
+            reinterpret_cast<const __half*>(x_norm_fp16), w_down_flat, w_down_scale,
             do_inj ? reinterpret_cast<const __half*>(w_inj_fp16) : nullptr,
-            down_partial_fp32,
-            do_inj ? reinterpret_cast<__half*>(out_inj_fp16) : nullptr,
+            down_partial_fp32, do_inj ? reinterpret_cast<__half*>(out_inj_fp16) : nullptr,
             M, hc_hidden, lowrank, hc_count, bs_is_humming_layout, split_k);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_hc_up_gate_mix_gemv_w8a16(
-    const float* down_partial_fp32,
-    const int8_t* w_up_flat,
-    const float* w_up_scale,
-    const void* x_norm_fp16,
-    void* out_block_in_fp16,
-    int32_t M,
-    int32_t hidden_size,
-    int32_t lowrank,
-    int32_t hc_count,
-    int32_t bs_is_humming_layout,
-    int32_t split_k,
-    Sm75Stream stream) {
-    if (M < 0 || hidden_size <= 0 || lowrank <= 0 || (lowrank & 127) != 0 ||
-        hc_count <= 0 || split_k <= 0) {
-        return SM75_ERR_INVALID_ARG;
+    const float* down_partial_fp32, const int8_t* w_up_flat, const float* w_up_scale,
+    const void* x_norm_fp16, void* out_block_in_fp16, int32_t M, int32_t hidden_size,
+    int32_t lowrank, int32_t hc_count, int32_t bs_is_humming_layout, int32_t split_k, Sm75Stream stream) {
+    if (split_k == -1) {
+        if (M < 0 || hidden_size <= 0 || lowrank <= 0 || (lowrank & 127) != 0 || hc_count <= 0)
+            return SM75_ERR_INVALID_ARG;
+        const int64_t total_n = static_cast<int64_t>(hc_count) * static_cast<int64_t>(hidden_size);
+        if (total_n > 2147483647LL) return SM75_ERR_INVALID_ARG;
+        if (down_partial_fp32 == nullptr || w_up_flat == nullptr || w_up_scale == nullptr ||
+            x_norm_fp16 == nullptr || out_block_in_fp16 == nullptr)
+            return SM75_ERR_INVALID_ARG;
+        if (hc_count != 4 || (hidden_size & 63) != 0 || !is_aligned_16(w_up_flat) ||
+            !is_aligned_16(down_partial_fp32) || !is_aligned_4(x_norm_fp16) || !is_aligned_4(out_block_in_fp16))
+            return SM75_ERR_UNSUPPORTED;
+        if (M == 0) return SM75_OK;
+        cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+        const unsigned int gx = static_cast<unsigned int>(hidden_size / kHcTcBN);
+        const int32_t m_blocks = (M + kHcTcBM - 1) / kHcTcBM;
+        const unsigned int gy = static_cast<unsigned int>(m_blocks <= 65535 ? m_blocks : 65535);
+        hc_up_gate_mix_prefill_tc_sm75_kernel<<<dim3(gx, gy), kGemvThreads, 0, cu_stream>>>(
+            reinterpret_cast<const __half*>(down_partial_fp32), reinterpret_cast<const int4*>(w_up_flat),
+            w_up_scale, reinterpret_cast<const __half*>(x_norm_fp16),
+            reinterpret_cast<__half*>(out_block_in_fp16), M, hidden_size, lowrank, bs_is_humming_layout);
+        return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
     }
+    if (M < 0 || hidden_size <= 0 || lowrank <= 0 || (lowrank & 127) != 0 || hc_count <= 0 || split_k <= 0)
+        return SM75_ERR_INVALID_ARG;
     const int64_t total_n = static_cast<int64_t>(hc_count) * static_cast<int64_t>(hidden_size);
-    if (total_n > 2147483647LL) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (bs_is_humming_layout != 0 && (total_n & 63) != 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
+    if (total_n > 2147483647LL) return SM75_ERR_INVALID_ARG;
+    if (bs_is_humming_layout != 0 && (total_n & 63) != 0) return SM75_ERR_INVALID_ARG;
     if (down_partial_fp32 == nullptr || w_up_flat == nullptr || w_up_scale == nullptr ||
-        x_norm_fp16 == nullptr || out_block_in_fp16 == nullptr) {
+        x_norm_fp16 == nullptr || out_block_in_fp16 == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const __half* xn_ptr = reinterpret_cast<const __half*>(x_norm_fp16);
     __half* out_ptr = reinterpret_cast<__half*>(out_block_in_fp16);
-
     if (is_aligned_16(w_up_flat)) {
         const int4* wu_v4 = reinterpret_cast<const int4*>(w_up_flat);
-        if (M == 1) {
-            launch_hc_up_gate_mix_gemv_w8a16_aligned<1>(
-                down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr,
-                M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else if (M == 2) {
-            launch_hc_up_gate_mix_gemv_w8a16_aligned<2>(
-                down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr,
-                M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else if (M <= 4) {
-            launch_hc_up_gate_mix_gemv_w8a16_aligned<4>(
-                down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr,
-                M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        } else {
-            launch_hc_up_gate_mix_gemv_w8a16_aligned<8>(
-                down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr,
-                M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
-        }
+        if (M == 1) launch_hc_up_gate_mix_gemv_w8a16_aligned<1>(down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr, M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else if (M == 2) launch_hc_up_gate_mix_gemv_w8a16_aligned<2>(down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr, M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else if (M <= 4) launch_hc_up_gate_mix_gemv_w8a16_aligned<4>(down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr, M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
+        else launch_hc_up_gate_mix_gemv_w8a16_aligned<8>(down_partial_fp32, wu_v4, w_up_scale, xn_ptr, out_ptr, M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k, cu_stream);
     } else {
         const unsigned int gx = static_cast<unsigned int>((hidden_size + kGemvThreads - 1) / kGemvThreads);
         const unsigned int gy = static_cast<unsigned int>(M <= 65535 ? M : 65535);
         hc_up_gate_mix_gemv_w8a16_unaligned_kernel<<<dim3(gx, gy), kGemvThreads, 0, cu_stream>>>(
-            down_partial_fp32, w_up_flat, w_up_scale, xn_ptr, out_ptr,
-            M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k);
+            down_partial_fp32, w_up_flat, w_up_scale, xn_ptr, out_ptr, M, hidden_size, lowrank, hc_count, bs_is_humming_layout, split_k);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_hc_combine_norm_to_int8_g128(
-    const void* residual_fp16,
-    const void* block_out_fp16,
-    const void* inj_logits_fp16,
-    const void* norm_weight_fp16,
-    void* out_res_fp16,
-    void* x_norm_fp16_out,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t hidden_size,
-    int32_t hc_count,
-    float eps,
-    Sm75Stream stream) {
-    if (M < 0 || hidden_size <= 0 || (hidden_size & 127) != 0 || hc_count <= 0) {
+    const void* residual_fp16, const void* block_out_fp16, const void* inj_logits_fp16,
+    const void* norm_weight_fp16, void* out_res_fp16, void* x_norm_fp16_out,
+    int8_t* q_out, float* s_out, int32_t M, int32_t hidden_size, int32_t hc_count, float eps, Sm75Stream stream) {
+    if (M < 0 || hidden_size <= 0 || (hidden_size & 127) != 0 || hc_count <= 0) return SM75_ERR_INVALID_ARG;
+    if (residual_fp16 == nullptr || norm_weight_fp16 == nullptr || x_norm_fp16_out == nullptr || q_out == nullptr || s_out == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (residual_fp16 == nullptr || norm_weight_fp16 == nullptr ||
-        x_norm_fp16_out == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const __half* res_ptr = reinterpret_cast<const __half*>(residual_fp16);
     const __half* blk_ptr = reinterpret_cast<const __half*>(block_out_fp16);
@@ -5178,282 +5175,146 @@ extern "C" Sm75Status sm75_hc_combine_norm_to_int8_g128(
     const __half* nw_ptr = reinterpret_cast<const __half*>(norm_weight_fp16);
     __half* out_res_ptr = reinterpret_cast<__half*>(out_res_fp16);
     __half* xn_out_ptr = reinterpret_cast<__half*>(x_norm_fp16_out);
-
-    const bool aligned =
-        is_aligned_8(residual_fp16) &&
-        is_aligned_8(norm_weight_fp16) &&
-        is_aligned_8(x_norm_fp16_out) &&
-        is_aligned_4(q_out) &&
+    const bool aligned = is_aligned_8(residual_fp16) && is_aligned_8(norm_weight_fp16) &&
+        is_aligned_8(x_norm_fp16_out) && is_aligned_4(q_out) &&
         (block_out_fp16 == nullptr || is_aligned_8(block_out_fp16)) &&
         (out_res_fp16 == nullptr || is_aligned_8(out_res_fp16));
-
-    if (aligned) {
-        launch_hc_combine_norm_to_int8_g128<true>(
-            res_ptr, blk_ptr, inj_ptr, nw_ptr, out_res_ptr, xn_out_ptr,
-            q_out, s_out, M, hidden_size, hc_count, eps, cu_stream);
-    } else {
-        launch_hc_combine_norm_to_int8_g128<false>(
-            res_ptr, blk_ptr, inj_ptr, nw_ptr, out_res_ptr, xn_out_ptr,
-            q_out, s_out, M, hidden_size, hc_count, eps, cu_stream);
-    }
-
+    if (aligned) launch_hc_combine_norm_to_int8_g128<true>(res_ptr, blk_ptr, inj_ptr, nw_ptr, out_res_ptr, xn_out_ptr, q_out, s_out, M, hidden_size, hc_count, eps, cu_stream);
+    else launch_hc_combine_norm_to_int8_g128<false>(res_ptr, blk_ptr, inj_ptr, nw_ptr, out_res_ptr, xn_out_ptr, q_out, s_out, M, hidden_size, hc_count, eps, cu_stream);
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_hc_silu_div_to_int8_g128(
-    const void* down_fp16,
-    int8_t* q_out,
-    float* s_out,
-    int32_t M,
-    int32_t lowrank,
-    int32_t hc_count,
-    Sm75Stream stream) {
-    if (M < 0 || lowrank <= 0 || (lowrank & 127) != 0 || hc_count <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (down_fp16 == nullptr || q_out == nullptr || s_out == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (M == 0) {
-        return SM75_OK;
-    }
-
+    const void* down_fp16, int8_t* q_out, float* s_out,
+    int32_t M, int32_t lowrank, int32_t hc_count, Sm75Stream stream) {
+    if (M < 0 || lowrank <= 0 || (lowrank & 127) != 0 || hc_count <= 0) return SM75_ERR_INVALID_ARG;
+    if (down_fp16 == nullptr || q_out == nullptr || s_out == nullptr) return SM75_ERR_INVALID_ARG;
+    if (M == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const int64_t total_groups = static_cast<int64_t>(M) * static_cast<int64_t>(lowrank >> 7);
     const int64_t blocks_needed = (total_groups + kQuantWarps - 1) / kQuantWarps;
     const unsigned int gx = static_cast<unsigned int>(blocks_needed <= 65535 ? blocks_needed : 65535);
     const __half* down_ptr = reinterpret_cast<const __half*>(down_fp16);
     const float f_hc = static_cast<float>(hc_count);
-
-    if (is_aligned_8(down_fp16) && is_aligned_4(q_out)) {
-        hc_silu_div_to_int8_g128_kernel<true><<<gx, kQuantThreads, 0, cu_stream>>>(
-            down_ptr, q_out, s_out, total_groups, f_hc);
-    } else {
-        hc_silu_div_to_int8_g128_kernel<false><<<gx, kQuantThreads, 0, cu_stream>>>(
-            down_ptr, q_out, s_out, total_groups, f_hc);
-    }
-
+    if (is_aligned_8(down_fp16) && is_aligned_4(q_out))
+        hc_silu_div_to_int8_g128_kernel<true><<<gx, kQuantThreads, 0, cu_stream>>>(down_ptr, q_out, s_out, total_groups, f_hc);
+    else
+        hc_silu_div_to_int8_g128_kernel<false><<<gx, kQuantThreads, 0, cu_stream>>>(down_ptr, q_out, s_out, total_groups, f_hc);
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" int sm75_skinny_moe_int8_g128_w8a16(
-    const void* d_x_fp16,
-    const void* d_w_i8,
-    const void* d_w_scale,
-    const int32_t* d_expert_ids,
-    const float* d_row_scales,
-    void* d_out_fp16,
-    int m_compact,
-    int n,
-    int k,
-    int num_experts,
-    cudaStream_t stream) {
-    if (m_compact < 0 || n <= 0 || k <= 0 || (k & 127) != 0 || (n & 63) != 0 || num_experts <= 0) {
+    const void* d_x_fp16, const void* d_w_i8, const void* d_w_scale,
+    const int32_t* d_expert_ids, const float* d_row_scales, void* d_out_fp16,
+    int m_compact, int n, int k, int num_experts, cudaStream_t stream) {
+    if (m_compact < 0 || n <= 0 || k <= 0 || (k & 127) != 0 || (n & 63) != 0 || num_experts <= 0)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (d_x_fp16 == nullptr || d_w_i8 == nullptr || d_w_scale == nullptr ||
-        d_expert_ids == nullptr || d_out_fp16 == nullptr) {
+    if (d_x_fp16 == nullptr || d_w_i8 == nullptr || d_w_scale == nullptr || d_expert_ids == nullptr || d_out_fp16 == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (m_compact == 0) {
-        return SM75_OK;
-    }
-
+    if (m_compact == 0) return SM75_OK;
     __half* out_ptr = reinterpret_cast<__half*>(d_out_fp16);
     const float* ws_ptr = reinterpret_cast<const float*>(d_w_scale);
     const unsigned int gy = static_cast<unsigned int>(m_compact <= 65535 ? m_compact : 65535);
-
     if (is_aligned_16(d_x_fp16) && is_aligned_16(d_w_i8)) {
         const uint4* a_u4 = reinterpret_cast<const uint4*>(d_x_fp16);
         const int4* w_v4 = reinterpret_cast<const int4*>(d_w_i8);
         if (k <= 256) {
             if (n >= 1024) {
                 const unsigned int gx = static_cast<unsigned int>((n + 31) / 32);
-                skinny_moe_int8_g128_w8a16_small_k_kernel<4, 128, 4>
-                    <<<dim3(gx, gy), 128, 0, stream>>>(
-                        a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr,
-                        m_compact, n, k, num_experts);
+                skinny_moe_int8_g128_w8a16_small_k_kernel<4, 128, 4><<<dim3(gx, gy), 128, 0, stream>>>(
+                    a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr, m_compact, n, k, num_experts);
             } else {
                 const unsigned int gx = static_cast<unsigned int>((n + 7) / 8);
-                skinny_moe_int8_g128_w8a16_small_k_kernel<1, 32, 8>
-                    <<<dim3(gx, gy), 32, 0, stream>>>(
-                        a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr,
-                        m_compact, n, k, num_experts);
+                skinny_moe_int8_g128_w8a16_small_k_kernel<1, 32, 8><<<dim3(gx, gy), 32, 0, stream>>>(
+                    a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr, m_compact, n, k, num_experts);
             }
         } else {
             const int32_t n_tiles = (n + 7) / 8;
             const unsigned int gx = static_cast<unsigned int>(n_tiles);
             const int32_t sm_count = resolve_sm_count_cached(stream);
             const int64_t total_ctas = static_cast<int64_t>(m_compact) * static_cast<int64_t>(n_tiles);
-            if (k >= 1024 && total_ctas < static_cast<int64_t>(sm_count) * 4) {
-                skinny_moe_int8_g128_w8a16_kernel<8, 256, 2>
-                    <<<dim3(gx, gy), 256, 0, stream>>>(
-                        a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr,
-                        m_compact, n, k, num_experts);
-            } else {
-                skinny_moe_int8_g128_w8a16_kernel<4, 128, 4>
-                    <<<dim3(gx, gy), 128, 0, stream>>>(
-                        a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr,
-                        m_compact, n, k, num_experts);
-            }
+            if (k >= 1024 && total_ctas < static_cast<int64_t>(sm_count) * 4)
+                skinny_moe_int8_g128_w8a16_kernel<8, 256, 2><<<dim3(gx, gy), 256, 0, stream>>>(
+                    a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr, m_compact, n, k, num_experts);
+            else
+                skinny_moe_int8_g128_w8a16_kernel<4, 128, 4><<<dim3(gx, gy), 128, 0, stream>>>(
+                    a_u4, w_v4, ws_ptr, d_expert_ids, d_row_scales, out_ptr, m_compact, n, k, num_experts);
         }
     } else {
         const unsigned int gx = static_cast<unsigned int>((n + kGemvThreads - 1) / kGemvThreads);
         skinny_moe_int8_g128_w8a16_unaligned_kernel<<<dim3(gx, gy), kGemvThreads, 0, stream>>>(
-            reinterpret_cast<const __half*>(d_x_fp16),
-            reinterpret_cast<const int8_t*>(d_w_i8),
-            ws_ptr,
-            d_expert_ids,
-            d_row_scales,
-            out_ptr,
-            m_compact,
-            n,
-            k,
-            num_experts);
+            reinterpret_cast<const __half*>(d_x_fp16), reinterpret_cast<const int8_t*>(d_w_i8),
+            ws_ptr, d_expert_ids, d_row_scales, out_ptr, m_compact, n, k, num_experts);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" int sm75_moe_scatter_add_weighted_compact_fp16(
-    const void* d_w2_raw_fp16,
-    const float* d_compact_weights,
-    const int32_t* d_compact_token_idx,
-    void* d_out_fp16,
-    int m_compact,
-    int hidden_size,
-    cudaStream_t stream) {
-    if (m_compact < 0 || hidden_size <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (d_w2_raw_fp16 == nullptr || d_compact_token_idx == nullptr || d_out_fp16 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (m_compact == 0) {
-        return SM75_OK;
-    }
-
+    const void* d_w2_raw_fp16, const float* d_compact_weights, const int32_t* d_compact_token_idx,
+    void* d_out_fp16, int m_compact, int hidden_size, cudaStream_t stream) {
+    if (m_compact < 0 || hidden_size <= 0) return SM75_ERR_INVALID_ARG;
+    if (d_w2_raw_fp16 == nullptr || d_compact_token_idx == nullptr || d_out_fp16 == nullptr) return SM75_ERR_INVALID_ARG;
+    if (m_compact == 0) return SM75_OK;
     const unsigned int gx = static_cast<unsigned int>(m_compact);
     if ((hidden_size & 7) == 0 && is_aligned_16(d_w2_raw_fp16) && is_aligned_16(d_out_fp16)) {
         const int32_t hidden_vec8 = hidden_size >> 3;
         const unsigned int gy = static_cast<unsigned int>((hidden_vec8 + 255) / 256);
         moe_scatter_add_weighted_compact_vec8_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
-            reinterpret_cast<const uint4*>(d_w2_raw_fp16),
-            d_compact_weights,
-            d_compact_token_idx,
-            reinterpret_cast<__half2*>(d_out_fp16),
-            m_compact,
-            hidden_vec8);
+            reinterpret_cast<const uint4*>(d_w2_raw_fp16), d_compact_weights, d_compact_token_idx,
+            reinterpret_cast<__half2*>(d_out_fp16), m_compact, hidden_vec8);
     } else if ((hidden_size & 1) == 0 && is_aligned_4(d_w2_raw_fp16) && is_aligned_4(d_out_fp16)) {
         const int32_t hidden_h2 = hidden_size >> 1;
         const unsigned int gy = static_cast<unsigned int>((hidden_h2 + 255) / 256);
         moe_scatter_add_weighted_compact_half2_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
-            reinterpret_cast<const __half2*>(d_w2_raw_fp16),
-            d_compact_weights,
-            d_compact_token_idx,
-            reinterpret_cast<__half2*>(d_out_fp16),
-            m_compact,
-            hidden_h2);
+            reinterpret_cast<const __half2*>(d_w2_raw_fp16), d_compact_weights, d_compact_token_idx,
+            reinterpret_cast<__half2*>(d_out_fp16), m_compact, hidden_h2);
     } else {
         const unsigned int gy = static_cast<unsigned int>((hidden_size + 255) / 256);
         moe_scatter_add_weighted_compact_scalar_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(d_w2_raw_fp16),
-            d_compact_weights,
-            d_compact_token_idx,
-            reinterpret_cast<__half*>(d_out_fp16),
-            m_compact,
-            hidden_size);
+            reinterpret_cast<const __half*>(d_w2_raw_fp16), d_compact_weights, d_compact_token_idx,
+            reinterpret_cast<__half*>(d_out_fp16), m_compact, hidden_size);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_quantize_per_row_i8_fp16(
-    const void* d_x_fp16,
-    int8_t* d_x_i8,
-    float* d_row_scale_f32,
-    int32_t m,
-    int32_t k,
-    Sm75Stream stream) {
-    if (m < 0 || k <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (d_x_fp16 == nullptr || d_x_i8 == nullptr || d_row_scale_f32 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (m == 0) {
-        return SM75_OK;
-    }
-
+    const void* d_x_fp16, int8_t* d_x_i8, float* d_row_scale_f32, int32_t m, int32_t k, Sm75Stream stream) {
+    if (m < 0 || k <= 0) return SM75_ERR_INVALID_ARG;
+    if (d_x_fp16 == nullptr || d_x_i8 == nullptr || d_row_scale_f32 == nullptr) return SM75_ERR_INVALID_ARG;
+    if (m == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const unsigned int gx = static_cast<unsigned int>(m);
-    if ((k & 7) == 0 && is_aligned_16(d_x_fp16) && is_aligned_8(d_x_i8)) {
+    if ((k & 7) == 0 && is_aligned_16(d_x_fp16) && is_aligned_8(d_x_i8))
         quantize_per_row_i8_fp16_vec8_kernel<<<gx, 256, 0, cu_stream>>>(
-            reinterpret_cast<const uint4*>(d_x_fp16),
-            reinterpret_cast<uint2*>(d_x_i8),
-            d_row_scale_f32,
-            m,
-            k >> 3);
-    } else {
+            reinterpret_cast<const uint4*>(d_x_fp16), reinterpret_cast<uint2*>(d_x_i8), d_row_scale_f32, m, k >> 3);
+    else
         quantize_per_row_i8_fp16_scalar_kernel<<<gx, 256, 0, cu_stream>>>(
-            reinterpret_cast<const __half*>(d_x_fp16),
-            d_x_i8,
-            d_row_scale_f32,
-            m,
-            k);
-    }
-
+            reinterpret_cast<const __half*>(d_x_fp16), d_x_i8, d_row_scale_f32, m, k);
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 extern "C" Sm75Status sm75_dequant_i32_per_row_col_to_fp16(
-    const int32_t* d_c_i32,
-    const float* d_row_scale_f32,
-    const float* d_col_scale_f32,
-    void* d_out_fp16,
-    int32_t m,
-    int32_t n,
-    Sm75Stream stream) {
-    if (m < 0 || n <= 0) {
+    const int32_t* d_c_i32, const float* d_row_scale_f32, const float* d_col_scale_f32,
+    void* d_out_fp16, int32_t m, int32_t n, Sm75Stream stream) {
+    if (m < 0 || n <= 0) return SM75_ERR_INVALID_ARG;
+    if (d_c_i32 == nullptr || d_row_scale_f32 == nullptr || d_col_scale_f32 == nullptr || d_out_fp16 == nullptr)
         return SM75_ERR_INVALID_ARG;
-    }
-    if (d_c_i32 == nullptr || d_row_scale_f32 == nullptr ||
-        d_col_scale_f32 == nullptr || d_out_fp16 == nullptr) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (m == 0) {
-        return SM75_OK;
-    }
-
+    if (m == 0) return SM75_OK;
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    if ((n & 3) == 0 &&
-        is_aligned_16(d_c_i32) &&
-        is_aligned_16(d_col_scale_f32) &&
-        is_aligned_8(d_out_fp16)) {
+    if ((n & 3) == 0 && is_aligned_16(d_c_i32) && is_aligned_16(d_col_scale_f32) && is_aligned_8(d_out_fp16)) {
         const int32_t n_v4 = n >> 2;
-        const int64_t total_v4 = static_cast<int64_t>(m) * static_cast<int64_t>(n_v4);
-        const int64_t blocks = (total_v4 + 255) / 256;
+        const int64_t blocks = (static_cast<int64_t>(m) * static_cast<int64_t>(n_v4) + 255) / 256;
         const unsigned int gx = static_cast<unsigned int>(blocks <= 65535 ? blocks : 65535);
         dequant_i32_per_row_col_to_fp16_vec4_kernel<<<gx, 256, 0, cu_stream>>>(
-            reinterpret_cast<const int4*>(d_c_i32),
-            d_row_scale_f32,
-            reinterpret_cast<const float4*>(d_col_scale_f32),
-            reinterpret_cast<uint2*>(d_out_fp16),
-            total_v4,
-            n_v4);
+            reinterpret_cast<const int4*>(d_c_i32), d_row_scale_f32, reinterpret_cast<const float4*>(d_col_scale_f32),
+            reinterpret_cast<uint2*>(d_out_fp16), static_cast<int64_t>(m) * static_cast<int64_t>(n_v4), n_v4);
     } else {
         const int64_t total_elems = static_cast<int64_t>(m) * static_cast<int64_t>(n);
         const int64_t blocks = (total_elems + 255) / 256;
         const unsigned int gx = static_cast<unsigned int>(blocks <= 65535 ? blocks : 65535);
         dequant_i32_per_row_col_to_fp16_scalar_kernel<<<gx, 256, 0, cu_stream>>>(
-            d_c_i32,
-            d_row_scale_f32,
-            d_col_scale_f32,
-            reinterpret_cast<__half*>(d_out_fp16),
-            total_elems,
-            n);
+            d_c_i32, d_row_scale_f32, d_col_scale_f32, reinterpret_cast<__half*>(d_out_fp16), total_elems, n);
     }
-
     return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 

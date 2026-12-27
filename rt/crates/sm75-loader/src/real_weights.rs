@@ -174,6 +174,8 @@ pub fn transform_humming_nvfp4_weight_scale(
 }
 
 /// Detected production checkpoint family and quantization format.
+/// Note: Phase 1 supports ModelOpt `MIXED_PRECISION` NVFP4 Muse-Glimmer checkpoints
+/// (`MuseGlimmerNvfp4`). Non-NVFP4 Muse-Glimmer formats (FP8 / INT4 / BF16) are reserved for Phase 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointKind {
@@ -181,6 +183,7 @@ pub enum CheckpointKind {
     Qwen4Fp8,
     Qwen38Fp8,
     Qwen38Nvfp4,
+    MuseGlimmerNvfp4,
     DSparkDraft,
     Unknown,
 }
@@ -192,6 +195,7 @@ impl CheckpointKind {
             Self::Qwen4Fp8 => "qwen4_fp8",
             Self::Qwen38Fp8 => "qwen38_fp8",
             Self::Qwen38Nvfp4 => "qwen38_nvfp4",
+            Self::MuseGlimmerNvfp4 => "muse_glimmer_nvfp4",
             Self::DSparkDraft => "dspark_draft",
             Self::Unknown => "unknown",
         }
@@ -205,6 +209,10 @@ impl CheckpointKind {
         matches!(self, Self::Qwen38Fp8 | Self::Qwen38Nvfp4)
     }
 
+    pub fn is_muse_glimmer(self) -> bool {
+        matches!(self, Self::MuseGlimmerNvfp4)
+    }
+
     pub fn is_draft(self) -> bool {
         matches!(self, Self::DSparkDraft)
     }
@@ -214,7 +222,10 @@ impl CheckpointKind {
     }
 
     pub fn uses_nvfp4_weights(self) -> bool {
-        matches!(self, Self::Qwen4Nvfp4 | Self::Qwen38Nvfp4)
+        matches!(
+            self,
+            Self::Qwen4Nvfp4 | Self::Qwen38Nvfp4 | Self::MuseGlimmerNvfp4
+        )
     }
 }
 
@@ -1029,6 +1040,13 @@ impl RealCheckpointInspector {
             Some("model.visual.".to_string())
         } else if self.tensor_names().any(|n| n.starts_with("visual.")) {
             Some("visual.".to_string())
+        } else if self
+            .tensor_names()
+            .any(|n| n.starts_with("model.vision_tower."))
+        {
+            Some("model.vision_tower.".to_string())
+        } else if self.tensor_names().any(|n| n.starts_with("vision_tower.")) {
+            Some("vision_tower.".to_string())
         } else {
             None
         };
@@ -1095,7 +1113,11 @@ impl RealCheckpointInspector {
             }
             if let Some(ref vp) = visual_prefix {
                 let blocks_prefix = format!("{vp}blocks.");
-                if let Some(rest) = name.strip_prefix(&blocks_prefix) {
+                let layers_vis_prefix = format!("{vp}layers.");
+                if let Some(rest) = name
+                    .strip_prefix(&blocks_prefix)
+                    .or_else(|| name.strip_prefix(&layers_vis_prefix))
+                {
                     if let Some((blk_str, _)) = rest.split_once('.') {
                         if let Ok(bidx) = blk_str.parse::<usize>() {
                             vision_blocks.insert(bidx);
@@ -1186,8 +1208,15 @@ impl RealCheckpointInspector {
         let mlp0_gate_dtype = self.tensor_meta(&mlp0_gate_w).map(|m| m.dtype);
         let lm_head_s2_name = "lm_head.weight_scale_2".to_string();
 
-        // Check `config.json` hints for DSparkDraftModel (`model_type="qwen3"`, 5L full_attention).
+        // Check `config.json` hints for Muse-Glimmer NVFP4 (`modelopt` + `NVFP4` / `W4A16_NVFP4`)
+        // and DSparkDraftModel (`model_type="qwen3"`, 5L full_attention).
         let cfg_text = self.read_config_json().ok().flatten();
+        let hf_quant_text = self.read_hf_quant_config_json().ok().flatten();
+        let (is_muse_model, is_muse_modelopt_nvfp4) =
+            parse_muse_config_flags(cfg_text.as_deref(), hf_quant_text.as_deref());
+        let muse_gate_proj_name =
+            "model.language_model.layers.0.self_attn.gate_proj.weight".to_string();
+        let has_muse_gate_proj = self.has_tensor(&muse_gate_proj_name);
         let cfg_is_dspark = cfg_text
             .as_deref()
             .map(|raw| {
@@ -1221,7 +1250,24 @@ impl RealCheckpointInspector {
             || dense_weight_dtype == Some(SafeDType::F8E4M3)
             || mlp0_gate_dtype == Some(SafeDType::F8E4M3);
 
-        let kind = if has_moe_experts || has_hc_gated_residual {
+        let kind = if is_muse_model {
+            if is_muse_modelopt_nvfp4 && has_muse_gate_proj {
+                CheckpointKind::MuseGlimmerNvfp4
+            } else if !is_muse_modelopt_nvfp4 {
+                tracing::warn!(
+                    model_dir = %self.model_dir.display(),
+                    "Detected Muse-Glimmer checkpoint, but only ModelOpt MIXED_PRECISION NVFP4 checkpoints are supported in Phase 1; non-NVFP4 variants (FP8/INT4/BF16) are reserved for Phase 2."
+                );
+                CheckpointKind::Unknown
+            } else {
+                tracing::warn!(
+                    model_dir = %self.model_dir.display(),
+                    missing = %muse_gate_proj_name,
+                    "Detected Muse-Glimmer ModelOpt NVFP4 config, but required attention gate tensor is missing."
+                );
+                CheckpointKind::Unknown
+            }
+        } else if has_moe_experts || has_hc_gated_residual {
             if self.has_tensor(&moe_exp0_gate_s2) || moe_weight_dtype == Some(SafeDType::U8) {
                 CheckpointKind::Qwen4Nvfp4
             } else if self.has_tensor(&moe_exp0_gate_sinv)
@@ -1252,18 +1298,32 @@ impl RealCheckpointInspector {
         let mut vis_pos_name = None;
         let mut vis_blk0_qkv = None;
         if let Some(ref vp) = visual_prefix {
-            let pos_n = format!("{vp}pos_embed.weight");
-            let qkv_n = format!("{vp}blocks.0.attn.qkv.weight");
-            if let Some(meta) = self.tensor_meta(&pos_n) {
-                vision_pos_embed_shape = Some(meta.shape.clone());
-                has_vision_encoder = self.has_tensor(&qkv_n) || !vision_blocks.is_empty();
+            if vp.ends_with("vision_tower.") {
+                let layer0_prefix = format!("{vp}layers.0.");
+                let patch_prefix = format!("{vp}patch_embedder.");
+                has_vision_encoder = self
+                    .tensor_names()
+                    .any(|n| n.starts_with(&layer0_prefix) || n.starts_with(&patch_prefix));
+                let pos_n = format!("{vp}pos_embed.weight");
+                if let Some(meta) = self.tensor_meta(&pos_n) {
+                    vision_pos_embed_shape = Some(meta.shape.clone());
+                    vis_pos_name = Some(pos_n);
+                }
+            } else {
+                let pos_n = format!("{vp}pos_embed.weight");
+                let qkv_n = format!("{vp}blocks.0.attn.qkv.weight");
+                if let Some(meta) = self.tensor_meta(&pos_n) {
+                    vision_pos_embed_shape = Some(meta.shape.clone());
+                    has_vision_encoder = self.has_tensor(&qkv_n) || !vision_blocks.is_empty();
+                }
+                vis_pos_name = Some(pos_n);
+                vis_blk0_qkv = Some(qkv_n);
             }
-            vis_pos_name = Some(pos_n);
-            vis_blk0_qkv = Some(qkv_n);
         }
 
         // Build structured `RealLayerBindingSummary`.
         let mut summary = RealLayerBindingSummary::default();
+        let mut extra_missing: Vec<String> = Vec::new();
         let mut check_tensor = |role: &str, name: &str, required: bool| {
             if let Some(meta) = self.tensor_meta(name) {
                 summary.verified_key_tensors.push(TensorCheckRecord {
@@ -1290,9 +1350,10 @@ impl RealCheckpointInspector {
         };
 
         let is_dspark = kind == CheckpointKind::DSparkDraft;
+        let is_muse_glimmer = kind == CheckpointKind::MuseGlimmerNvfp4;
         check_tensor("embed_tokens", &embed_name, !is_dspark);
         check_tensor("lm_head", &lm_head_name, false);
-        if !is_dspark {
+        if !is_dspark && !is_muse_model {
             check_tensor("layer0.gdn.in_proj_qkv", &gdn_qkv_name, true);
             check_tensor("layer0.gdn.A_log", &gdn_alog_name, true);
             check_tensor("layer0.gdn.dt_bias", &gdn_dt_name, true);
@@ -1398,6 +1459,33 @@ impl RealCheckpointInspector {
                 check_tensor("layer0.mlp.gate_proj.weight_scale_2", &mlp0_gate_s2, false);
                 check_tensor("lm_head.weight_scale_2", &lm_head_s2_name, false);
             }
+        } else if is_muse_glimmer {
+            check_tensor("layer0.self_attn.gate_proj", &muse_gate_proj_name, true);
+            check_tensor("layer0.self_attn.q_proj", &l0_self_q_name, false);
+            check_tensor("layer0.self_attn.k_proj", &l0_self_k_name, false);
+            check_tensor(
+                "layer0.self_attn.v_proj",
+                &format!("{lm_prefix}layers.0.self_attn.v_proj.weight"),
+                false,
+            );
+            check_tensor(
+                "layer0.self_attn.o_proj",
+                &format!("{lm_prefix}layers.0.self_attn.o_proj.weight"),
+                false,
+            );
+            check_tensor("layer0.mlp.gate_proj", &mlp0_gate_w, false);
+            check_tensor("layer0.mlp.gate_proj.weight_scale", &mlp0_gate_s, false);
+            check_tensor("layer0.mlp.gate_proj.weight_scale_2", &mlp0_gate_s2, false);
+        } else if is_muse_model {
+            if is_muse_modelopt_nvfp4 {
+                check_tensor("layer0.self_attn.gate_proj", &muse_gate_proj_name, true);
+            } else {
+                // Phase 2 placeholder: surface readable error when non-NVFP4 Muse-Glimmer is loaded.
+                extra_missing.push(
+                    "unsupported_muse_glimmer_quant: only ModelOpt MIXED_PRECISION NVFP4 checkpoints are supported in Phase 1 (FP8/INT4/BF16 deferred to Phase 2)"
+                        .to_string(),
+                );
+            }
         } else if is_dspark {
             check_tensor("layer0.self_attn.q_proj", &l0_self_q_name, true);
             check_tensor("layer0.self_attn.k_proj", &l0_self_k_name, true);
@@ -1425,6 +1513,7 @@ impl RealCheckpointInspector {
         if let Some(ref qkv_n) = vis_blk0_qkv {
             check_tensor("visual.blocks.0.attn.qkv", qkv_n, false);
         }
+        summary.missing_expected_tensors.extend(extra_missing);
 
         DetectedCheckpoint {
             kind,
@@ -1456,6 +1545,196 @@ impl RealCheckpointInspector {
             layer_binding_summary: summary,
         }
     }
+}
+
+const AUDIO_TOWER_TENSOR_PREFIXES: &[&str] = &[
+    "model.audio.",
+    "audio_tower.",
+    "model.audio_tower.",
+    "thinker.audio_tower.",
+    "audio_encoder.",
+];
+
+fn is_audio_tower_tensor_key(name: &str) -> bool {
+    AUDIO_TOWER_TENSOR_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn config_json_has_audio_tower(val: &serde_json::Value) -> bool {
+    let check_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> bool {
+        if obj
+            .get("audio_config")
+            .and_then(serde_json::Value::as_object)
+            .is_some()
+        {
+            return true;
+        }
+        if obj
+            .get("audio_token_id")
+            .is_some_and(serde_json::Value::is_number)
+        {
+            return true;
+        }
+        false
+    };
+    let Some(root) = val.as_object() else {
+        return false;
+    };
+    if check_obj(root) {
+        return true;
+    }
+    if let Some(thinker) = root
+        .get("thinker_config")
+        .and_then(serde_json::Value::as_object)
+    {
+        if check_obj(thinker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn safetensors_header_has_audio_key(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len_u64 = u64::from_le_bytes(len_buf);
+    let Ok(header_len) = usize::try_from(header_len_u64) else {
+        return false;
+    };
+    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+        return false;
+    }
+    let mut hdr = vec![0u8; header_len];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&hdr) else {
+        return false;
+    };
+    val.as_object().is_some_and(|obj| {
+        obj.keys()
+            .any(|k| k != "__metadata__" && is_audio_tower_tensor_key(k))
+    })
+}
+
+/// Probe whether a checkpoint directory (or single `.safetensors` file) carries an audio tower.
+///
+/// Returns `true` ONLY if:
+/// (a) `config.json` contains a non-null JSON object `audio_config` or numeric `audio_token_id`, OR
+/// (b) `model.safetensors.index.json` (or single `model.safetensors` header) contains any tensor
+///     key starting with `model.audio.`, `audio_tower.`, `model.audio_tower.`,
+///     `thinker.audio_tower.`, or `audio_encoder.`.
+pub fn probe_audio_tower_presence(model_dir: &Path) -> bool {
+    if !model_dir.exists() {
+        return false;
+    }
+    if model_dir.is_file() {
+        return safetensors_header_has_audio_key(model_dir);
+    }
+
+    let config_path = model_dir.join("config.json");
+    if config_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&config_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if config_json_has_audio_tower(&val) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let index_path = model_dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&index_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if val
+                    .get("weight_map")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|wmap| wmap.keys().any(|k| is_audio_tower_tensor_key(k)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let single_path = model_dir.join("model.safetensors");
+    if single_path.is_file() && safetensors_header_has_audio_key(&single_path) {
+        return true;
+    }
+
+    false
+}
+
+fn json_contains_nvfp4(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            let up = s.to_ascii_uppercase();
+            up.contains("NVFP4") || up.contains("W4A16_NVFP4")
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(json_contains_nvfp4),
+        serde_json::Value::Object(map) => map.values().any(json_contains_nvfp4),
+        _ => false,
+    }
+}
+
+fn parse_muse_config_flags(cfg_text: Option<&str>, hf_quant_text: Option<&str>) -> (bool, bool) {
+    let Some(raw) = cfg_text else {
+        return (false, false);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (false, false);
+    };
+    let top_model_type = val.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+    let text_model_type = val
+        .get("text_config")
+        .and_then(|tc| tc.get("model_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_muse_arch = val
+        .get("architectures")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|s| s.contains("MuseGlimmerForConditionalGeneration") || s.contains("MuseGlimmer"))
+        })
+        .unwrap_or(false);
+    let is_muse_model = top_model_type == "muse_glimmer"
+        || top_model_type == "muse_glimmer_text"
+        || text_model_type == "muse_glimmer"
+        || text_model_type == "muse_glimmer_text"
+        || is_muse_arch;
+    if !is_muse_model {
+        return (false, false);
+    }
+
+    let hf_q_val = hf_quant_text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let qc = val
+        .get("quantization_config")
+        .or_else(|| val.get("text_config").and_then(|tc| tc.get("quantization_config")))
+        .or(hf_q_val.as_ref());
+    let Some(qc) = qc else {
+        return (true, false);
+    };
+    let quant_method_ok = qc
+        .get("quant_method")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("modelopt"))
+        .unwrap_or(false);
+    let has_nvfp4 = qc
+        .get("quantized_layers")
+        .map(json_contains_nvfp4)
+        .unwrap_or(false)
+        || qc.get("quant_algo").map(json_contains_nvfp4).unwrap_or(false);
+    (true, quant_method_ok && has_nvfp4)
 }
 
 fn convert_raw_bytes_to_f16(name: &str, raw: &[u8], dtype: SafeDType) -> Result<Vec<u16>> {
@@ -1991,5 +2270,308 @@ mod tests {
         assert_eq!(unsafe { raw.as_bytes() }, &ple_bytes[..]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lazy_mmap_inspector_detects_muse_glimmer_nvfp4_and_flags_non_nvfp4() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sm75_real_weights_muse_nvfp4_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let embed_bf16 = f32_to_bf16_le(&vec![0.1f32; 8 * 8]);
+        let gate_bf16 = f32_to_bf16_le(&vec![0.05f32; 8 * 8]);
+        let nvfp4_w = vec![0x21u8; 8 * 4];
+        let nvfp4_s = vec![0x38u8; 8];
+        let nvfp4_s2 = [0.5f32];
+        let shard = encode_safetensors_bytes(
+            &[
+                (
+                    "model.language_model.embed_tokens.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &embed_bf16,
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.gate_proj.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &gate_bf16,
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    SafeDType::U8,
+                    &[8, 4],
+                    &nvfp4_w,
+                ),
+                (
+                    "model.language_model.layers.0.mlp.gate_proj.weight",
+                    SafeDType::U8,
+                    &[8, 4],
+                    &nvfp4_w,
+                ),
+                (
+                    "model.language_model.layers.0.mlp.gate_proj.weight_scale",
+                    SafeDType::F8E4M3,
+                    &[8, 1],
+                    &nvfp4_s,
+                ),
+                (
+                    "model.language_model.layers.0.mlp.gate_proj.weight_scale_2",
+                    SafeDType::F32,
+                    &[],
+                    bytemuck::cast_slice(&nvfp4_s2),
+                ),
+            ],
+            None,
+        );
+        std::fs::write(tmp_dir.join("model.safetensors"), &shard).unwrap();
+
+        let cfg_nvfp4 = serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.gate_proj": {"quant_algo": "W4A16_NVFP4"},
+                    "model.language_model.layers.0.self_attn.q_proj": "NVFP4"
+                }
+            }
+        });
+        std::fs::write(
+            tmp_dir.join("config.json"),
+            serde_json::to_string(&cfg_nvfp4).unwrap(),
+        )
+        .unwrap();
+
+        let insp = RealCheckpointInspector::open(&tmp_dir).unwrap();
+        let det = insp.detect_model_arch();
+        assert_eq!(det.kind, CheckpointKind::MuseGlimmerNvfp4);
+        assert!(det.kind.is_muse_glimmer());
+        assert!(det.kind.uses_nvfp4_weights());
+        assert_eq!(det.kind.as_str(), "muse_glimmer_nvfp4");
+        assert!(det.layer_binding_summary.missing_expected_tensors.is_empty());
+
+        // Non-NVFP4 Muse-Glimmer checkpoint (e.g. FP8) must NOT be misclassified as MuseGlimmerNvfp4.
+        let cfg_fp8 = serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_method": "fp8"
+            }
+        });
+        std::fs::write(
+            tmp_dir.join("config.json"),
+            serde_json::to_string(&cfg_fp8).unwrap(),
+        )
+        .unwrap();
+        let det_fp8 = insp.detect_model_arch();
+        assert_eq!(det_fp8.kind, CheckpointKind::Unknown);
+        assert!(!det_fp8.layer_binding_summary.missing_expected_tensors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lazy_mmap_inspector_detects_muse_glimmer_vision_tower() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sm75_real_weights_muse_vision_tower_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bf16 = f32_to_bf16_le(&vec![0.05f32; 8 * 8]);
+        let shard = encode_safetensors_bytes(
+            &[
+                (
+                    "model.language_model.embed_tokens.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.gate_proj.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+                (
+                    "model.vision_tower.patch_embedder.proj.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+                (
+                    "model.vision_tower.layers.0.self_attn.q_proj.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+                (
+                    "model.vision_adapter.fc1.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+                (
+                    "model.vision_projection.weight",
+                    SafeDType::BF16,
+                    &[8, 8],
+                    &bf16,
+                ),
+            ],
+            None,
+        );
+        std::fs::write(tmp_dir.join("model.safetensors"), &shard).unwrap();
+
+        let cfg_nvfp4 = serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.gate_proj": {"quant_algo": "W4A16_NVFP4"}
+                }
+            }
+        });
+        std::fs::write(
+            tmp_dir.join("config.json"),
+            serde_json::to_string(&cfg_nvfp4).unwrap(),
+        )
+        .unwrap();
+
+        let insp = RealCheckpointInspector::open(&tmp_dir).unwrap();
+        let det = insp.detect_model_arch();
+        assert_eq!(det.kind, CheckpointKind::MuseGlimmerNvfp4);
+        assert_eq!(det.visual_prefix.as_deref(), Some("model.vision_tower."));
+        assert!(det.has_vision_encoder);
+        assert_eq!(det.vision_block_count, 1);
+        assert!(det.layer_binding_summary.missing_expected_tensors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn probe_audio_tower_presence_distinguishes_vision_only_and_audio_checkpoints() {
+        let base = std::env::temp_dir().join(format!(
+            "sm75_probe_audio_tower_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Qwen4-35B-A3B vision-only checkpoint (audio_token_id: null, no audio tensors) -> false
+        let vis_dir = base.join("qwen4_vision_only");
+        std::fs::create_dir_all(&vis_dir).unwrap();
+        let vis_cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "audio_token_id": null,
+            "audio_config": null,
+            "vision_config": {"depth": 27}
+        });
+        std::fs::write(
+            vis_dir.join("config.json"),
+            serde_json::to_string(&vis_cfg).unwrap(),
+        )
+        .unwrap();
+        let vis_idx = serde_json::json!({
+            "metadata": {"total_size": 128},
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001.safetensors",
+                "model.visual.blocks.0.attn.qkv.weight": "model-00001.safetensors",
+                "mtp.layers.0.self_attn.q_proj.weight": "model-00001.safetensors",
+                "lm_head.weight": "model-00001.safetensors"
+            }
+        });
+        std::fs::write(
+            vis_dir.join("model.safetensors.index.json"),
+            serde_json::to_string(&vis_idx).unwrap(),
+        )
+        .unwrap();
+        assert!(!probe_audio_tower_presence(&vis_dir));
+
+        // 2. Audio checkpoint via non-null JSON object `audio_config` in config.json -> true
+        let cfg_obj_dir = base.join("omni_audio_config");
+        std::fs::create_dir_all(&cfg_obj_dir).unwrap();
+        let audio_cfg = serde_json::json!({
+            "model_type": "qwen_omni",
+            "audio_config": {"d_model": 1280, "encoder_layers": 32},
+            "audio_token_id": null
+        });
+        std::fs::write(
+            cfg_obj_dir.join("config.json"),
+            serde_json::to_string(&audio_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(probe_audio_tower_presence(&cfg_obj_dir));
+
+        // 3. Audio checkpoint via numeric `audio_token_id` in config.json -> true
+        let cfg_tok_dir = base.join("omni_audio_token_id");
+        std::fs::create_dir_all(&cfg_tok_dir).unwrap();
+        let audio_tok_cfg = serde_json::json!({
+            "model_type": "qwen_omni",
+            "audio_token_id": 248058
+        });
+        std::fs::write(
+            cfg_tok_dir.join("config.json"),
+            serde_json::to_string(&audio_tok_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(probe_audio_tower_presence(&cfg_tok_dir));
+
+        // 4. Audio checkpoint via sharded index tensor key prefix (`thinker.audio_tower.*`) -> true
+        let idx_audio_dir = base.join("omni_index_audio");
+        std::fs::create_dir_all(&idx_audio_dir).unwrap();
+        std::fs::write(
+            idx_audio_dir.join("config.json"),
+            serde_json::to_string(&vis_cfg).unwrap(),
+        )
+        .unwrap();
+        let audio_idx = serde_json::json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001.safetensors",
+                "thinker.audio_tower.conv1.weight": "model-00002.safetensors"
+            }
+        });
+        std::fs::write(
+            idx_audio_dir.join("model.safetensors.index.json"),
+            serde_json::to_string(&audio_idx).unwrap(),
+        )
+        .unwrap();
+        assert!(probe_audio_tower_presence(&idx_audio_dir));
+
+        // 5. Single `model.safetensors` header check: audio prefix -> true, vision-only -> false
+        let single_audio_dir = base.join("single_audio");
+        std::fs::create_dir_all(&single_audio_dir).unwrap();
+        let dummy_bf16 = f32_to_bf16_le(&[0.1, 0.2, 0.3, 0.4]);
+        let audio_shard = encode_safetensors_bytes(
+            &[(
+                "model.audio_tower.layers.0.self_attn.q_proj.weight",
+                SafeDType::BF16,
+                &[2, 2],
+                &dummy_bf16,
+            )],
+            None,
+        );
+        std::fs::write(single_audio_dir.join("model.safetensors"), &audio_shard).unwrap();
+        assert!(probe_audio_tower_presence(&single_audio_dir));
+
+        let single_vis_dir = base.join("single_vision_only");
+        std::fs::create_dir_all(&single_vis_dir).unwrap();
+        let vis_shard = encode_safetensors_bytes(
+            &[(
+                "model.visual.blocks.0.attn.qkv.weight",
+                SafeDType::BF16,
+                &[2, 2],
+                &dummy_bf16,
+            )],
+            None,
+        );
+        std::fs::write(single_vis_dir.join("model.safetensors"), &vis_shard).unwrap();
+        assert!(!probe_audio_tower_presence(&single_vis_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

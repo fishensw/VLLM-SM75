@@ -29,6 +29,7 @@ Pure Python 3 stdlib (zero third-party dependencies).
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -95,6 +96,42 @@ LEGACY_CU_LOC_ALLOWLIST: dict[str, int] = {
     "csrc/kernels/gdn_spec_ops.cu": 3786,
     "csrc/kernels/common_ops.cu": 1581,
 }
+
+# Contract C-403 required SM75 lossless prefill CUDA sources and exported C-ABI symbols.
+C403_REQUIRED_CU_SPECS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/qsa_sparse_bq2_sm75.cu": (
+        "sm75_qsa_plan_bq2_union_blocks",
+        "sm75_qsa_flash_bq2_g8_bn32_ptx",
+    ),
+    "csrc/kernels/moe_nvfp4_fp32_2cta_sm75.cu": (
+        "sm75_moe_nvfp4_gateup_bm64_fp32_2cta",
+        "sm75_moe_nvfp4_prefill_2cta_fp32_sm75",
+    ),
+}
+C403_REQUIRED_CU_KERNELS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/qsa_sparse_bq2_sm75.cu": (
+        "qsa_plan_bq2_union_blocks_kernel",
+        "qsa_flash_bq2_g8_bn32_ptx_kernel",
+    ),
+    "csrc/kernels/moe_nvfp4_fp32_2cta_sm75.cu": (
+        "moe_nvfp4_count_smem_2cta_kernel",
+        "moe_nvfp4_build_tiles_all64_kernel",
+        "moe_nvfp4_scatter_tasks_2cta_kernel",
+        "moe_nvfp4_gateup_bm64_fp32_2cta_kernel",
+        "moe_nvfp4_down_bm64_fp32_2cta_kernel",
+    ),
+}
+C403_REQUIRED_CABI_SYMBOLS: tuple[str, ...] = tuple(
+    sym for syms in C403_REQUIRED_CU_SPECS.values() for sym in syms
+)
+C403_REQUIRED_DEVICE_KERNELS: tuple[str, ...] = tuple(
+    k for ks in C403_REQUIRED_CU_KERNELS.values() for k in ks
+)
+C403_AOT_HEADER_REL = "csrc/include/sm75_aot.h"
+C403_BUILD_AOT_REL = "csrc/build_aot.py"
+C403_LOADER_RS_REL = "crates/sm75-aot-sys/src/loader.rs"
+NON_SM75_ARCH_RE = re.compile(r"\b(?:sm|compute)_(?!75\b)\d+\b", re.IGNORECASE)
+CUDA_ARCH_MACRO_CMP_RE = re.compile(r"\b__CUDA_ARCH__\s*(?:==|!=|<=|>=|<|>)\s*(\d+)\b")
 
 # Only FFI boundary crates are permitted to declare bare `extern "C"` blocks/signatures.
 ALLOWED_EXTERN_C_CRATES = frozenset({
@@ -554,6 +591,7 @@ def evaluate_resource_usage(
     smem_warn_bytes: int = SM75_SMEM_WARN_BYTES,
     fail_on_smem_warn: bool = False,
     strict_max_local_bytes: int | None = None,
+    required_kernels: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Validate parsed cuobjdump resource usage against SM75 zero-spill & SMEM gates."""
     detected_archs = parse_resource_usage_archs(cuobjdump_stdout)
@@ -579,8 +617,13 @@ def evaluate_resource_usage(
             "violations": [],
             "smem_violations": [],
             "smem_warnings": [],
+            "missing_required_kernels": list(required_kernels),
             "warnings": [],
         }
+
+    missing_required_kernels = [
+        req for req in required_kernels if not any(req in k["func"] for k in kernels)
+    ]
 
     local_violations = (
         [
@@ -626,6 +669,11 @@ def evaluate_resource_usage(
         suffix = " (forbidden sm_70 detected)" if has_sm_70 else ""
         err_parts.append(
             f"resource-usage arch mismatch: expected ['sm_75'], got {detected_archs}{suffix}"
+        )
+    if missing_required_kernels:
+        err_parts.append(
+            f"{len(missing_required_kernels)} required kernel(s) missing from resource dump: "
+            + ", ".join(missing_required_kernels)
         )
     if local_violations:
         sample = "; ".join(format_kernel_violation(v) for v in local_violations[:3])
@@ -676,6 +724,7 @@ def evaluate_resource_usage(
         "smem_violations": smem_violations[:20],
         "smem_warning_count": len(smem_warnings),
         "smem_warnings": smem_warnings[:20],
+        "missing_required_kernels": missing_required_kernels,
         "warnings": warnings,
         "error": None if passed else " | ".join(err_parts),
     }
@@ -690,6 +739,7 @@ def check_zero_spill(
     max_smem_bytes: int = SM75_MAX_STATIC_SMEM_BYTES,
     smem_warn_bytes: int = SM75_SMEM_WARN_BYTES,
     fail_on_smem_warn: bool = False,
+    required_kernels: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if max_local_bytes is not None:
         max_spill_bytes = max_local_bytes
@@ -709,6 +759,7 @@ def check_zero_spill(
             "violations": [],
             "smem_violations": [],
             "smem_warnings": [],
+            "missing_required_kernels": list(required_kernels),
             "warnings": [],
         }
     proc = subprocess.run(
@@ -732,6 +783,7 @@ def check_zero_spill(
             "violations": [],
             "smem_violations": [],
             "smem_warnings": [],
+            "missing_required_kernels": list(required_kernels),
             "warnings": [],
         }
     return evaluate_resource_usage(
@@ -742,7 +794,69 @@ def check_zero_spill(
         smem_warn_bytes=smem_warn_bytes,
         fail_on_smem_warn=fail_on_smem_warn,
         strict_max_local_bytes=strict_max_local_bytes,
+        required_kernels=required_kernels,
     )
+
+
+def parse_nm_defined_symbols(nm_stdout: str) -> set[str]:
+    """Extract defined symbol names (stripping any ELF version suffix) from `nm -D --defined-only`."""
+    symbols: set[str] = set()
+    for raw in nm_stdout.splitlines():
+        parts = raw.split()
+        if len(parts) < 2:
+            continue
+        sym = parts[-1].split("@@", 1)[0].split("@", 1)[0]
+        if sym:
+            symbols.add(sym)
+    return symbols
+
+
+def check_c403_binary_symbols(
+    so_path: Path,
+    required_symbols: tuple[str, ...] = C403_REQUIRED_CABI_SYMBOLS,
+) -> dict[str, Any]:
+    """Verify all C-403 C-ABI entrypoints are exported as defined dynamic symbols."""
+    if not so_path.is_file():
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "required_symbols": list(required_symbols),
+            "missing_symbols": list(required_symbols),
+            "error": f"file not found: {so_path}",
+        }
+    try:
+        proc = subprocess.run(
+            ["nm", "-D", "--defined-only", str(so_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "required_symbols": list(required_symbols),
+            "missing_symbols": list(required_symbols),
+            "error": f"nm invocation failed: {exc}",
+        }
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "required_symbols": list(required_symbols),
+            "missing_symbols": list(required_symbols),
+            "error": f"nm -D --defined-only failed (rc={proc.returncode}): {proc.stderr.strip()}",
+        }
+    defined = parse_nm_defined_symbols(proc.stdout)
+    missing = [sym for sym in required_symbols if sym not in defined]
+    passed = not missing
+    return {
+        "passed": passed,
+        "target": str(so_path),
+        "required_symbols": list(required_symbols),
+        "missing_symbols": missing,
+        "error": None if passed else f"missing C-403 exported C-ABI symbol(s): {', '.join(missing)}",
+    }
 
 
 def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
@@ -970,6 +1084,208 @@ def check_config_matrix(sm75_rt_bin: Path, timeout_sec: float = 30.0) -> dict[st
         "failed_count": len(profiles) - passed_count,
         "profiles": results,
         "error": None if all_ok else f"{len(profiles) - passed_count}/{len(profiles)} profiles failed",
+    }
+
+
+def _strip_c_comments(text: str) -> str:
+    """Replace C/C++/CUDA line and block comments with spaces, preserving newlines and literals."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = i + 2 if i + 1 < n else n
+            out.append(" ")
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(text[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_py_string_set(tree: ast.AST, var_name: str) -> set[str] | None:
+    """Extract constant string elements assigned to a top-level list/set/tuple in Python AST."""
+    for node in getattr(tree, "body", ()):
+        target_names: list[str] = []
+        value: ast.AST | None = None
+        if isinstance(node, ast.Assign):
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_names = [node.target.id]
+            value = node.value
+        if var_name not in target_names or not isinstance(value, (ast.List, ast.Set, ast.Tuple)):
+            continue
+        items: set[str] = set()
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                items.add(elt.value)
+        return items
+    return None
+
+
+def check_c403_kernel_contracts(
+    rt_root: Path,
+    *,
+    max_cu_loc: int = MAX_NEW_CU_LOC,
+    cu_loc_allowlist: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Verify static C-403 contracts: presence, <=1500 LOC, pure LF, sm_75-only, and 4 C-ABI symbols."""
+    if cu_loc_allowlist is None:
+        cu_loc_allowlist = LEGACY_CU_LOC_ALLOWLIST
+
+    missing_files: list[str] = []
+    missing_symbols: list[str] = []
+    missing_kernels: list[str] = []
+    arch_violations: list[str] = []
+    loc_violations: list[str] = []
+    cr_violations: list[str] = []
+    wiring_errors: list[str] = []
+    cu_metrics: dict[str, dict[str, Any]] = {}
+
+    for rel_cu, symbols in C403_REQUIRED_CU_SPECS.items():
+        if rel_cu in cu_loc_allowlist:
+            wiring_errors.append(f"{rel_cu} must not be allowlisted in LEGACY_CU_LOC_ALLOWLIST")
+        cu_path = rt_root / rel_cu
+        if not cu_path.is_file():
+            missing_files.append(rel_cu)
+            continue
+        data = cu_path.read_bytes()
+        loc = len(data.splitlines())
+        cu_metrics[rel_cu] = {"loc": loc, "limit": max_cu_loc, "symbols": list(symbols)}
+        if b"\r" in data:
+            cr_violations.append(rel_cu)
+        if loc > max_cu_loc:
+            loc_violations.append(f"{rel_cu}={loc}>{max_cu_loc}")
+        stripped = _strip_c_comments(data.decode("utf-8", errors="replace"))
+        for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(stripped))):
+            arch_violations.append(f"{rel_cu}: forbidden arch token {bad_arch}")
+        for m in CUDA_ARCH_MACRO_CMP_RE.finditer(stripped):
+            if m.group(1) != "750":
+                arch_violations.append(f"{rel_cu}: non-SM75 __CUDA_ARCH__ check {m.group(0)}")
+        for sym in symbols:
+            pat = re.compile(rf'\bextern\s+"C"\s+Sm75Status\s+{re.escape(sym)}\s*\(')
+            if not pat.search(stripped):
+                missing_symbols.append(f"{rel_cu}:{sym}")
+        for kname in C403_REQUIRED_CU_KERNELS.get(rel_cu, ()):
+            kpat = re.compile(rf"\bvoid\s+{re.escape(kname)}\s*\(")
+            if not kpat.search(stripped):
+                missing_kernels.append(f"{rel_cu}:{kname}")
+
+    hdr_path = rt_root / C403_AOT_HEADER_REL
+    if not hdr_path.is_file():
+        missing_files.append(C403_AOT_HEADER_REL)
+    else:
+        hdr_data = hdr_path.read_bytes()
+        if b"\r" in hdr_data:
+            cr_violations.append(C403_AOT_HEADER_REL)
+        hdr_stripped = _strip_c_comments(hdr_data.decode("utf-8", errors="replace"))
+        for sym in C403_REQUIRED_CABI_SYMBOLS:
+            if not re.search(rf"\bSm75Status\s+{re.escape(sym)}\s*\(", hdr_stripped):
+                missing_symbols.append(f"{C403_AOT_HEADER_REL}:{sym}")
+
+    build_path = rt_root / C403_BUILD_AOT_REL
+    if not build_path.is_file():
+        missing_files.append(C403_BUILD_AOT_REL)
+    else:
+        build_data = build_path.read_bytes()
+        if b"\r" in build_data:
+            cr_violations.append(C403_BUILD_AOT_REL)
+        build_text = build_data.decode("utf-8", errors="replace")
+        try:
+            tree = ast.parse(build_text, filename=str(build_path))
+        except SyntaxError as exc:
+            wiring_errors.append(f"{C403_BUILD_AOT_REL}: syntax error: {exc}")
+            tree = None
+        if tree is not None:
+            sources = _extract_py_string_set(tree, "SOURCES")
+            strict_sources = _extract_py_string_set(tree, "STRICT_IEEE_SOURCES")
+            if sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing top-level SOURCES list")
+            if strict_sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing top-level STRICT_IEEE_SOURCES set")
+            for rel_cu in C403_REQUIRED_CU_SPECS:
+                cu_name = Path(rel_cu).name
+                if sources is not None and cu_name not in sources:
+                    wiring_errors.append(f"{C403_BUILD_AOT_REL}: SOURCES missing {cu_name}")
+                if strict_sources is not None and cu_name not in strict_sources:
+                    wiring_errors.append(f"{C403_BUILD_AOT_REL}: STRICT_IEEE_SOURCES missing {cu_name}")
+            str_constants = [
+                n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            ]
+            if not any("arch=compute_75,code=sm_75" in s for s in str_constants):
+                arch_violations.append(f"{C403_BUILD_AOT_REL}: missing -gencode=arch=compute_75,code=sm_75")
+            for s in str_constants:
+                for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(s))):
+                    arch_violations.append(f"{C403_BUILD_AOT_REL}: forbidden arch token {bad_arch}")
+
+    loader_path = rt_root / C403_LOADER_RS_REL
+    if not loader_path.is_file():
+        missing_files.append(C403_LOADER_RS_REL)
+    else:
+        loader_data = loader_path.read_bytes()
+        if b"\r" in loader_data:
+            cr_violations.append(C403_LOADER_RS_REL)
+        loader_stripped = _strip_rust_comments(loader_data.decode("utf-8", errors="replace"))
+        for sym in C403_REQUIRED_CABI_SYMBOLS:
+            if f'b"{sym}\\0"' not in loader_stripped:
+                missing_symbols.append(f"{C403_LOADER_RS_REL}:{sym}")
+
+    err_parts: list[str] = []
+    if missing_files:
+        err_parts.append(f"missing file(s): {', '.join(missing_files)}")
+    if cr_violations:
+        err_parts.append(f"CR byte(s) in: {', '.join(cr_violations)}")
+    if loc_violations:
+        err_parts.append(f"LOC exceeded: {', '.join(loc_violations)}")
+    if arch_violations:
+        err_parts.append(f"non-sm_75 arch issue(s): {'; '.join(arch_violations[:4])}")
+    if missing_symbols:
+        err_parts.append(f"missing C-ABI symbol(s): {', '.join(missing_symbols[:6])}")
+    if missing_kernels:
+        err_parts.append(f"missing kernel definition(s): {', '.join(missing_kernels[:6])}")
+    if wiring_errors:
+        err_parts.append(f"wiring error(s): {'; '.join(wiring_errors[:4])}")
+
+    passed = not err_parts
+    return {
+        "passed": passed,
+        "rt_root": str(rt_root),
+        "checked_files": [*C403_REQUIRED_CU_SPECS.keys(), C403_AOT_HEADER_REL, C403_BUILD_AOT_REL, C403_LOADER_RS_REL],
+        "checked_symbols": list(C403_REQUIRED_CABI_SYMBOLS),
+        "cu_metrics": cu_metrics,
+        "missing_files": missing_files,
+        "cr_violations": cr_violations,
+        "loc_violations": loc_violations,
+        "arch_violations": arch_violations,
+        "missing_symbols": missing_symbols,
+        "missing_kernels": missing_kernels,
+        "wiring_errors": wiring_errors,
+        "error": None if passed else "C-403 contract violations: " + " | ".join(err_parts),
     }
 
 
@@ -1471,12 +1787,89 @@ def run_self_test() -> int:
     check(parse_args(["--humming-max-local", "0", "--humming-max-spill", "96"]).humming_max_spill == 96, "separate Humming flags failed")
     check(parse_args(["--hygiene-only"]).hygiene_only is True, "--hygiene-only flag parse failed")
 
+    # 7. C-403 required CUDA files, 4 C-ABI symbols, sm_75-only, <=1500 LOC & binary resource/nm checks
+    c403_res_ok_lines = ["arch = sm_75"]
+    for kname in C403_REQUIRED_DEVICE_KERNELS:
+        c403_res_ok_lines.append(f"Function _ZN12_GLOBAL__N_1{len(kname)}{kname}Ev:")
+        c403_res_ok_lines.append("  REG:96 STACK:0 SHARED:26116 LOCAL:0")
+    ev_c403_ok = evaluate_resource_usage(
+        "\n".join(c403_res_ok_lines) + "\n",
+        "libvllm_sm75_aot.so",
+        max_spill_bytes=0,
+        strict_max_local_bytes=0,
+        required_kernels=C403_REQUIRED_DEVICE_KERNELS,
+    )
+    check(ev_c403_ok["passed"], f"C-403 resource eval ok failed: {ev_c403_ok['error']}")
+    ev_c403_missing = evaluate_resource_usage(
+        "\n".join(c403_res_ok_lines[:-2]) + "\n",
+        "libvllm_sm75_aot.so",
+        max_spill_bytes=0,
+        strict_max_local_bytes=0,
+        required_kernels=C403_REQUIRED_DEVICE_KERNELS,
+    )
+    check(
+        not ev_c403_missing["passed"]
+        and "moe_nvfp4_down_bm64_fp32_2cta_kernel" in ev_c403_missing["missing_required_kernels"],
+        f"missing C-403 kernel should fail: {ev_c403_missing}",
+    )
+    nm_sample = "\n".join(
+        f"000000000000100{i} T {sym}" for i, sym in enumerate(C403_REQUIRED_CABI_SYMBOLS)
+    ) + "\n0000000000002000 T other_sym@@VERS_1\n"
+    nm_parsed = parse_nm_defined_symbols(nm_sample)
+    check(all(sym in nm_parsed for sym in C403_REQUIRED_CABI_SYMBOLS), "nm symbol parser missed C-403 symbol")
+    check("other_sym" in nm_parsed, "nm symbol parser failed version strip")
+
+    with tempfile.TemporaryDirectory() as tmp_c403:
+        rd = Path(tmp_c403)
+        (rd / "csrc" / "kernels").mkdir(parents=True)
+        (rd / "csrc" / "include").mkdir(parents=True)
+        (rd / "crates" / "sm75-aot-sys" / "src").mkdir(parents=True)
+        for rel_cu, syms in C403_REQUIRED_CU_SPECS.items():
+            body = ["// clean sm_75 only; comment mentions sm_80 safely\n"]
+            for kname in C403_REQUIRED_CU_KERNELS[rel_cu]:
+                body.append(f"__global__ void {kname}() {{}}\n")
+            for sym in syms:
+                body.append(f'extern "C" Sm75Status {sym}(void* p) {{ return SM75_OK; }}\n')
+            (rd / rel_cu).write_bytes("".join(body).encode("utf-8"))
+        hdr_body = "".join(f"Sm75Status {sym}(void* p);\n" for sym in C403_REQUIRED_CABI_SYMBOLS)
+        (rd / C403_AOT_HEADER_REL).write_bytes(hdr_body.encode("utf-8"))
+        cu_names = [Path(p).name for p in C403_REQUIRED_CU_SPECS]
+        build_body = (
+            f"SOURCES = {cu_names!r}\n"
+            f"STRICT_IEEE_SOURCES = {set(cu_names)!r}\n"
+            'FLAGS = ["-gencode=arch=compute_75,code=sm_75"]\n'
+        )
+        (rd / C403_BUILD_AOT_REL).write_bytes(build_body.encode("utf-8"))
+        loader_body = "".join(f'load_opt(&lib, b"{sym}\\0");\n' for sym in C403_REQUIRED_CABI_SYMBOLS)
+        (rd / C403_LOADER_RS_REL).write_bytes(loader_body.encode("utf-8"))
+
+        c403_ok = check_c403_kernel_contracts(rd)
+        check(c403_ok["passed"], f"clean C-403 contract failed: {c403_ok}")
+
+        bad_cu = rd / "csrc" / "kernels" / "qsa_sparse_bq2_sm75.cu"
+        bad_cu_orig = bad_cu.read_bytes()
+        bad_cu.write_bytes(
+            bad_cu_orig + b"const char* bad = \"sm_80\";\n" + (b"// pad\n" * 1500)
+        )
+        (rd / C403_BUILD_AOT_REL).write_bytes(
+            f'SOURCES = {cu_names!r}\nSTRICT_IEEE_SOURCES = {{"other.cu"}}\nFLAGS = ["-gencode=arch=compute_75,code=sm_75"]\n'.encode("utf-8")
+        )
+        (rd / C403_LOADER_RS_REL).write_bytes(b"// stripped\n")
+        c403_bad = check_c403_kernel_contracts(rd)
+        check(not c403_bad["passed"], "dirty C-403 contract must fail")
+        check(len(c403_bad["loc_violations"]) == 1, f"expected 1 C-403 LOC violation: {c403_bad}")
+        check(len(c403_bad["arch_violations"]) == 1, f"expected 1 C-403 arch violation: {c403_bad}")
+        check(len(c403_bad["missing_symbols"]) == 4, f"expected 4 missing loader symbols: {c403_bad}")
+        check(len(c403_bad["wiring_errors"]) == 2, f"expected 2 STRICT_IEEE_SOURCES errors: {c403_bad}")
+
+    check(main(["--strict", "--max-cu-loc", str(MAX_NEW_CU_LOC + 1), "--hygiene-only"]) == 2, "--strict must reject --max-cu-loc > 1500")
+
     if failures:
         print("[FAIL] tier0_gate.py --self-test failed:")
         for item in failures:
             print(f"  - {item}")
         return 1
-    print("[PASS] tier0_gate.py --self-test: all 5 gate checks verified (AOT=0/0, Humming LOCAL=0 STACK<=96, SMEM, ratchet hygiene, 18-profile matrix intact).")
+    print("[PASS] tier0_gate.py --self-test: all 5 gate checks + C-403 contracts verified (AOT=0/0, Humming LOCAL=0 STACK<=96, SMEM, ratchet hygiene, 18-profile matrix intact).")
     return 0
 
 
@@ -1591,11 +1984,13 @@ def main(argv: list[str] | None = None) -> int:
         args.aot_max_spill != 0
         or args.humming_max_local != HUMMING_DEFAULT_MAX_LOCAL_BYTES
         or args.humming_max_spill > HUMMING_DEFAULT_MAX_SPILL_BYTES
+        or args.max_cu_loc > MAX_NEW_CU_LOC
     ):
         print(
             f"[TIER0][FAIL] --strict requires --aot-max-spill=0, "
-            f"--humming-max-local={HUMMING_DEFAULT_MAX_LOCAL_BYTES}, and "
-            f"--humming-max-spill<={HUMMING_DEFAULT_MAX_SPILL_BYTES}.",
+            f"--humming-max-local={HUMMING_DEFAULT_MAX_LOCAL_BYTES}, "
+            f"--humming-max-spill<={HUMMING_DEFAULT_MAX_SPILL_BYTES}, and "
+            f"--max-cu-loc<={MAX_NEW_CU_LOC}.",
             file=sys.stderr,
         )
         return 2
@@ -1639,8 +2034,11 @@ def main(argv: list[str] | None = None) -> int:
                     max_smem_bytes=args.max_smem_bytes,
                     smem_warn_bytes=args.smem_warn_bytes,
                     fail_on_smem_warn=args.fail_on_smem_warn,
+                    required_kernels=C403_REQUIRED_DEVICE_KERNELS if args.strict else (),
                 ),
             )
+            if args.strict:
+                record("check2b_c403_abi_symbols_aot_so", check_c403_binary_symbols(args.aot_so))
             record("check3_ldd_aot_so", check_ldd_zero_python_torch(args.aot_so))
 
         # Check 1, 2, 3 on libhumming_sm75_aot.so
@@ -1664,11 +2062,15 @@ def main(argv: list[str] | None = None) -> int:
             record("check3_ldd_sm75_rt_bin", check_ldd_zero_python_torch(args.sm75_rt_bin))
             record("check4_config_matrix_18", check_config_matrix(args.sm75_rt_bin))
 
-    # Check 5 Source Tree & Ratchet Hygiene
+    # Check 5 Source Tree & Ratchet Hygiene + C-403 Static Kernel Contracts
     if args.hygiene_only or not args.skip_hygiene:
         record(
             "check5_source_tree_hygiene",
             check_source_hygiene(args.rt_root, max_cu_loc=args.max_cu_loc),
+        )
+        record(
+            "check5b_c403_kernel_contracts",
+            check_c403_kernel_contracts(args.rt_root, max_cu_loc=args.max_cu_loc),
         )
 
     if not report["checks"]:

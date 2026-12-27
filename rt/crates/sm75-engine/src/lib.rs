@@ -796,4 +796,52 @@ mod tests {
 
         engine.shutdown();
     }
+
+    #[test]
+    fn engine_topology_plan_muse_glimmer_tp1_tp2_tp4_tp8_and_dp2tp2() {
+        // TP1 on 16 GiB T10 cannot fit Muse-Glimmer-1.5-30B-NVFP4 (~15.5 GB text + 1.15 GiB overhead).
+        let cfg_tp1 = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            topology: ParallelTopology::auto_for_gpus(1, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        assert!(EngineTopologyPlan::from_config(&cfg_tp1).is_err());
+
+        for (tp, dp, exp_kv_local, exp_rep, exp_dual_rc) in [
+            (2u32, 1u32, 1u32, 1u32, false),
+            (4, 1, 1, 2, false),
+            (8, 1, 1, 4, true),
+            (2, 2, 1, 1, false),
+        ] {
+            let cfg = Sm75Config {
+                arch: ModelArch::MuseGlimmer15_30B,
+                quant: QuantScheme::Nvfp4Mixed,
+                kv_dtype: KvCacheDType::Fp8,
+                max_model_len: 1_048_576,
+                topology: ParallelTopology {
+                    tp,
+                    ep: 1,
+                    dcp: 1,
+                    dp,
+                },
+                ..Default::default()
+            };
+            let plan = EngineTopologyPlan::from_config(&cfg).unwrap();
+            assert_eq!(plan.tp, tp);
+            assert_eq!(plan.dp, dp);
+            assert_eq!(plan.effective_ep, 1);
+            assert_eq!(plan.local_experts_per_rank, 0);
+            assert_eq!(plan.kv_heads_per_rank, exp_kv_local);
+            assert_eq!(plan.kv_replication_factor, exp_rep);
+            assert_eq!(plan.dual_root_complex, exp_dual_rc);
+            assert!(plan.all_islands_disjoint());
+            assert!(
+                plan.total_gpu_kv_tokens_per_island >= 1_048_576,
+                "expected 1M+ KV tokens per island for TP={tp} DP={dp}, got {}",
+                plan.total_gpu_kv_tokens_per_island
+            );
+        }
+    }
 }

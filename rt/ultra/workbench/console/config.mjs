@@ -37,7 +37,7 @@ export const containerCache = {
   TORCHINDUCTOR_CACHE_DIR:'/root/.cache/torchinductor',CUDA_CACHE_PATH:'/root/.nv/ComputeCache',
 };
 export function validateProfile(p) {
-  if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(p.id||'')) throw Error('配置 ID 仅允许小写字母、数字和连字符');
+  if (!/^[a-z0-9][a-z0-9.-]{0,47}$/.test(p.id||'') || String(p.id).includes('..') || String(p.id).endsWith('.')) throw Error('配置 ID 仅允许小写字母、数字、点号和连字符');
   if (!Array.isArray(p.args)||!p.args.length||p.args.some(a=>typeof a!=='string'||a.includes('\0'))) throw Error('模型与参数须为字符串数组');
   if (!Number.isInteger(p.port)||p.port<1024||p.port>65535) throw Error('端口范围 1024–65535');
   if (!['docker','native'].includes(p.backend||'docker')) throw Error('未知运行方式');
@@ -87,7 +87,7 @@ export function makeCommand(profile, apiKey, options={}) {
   const args=['run','--detach','--name',name,'--label','sm75.managed=v015-candidate',
     '--gpus',p.gpus||'all','--shm-size',`${recommendedShmGiB(p)}g`];
   const sharedNetwork=options.engineNetwork||process.env.SM75_ENGINE_NETWORK;
-  if(sharedNetwork){if(!/^container:sm75-v015-test-[a-z0-9-]+$/.test(sharedNetwork))throw Error('无效候选网络');args.push('--network',sharedNetwork);}else args.push('--publish',`${p.port}:8000`);
+  if(sharedNetwork){if(!/^container:sm75-v015-test-[a-z0-9.-]+$/.test(sharedNetwork)||sharedNetwork.includes('..'))throw Error('无效候选网络');args.push('--network',sharedNetwork);}else args.push('--publish',`${p.port}:8000`);
   const binds=p.binds||[];
   for(const bind of binds) {
     if(typeof bind!=='string'||!bind.startsWith('/')||bind.includes('docker.sock')) throw Error('无效挂载');
@@ -100,7 +100,7 @@ export function makeCommand(profile, apiKey, options={}) {
     // Docker inherits credentials through the child environment, not argv.
     args.push('--env',k==='VLLM_API_KEY'?k:`${k}=${v}`);
   }
-  args.push('--entrypoint',plan.bin,p.image||process.env.SM75_DEFAULT_IMAGE||'vllm-sm75-rt:v0.2.0.0-ultra',...plan.args);
+  args.push('--entrypoint',plan.bin,p.image||process.env.SM75_DEFAULT_IMAGE||'vllm-sm75-rt:v0.2.1-ultra',...plan.args);
   return {name,bin:'docker',args,env:dockerEnv};
 }
 

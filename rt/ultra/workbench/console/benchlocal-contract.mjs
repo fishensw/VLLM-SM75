@@ -48,6 +48,22 @@ export const QWEN4_SAMPLING_CARD = {
   thinking:{temperature:1,top_p:0.95,top_k:20,min_p:0,presence_penalty:0,repetition_penalty:1},
   nonThinking:{temperature:0.7,top_p:0.8,top_k:20,min_p:0,presence_penalty:1.5,repetition_penalty:1},
 };
+export const MUSE_GLIMMER_EFFORTS = Object.freeze(['low','medium','high','xhigh']);
+export const MUSE_GLIMMER_THINKING_BUDGETS = Object.freeze({low:8,medium:32,high:256,xhigh:512});
+export const MUSE_GLIMMER_SAMPLING_CARD = {
+  revision:'muse-glimmer-1.5-30b-nvfp4-v1',
+  defaultEffort:'xhigh',
+  efforts:['low','medium','high','xhigh'],
+  thinking:{temperature:1.0,top_p:0.95,top_k:64},
+  nonThinking:{temperature:1.0,top_p:0.95,top_k:64},
+};
+function isMuseProfile(profile,parser){
+  if(parser==='muse_glimmer')return true;
+  const family=String(profile?.modelFamily||'').toLowerCase();
+  if(family==='muse_glimmer'||family.includes('muse')||family.includes('glimmer'))return true;
+  const modelPath=String(profile?.args?.[0]||'').toLowerCase();
+  return modelPath.includes('muse')||modelPath.includes('glimmer');
+}
 const numeric={temperature:[0,2],top_p:[0.000001,1],top_k:[-1,1000000,true],min_p:[0,1],
   repetition_penalty:[0.000001,3],presence_penalty:[-2,2],frequency_penalty:[-2,2],
   max_tokens:[1,1048576,true],seed:[-2147483648,2147483647,true],
@@ -62,7 +78,8 @@ export function normalizeOptions(value={},capabilities={}) {
   }
   const thinking=value.thinking??'default';
   if(!['default','on','off'].includes(thinking))throw Error('思考模式无效');
-  const effort=value.effort??'default';
+  const isMuseCap = capabilities.parser === 'muse_glimmer';
+  const effort=value.effort??(isMuseCap?(capabilities.defaultEffort||'xhigh'):'default');
   if(!['default','low','medium','high','custom'].includes(effort)&&!capabilities.effort?.includes(effort))throw Error('思考深度无效');
   if(thinking!=='default'&&!capabilities.toggle)throw Error(capabilities.reason||'当前模型不支持已确认的思考开关');
   // Older browsers and saved presets attached a fixed budget to named levels.
@@ -72,6 +89,8 @@ export function normalizeOptions(value={},capabilities={}) {
     else if(capabilities.effort?.includes(effort))generation.reasoning_effort=effort;
     else throw Error('当前模型不支持所选思考深度');
     if(!generation.thinking_token_budget&&!generation.reasoning_effort)throw Error('请填写思考预算');
+  } else if(thinking==='on'&&isMuseCap) {
+    generation.reasoning_effort=capabilities.defaultEffort||'xhigh';
   } else delete generation.thinking_token_budget;
   if(generation.thinking_token_budget&&generation.max_tokens&&generation.max_tokens<=generation.thinking_token_budget)throw Error('最大生成 Token 需大于思考预算，为正文预留空间');
   const requested=value.samplingSource??'auto';
@@ -83,7 +102,7 @@ export function normalizeOptions(value={},capabilities={}) {
   const presetName=typeof value.presetName==='string'?value.presetName.trim().slice(0,100):'';
   const name=presetName||((Object.keys(generation).length||thinking!=='default')?'自定义':(card?'模型卡推荐':'题包默认'));
   generation.request_timeout_seconds??=DEFAULT_REQUEST_TIMEOUT_SECONDS;
-  return {presetName:name,thinking,effort,generation,samplingSource,...(card?{modelCardRevision:card.revision}:{}),...(capabilities.parser==='qwen4'?{thinkingFormat:'qwen4'}:{})};
+  return {presetName:name,thinking,effort,generation,samplingSource,...(card?{modelCardRevision:card.revision}:{}),...(capabilities.parser==='qwen4'?{thinkingFormat:'qwen4'}:capabilities.parser==='muse_glimmer'?{thinkingFormat:'muse_glimmer'}:{})};
 }
 export function thinkingCapabilities(profile) {
   const args=profile?.args||[],get=key=>{const i=args.indexOf(key);return i>=0?args[i+1]:null;};
@@ -104,6 +123,19 @@ export function thinkingCapabilities(profile) {
       }
     }
   }
+  if(isMuseProfile(profile,parser)){
+    return {
+      toggle:true,
+      budget:false,
+      budgets:MUSE_GLIMMER_THINKING_BUDGETS,
+      effort:[...MUSE_GLIMMER_EFFORTS],
+      defaultEffort:'xhigh',
+      modelCard:MUSE_GLIMMER_SAMPLING_CARD,
+      parser:parser||'muse_glimmer',
+      reason:'',
+      verification:template.includes('reasoning_effort')?'template-and-pinned-engine':'native-atem-and-pinned-engine',
+    };
+  }
   const toggle=!!parser&&template.includes('enable_thinking');
   const budget=toggle&&['qwen3','deepseek_r1','deepseek_v3','nemotron_v3'].includes(parser);
   return {toggle,budget,budgets:THINKING_BUDGETS,effort:template.includes('reasoning_effort')?(parser==='qwen4'?['low','high','xhigh']:['low','medium','high']):[],
@@ -113,11 +145,16 @@ export function thinkingCapabilities(profile) {
 export function applyGeneration(payload,pack,options) {
   const body={...pack.samplingDefaults,...payload};
   if(options.samplingSource==='model-card'){
-    if(options.modelCardRevision!==QWEN4_SAMPLING_CARD.revision)throw Error('未知的模型卡采样修订');
+    const samplingCard=options.modelCardRevision===QWEN4_SAMPLING_CARD.revision
+      ? QWEN4_SAMPLING_CARD
+      : options.modelCardRevision===MUSE_GLIMMER_SAMPLING_CARD.revision
+        ? MUSE_GLIMMER_SAMPLING_CARD
+        : null;
+    if(!samplingCard)throw Error('未知的模型卡采样修订');
     const kwargs=body.chat_template_kwargs??{};
     const off=options.thinking==='off' || (options.thinking==='default' &&
       ((kwargs.thinking??kwargs.enable_thinking)===false || ['off','none'].includes(kwargs.reasoning_effort??body.reasoning_effort)));
-    Object.assign(body,off?QWEN4_SAMPLING_CARD.nonThinking:QWEN4_SAMPLING_CARD.thinking);
+    Object.assign(body,off?samplingCard.nonThinking:samplingCard.thinking);
   }
   Object.assign(body,options.generation);
   delete body.request_timeout_seconds;
@@ -131,7 +168,23 @@ export function applyGeneration(payload,pack,options) {
       delete body.thinking_token_budget;
       if(options.thinking==='on' && options.effort!=='default')
         body.chat_template_kwargs.reasoning_effort=options.effort;
+    } else if(options.thinkingFormat==='muse_glimmer'){
+      delete body.chat_template_kwargs.thinking;
+      delete body.chat_template_kwargs.reasoning_effort;
+      delete body.reasoning_effort;
+      delete body.thinking_token_budget;
+      if(options.thinking==='on'){
+        const eff=options.effort && options.effort!=='default'?options.effort:MUSE_GLIMMER_SAMPLING_CARD.defaultEffort;
+        body.chat_template_kwargs.reasoning_effort=eff;
+        body.reasoning_effort=eff;
+      }
     } else if(options.thinking==='off'){delete body.thinking_token_budget;delete body.reasoning_effort;}
+  } else if(options.thinkingFormat==='muse_glimmer'){
+    const kwargs=body.chat_template_kwargs??{};
+    const off=(kwargs.thinking??kwargs.enable_thinking)===false || ['off','none'].includes(kwargs.reasoning_effort??body.reasoning_effort);
+    if(!off && body.reasoning_effort===undefined && kwargs.reasoning_effort===undefined){
+      body.reasoning_effort=options.effort && options.effort!=='default'?options.effort:MUSE_GLIMMER_SAMPLING_CARD.defaultEffort;
+    }
   }
   if(body.max_tokens!==undefined)delete body.max_completion_tokens;
   const budget=body.thinking_token_budget,max=body.max_tokens??body.max_completion_tokens;

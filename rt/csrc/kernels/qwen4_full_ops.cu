@@ -206,21 +206,6 @@ __device__ __forceinline__ void sincos_f64_reg(double angle, float& out_s, float
     out_c = static_cast<float>(res_c);
 }
 
-// Exact IEEE FP8 E4M3FN byte -> FP32 decode (handles zero, subnormal, normal, NaN).
-__device__ __forceinline__ float fp8_e4m3fn_to_f32_exact(uint8_t b) {
-    const uint32_t s_bit = (static_cast<uint32_t>(b) & 0x80u) << 24;
-    const uint32_t exp = (static_cast<uint32_t>(b) >> 3) & 0xfu;
-    const uint32_t man = static_cast<uint32_t>(b) & 0x7u;
-    if (exp == 0u) {
-        const float mag = static_cast<float>(man) * (1.0f / 512.0f);
-        return __uint_as_float(__float_as_uint(mag) | s_bit);
-    }
-    if (exp == 15u && man == 7u) {
-        return __uint_as_float(0x7fc00000u);
-    }
-    return __uint_as_float(s_bit | ((exp + 120u) << 23) | (man << 20));
-}
-
 // =========================================================================
 // 1. sm75_embedding_lookup_hc_fp16
 // =========================================================================
@@ -1605,78 +1590,8 @@ void argmax_with_val_scalar_kernel(
 }
 
 // =========================================================================
-// 14. sm75_fp8_dequant_f16 (exact E4M3FN * block scale_inv -> FP16)
+// 14. sm75_fp8_dequant_f16 -> extracted to qwen4_prefill_swizzle_sm75.cu
 // =========================================================================
-template <bool SCALE_IS_BF16>
-__global__ __launch_bounds__(kBlock256)
-void fp8_dequant_f16_vec4_kernel(
-    const uint32_t* __restrict__ src_fp8_u32,
-    const void* __restrict__ scale_inv,
-    uint2* __restrict__ dst_f16_u2,
-    int32_t rows,
-    int32_t cols_vec4,
-    int32_t block_r,
-    int32_t block_c,
-    int32_t num_c_blocks) {
-    const int32_t r = static_cast<int32_t>(blockIdx.x);
-    const int32_t c4 = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (r >= rows || c4 >= cols_vec4) {
-        return;
-    }
-
-    const int32_t c = c4 << 2;
-    const int64_t sc_idx = static_cast<int64_t>(r / block_r) * num_c_blocks + (c / block_c);
-    float sc;
-    if constexpr (SCALE_IS_BF16) {
-        const uint16_t raw = static_cast<const uint16_t*>(scale_inv)[sc_idx];
-        sc = __uint_as_float(static_cast<uint32_t>(raw) << 16);
-    } else {
-        sc = static_cast<const float*>(scale_inv)[sc_idx];
-    }
-
-    const int64_t off = static_cast<int64_t>(r) * cols_vec4 + c4;
-    const uint32_t packed = src_fp8_u32[off];
-    const float v0 = fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(packed & 0xffu)) * sc;
-    const float v1 = fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>((packed >> 8) & 0xffu)) * sc;
-    const float v2 = fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>((packed >> 16) & 0xffu)) * sc;
-    const float v3 = fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>((packed >> 24) & 0xffu)) * sc;
-
-    uint2 out;
-    out.x = half2_to_u32(__float22half2_rn(make_float2(v0, v1)));
-    out.y = half2_to_u32(__float22half2_rn(make_float2(v2, v3)));
-    dst_f16_u2[off] = out;
-}
-
-template <bool SCALE_IS_BF16>
-__global__ __launch_bounds__(kBlock256)
-void fp8_dequant_f16_scalar_kernel(
-    const uint8_t* __restrict__ src_fp8,
-    const void* __restrict__ scale_inv,
-    __half* __restrict__ dst_f16,
-    int32_t rows,
-    int32_t cols,
-    int32_t block_r,
-    int32_t block_c,
-    int32_t num_c_blocks) {
-    const int32_t r = static_cast<int32_t>(blockIdx.x);
-    const int32_t c = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (r >= rows || c >= cols) {
-        return;
-    }
-
-    const int64_t sc_idx = static_cast<int64_t>(r / block_r) * num_c_blocks + (c / block_c);
-    float sc;
-    if constexpr (SCALE_IS_BF16) {
-        const uint16_t raw = static_cast<const uint16_t*>(scale_inv)[sc_idx];
-        sc = __uint_as_float(static_cast<uint32_t>(raw) << 16);
-    } else {
-        sc = static_cast<const float*>(scale_inv)[sc_idx];
-    }
-
-    const int64_t off = static_cast<int64_t>(r) * cols + c;
-    const float v = fp8_e4m3fn_to_f32_exact(src_fp8[off]) * sc;
-    dst_f16[off] = __float2half_rn(v);
-}
 
 // =========================================================================
 // 15. Wave 1.5: Compact Multi-CTA EP MoE Align, Gather, SiLU*Mul & Scatter
@@ -1928,108 +1843,7 @@ void moe_align_ep_compact_scatter_kernel(
     }
 }
 
-__global__ __launch_bounds__(kBlock256)
-void moe_gather_compact_vec8_kernel(
-    const uint4* __restrict__ x_in,
-    const int32_t* __restrict__ compact_src_tokens,
-    const uint32_t* __restrict__ num_local_routes,
-    uint4* __restrict__ a_compact_out,
-    int32_t compact_cap,
-    int32_t hidden_vec8) {
-    const uint32_t cid = static_cast<uint32_t>(blockIdx.x);
-    if (cid >= static_cast<uint32_t>(compact_cap) || cid >= num_local_routes[0]) {
-        return;
-    }
-    const int32_t v = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (v >= hidden_vec8) {
-        return;
-    }
-    const int32_t src_tok = compact_src_tokens[cid];
-    uint4 val = make_uint4(0u, 0u, 0u, 0u);
-    if (src_tok >= 0) {
-        val = x_in[static_cast<int64_t>(src_tok) * hidden_vec8 + v];
-    }
-    a_compact_out[static_cast<int64_t>(cid) * hidden_vec8 + v] = val;
-}
-
-__global__ __launch_bounds__(kBlock256)
-void moe_gather_compact_scalar_kernel(
-    const __half* __restrict__ x_in,
-    const int32_t* __restrict__ compact_src_tokens,
-    const uint32_t* __restrict__ num_local_routes,
-    __half* __restrict__ a_compact_out,
-    int32_t compact_cap,
-    int32_t hidden_size) {
-    const uint32_t cid = static_cast<uint32_t>(blockIdx.x);
-    if (cid >= static_cast<uint32_t>(compact_cap) || cid >= num_local_routes[0]) {
-        return;
-    }
-    const int32_t d = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (d >= hidden_size) {
-        return;
-    }
-    const int32_t src_tok = compact_src_tokens[cid];
-    a_compact_out[static_cast<int64_t>(cid) * hidden_size + d] =
-        (src_tok >= 0) ? x_in[static_cast<int64_t>(src_tok) * hidden_size + d]
-                       : __float2half_rn(0.0f);
-}
-
-__global__ __launch_bounds__(kBlock256)
-void silu_and_mul_compact_vec8_kernel(
-    const uint4* __restrict__ gate_up,
-    uint4* __restrict__ out,
-    const uint32_t* __restrict__ num_local_routes,
-    int32_t compact_cap,
-    int32_t inter_vec8) {
-    const uint32_t cid = static_cast<uint32_t>(blockIdx.x);
-    if (cid >= static_cast<uint32_t>(compact_cap) || cid >= num_local_routes[0]) {
-        return;
-    }
-    const int32_t v = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (v >= inter_vec8) {
-        return;
-    }
-    const int64_t row_base = static_cast<int64_t>(cid) * 2 * inter_vec8;
-    const uint4 g = gate_up[row_base + v];
-    const uint4 u = gate_up[row_base + inter_vec8 + v];
-
-    const float2 g0 = __half22float2(u32_to_half2(g.x));
-    const float2 u0 = __half22float2(u32_to_half2(u.x));
-    const float2 g1 = __half22float2(u32_to_half2(g.y));
-    const float2 u1 = __half22float2(u32_to_half2(u.y));
-    const float2 g2 = __half22float2(u32_to_half2(g.z));
-    const float2 u2 = __half22float2(u32_to_half2(u.z));
-    const float2 g3 = __half22float2(u32_to_half2(g.w));
-    const float2 u3 = __half22float2(u32_to_half2(u.w));
-
-    uint4 res;
-    res.x = half2_to_u32(__float22half2_rn(make_float2(silu_f32(g0.x) * u0.x, silu_f32(g0.y) * u0.y)));
-    res.y = half2_to_u32(__float22half2_rn(make_float2(silu_f32(g1.x) * u1.x, silu_f32(g1.y) * u1.y)));
-    res.z = half2_to_u32(__float22half2_rn(make_float2(silu_f32(g2.x) * u2.x, silu_f32(g2.y) * u2.y)));
-    res.w = half2_to_u32(__float22half2_rn(make_float2(silu_f32(g3.x) * u3.x, silu_f32(g3.y) * u3.y)));
-    out[static_cast<int64_t>(cid) * inter_vec8 + v] = res;
-}
-
-__global__ __launch_bounds__(kBlock256)
-void silu_and_mul_compact_scalar_kernel(
-    const __half* __restrict__ gate_up,
-    __half* __restrict__ out,
-    const uint32_t* __restrict__ num_local_routes,
-    int32_t compact_cap,
-    int32_t inter_size) {
-    const uint32_t cid = static_cast<uint32_t>(blockIdx.x);
-    if (cid >= static_cast<uint32_t>(compact_cap) || cid >= num_local_routes[0]) {
-        return;
-    }
-    const int32_t d = static_cast<int32_t>(blockIdx.y) * kBlock256 + threadIdx.x;
-    if (d >= inter_size) {
-        return;
-    }
-    const int64_t row_base = static_cast<int64_t>(cid) * 2 * inter_size;
-    const float g = __half2float(gate_up[row_base + d]);
-    const float u = __half2float(gate_up[row_base + inter_size + d]);
-    out[static_cast<int64_t>(cid) * inter_size + d] = __float2half_rn(silu_f32(g) * u);
-}
+// moe_gather_compact_* and silu_and_mul_compact_* extracted to qwen4_prefill_swizzle_sm75.cu.
 
 __global__ __launch_bounds__(kBlock256)
 void moe_scatter_add_compact_half2_kernel(
@@ -4498,75 +4312,7 @@ extern "C" Sm75Status sm75_argmax_with_val_fp16(
     }
     return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
 }
-extern "C" Sm75Status sm75_fp8_dequant_f16(
-    const uint8_t* src_fp8, const void* scale_inv, int32_t scale_is_bf16,
-    void* dst_f16, int32_t rows, int32_t cols, int32_t block_r, int32_t block_c,
-    Sm75Stream stream) {
-    if (!src_fp8 || !scale_inv || !dst_f16 ||
-        rows < 0 || cols < 0 || block_r <= 0 || block_c <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (rows == 0 || cols == 0) {
-        return SM75_OK;
-    }
-    const int32_t num_c_blocks = (cols + block_c - 1) / block_c;
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    const bool use_vec4 =
-        ((cols % 4) == 0) && ((block_c % 4) == 0) &&
-        is_aligned_4(src_fp8) && is_aligned_8(dst_f16);
-
-    if (use_vec4) {
-        const int32_t cols_vec4 = cols >> 2;
-        const dim3 grid(static_cast<unsigned int>(rows),
-                        static_cast<unsigned int>((cols_vec4 + kBlock256 - 1) / kBlock256));
-        if (scale_is_bf16 != 0) {
-            fp8_dequant_f16_vec4_kernel<true><<<grid, kBlock256, 0, cu_stream>>>(
-                reinterpret_cast<const uint32_t*>(src_fp8),
-                scale_inv,
-                static_cast<uint2*>(dst_f16),
-                rows,
-                cols_vec4,
-                block_r,
-                block_c,
-                num_c_blocks);
-        } else {
-            fp8_dequant_f16_vec4_kernel<false><<<grid, kBlock256, 0, cu_stream>>>(
-                reinterpret_cast<const uint32_t*>(src_fp8),
-                scale_inv,
-                static_cast<uint2*>(dst_f16),
-                rows,
-                cols_vec4,
-                block_r,
-                block_c,
-                num_c_blocks);
-        }
-    } else {
-        const dim3 grid(static_cast<unsigned int>(rows),
-                        static_cast<unsigned int>((cols + kBlock256 - 1) / kBlock256));
-        if (scale_is_bf16 != 0) {
-            fp8_dequant_f16_scalar_kernel<true><<<grid, kBlock256, 0, cu_stream>>>(
-                src_fp8,
-                scale_inv,
-                static_cast<__half*>(dst_f16),
-                rows,
-                cols,
-                block_r,
-                block_c,
-                num_c_blocks);
-        } else {
-            fp8_dequant_f16_scalar_kernel<false><<<grid, kBlock256, 0, cu_stream>>>(
-                src_fp8,
-                scale_inv,
-                static_cast<__half*>(dst_f16),
-                rows,
-                cols,
-                block_r,
-                block_c,
-                num_c_blocks);
-        }
-    }
-    return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
-}
+// sm75_fp8_dequant_f16 moved to qwen4_prefill_swizzle_sm75.cu.
 
 // =========================================================================
 // Extern "C" Section 11 Entry Points (Waves 1.5, 2.3-2.5, 3.2)
@@ -4678,83 +4424,7 @@ extern "C" Sm75Status sm75_moe_align_ep_compact(
     return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
 }
 
-extern "C" Sm75Status sm75_moe_gather_compact_fp16(
-    const void* x_in,
-    const int32_t* compact_src_tokens,
-    const uint32_t* num_local_routes,
-    void* a_compact_out,
-    int32_t compact_cap,
-    int32_t hidden_size,
-    Sm75Stream stream) {
-    if (!x_in || !compact_src_tokens || !num_local_routes || !a_compact_out ||
-        compact_cap < 0 || hidden_size <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (compact_cap == 0) {
-        return SM75_OK;
-    }
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    if ((hidden_size % 8) == 0 && is_aligned_16(x_in) && is_aligned_16(a_compact_out)) {
-        const int32_t hidden_vec8 = hidden_size >> 3;
-        const dim3 grid(static_cast<unsigned int>(compact_cap),
-                        static_cast<unsigned int>((hidden_vec8 + kBlock256 - 1) / kBlock256));
-        moe_gather_compact_vec8_kernel<<<grid, kBlock256, 0, cu_stream>>>(
-            static_cast<const uint4*>(x_in),
-            compact_src_tokens,
-            num_local_routes,
-            static_cast<uint4*>(a_compact_out),
-            compact_cap,
-            hidden_vec8);
-    } else {
-        const dim3 grid(static_cast<unsigned int>(compact_cap),
-                        static_cast<unsigned int>((hidden_size + kBlock256 - 1) / kBlock256));
-        moe_gather_compact_scalar_kernel<<<grid, kBlock256, 0, cu_stream>>>(
-            static_cast<const __half*>(x_in),
-            compact_src_tokens,
-            num_local_routes,
-            static_cast<__half*>(a_compact_out),
-            compact_cap,
-            hidden_size);
-    }
-    return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
-}
-
-extern "C" Sm75Status sm75_silu_and_mul_compact_fp16(
-    const void* gate_up,
-    void* out,
-    const uint32_t* num_local_routes,
-    int32_t compact_cap,
-    int32_t inter_size,
-    Sm75Stream stream) {
-    if (!gate_up || !out || !num_local_routes || compact_cap < 0 || inter_size <= 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (compact_cap == 0) {
-        return SM75_OK;
-    }
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    if ((inter_size % 8) == 0 && is_aligned_16(gate_up) && is_aligned_16(out)) {
-        const int32_t inter_vec8 = inter_size >> 3;
-        const dim3 grid(static_cast<unsigned int>(compact_cap),
-                        static_cast<unsigned int>((inter_vec8 + kBlock256 - 1) / kBlock256));
-        silu_and_mul_compact_vec8_kernel<<<grid, kBlock256, 0, cu_stream>>>(
-            static_cast<const uint4*>(gate_up),
-            static_cast<uint4*>(out),
-            num_local_routes,
-            compact_cap,
-            inter_vec8);
-    } else {
-        const dim3 grid(static_cast<unsigned int>(compact_cap),
-                        static_cast<unsigned int>((inter_size + kBlock256 - 1) / kBlock256));
-        silu_and_mul_compact_scalar_kernel<<<grid, kBlock256, 0, cu_stream>>>(
-            static_cast<const __half*>(gate_up),
-            static_cast<__half*>(out),
-            num_local_routes,
-            compact_cap,
-            inter_size);
-    }
-    return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
-}
+// sm75_moe_gather_compact_fp16 and sm75_silu_and_mul_compact_fp16 moved to qwen4_prefill_swizzle_sm75.cu.
 
 extern "C" Sm75Status sm75_moe_scatter_add_compact_fp16(
     const void* moe_w2_compact,

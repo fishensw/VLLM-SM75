@@ -1,25 +1,25 @@
 # syntax=docker/dockerfile:1.7
-# VLLM-SM75-RT v0.2.0.0 Pure-RT Ultra Workbench Image (Target ~4.0 GB <= 4.2 GB)
+# VLLM-SM75-RT v0.2.1 Ultra Workbench Image (Target ~4.0 GB <= 4.20 GB)
 # 100% self-contained under rt/ultra/ — zero legacy tree build coupling,
 # zero PyTorch / vLLM / FlashInfer / Triton / Humming inference stack!
 #
 # Standalone online build (context = repository root):
-#   docker build -f rt/docker/Dockerfile.rt-ultra -t vllm-sm75-rt:v0.2.0.0-ultra .
+#   docker build -f rt/docker/Dockerfile.rt-ultra -t vllm-sm75-rt:v0.2.1-ultra .
 #
 # Fast offline-cache build reusing pinned JS/browser/Go/Rust/hermes-venv assets ONLY:
 #   docker build -f rt/docker/Dockerfile.rt-ultra \
-#     --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.0.0-standard \
+#     --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.1-standard \
 #     --build-arg GO_BUILDER_IMAGE=vllm-sm75:v0.1.8-ultra \
 #     --build-arg ULTRA_ASSET_IMAGE=vllm-sm75:v0.1.8-ultra \
-#     -t vllm-sm75-rt:v0.2.0.0-ultra .
+#     -t vllm-sm75-rt:v0.2.1-ultra .
 #
 # Optional persistent .sm75pack v2 warm-start cache volume at runtime:
 #   -v /host/sm75-pack:/var/cache/sm75-pack
 
-ARG BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.0.0-standard
+ARG BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.1-standard
 ARG GO_BUILDER_IMAGE=ubuntu:24.04
 ARG ULTRA_ASSET_IMAGE=scratch
-ARG VERSION_TAG=v0.2.0.0-ultra
+ARG VERSION_TAG=v0.2.1-ultra
 ARG APT_MIRROR=""
 ARG PIP_INDEX_URL=""
 ARG NODE_VERSION=24.24.0
@@ -81,7 +81,7 @@ RUN set -eux; \
     chmod 0755 /out/host-broker
 
 # =============================================================================
-# Stage 2: Final Pure-RT Ultra Workbench Image (<= 4.2 GB, ZERO ML Python Stack)
+# Stage 2: Final SM75-RT Ultra Workbench Image (<= 4.2 GB, ZERO ML Python Stack)
 # =============================================================================
 FROM ${BASE_STANDARD_IMAGE} AS final
 USER root
@@ -263,6 +263,16 @@ RUN --mount=type=bind,from=prebuilt-assets,source=/,target=/mnt/assets \
       /usr/local/go/test /usr/local/go/doc \
       /opt/sm75-bench/rust/share/doc /opt/sm75-bench/rust/share/man \
       /opt/sm75-bench/rust/lib/rustlib/src; \
+    # Deduplicate bundled ffmpeg libs against newly installed Chromium/system libs
+    if [ -d /opt/sm75-ffmpeg/lib ]; then \
+      for so in /opt/sm75-ffmpeg/lib/*; do \
+        [ -e "${so}" ] || continue; \
+        base="$(basename "${so}")"; \
+        if [ -e "/usr/lib/x86_64-linux-gnu/${base}" ] || [ -e "/lib/x86_64-linux-gnu/${base}" ]; then \
+          rm -f "${so}"; \
+        fi; \
+      done; \
+    fi; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
 
@@ -322,13 +332,13 @@ RUN set -eux; \
     /usr/local/bin/node --check ../benchlocal-verifiers/hermesagent-20/core.mjs; \
     /usr/local/bin/node --check ../benchlocal-native/packs/cli-40/dist/verification/openai.mjs; \
     /usr/local/bin/node verify-client-bundles.mjs /opt/harness/node_modules; \
-    # Pure-RT rules, /metrics v3, and UI regression gates
+    # SM75-RT rules, /metrics v3, and UI regression gates
     /usr/local/bin/node /opt/sm75-release/tools/test-rules.mjs /opt/sm75-workbench/legacy-profiles /opt/sm75-workbench/console; \
     /usr/local/bin/node /opt/sm75-release/tools/test-metrics.mjs /opt/sm75-workbench/console; \
     ln -sfn /opt/sm75-rt/ultra/dual_engine_adapter.mjs /opt/dual_engine_adapter.mjs; \
     /usr/local/bin/node /opt/sm75-release/tools/test_ui.mjs /opt/sm75-workbench/console /opt/sm75-workbench/legacy-profiles; \
     rm -f /opt/dual_engine_adapter.mjs; \
-    # Hard Pure-RT invariants: zero Python ML libraries or compiled ML extensions anywhere
+    # Hard SM75-RT invariants: zero Python ML libraries or compiled ML extensions anywhere
     ! find /usr /opt -maxdepth 5 \( -name 'libtorch*' -o -name 'libc10*' -o -name 'libaten*' \) | grep -q .; \
     ! find /usr /opt -maxdepth 6 -type d \( -name 'site-packages' -o -name 'dist-packages' \) \
       -exec find {} -maxdepth 1 -type d \( -name 'torch' -o -name 'vllm' -o -name 'flashinfer' -o -name 'triton' -o -name 'humming' \) \; | grep -q .; \
@@ -340,6 +350,9 @@ RUN set -eux; \
     test "${SM75_PACK_CACHE_DIR:-}" = "/var/cache/sm75-pack"; \
     test -d /var/cache/sm75-pack; \
     echo "[VERIFY] ZERO_ML_INFERENCE_STACK_OK"; \
+    /usr/local/bin/ffmpeg -version >/dev/null && /usr/local/bin/ffprobe -version >/dev/null; \
+    /usr/local/bin/sm75-rt --version | grep -q '0\.2\.1'; \
+    echo "[VERIFY] OFFLINE_FFMPEG_AND_VERSION_OK"; \
     /usr/local/bin/sm75-rt --arch qwen4 --quant nvfp4 --dense-quant int8-group128 --lm-head-quant w8a16 \
       --kv-cache-dtype nvfp4 --tp 4 --ep 4 --dcp 2 --max-model-len -1 --check-config >/dev/null
 
@@ -362,7 +375,7 @@ ENV PATH="/opt/sm75-bench/rust/bin:/usr/local/go/bin:${PATH}" \
 
 LABEL org.opencontainers.image.title="VLLM-SM75-RT Ultra" \
       org.opencontainers.image.version="${VERSION_TAG}" \
-      org.opencontainers.image.description="Self-contained Pure-Rust sm75-rt + AOT SM75 CUDA + Ultra Console + BenchLocal + DSH 0.2.2-rc.5 + nvidia-pstated (zero Python ML inference stack)" \
+      org.opencontainers.image.description="Self-contained SM75-RT inference runtime + Ultra Console + BenchLocal + DSH 0.2.2-rc.5 + nvidia-pstated (zero Python ML inference stack)" \
       org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
       io.vllm-sm75.release="${VERSION_TAG}" \
       io.vllm-sm75.engine="sm75-rt" \

@@ -127,7 +127,9 @@ export function mountV030MonitorCard(host, { fetchImpl = globalThis.fetch } = {}
 
   const head = el("div");
   head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap";
-  const title = el("strong", "SM75-RT v0.2.0.0 运行状态与诊断");
+  const badgeVer = doc.getElementById?.("sm75VersionBadge")?.textContent?.replace(/^RT\s+/i, "").trim();
+  const title = el("strong", badgeVer ? `SM75-RT ${badgeVer} 运行状态与诊断` : "SM75-RT 运行状态与诊断");
+  title.id = "sm75DiagTitle";
   title.style.cssText = "font-size:calc(14px * var(--ui-fs,1))";
   const btnRow = el("div");
   btnRow.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap";
@@ -158,6 +160,8 @@ export function mountV030MonitorCard(host, { fetchImpl = globalThis.fetch } = {}
   const l2Cell = cell("L1/L2 Premix+KV（命中 / 降级 / 容量）", "l2_state");
   const packCell = cell(".sm75pack 预打包热启缓存", "pack_cache");
   const specCell = cell("裁剪后 Spec 接受统计", "spec_accounting");
+  const ssdCell = cell("L3 V5 SSD 前缀缓存", "ssd_kv");
+  ssdCell.box.hidden = true;
 
   const diagStatus = el("p", "");
   diagStatus.setAttribute("role", "status");
@@ -203,6 +207,33 @@ export function mountV030MonitorCard(host, { fetchImpl = globalThis.fetch } = {}
     } else {
       specCell.value.textContent = "— · 未上报";
       specCell.box.title = "引擎未上报 sm75_spec_accounting_tokens_total";
+    }
+
+    const ssd = data?.ssd_kv;
+    const ssdActive = Boolean(
+      ssd && typeof ssd === "object" && (
+        ssd.active === true ||
+        (Number.isFinite(ssd.quota_bytes) && ssd.quota_bytes > 0) ||
+        (Number.isFinite(ssd.used_bytes) && ssd.used_bytes > 0) ||
+        (Number.isFinite(ssd.restore_bytes_total) && ssd.restore_bytes_total > 0) ||
+        (Number.isFinite(ssd.restore_mib_per_s) && ssd.restore_mib_per_s > 0) ||
+        (Number.isFinite(ssd.hit_tokens_total) && ssd.hit_tokens_total > 0) ||
+        (Number.isFinite(ssd.skipped_quota_total) && ssd.skipped_quota_total > 0) ||
+        (Number.isFinite(ssd.d2_defer_timeouts_total) && ssd.d2_defer_timeouts_total > 0)
+      ),
+    );
+    ssdCell.box.hidden = !ssdActive;
+    if (ssdActive) {
+      const usedTxt = fmtBytes(ssd.used_bytes);
+      const quotaTxt = Number.isFinite(ssd.quota_bytes) && ssd.quota_bytes > 0 ? ` / ${fmtBytes(ssd.quota_bytes)}` : "";
+      const rateTxt = Number.isFinite(ssd.restore_mib_per_s) ? `${ssd.restore_mib_per_s.toFixed(1)} MiB/s` : "—";
+      const hitTxt = fmtInt(ssd.hit_tokens_total);
+      ssdCell.value.textContent = `已用 ${usedTxt}${quotaTxt} · 恢复 ${rateTxt} · 命中 ${hitTxt} tok`;
+      ssdCell.box.title =
+        `累计恢复：${fmtBytes(ssd.restore_bytes_total)} · 配额跳过：${fmtInt(ssd.skipped_quota_total)} · D2 延迟超时：${fmtInt(ssd.d2_defer_timeouts_total)}`;
+    } else {
+      ssdCell.value.textContent = "— · 未启用";
+      ssdCell.box.title = "设置 SSD 缓存目录并重启后启用 L3 V5 SSD 前缀缓存";
     }
   }
 

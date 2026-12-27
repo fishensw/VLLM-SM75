@@ -1,8 +1,9 @@
 use crate::grammar::CompiledGrammarConstraint;
 use serde::{Deserialize, Serialize};
+use sm75_core::step::{DecodedVideo, MediaInput};
 use sm75_core::{
     DecodedImage, EngineHandle, EngineMetrics, KvPoolStats, ModelArch, QuantScheme, RequestId,
-    Result, SamplingParams, Sm75Config, SpecMode, TokenDelta, TokenLogprobEntry,
+    Result, SamplingParams, Sm75Config, Sm75Error, SpecMode, TokenDelta, TokenLogprobEntry,
 };
 use sm75_engine::{BoxedTokenGrammar, TokenGrammarController};
 use sm75_tokenizer::{ParserKind, Sm75Tokenizer};
@@ -101,6 +102,114 @@ pub struct DpTelemetrySummary {
     pub islands: Vec<DpIslandMetric>,
 }
 
+/// Snapshot of L3 V5 `O_DIRECT` SSD prefix cache telemetry bridged into `/metrics` (Contract C-107).
+///
+/// Mirrors `sm75_kvcache::SsdKvMetricsSnapshot` field-for-field so `sm75-server` exports all 7
+/// `sm75_ssd_kv_*` metrics without adding a direct `sm75-kvcache` dependency or conflicting with
+/// concurrent `sm75-core/src/metrics.rs` edits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SsdKvTelemetrySnapshot {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub restore_bytes_total: u64,
+    pub last_restore_mib_per_s: f64,
+    pub hit_tokens_total: u64,
+    pub skipped_quota_total: u64,
+    pub d2_defer_timeouts_total: u64,
+}
+
+/// Default `Retry-After` hint (seconds) emitted when `Sm75Error::CapacityUnavailable` surfaces.
+pub const DEFAULT_CAPACITY_RETRY_AFTER_SECS: u64 = 1;
+
+/// Non-destructive classification of `Sm75Error` at the executor/server boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionErrorDisposition {
+    /// Transient cache-tier / capacity backpressure (retryable HTTP 503 + `Retry-After`).
+    RetryableCapacity {
+        message: String,
+        retry_after_secs: u64,
+    },
+    /// Invalid client request or configuration error (HTTP 400).
+    InvalidRequest(String),
+    /// Non-retryable internal failure (HTTP 500).
+    Internal(String),
+}
+
+/// Returns `true` when `err` represents retryable cache-tier pressure (`CapacityUnavailable`).
+#[inline]
+pub fn is_retryable_capacity_error(err: &Sm75Error) -> bool {
+    matches!(err, Sm75Error::CapacityUnavailable(_))
+}
+
+/// Classify `Sm75Error` so `CapacityUnavailable` never crashes workers or tears down SSE sessions
+/// as an unrecoverable HTTP 500 error.
+pub fn classify_execution_error(err: Sm75Error) -> ExecutionErrorDisposition {
+    match err {
+        Sm75Error::CapacityUnavailable(msg) => {
+            tracing::warn!(
+                error = %msg,
+                retry_after_secs = DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+                "cache-tier capacity unavailable; returning retryable backpressure"
+            );
+            ExecutionErrorDisposition::RetryableCapacity {
+                message: msg,
+                retry_after_secs: DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+            }
+        }
+        Sm75Error::InvalidConfig(msg) | Sm75Error::Tokenizer(msg) | Sm75Error::Vision(msg) => {
+            ExecutionErrorDisposition::InvalidRequest(msg)
+        }
+        other => ExecutionErrorDisposition::Internal(other.to_string()),
+    }
+}
+
+/// Non-destructive submit error handler carrying the request identifier for structured logging.
+pub fn handle_submit_error(request_id: &str, err: Sm75Error) -> ExecutionErrorDisposition {
+    match err {
+        Sm75Error::CapacityUnavailable(msg) => {
+            tracing::warn!(
+                request_id = %request_id,
+                error = %msg,
+                retry_after_secs = DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+                "request deferred due to temporary cache-tier CapacityUnavailable"
+            );
+            ExecutionErrorDisposition::RetryableCapacity {
+                message: msg,
+                retry_after_secs: DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+            }
+        }
+        other => classify_execution_error(other),
+    }
+}
+
+/// Log non-zero OpenAI additive `frequency_penalty` / `presence_penalty` once per request
+/// without mis-mapping them onto multiplicative `repetition_penalty`.
+pub fn log_unsupported_additive_penalties(
+    request_id: &str,
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+) {
+    let fp = frequency_penalty.filter(|v| v.is_finite() && *v != 0.0);
+    let pp = presence_penalty.filter(|v| v.is_finite() && *v != 0.0);
+    if fp.is_some() || pp.is_some() {
+        tracing::warn!(
+            request_id = %request_id,
+            frequency_penalty = ?fp,
+            presence_penalty = ?pp,
+            "preserving non-zero additive frequency_penalty/presence_penalty without mapping to multiplicative repetition_penalty"
+        );
+    }
+}
+
+/// Video input representation passed from HTTP gateways to `RequestExecutor::decode_videos_from_sources`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoInputSource {
+    /// Ordered list of frame image sources (`data:image/...;base64,...`, `file://`, or local path).
+    FrameList(Vec<String>),
+    /// Single video container (`data:video/<fmt>;base64,...`, `file://`, or local path).
+    DataUrlOrPath(String),
+}
+
 /// Unified inference request submitted from `sm75-server` to `RequestExecutor` (`sm75-engine` or mock).
 #[derive(Debug, Clone)]
 pub struct ExecutionRequest {
@@ -108,6 +217,9 @@ pub struct ExecutionRequest {
     pub prompt_token_ids: Vec<u32>,
     pub sampling: SamplingParams,
     pub images: Vec<DecodedImage>,
+    /// Ordered multimodal media items (`MediaInput::Image` / `MediaInput::Video`) preserving exact
+    /// prompt reading order (e.g. `[image, video, image]`). When empty, adapters fall back to `images`.
+    pub media: Vec<MediaInput>,
     pub mm_block_hashes: Vec<[u8; 32]>,
     pub vision_token_positions: Vec<u32>,
     pub enable_thinking: bool,
@@ -135,9 +247,12 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     /// Best-effort request cancellation when a client disconnects.
     fn cancel(&self, _request_id: &str) {}
 
-    /// Output parser family for this model (`Qwen4` or `Qwen3Coder`).
+    /// Output parser family for this model (`Qwen4`, `Qwen3Coder`, or `MuseGlimmer`).
     fn parser_kind(&self) -> ParserKind {
-        ParserKind::Qwen4
+        match self.config().arch {
+            ModelArch::MuseGlimmer15_30B => ParserKind::MuseGlimmer,
+            ModelArch::Qwen4Moe35BA3B | ModelArch::Qwen38Dense27B => ParserKind::Qwen4,
+        }
     }
 
     /// Whether speculative decoding is currently active.
@@ -151,7 +266,8 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     }
 
     /// Optional hook allowing runtime adapters (`sm75-rt`) to decode up to `max_images`
-    /// sources via `sm75_vision::{decode_image_sources, compute_images_mm_block_hashes}`.
+    /// sources via `sm75_vision::{decode_image_sources, compute_images_mm_block_hashes}`
+    /// (and `sm75_vision::preprocess_muse_image` for `ModelArch::MuseGlimmer15_30B`).
     ///
     /// Returning `Ok(None)` instructs `sm75-server` to use its built-in lightweight decoder.
     fn decode_images_from_sources(
@@ -164,7 +280,8 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     }
 
     /// Optional hook allowing runtime adapters (`sm75-rt`) to estimate exact merged visual
-    /// token counts per decoded image via `sm75_vision::estimate_decoded_image_tokens`.
+    /// token counts per decoded image via `sm75_vision::estimate_decoded_image_tokens`
+    /// (or `sm75_vision::estimate_muse_image_tokens(..., 4096)` for `ModelArch::MuseGlimmer15_30B`).
     fn estimate_image_token_counts(
         &self,
         images: &[DecodedImage],
@@ -173,9 +290,119 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
         Ok(vec![default_image_tokens; images.len()])
     }
 
+    /// Decode video sources (frame lists or local/base64 video containers) into `DecodedVideo`s.
+    /// Runtime adapters (`sm75-rt`) override this to invoke `sm75_vision::decode_video_source`.
+    fn decode_videos_from_sources(
+        &self,
+        sources: &[VideoInputSource],
+        fps_override: Option<f32>,
+        max_frames_override: Option<u32>,
+    ) -> Result<Vec<DecodedVideo>> {
+        let cfg = self.config();
+        if !cfg.vision_enabled {
+            return Err(Sm75Error::InvalidConfig(
+                "vision disabled (SM75_VISION=0)".to_string(),
+            ));
+        }
+        let max_videos = cfg.max_videos_per_prompt as usize;
+        if max_videos == 0 && !sources.is_empty() {
+            return Err(Sm75Error::InvalidConfig(
+                "video input is disabled (max_videos_per_prompt=0)".to_string(),
+            ));
+        }
+        if sources.len() > max_videos {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "request contains {} videos, exceeding max_videos_per_prompt={max_videos}",
+                sources.len()
+            )));
+        }
+        let fps = fps_override.unwrap_or(cfg.video_fps);
+        let max_frames = max_frames_override.unwrap_or(cfg.video_max_frames);
+        crate::media_policy::decode_fallback_video_sources(sources, fps, max_frames)
+    }
+
+    /// Estimate per-temporal-slice `(midpoint_ts_sec, num_merged_tokens)` for each decoded video.
+    /// Runtime adapters (`sm75-rt`) override this via `sm75_vision::estimate_video_frame_tokens`.
+    fn estimate_video_frame_token_counts(
+        &self,
+        videos: &[DecodedVideo],
+    ) -> Result<Vec<Vec<(f32, usize)>>> {
+        let arch = self.config().arch;
+        let mut out = Vec::with_capacity(videos.len());
+        for vid in videos {
+            if vid.frames.is_empty() {
+                return Err(Sm75Error::Vision(
+                    "cannot estimate video tokens for empty video (0 frames)".to_string(),
+                ));
+            }
+            let fallback_fps = if vid.fps.is_finite() && vid.fps > 0.0 {
+                vid.fps.max(0.25)
+            } else {
+                2.0
+            };
+            if arch == ModelArch::MuseGlimmer15_30B {
+                let mut slices = Vec::with_capacity(vid.frames.len());
+                for (idx, frame) in vid.frames.iter().enumerate() {
+                    let ts = vid
+                        .timestamps_sec
+                        .get(idx)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or_else(|| (idx as f32) / fallback_fps);
+                    let n_tok = estimate_muse_image_tokens_pure(frame.height, frame.width, 4096)?;
+                    slices.push((ts, n_tok));
+                }
+                out.push(slices);
+            } else {
+                let mut padded_ts: Vec<f32> = (0..vid.frames.len())
+                    .map(|i| {
+                        vid.timestamps_sec
+                            .get(i)
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or_else(|| (i as f32) / fallback_fps)
+                    })
+                    .collect();
+                if padded_ts.len() % 2 != 0 {
+                    let last = *padded_ts.last().unwrap_or(&0.0);
+                    padded_ts.push(last);
+                }
+                let mut slices = Vec::with_capacity(padded_ts.len() / 2);
+                for pair in padded_ts.chunks_exact(2) {
+                    let midpoint = 0.5 * (pair[0] + pair[1]);
+                    slices.push((midpoint, crate::routes::DEFAULT_IMAGE_TOKENS_FALLBACK));
+                }
+                out.push(slices);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the loaded model checkpoint includes an active native `audio_tower`.
+    fn has_audio_tower(&self) -> bool {
+        false
+    }
+
+    /// Configured multimodal media limits `(max_images, max_videos, video_fps, video_max_frames)`.
+    fn media_limits(&self) -> (u32, u32, f32, u32) {
+        let cfg = self.config();
+        (
+            cfg.max_images_per_prompt,
+            cfg.max_videos_per_prompt,
+            cfg.video_fps,
+            cfg.video_max_frames,
+        )
+    }
+
     /// Optional real DP island/router telemetry bridged from `Sm75Engine`.
     /// Returns `None` when running standalone mock without an engine instance.
     fn dp_telemetry(&self) -> Option<DpTelemetrySummary> {
+        None
+    }
+
+    /// Optional L3 V5 SSD prefix cache telemetry bridged from `KvCacheManager::ssd_kv_metrics()`.
+    /// Returns `None` when SSD caching is disabled or unbridged.
+    fn ssd_kv_telemetry(&self) -> Option<SsdKvTelemetrySnapshot> {
         None
     }
 }
@@ -240,6 +467,7 @@ pub fn estimate_kv_stats(cfg: &Sm75Config) -> KvPoolStats {
         (ModelArch::Qwen4Moe35BA3B, QuantScheme::Fp8) => 36.0,
         (ModelArch::Qwen38Dense27B, QuantScheme::Nvfp4Mixed) => 17.5,
         (ModelArch::Qwen38Dense27B, QuantScheme::Fp8) => 28.5,
+        (ModelArch::MuseGlimmer15_30B, _) => 18.4,
     };
     let weights_per_rank =
         ((total_weight_gib * 1024.0 * 1024.0 * 1024.0) / tp as f64) as u64;
@@ -315,6 +543,7 @@ pub struct EchoMockExecutor {
     spec_enabled: AtomicBool,
     next_seq_id: AtomicU64,
     scripted_output: Option<String>,
+    has_audio_tower: bool,
 }
 
 impl EchoMockExecutor {
@@ -324,15 +553,20 @@ impl EchoMockExecutor {
         metrics.active_spec_k.store(spec_k as u64, Ordering::Relaxed);
         let spec_active = !matches!(config.spec_mode, SpecMode::Off);
         let kv_stats = estimate_kv_stats(&config);
+        let parser_kind = match config.arch {
+            ModelArch::MuseGlimmer15_30B => ParserKind::MuseGlimmer,
+            ModelArch::Qwen4Moe35BA3B | ModelArch::Qwen38Dense27B => ParserKind::Qwen4,
+        };
         Self {
             config,
             metrics,
             tokenizer,
             kv_stats,
-            parser_kind: ParserKind::Qwen4,
+            parser_kind,
             spec_enabled: AtomicBool::new(spec_active),
             next_seq_id: AtomicU64::new(1),
             scripted_output: None,
+            has_audio_tower: false,
         }
     }
 
@@ -344,6 +578,12 @@ impl EchoMockExecutor {
     /// Force every submitted request to stream an exact scripted text payload (great for HTTP tests).
     pub fn with_scripted_output(mut self, output: impl Into<String>) -> Self {
         self.scripted_output = Some(output.into());
+        self
+    }
+
+    /// Override `has_audio_tower` capability reporting for Omni capability tests.
+    pub fn with_audio_tower(mut self, has_audio_tower: bool) -> Self {
+        self.has_audio_tower = has_audio_tower;
         self
     }
 }
@@ -383,6 +623,25 @@ impl RequestExecutor for EchoMockExecutor {
         enabled
     }
 
+    fn has_audio_tower(&self) -> bool {
+        self.has_audio_tower
+    }
+
+    fn estimate_image_token_counts(
+        &self,
+        images: &[DecodedImage],
+        default_image_tokens: usize,
+    ) -> Result<Vec<usize>> {
+        if self.config.arch == ModelArch::MuseGlimmer15_30B {
+            let mut counts = Vec::with_capacity(images.len());
+            for img in images {
+                counts.push(estimate_muse_image_tokens_pure(img.height, img.width, 4096)?);
+            }
+            return Ok(counts);
+        }
+        Ok(vec![default_image_tokens; images.len()])
+    }
+
     fn submit(&self, req: ExecutionRequest) -> Result<mpsc::UnboundedReceiver<TokenDelta>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let seq_id = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
@@ -407,14 +666,49 @@ impl RequestExecutor for EchoMockExecutor {
                 ParserKind::Qwen3Coder | ParserKind::Qwen4 => format!(
                     "{think_open}Planning tool invocation.</think><tool_call>\n<function={fn_name}>\n<parameter=ok>\ntrue\n</parameter>\n</function>\n</tool_call>"
                 ),
+                ParserKind::MuseGlimmer => {
+                    if req.enable_thinking {
+                        format!(
+                            " to=self<|message|>Planning tool invocation.<|eom|><|start|>assistant to={fn_name}<|message|><atem:function_calls>\n<atem:invoke name=\"{fn_name}\">\n<atem:parameter name=\"ok\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+                        )
+                    } else {
+                        format!(
+                            " to={fn_name}<|message|><atem:function_calls>\n<atem:invoke name=\"{fn_name}\">\n<atem:parameter name=\"ok\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+                        )
+                    }
+                }
             }
         } else {
-            let img_note = if req.images.is_empty() {
-                String::new()
+            let (num_images, num_videos) = if !req.media.is_empty() {
+                let mut imgs = 0usize;
+                let mut vids = 0usize;
+                for m in &req.media {
+                    match m {
+                        MediaInput::Image(_) => imgs += 1,
+                        MediaInput::Video(_) => vids += 1,
+                    }
+                }
+                (imgs, vids)
             } else {
-                format!(" [images={}]", req.images.len())
+                (req.images.len(), 0usize)
             };
-            if req.enable_thinking {
+            let img_note = match (num_images, num_videos) {
+                (0, 0) => String::new(),
+                (i, 0) => format!(" [images={i}]"),
+                (0, v) => format!(" [videos={v}]"),
+                (i, v) => format!(" [images={i}, videos={v}]"),
+            };
+            if self.parser_kind == ParserKind::MuseGlimmer {
+                if req.enable_thinking {
+                    format!(
+                        " to=self<|message|>Mock reasoning over {prompt_tokens} prompt tokens.<|eom|><|start|>assistant to=user<|message|>sm75-rt mock reply ({prompt_tokens} prompt tokens{img_note}).<|eot|>"
+                    )
+                } else {
+                    format!(
+                        "sm75-rt mock reply ({prompt_tokens} prompt tokens{img_note}).<|eot|>"
+                    )
+                }
+            } else if req.enable_thinking {
                 format!(
                     "{think_open}Mock reasoning over {prompt_tokens} prompt tokens.</think>sm75-rt mock reply ({prompt_tokens} prompt tokens{img_note})."
                 )
@@ -601,6 +895,7 @@ mod tests {
                 prompt_token_ids: vec![1, 2, 3],
                 sampling: SamplingParams::default(),
                 images: Vec::new(),
+                media: Vec::new(),
                 mm_block_hashes: Vec::new(),
                 vision_token_positions: Vec::new(),
                 enable_thinking: true,
@@ -707,4 +1002,182 @@ mod tests {
             assert_eq!(stats.total_blocks * stats.page_size as u64, stats.total_gpu_kv_tokens);
         }
     }
+
+    #[tokio::test]
+    async fn muse_glimmer_mock_defaults_vram_image_tokens_and_atem_output() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            ..Default::default()
+        };
+        cfg.topology = sm75_core::ParallelTopology::auto_for_gpus(4, cfg.arch, false);
+        cfg.normalize_and_validate().unwrap();
+
+        let kv = estimate_kv_stats(&cfg);
+        assert!(kv.gpu_kv_bytes_per_rank > 512 * 1024 * 1024);
+        assert_eq!(kv.total_blocks * kv.page_size as u64, kv.total_gpu_kv_tokens);
+
+        let tok = Arc::new(Sm75Tokenizer::fallback_muse());
+        let exec = EchoMockExecutor::new(cfg, Arc::clone(&tok));
+        assert_eq!(exec.parser_kind(), ParserKind::MuseGlimmer);
+
+        // Muse image token estimation matches `sm75_vision::estimate_muse_image_tokens(..., 4096)`.
+        let img = DecodedImage {
+            width: 56,
+            height: 28,
+            rgb_bytes: Vec::new(),
+            content_hash: [0u8; 32],
+        };
+        let counts = exec.estimate_image_token_counts(&[img], 64).unwrap();
+        assert_eq!(counts, vec![2]);
+
+        let mut rx = exec
+            .submit(ExecutionRequest {
+                request_id: "req-muse".to_string(),
+                prompt_token_ids: vec![200_000, 1, 2],
+                sampling: SamplingParams::default(),
+                images: Vec::new(),
+                media: Vec::new(),
+                mm_block_hashes: Vec::new(),
+                vision_token_positions: Vec::new(),
+                enable_thinking: true,
+                has_tools: true,
+                first_tool_name: Some("get_weather".to_string()),
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        while let Some(td) = rx.recv().await {
+            ids.extend(td.token_ids);
+            if td.finished {
+                break;
+            }
+        }
+        let decoded = tok.decode(&ids, false);
+        assert!(decoded.contains(" to=self<|message|>"));
+        assert!(decoded.contains("<atem:function_calls>"));
+        assert!(decoded.contains("<atem:invoke name=\"get_weather\">"));
+        assert!(decoded.contains("<|eot|>"));
+    }
+
+    #[test]
+    fn capacity_unavailable_classified_as_retryable_and_penalties_log_cleanly() {
+        let err = Sm75Error::CapacityUnavailable("L3 V5 staging slots busy".to_string());
+        assert!(is_retryable_capacity_error(&err));
+        assert_eq!(
+            handle_submit_error("req-cap-1", err),
+            ExecutionErrorDisposition::RetryableCapacity {
+                message: "L3 V5 staging slots busy".to_string(),
+                retry_after_secs: DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+            }
+        );
+
+        let inv = Sm75Error::InvalidConfig("bad config".to_string());
+        assert!(!is_retryable_capacity_error(&inv));
+        assert_eq!(
+            classify_execution_error(inv),
+            ExecutionErrorDisposition::InvalidRequest("bad config".to_string())
+        );
+
+        let internal = Sm75Error::Internal("boom".to_string());
+        assert!(!is_retryable_capacity_error(&internal));
+        assert_eq!(
+            classify_execution_error(internal),
+            ExecutionErrorDisposition::Internal("internal error: boom".to_string())
+        );
+
+        let cfg = Sm75Config::default();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = EchoMockExecutor::new(cfg, tok);
+        assert!(exec.ssd_kv_telemetry().is_none());
+
+        // Additive penalty logging never panics and does not touch SamplingParams.
+        let mut sampling = SamplingParams::default();
+        sampling.repetition_penalty = 1.05;
+        log_unsupported_additive_penalties("req-pen-0", None, Some(0.0));
+        log_unsupported_additive_penalties("req-pen-1", Some(0.5), Some(-0.25));
+        assert_eq!(sampling.repetition_penalty, 1.05);
+    }
+}
+
+/// Pure-Rust Muse-Glimmer-1.5 visual token estimator matching
+/// `sm75_vision::estimate_muse_image_tokens(height, width, max_image_tokens)` without
+/// requiring a `sm75-vision` crate dependency inside `sm75-server`.
+fn estimate_muse_image_tokens_pure(
+    height: u32,
+    width: u32,
+    max_image_tokens: u32,
+) -> Result<usize> {
+    const PATCH: u32 = 14;
+    const MERGE: u32 = 2;
+    const FACTOR: u32 = PATCH * MERGE;
+    const MAX_ASPECT_RATIO: f64 = 200.0;
+    const MIN_PIXELS: u32 = FACTOR * FACTOR;
+    if height == 0 || width == 0 {
+        return Err(sm75_core::Sm75Error::Vision(format!(
+            "smart_resize requires positive dimensions, got {height}x{width}"
+        )));
+    }
+    if max_image_tokens == 0 || max_image_tokens > 4096 {
+        return Err(sm75_core::Sm75Error::Vision(format!(
+            "Muse max_image_tokens ({max_image_tokens}) must be in [1, 4096]"
+        )));
+    }
+    let aspect = (height.max(width) as f64) / (height.min(width) as f64);
+    if aspect > MAX_ASPECT_RATIO {
+        return Err(sm75_core::Sm75Error::Vision(format!(
+            "image aspect ratio {aspect:.2} ({height}x{width}) exceeds maximum {MAX_ASPECT_RATIO}"
+        )));
+    }
+    let round_even = |x: f64| -> f64 {
+        let floor = x.floor();
+        let diff = x - floor;
+        if diff < 0.5 {
+            floor
+        } else if diff > 0.5 {
+            floor + 1.0
+        } else if ((floor as i64) & 1) == 0 {
+            floor
+        } else {
+            floor + 1.0
+        }
+    };
+    let round_by = |n: u32| -> u32 {
+        (round_even((n as f64) / (FACTOR as f64)).max(0.0) as u32).saturating_mul(FACTOR)
+    };
+    let floor_by = |n: f64| -> u32 { ((n / (FACTOR as f64)).floor().max(0.0) as u32).saturating_mul(FACTOR) };
+    let ceil_by = |n: f64| -> u32 { ((n / (FACTOR as f64)).ceil().max(0.0) as u32).saturating_mul(FACTOR) };
+
+    let max_pixels = max_image_tokens.saturating_mul(FACTOR).saturating_mul(FACTOR);
+    let max_px_u64 = max_pixels as u64;
+    let min_px_u64 = MIN_PIXELS as u64;
+    let mut h_bar = round_by(height).max(FACTOR);
+    let mut w_bar = round_by(width).max(FACTOR);
+    if (h_bar as u64) * (w_bar as u64) > max_px_u64 {
+        let beta = ((height as f64) * (width as f64) / (max_pixels as f64)).sqrt();
+        h_bar = floor_by((height as f64) / beta).max(FACTOR);
+        w_bar = floor_by((width as f64) / beta).max(FACTOR);
+        if (h_bar as u64) * (w_bar as u64) > max_px_u64 {
+            if h_bar >= w_bar {
+                h_bar = floor_by((max_pixels as f64) / (w_bar as f64)).max(FACTOR);
+            } else {
+                w_bar = floor_by((max_pixels as f64) / (h_bar as f64)).max(FACTOR);
+            }
+        }
+    } else if (h_bar as u64) * (w_bar as u64) < min_px_u64 {
+        let beta = ((MIN_PIXELS as f64) / ((height as f64) * (width as f64))).sqrt();
+        h_bar = ceil_by((height as f64) * beta).max(FACTOR);
+        w_bar = ceil_by((width as f64) * beta).max(FACTOR);
+        while (h_bar as u64) * (w_bar as u64) > max_px_u64 && (h_bar > FACTOR || w_bar > FACTOR) {
+            if h_bar >= w_bar && h_bar > FACTOR {
+                h_bar -= FACTOR;
+            } else if w_bar > FACTOR {
+                w_bar -= FACTOR;
+            } else {
+                break;
+            }
+        }
+    }
+    let grid_h = h_bar / PATCH;
+    let grid_w = w_bar / PATCH;
+    Ok(((grid_h / MERGE) * (grid_w / MERGE)) as usize)
 }

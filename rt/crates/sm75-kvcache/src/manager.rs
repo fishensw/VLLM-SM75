@@ -3,16 +3,19 @@
 //! `/dev/shm`-free 16 GiB pinned `CpuKvOffloadStore` (save + evict + restore lifecycle + metrics).
 
 use crate::capacity::KvCapacityPlan;
+use crate::disk_v5::V5DiskPrefixStore;
+use crate::disk_v5_coord::{SsdKvMetricsSnapshot, V5WriteCoordinator};
 use crate::offload::{
     CpuKvOffloadStore, KvBlockTransferOp, KvOffloadBatchItem, KvRestoreBatchItem,
     KvTransferDirection,
 };
 use crate::pools::{
-    DecoupledKvAllocator, Pool3BlockCheckpoint, Pool3CheckpointOp, Pool3CheckpointStore,
+    BlockId, DecoupledKvAllocator, Pool3BlockCheckpoint, Pool3CheckpointOp, Pool3CheckpointStore,
     Pool3LayerCheckpoint, Pool3WindowMatch,
 };
 use crate::radix::{BlockHash, DFlashWindowMatch, EvictedBlock, PrefixNodeRole, RadixPrefixCache};
 use crate::state_tier::{PremixStateTierManager, StateL2DemoteOp, StateL2PromoteOp};
+use sm75_core::config::SsdPrefixCacheConfig;
 use sm75_core::{EngineMetrics, KvPoolStats, L2StateMetrics, Result, Sm75Error};
 use sm75_cuda::CudaRuntime;
 use std::ffi::c_void;
@@ -39,6 +42,8 @@ pub struct KvCacheManager {
     pool3: Pool3CheckpointStore,
     offload: Option<Arc<CpuKvOffloadStore>>,
     state_tier: Option<PremixStateTierManager>,
+    ssd_store: Option<Arc<V5DiskPrefixStore>>,
+    ssd_coord: Option<Arc<V5WriteCoordinator>>,
     metrics: Option<Arc<EngineMetrics>>,
     prefix_hit_tokens: u64,
     prefix_query_tokens: u64,
@@ -59,6 +64,7 @@ impl std::fmt::Debug for KvCacheManager {
             .field("gpu_radix_nodes", &self.radix.gpu_resident_count())
             .field("pool3_blocks", &self.pool3.block_count())
             .field("has_offload", &self.offload.is_some())
+            .field("has_ssd_v5", &self.ssd_store.is_some())
             .field("external_gpu_dma", &self.external_gpu_dma)
             .finish()
     }
@@ -86,6 +92,8 @@ impl KvCacheManager {
             pool3,
             offload,
             state_tier: None,
+            ssd_store: None,
+            ssd_coord: None,
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -127,6 +135,8 @@ impl KvCacheManager {
             pool3,
             offload,
             state_tier: None,
+            ssd_store: None,
+            ssd_coord: None,
             metrics: None,
             prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
@@ -213,6 +223,63 @@ impl KvCacheManager {
 
     pub fn state_tier_mut(&mut self) -> Option<&mut PremixStateTierManager> {
         self.state_tier.as_mut()
+    }
+
+    /// Attach a pre-opened L3 V5 `O_DIRECT` SSD prefix store and its write coordinator.
+    pub fn attach_ssd_v5(
+        &mut self,
+        store: Arc<V5DiskPrefixStore>,
+        coord: Arc<V5WriteCoordinator>,
+    ) {
+        self.ssd_store = Some(store);
+        self.ssd_coord = Some(coord);
+    }
+
+    /// Open shared L3 V5 SSD store + coordinator when `config.is_enabled()` is true.
+    pub fn enable_ssd_v5(
+        &mut self,
+        config: &SsdPrefixCacheConfig,
+        host_limit_bytes: u64,
+    ) -> Result<()> {
+        let Some(ref dir) = config.ssd_cache_dir else {
+            return Ok(());
+        };
+        if dir.trim().is_empty() {
+            return Ok(());
+        }
+        let store = V5DiskPrefixStore::open_shared(dir.trim(), config)?;
+        let coord = Arc::new(V5WriteCoordinator::new(
+            Some(Arc::clone(&store)),
+            config,
+            host_limit_bytes,
+        )?);
+        self.attach_ssd_v5(store, coord);
+        Ok(())
+    }
+
+    pub fn ssd_store(&self) -> Option<&Arc<V5DiskPrefixStore>> {
+        self.ssd_store.as_ref()
+    }
+
+    pub fn ssd_coord(&self) -> Option<&Arc<V5WriteCoordinator>> {
+        self.ssd_coord.as_ref()
+    }
+
+    pub fn ssd_kv_metrics(&self) -> SsdKvMetricsSnapshot {
+        self.ssd_coord
+            .as_ref()
+            .map(|c| c.metrics_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Defer recycling of `block_id` until async compute/DMA passes `retire_epoch`.
+    pub fn free_kv_block_deferred(&mut self, block_id: BlockId, retire_epoch: u64) {
+        self.allocator.free_kv_block_deferred(block_id, retire_epoch);
+    }
+
+    /// Reclaim deferred GPU KV blocks whose `retire_epoch <= completed_epoch`.
+    pub fn reclaim_retired_blocks(&mut self, completed_epoch: u64) -> usize {
+        self.allocator.reclaim_retired_blocks(completed_epoch)
     }
 
     pub fn l2_state_metrics(&self) -> L2StateMetrics {
@@ -332,6 +399,37 @@ impl KvCacheManager {
     /// Drain all Pool 3 GDN/PLE checkpoint operations recorded since the previous drain.
     pub fn drain_pending_pool3_ops(&mut self) -> Vec<Pool3CheckpointOp> {
         std::mem::take(&mut self.pending_pool3_ops)
+    }
+
+    /// Allocate a fixed FP16 Pool 1A SWA ring slot for an active sequence.
+    pub fn alloc_swa_ring_slot(&mut self) -> Result<i32> {
+        self.allocator.alloc_swa_ring_slot()
+    }
+
+    /// Release a Pool 1A SWA ring slot and reset its write cursor.
+    pub fn free_swa_ring_slot(&mut self, slot: i32) {
+        self.allocator.free_swa_ring_slot(slot);
+    }
+
+    pub fn swa_ring_pos(&self, slot: i32) -> Option<u64> {
+        self.allocator.swa_ring_pos(slot)
+    }
+
+    pub fn swa_ring_head(&self, slot: i32) -> Option<u32> {
+        self.allocator.swa_ring_head(slot)
+    }
+
+    pub fn advance_swa_ring_pos(&mut self, slot: i32, num_tokens: u64) -> Result<u64> {
+        self.allocator.advance_swa_ring_pos(slot, num_tokens)
+    }
+
+    /// Roll back an active sequence's SWA ring write cursor to `target_pos` (e.g. DFlash-2 rejection).
+    pub fn rollback_swa_ring_pos(&mut self, slot: i32, target_pos: u64) -> Result<u64> {
+        self.allocator.rollback_swa_ring_pos(slot, target_pos)
+    }
+
+    pub fn rollback_swa_ring_by(&mut self, slot: i32, rejected_tokens: u64) -> Result<u64> {
+        self.allocator.rollback_swa_ring_by(slot, rejected_tokens)
     }
 
     pub fn record_preemption(&mut self) {
@@ -1625,26 +1723,49 @@ impl KvCacheManager {
             } else {
                 None
             };
-            let ckpt = checkpoint.and_then(|(idx, slot)| if idx == i { Some(slot) } else { None });
+            let hash = all_block_hashes[i];
+            let existing_bid = self.radix.get(hash).and_then(|n| n.block_id);
+            let existing_ckpt = self.radix.get(hash).and_then(|n| n.checkpoint_slot);
+            let effective_bid = match existing_bid {
+                Some(eb) if eb != all_block_ids[i] => eb,
+                _ => all_block_ids[i],
+            };
+            let raw_ckpt = checkpoint.and_then(|(idx, slot)| if idx == i { Some(slot) } else { None });
+            let ckpt = if existing_ckpt.is_some() {
+                if let Some(dup_slot) = raw_ckpt {
+                    if Some(dup_slot) != existing_ckpt {
+                        self.allocator.free_gdn_ckpt_slot(dup_slot);
+                    }
+                }
+                None
+            } else {
+                raw_ckpt
+            };
             let cost = recompute_cost_base * self.radix.compute_block_recompute_cost(i, page_size);
             self.radix
-                .insert_or_touch(parent, all_block_hashes[i], all_block_ids[i], cost, ckpt);
-            let _ = self.radix.set_node_turn_epoch(all_block_hashes[i], turn_epoch);
-            self.radix.pin_chain(&[all_block_hashes[i]]);
+                .insert_or_touch(parent, hash, effective_bid, cost, ckpt);
+            let _ = self.radix.set_node_turn_epoch(hash, turn_epoch);
+            self.radix.pin_chain(&[hash]);
         }
     }
 
     /// Unpin a sequence's full blocks (leaving them cached in the Radix trie for future reuse)
-    /// and free any trailing partial uncached GPU blocks.
+    /// and free any duplicate private blocks or trailing partial uncached GPU blocks.
     pub fn release_sequence_blocks(
         &mut self,
         cached_hashes: &[BlockHash],
         all_block_ids: &[i32],
     ) {
         self.radix.unpin_chain(cached_hashes);
-        // Any block beyond `cached_hashes.len()` is a partial tail block not in the Radix trie.
-        for &bid in all_block_ids.iter().skip(cached_hashes.len()) {
-            self.allocator.free_kv_block(bid);
+        for (i, &bid) in all_block_ids.iter().enumerate() {
+            if i < cached_hashes.len() {
+                if self.radix.get(cached_hashes[i]).and_then(|n| n.block_id) != Some(bid) {
+                    self.allocator.free_kv_block(bid);
+                }
+            } else {
+                // Partial tail block not in the Radix trie.
+                self.allocator.free_kv_block(bid);
+            }
         }
     }
 
@@ -1689,6 +1810,9 @@ impl KvCacheManager {
                     self.radix.detach_gpu_block(h);
                     self.radix.prune_if_dead(h);
                 }
+                self.allocator.free_kv_block(bid);
+            } else if self.radix.get(h).is_some_and(|n| n.block_id != Some(bid)) {
+                // Sequence held a private duplicate block for an already-indexed hash; free it cleanly.
                 self.allocator.free_kv_block(bid);
             }
         }
@@ -2025,5 +2149,120 @@ mod tests {
             mgr.radix().get(h1).is_none(),
             "dead cold L2-evicted radix node must be pruned immediately"
         );
+    }
+
+    #[test]
+    fn muse_swa_ring_alloc_free_and_dflash2_rollback() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            max_model_len: -1,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut mgr = KvCacheManager::new(plan, None);
+
+        assert_eq!(mgr.allocator().total_swa_ring_slots(), 2);
+        assert_eq!(mgr.allocator().swa_ring_window(), 2064);
+        assert_eq!(mgr.allocator().swa_ring_cap(), 2064);
+        assert_eq!(mgr.capacity_plan().layout.sliding_window, 2048);
+        assert_eq!(mgr.allocator().free_swa_ring_slot_count(), 2);
+
+        let s0 = mgr.alloc_swa_ring_slot().unwrap();
+        let s1 = mgr.alloc_swa_ring_slot().unwrap();
+        assert_ne!(s0, s1);
+        assert!(mgr.alloc_swa_ring_slot().is_err());
+
+        // Advance past physical ring cap (2064 = 2048 + 16) and roll back rejected DFlash2-15 tokens.
+        // At context_len=2048, writing 16 verify tokens occupies [2048..2064) without overwriting live
+        // window_left=2047 token at pos=1 (slot 1).
+        assert_eq!(mgr.advance_swa_ring_pos(s0, 2048).unwrap(), 2048);
+        assert_eq!(mgr.swa_ring_head(s0), Some(2048));
+        assert_eq!(mgr.advance_swa_ring_pos(s0, 16).unwrap(), 2064);
+        assert_eq!(mgr.swa_ring_head(s0), Some(0));
+        assert_eq!(mgr.advance_swa_ring_pos(s0, 5).unwrap(), 2069);
+        assert_eq!(mgr.swa_ring_head(s0), Some(5));
+        assert_eq!(mgr.rollback_swa_ring_by(s0, 5).unwrap(), 2064);
+        assert_eq!(mgr.swa_ring_pos(s0), Some(2064));
+        assert_eq!(mgr.swa_ring_head(s0), Some(0));
+
+        // Reject rolling forward or beyond swa_ring_cap (2064).
+        assert!(mgr.rollback_swa_ring_pos(s0, 2066).is_err());
+        assert!(mgr.rollback_swa_ring_pos(s0, 0).is_ok()); // delta == 2064 is exact boundary
+        assert_eq!(mgr.advance_swa_ring_pos(s0, 2066).unwrap(), 2066);
+        assert!(mgr.rollback_swa_ring_pos(s0, 1).is_err()); // delta == 2065 > 2064
+
+        // Free resets cursor and makes slot reusable.
+        mgr.free_swa_ring_slot(s0);
+        assert_eq!(mgr.swa_ring_pos(s0), None);
+        assert_eq!(mgr.allocator().free_swa_ring_slot_count(), 1);
+        let s0_again = mgr.alloc_swa_ring_slot().unwrap();
+        assert_eq!(s0_again, s0);
+        assert_eq!(mgr.swa_ring_pos(s0_again), Some(0));
+    }
+
+    #[test]
+    fn register_and_release_preserves_existing_radix_block_and_frees_duplicate() {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            max_model_len: -1,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 4,
+                dcp: 2,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let mut plan = compute_auto_capacity(
+            &cfg,
+            128 * 1024 * 1024,
+            DEFAULT_PAGE_SIZE,
+        )
+        .unwrap();
+        plan.pool3_ckpt_slots = 4;
+
+        let mut mgr = KvCacheManager::new(plan, None);
+        let ps = mgr.logical_page_size();
+        let h0 = compute_block_hashes(&(1..=ps).collect::<Vec<u32>>(), ps, &[])[0];
+
+        let b_owner = mgr.allocate_block_with_eviction().unwrap();
+        let c_owner = mgr.allocator_mut().alloc_gdn_ckpt_slot().unwrap();
+        mgr.register_computed_blocks(&[h0], &[b_owner], 0, 1.0, Some((0, c_owner)));
+        assert_eq!(mgr.radix().get(h0).and_then(|n| n.block_id), Some(b_owner));
+        assert_eq!(mgr.radix().get(h0).and_then(|n| n.checkpoint_slot), Some(c_owner));
+
+        // Second sequence computes the same hash with a private duplicate block + ckpt slot.
+        let b_dup = mgr.allocate_block_with_eviction().unwrap();
+        let c_dup = mgr.allocator_mut().alloc_gdn_ckpt_slot().unwrap();
+        let free_ckpt_before = mgr.allocator().free_gdn_ckpt_slot_count();
+        mgr.register_computed_blocks(&[h0], &[b_dup], 0, 1.0, Some((0, c_dup)));
+
+        // Radix MUST retain the owner's GPU block and checkpoint slot; duplicate ckpt is freed.
+        assert_eq!(mgr.radix().get(h0).and_then(|n| n.block_id), Some(b_owner));
+        assert_eq!(mgr.radix().get(h0).and_then(|n| n.checkpoint_slot), Some(c_owner));
+        assert_eq!(mgr.allocator().free_gdn_ckpt_slot_count(), free_ckpt_before + 1);
+
+        // Releasing the duplicate sequence frees `b_dup` while preserving `b_owner` in Radix.
+        mgr.release_sequence_blocks(&[h0], &[b_dup]);
+        assert!(!mgr.allocator().is_kv_block_in_use(b_dup));
+        assert!(mgr.allocator().is_kv_block_in_use(b_owner));
+        assert_eq!(mgr.radix().get(h0).and_then(|n| n.block_id), Some(b_owner));
+
+        // `offload_and_free_sequence` with another private duplicate also frees `b_dup2` cleanly.
+        let b_dup2 = mgr.allocate_block_with_eviction().unwrap();
+        assert_ne!(b_dup2, b_owner);
+        mgr.register_computed_blocks(&[h0], &[b_dup2], 0, 1.0, None);
+        let _ = mgr.offload_and_free_sequence(&[h0], &[b_dup2]).unwrap();
+        assert!(!mgr.allocator().is_kv_block_in_use(b_dup2));
+        assert!(mgr.allocator().is_kv_block_in_use(b_owner));
     }
 }
