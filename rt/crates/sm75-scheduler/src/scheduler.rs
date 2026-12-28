@@ -6,6 +6,8 @@
 //! - 4-way fair token budgeter protecting decode latency from prefill starvation
 //! - Speculative `StepPlan` construction (`Off / MTP / DFlash2 / DSpark`)
 
+mod muse_media;
+
 use crate::policy::{
     PhaseSchedulerPolicy, PrefillCoalesceConfig, PrefillCoalesceDecision, StepPhase,
     WaitingCandidate,
@@ -1291,15 +1293,17 @@ impl ContinuousBatchScheduler {
         self.schedule_with_swa(kv, now_ms, None)
     }
 
-    /// Only committed, non-final text boundaries can acquire an SWA snapshot.
-    pub fn swa_boundary(&self, id: SeqId, tokens: usize) -> Option<(&[BlockHash], &[u32])> {
+    /// Only committed, non-final prefill boundaries can acquire an SWA snapshot.
+    pub fn swa_boundary(
+        &self,
+        id: SeqId,
+        tokens: usize,
+    ) -> Option<(&[BlockHash], &[u32], &[[u8; 32]])> {
         let seq = self.running.iter().find(|s| s.seq_id == id)?;
         (seq.local_swa
             && seq.num_computed_tokens == tokens
-            && seq.mm_block_hashes.is_empty()
-            && seq.vision.is_none()
             && seq.generated_token_ids.is_empty())
-        .then_some((&seq.cached_block_hashes, &seq.prompt_token_ids))
+        .then_some((&seq.cached_block_hashes, &seq.prompt_token_ids, &seq.mm_block_hashes))
     }
 
     /// After restoring a complete TP ring, replace only its matched logical
@@ -1888,11 +1892,25 @@ impl ContinuousBatchScheduler {
                     seq.ple_state_slot = ple_slot;
                 }
 
-                // Only text requests without a penalty history can skip prompt tokens.
-                seq.local_swa = local_swa
-                    && seq.sampling.repetition_penalty == 1.0
-                    && seq.mm_block_hashes.is_empty()
-                    && seq.vision.is_none();
+                seq.local_swa = local_swa && seq.sampling.repetition_penalty == 1.0;
+                if seq.local_swa {
+                    if let Some(batch) = &seq.vision {
+                        if let Some(salt) = muse_media::salt(
+                            batch,
+                            &seq.vision_token_positions,
+                            seq.prompt_token_ids.len(),
+                            &seq.mm_block_hashes,
+                        ) {
+                            seq.mm_block_hashes.push(salt);
+                        } else {
+                            seq.local_swa = false;
+                        }
+                    } else if !seq.mm_block_hashes.is_empty()
+                        || !seq.vision_token_positions.is_empty()
+                    {
+                        seq.local_swa = false;
+                    }
+                }
                 if !seq.block_table.is_empty() && seq.num_computed_tokens > 0 {
                     // Externally preloaded KV (e.g. Muse V5 SSD restore of Pool 1B + Pool 1A SwaRing):
                     // preserve `block_table`, `num_computed_tokens`, and `cached_prompt_tokens`

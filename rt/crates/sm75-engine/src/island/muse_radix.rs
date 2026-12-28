@@ -130,12 +130,12 @@ impl Rings {
     ) -> Option<(u64, &'a [u64], Vec<u64>)> {
         let tokens = seq.context_len as usize;
         let page = kv.logical_page_size() as usize;
-        let (hashes, prompt) = scheduler.swa_boundary(seq.seq_id, tokens)?;
+        let (hashes, prompt, media) = scheduler.swa_boundary(seq.seq_id, tokens)?;
         if tokens != prompt.len().saturating_sub(1) / page * page && tokens % 8192 != 0 {
             return None;
         }
         // The logical digest must remain independent of private branch keys.
-        let logical = sm75_kvcache::compute_block_hashes(&prompt[..tokens], page as u32, &[]);
+        let logical = sm75_kvcache::compute_block_hashes(&prompt[..tokens], page as u32, media);
         let hash = *logical.last()?;
         if hashes.len() != logical.len() {
             return None;
@@ -393,6 +393,151 @@ mod tests {
                     .iter()
                     .all(|&k| kv.radix().get(k).unwrap().ref_count == 0));
             }
+        }
+    }
+
+    #[test]
+    fn muse_media_boundary_resumes_inside_frame_then_schedules_dflash_verify() {
+        use sm75_core::{
+            KvCacheDType, ModelArch, ParallelTopology, QuantScheme, SamplingParams, Sm75Config,
+            SpecMode, VisionBatch,
+        };
+        use sm75_kvcache::{
+            compute_auto_capacity, estimate_available_kv_bytes_per_rank, DEFAULT_PAGE_SIZE,
+        };
+        use sm75_scheduler::{IncomingRequest, SeqStepOutcome};
+        let arch = ModelArch::MuseGlimmer15_30B;
+        let mut cfg = Sm75Config {
+            arch,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            topology: ParallelTopology::auto_for_gpus(4, arch, false),
+            max_model_len: 8192,
+            max_num_seqs: 2,
+            max_num_batched_tokens: 2048,
+            spec_mode: SpecMode::DFlash2 {
+                draft_model_path: "mock".into(),
+                num_spec_tokens: 7,
+                block_size: 8,
+            },
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let mut kv = KvCacheManager::new(
+            compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap(),
+            None,
+        );
+        let mut sched = ContinuousBatchScheduler::new(cfg)
+            .with_prefix_caching_enabled(true)
+            .with_spec_enabled(true);
+        let mut rings = Rings::new(4);
+        for (turn, (media, hit)) in [(1u8, 0usize), (2, 0), (1, 2048), (2, 2048)]
+            .into_iter()
+            .enumerate()
+        {
+            let hashes = vec![[media; 32]];
+            let mut prompt = vec![3; 2053];
+            prompt[2052] = turn as u32;
+            let id = sched
+                .add_request(IncomingRequest {
+                    request_id: turn.to_string(),
+                    prompt_token_ids: prompt,
+                    sampling: SamplingParams {
+                        max_tokens: 16,
+                        ..Default::default()
+                    },
+                    mm_block_hashes: hashes.clone(),
+                    vision_token_positions: vec![2046, 2047, 2048, 2049],
+                    vision: Some(VisionBatch {
+                        num_images: 1,
+                        tokens_per_image: vec![4],
+                        grid_thw: vec![[1, 4, 4]],
+                        patch_embeds_f16: (0..8).collect(),
+                        deepstack_embeds: vec![],
+                        mrope_pos_ids: std::array::from_fn(|_| vec![0, 1, 2, 3]),
+                        mrope_position_delta: 0,
+                        mm_block_hashes: hashes,
+                    }),
+                })
+                .unwrap();
+            let mut pos = hit;
+            loop {
+                let out = sched
+                    .schedule_with_swa(
+                        &mut kv,
+                        0,
+                        Some(&mut |kv, _, logical| {
+                            let Some((keys, _)) =
+                                rings.lookup(logical, |h| resident_generation(kv, h))
+                            else {
+                                return 0;
+                            };
+                            logical[..keys.len()].copy_from_slice(&keys);
+                            keys.len()
+                        }),
+                    )
+                    .unwrap();
+                let step = &out.plan.sequences[0];
+                assert_eq!(step.context_len as usize - step.token_ids.len(), pos);
+                let end = step.context_len as usize;
+                let vision = out.plan.vision.as_ref().unwrap();
+                assert_eq!(
+                    vision.patch_embeds_f16,
+                    if pos == 0 {
+                        vec![0, 1, 2, 3]
+                    } else {
+                        vec![4, 5, 6, 7]
+                    }
+                );
+                assert_eq!(
+                    step.vision_token_positions,
+                    if pos == 0 {
+                        vec![2046, 2047]
+                    } else {
+                        vec![0, 1]
+                    }
+                );
+                let done = end == 2053;
+                sched.commit_step_outputs(
+                    &mut kv,
+                    &[SeqStepOutcome {
+                        seq_id: id,
+                        new_token_ids: if done { vec![42] } else { vec![] },
+                        next_draft_tokens: if done { vec![17; 7] } else { vec![] },
+                        ..Default::default()
+                    }],
+                );
+                if done {
+                    break;
+                }
+                let (hash, keys, generations) = Rings::identity(&kv, &sched, step).unwrap();
+                rings.publish(
+                    Boundary {
+                        hash,
+                        keys: keys.to_vec(),
+                        generations,
+                        payload: entry(hash, &[], 4).payload,
+                    },
+                    4,
+                );
+                pos = end;
+            }
+            let verify = sched.schedule_at_ms(&mut kv, 1).unwrap();
+            let step = &verify.plan.sequences[0];
+            assert!(!step.is_prefill);
+            assert_eq!(step.draft_token_ids, vec![17; 7]);
+            assert_eq!(step.context_len, 2053 + 8);
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id,
+                    new_token_ids: vec![17, 18],
+                    committed_slot_idx: 1,
+                    finish_reason_override: Some("stop".into()),
+                    ..Default::default()
+                }],
+            );
         }
     }
 }

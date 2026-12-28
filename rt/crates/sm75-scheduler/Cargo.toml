@@ -8,3 +8,5 @@ license.workspace = true
 sm75-core = { workspace = true }
 sm75-kvcache = { workspace = true }
 tracing = { workspace = true }
+sha2 = { workspace = true }
+bytemuck = { workspace = true }
