@@ -6,6 +6,7 @@ pub mod capacity;
 pub mod disk_v5;
 pub mod disk_v5_coord;
 pub mod manager;
+pub mod muse_boundary;
 pub mod offload;
 pub mod pools;
 pub mod radix;
@@ -32,6 +33,10 @@ pub use disk_v5_coord::{
     DEFAULT_MAX_TERMINAL_RECORDS, DEFAULT_PINNED_SLOTS, DEFAULT_SLOT_BYTES,
 };
 pub use manager::{KvCacheManager, PrefixRestoreResult};
+pub use muse_boundary::{
+    snapshot_storage_key, MuseBoundaryFingerprint, MuseBoundarySnapshot, MuseRankPlaneMeta,
+    MUSE_MEDIA_HASH_VERSION, MUSE_SWA_BOUNDARY_CONTRACT_VERSION, MUSE_SWA_BOUNDARY_MAGIC,
+};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
     CpuOffloadStats, KvBlockTransferOp, KvOffloadBatchEntry, KvOffloadBatchItem, KvReplicaGroup,
