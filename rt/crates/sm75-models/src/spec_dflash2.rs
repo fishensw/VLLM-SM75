@@ -7299,6 +7299,69 @@ impl Qwen4DFlash2GpuDrafter {
         self.weights_vram_bytes
     }
 
+    // Muse consumes target taps into these physical K/V rings before the
+    // prefill step returns. Scratch rows and speculative proposals are not state.
+    pub(crate) fn muse_boundary_bytes(
+        &self,
+        slot: usize,
+        tokens: usize,
+        save: bool,
+    ) -> Option<usize> {
+        if slot >= self.max_seq_slots
+            || tokens == 0
+            || tokens > u32::MAX as usize
+            || self.kv_rings.is_empty()
+            || (save && self.ctx_lens[slot] as usize != tokens)
+            || self
+                .pending_async_ctx
+                .iter()
+                .any(|&(s, _, _)| s as usize == slot)
+        {
+            return None;
+        }
+        let rows = tokens.min(self.cfg.sliding_window);
+        rows.checked_mul(self.kv_heads_local)?
+            .checked_mul(self.cfg.head_dim)?
+            .checked_mul(4)?
+            .checked_mul(self.kv_rings.len())
+            .filter(|&n| n > 0)
+    }
+
+    pub(crate) fn visit_muse_boundary(
+        &self,
+        slot: usize,
+        bytes: usize,
+        mut visit: impl FnMut(*mut c_void, std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        let stride = self.cfg.sliding_window * self.kv_heads_local * self.cfg.head_dim * 2;
+        let planes = self.kv_rings.len() * 2;
+        if slot >= self.max_seq_slots
+            || planes == 0
+            || bytes == 0
+            || bytes % planes != 0
+            || bytes / planes > stride
+        {
+            return Err(Sm75Error::Internal(
+                "invalid Muse draft ring geometry".into(),
+            ));
+        }
+        let span = bytes / planes;
+        let mut offset = 0;
+        for layer in &self.kv_rings {
+            for plane in [&layer.k_ring, &layer.v_ring] {
+                let ptr = plane.raw_mut_ptr().cast::<u8>().wrapping_add(slot * stride);
+                visit(ptr.cast(), offset..offset + span)?;
+                offset += span;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_muse_boundary(&mut self, slot: usize, tokens: usize, seq_id: u64) {
+        self.ctx_lens[slot] = tokens as u32;
+        self.adaptive_ctrl.reset_seq(seq_id);
+    }
+
     pub fn reset_seq_slot(&mut self, seq_slot: u32) {
         let idx = seq_slot as usize;
         if idx < self.ctx_lens.len() {
@@ -8965,6 +9028,33 @@ mod tests {
             assert_eq!(d.inter_local, 32);
             assert_eq!(d.selector.rank_local, 4);
             assert!(d.weights_vram_bytes() > 0);
+            let window = d.cfg.sliding_window;
+            let stream = rt.create_stream().unwrap();
+            for n in [window - 1, window, window + 1] {
+                d.ctx_lens[0] = n as u32;
+                assert!(d.muse_boundary_bytes(0, n + 1, true).is_none());
+                let bytes = d.muse_boundary_bytes(0, n, true).unwrap();
+                let src: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+                let mut dst = vec![0; bytes];
+                d.visit_muse_boundary(1, bytes, |ptr, r| unsafe {
+                    rt.memcpy_h2d_async(ptr, &src[r], &stream)
+                })
+                .unwrap();
+                stream.synchronize().unwrap();
+                d.commit_muse_boundary(1, n, 42);
+                assert_eq!(d.muse_boundary_bytes(1, n, true), Some(bytes));
+                d.visit_muse_boundary(1, bytes, |ptr, r| unsafe {
+                    rt.memcpy_d2h_async(&mut dst[r], ptr, &stream)
+                })
+                .unwrap();
+                stream.synchronize().unwrap();
+                assert_eq!(src, dst);
+                d.rollback_uncommitted(&[1], &[2]).unwrap();
+                assert_eq!(d.ctx_lens[1], n as u32 - 2);
+                assert_eq!(d.ctx_lens[0], n as u32);
+                d.reset_seq_slot(1);
+                assert!(d.muse_boundary_bytes(1, n, true).is_none());
+            }
             d.ctx_lens[0] = 42;
             d.reset_seq_slot(0);
             assert_eq!(d.ctx_lens[0], 0);

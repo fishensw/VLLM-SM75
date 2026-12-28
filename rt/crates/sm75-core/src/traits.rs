@@ -139,6 +139,7 @@ pub trait ModelForward: Send + Sync {
     /// Transfer one rank's immutable SWA boundary. A short or unsupported transfer is a miss.
     fn transfer_swa_boundary(
         &mut self,
+        _seq_id: u64,
         _slot: i32,
         _tokens: usize,
         _payload: &std::sync::OnceLock<Vec<u8>>,

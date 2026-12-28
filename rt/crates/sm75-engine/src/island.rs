@@ -1200,7 +1200,13 @@ fn island_coordinator_main(
         && use_real_weights
         && config.topology.dp == 1
         && !config.ssd_cache.is_enabled()
-        && matches!(config.spec_mode, sm75_core::SpecMode::Off)
+        && match &config.spec_mode {
+            sm75_core::SpecMode::Off => true,
+            sm75_core::SpecMode::DFlash2 {
+                draft_model_path, ..
+            } => !draft_model_path.trim().is_empty(),
+            _ => false,
+        }
         && ring_limit > 0
         && resolve_prefix_caching_enabled();
     let mut prefix_caching_enabled = if config.arch == ModelArch::MuseGlimmer15_30B && !muse_opt_in

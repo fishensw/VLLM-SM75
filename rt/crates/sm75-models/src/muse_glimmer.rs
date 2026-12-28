@@ -9160,32 +9160,60 @@ impl ModelForward for MuseGlimmerGpuRunner {
 
     fn transfer_swa_boundary(
         &mut self,
+        seq_id: u64,
         slot: i32,
         tokens: usize,
         payload: &std::sync::OnceLock<Vec<u8>>,
         save: bool,
     ) -> Result<bool> {
-        let bytes = MuseV5SwaRingSnapshotMeta::new(
+        let target_bytes = MuseV5SwaRingSnapshotMeta::new(
             self.swa_pool.num_layers(),
             self.swa_ring_cap,
             self.shard.kv_local,
             self.meta.head_dim,
         )
         .snapshot_bytes_for_context(tokens);
-        if bytes == 0 || slot < 0 || slot as usize >= self.max_swa_slots {
+        if target_bytes == 0 || slot < 0 || slot as usize >= self.max_swa_slots {
             return Ok(false);
         }
+        let slot = slot as usize;
+        if save && self.slot_owner[slot] != Some(seq_id) {
+            return Ok(false);
+        }
+        let draft_bytes = match self.dflash2.as_ref() {
+            Some(d) => {
+                let Some(n) = d.muse_boundary_bytes(slot, tokens, save) else {
+                    return Ok(false);
+                };
+                n
+            }
+            None if self.dflash2_capture_enabled => return Ok(false),
+            None => 0,
+        };
+        let Some(bytes) = target_bytes.checked_add(draft_bytes) else {
+            return Ok(false);
+        };
         self.runtime.set_device(self.device_id)?;
         if !save {
-            self.slot_owner[slot as usize] = None;
+            self.reset_seq_slot(slot);
         }
+        let visit =
+            |mut copy: &mut dyn FnMut(*mut c_void, std::ops::Range<usize>) -> Result<()>| {
+                self.visit_swa_slot(slot, target_bytes, &mut copy)?;
+                if let Some(d) = &self.dflash2 {
+                    d.visit_muse_boundary(slot, draft_bytes, |ptr, range| {
+                        copy(ptr, target_bytes + range.start..target_bytes + range.end)
+                    })?;
+                }
+                Ok::<(), Sm75Error>(())
+            };
         let mut host = Vec::new();
         let queued = if save {
             if payload.get().is_some() || host.try_reserve_exact(bytes).is_err() {
                 return Ok(false);
             }
             host.resize(bytes, 0u8);
-            self.visit_swa_slot(slot as usize, bytes, |src, range| unsafe {
+            visit(&mut |src, range| unsafe {
                 self.runtime
                     .memcpy_d2h_async(&mut host[range], src, &self.stream)
             })
@@ -9193,7 +9221,7 @@ impl ModelForward for MuseGlimmerGpuRunner {
             let Some(data) = payload.get().filter(|data| data.len() == bytes) else {
                 return Ok(false);
             };
-            self.visit_swa_slot(slot as usize, bytes, |dst, range| unsafe {
+            visit(&mut |dst, range| unsafe {
                 self.runtime
                     .memcpy_h2d_async(dst, &data[range], &self.stream)
             })
@@ -9201,7 +9229,16 @@ impl ModelForward for MuseGlimmerGpuRunner {
         // Drain any successfully enqueued copies even on a later submission failure.
         self.stream.synchronize()?;
         queued?;
-        Ok(!save || payload.set(host).is_ok())
+        if save {
+            return Ok(payload.set(host).is_ok());
+        }
+        // Bind the new owner only after both planes are complete. The first
+        // suffix chunk must not reset the restored assistant context.
+        if let Some(d) = &mut self.dflash2 {
+            d.commit_muse_boundary(slot, tokens, seq_id);
+        }
+        self.slot_owner[slot] = Some(seq_id);
+        Ok(true)
     }
 
     fn pack_cache_status(&self) -> Option<PackCacheStatus> {

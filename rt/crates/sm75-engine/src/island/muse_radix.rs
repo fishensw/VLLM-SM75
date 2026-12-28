@@ -105,7 +105,7 @@ impl Rings {
         let Ok(slot) = kv.alloc_swa_ring_slot() else {
             return 0;
         };
-        let result = workers.swa_boundary(slot, tokens, payload, false);
+        let result = workers.swa_boundary(seq_id, slot, tokens, payload, false);
         if matches!(result, Ok(true)) && kv.advance_swa_ring_pos(slot, tokens as u64).is_ok() {
             hashes[..pages].copy_from_slice(&keys);
             meta.swa_ring_slot = Some(slot);
@@ -185,7 +185,7 @@ impl Rings {
         }
         let ranks = workers.world_size();
         let payload: Planes = (0..ranks).map(|_| OnceLock::new()).collect();
-        match workers.swa_boundary(seq.swa_ring_slot, tokens, payload.clone(), true) {
+        match workers.swa_boundary(seq.seq_id, seq.swa_ring_slot, tokens, payload.clone(), true) {
             Ok(true) if ready(&payload, ranks) => {
                 self.publish(
                     Boundary {

@@ -503,6 +503,7 @@ enum WorkerCommand {
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
     SwaBoundary {
+        seq_id: u64,
         slot: i32,
         tokens: usize,
         payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
@@ -1725,6 +1726,7 @@ impl WorkerPool {
 
     pub(crate) fn swa_boundary(
         &self,
+        seq_id: u64,
         slot: i32,
         tokens: usize,
         payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
@@ -1734,6 +1736,7 @@ impl WorkerPool {
             return Ok(false);
         }
         self.checkpoint_command(WorkerCommand::SwaBoundary {
+            seq_id,
             slot,
             tokens,
             payload,
@@ -2681,12 +2684,19 @@ fn worker_thread_inner(
                 let res = match command {
                     WorkerCommand::ExecutePool3Ops(ops) => model.execute_pool3_ops(ops),
                     WorkerCommand::SwaBoundary {
+                        seq_id,
                         slot,
                         tokens,
                         payload,
                         save,
                     } => model
-                        .transfer_swa_boundary(*slot, *tokens, &payload[rank as usize], *save)
+                        .transfer_swa_boundary(
+                            *seq_id,
+                            *slot,
+                            *tokens,
+                            &payload[rank as usize],
+                            *save,
+                        )
                         .map(usize::from),
                     _ => unreachable!(),
                 };
