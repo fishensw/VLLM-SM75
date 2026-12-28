@@ -136,6 +136,17 @@ pub trait ModelForward: Send + Sync {
         Ok(false)
     }
 
+    /// Transfer one rank's immutable SWA boundary. A short or unsupported transfer is a miss.
+    fn transfer_swa_boundary(
+        &mut self,
+        _slot: i32,
+        _tokens: usize,
+        _payload: &std::sync::OnceLock<Vec<u8>>,
+        _save: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Restore a cached prefix from L3 V5 SSD (`O_DIRECT` 8-thread streaming) directly into
     /// allocated GPU KV blocks + Pool 2/3/4 (Qwen4) or Pool 1B Global + Pool 1A SWA ring (Muse).
     /// Returns `Ok(restored_tokens)` (`0` on cache miss or unsupported arch).

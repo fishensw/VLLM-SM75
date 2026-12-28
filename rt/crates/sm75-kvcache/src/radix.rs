@@ -149,6 +149,8 @@ pub struct RadixNode {
     pub parent: Option<BlockHash>,
     pub children: Vec<BlockHash>,
     pub block_id: Option<i32>,
+    /// Changes on GPU page replacement, independently of LRU touches.
+    pub page_generation: u64,
     pub in_cpu_offload: bool,
     pub ref_count: u32,
     pub checkpoint_slot: Option<i32>,
@@ -537,6 +539,9 @@ impl RadixPrefixCache {
             }
             let was_gpu = node.block_id.is_some();
 
+            if node.block_id != Some(block_id) {
+                node.page_generation = now;
+            }
             node.block_id = Some(block_id);
             if node.parent.is_none() {
                 node.parent = safe_parent;
@@ -588,6 +593,7 @@ impl RadixPrefixCache {
                 parent: safe_parent,
                 children: Vec::new(),
                 block_id: Some(block_id),
+                page_generation: now,
                 in_cpu_offload: false,
                 ref_count: 0,
                 checkpoint_slot,
