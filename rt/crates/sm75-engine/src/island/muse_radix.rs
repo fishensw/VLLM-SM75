@@ -1270,4 +1270,355 @@ mod tests {
         let mut hashes = vec![h0, h1];
         assert_eq!(rings.prepare(&kv, true, &mut hashes), 0);
     }
+
+    #[test]
+    fn unified_late_image_cpu_offload_and_boundary_snapshot_round_trip() {
+        use sm75_core::{SamplingParams, VisionBatch};
+        use sm75_kvcache::{
+            MuseBoundaryFingerprint, MuseBoundarySnapshot, MUSE_MEDIA_HASH_VERSION,
+        };
+        use sm75_scheduler::{IncomingRequest, SeqStepOutcome};
+
+        assert_eq!(MUSE_MEDIA_HASH_VERSION, 2);
+
+        let (mut kv, mut sched, metrics, page, page_bytes) = test_muse_cpu_offload_env(32);
+        let cfg = sched.config().clone();
+        let tp = cfg.topology.tp as usize;
+        let mut rings = Rings::new(4);
+
+        let make_req = |request_id: &str, prompt_len: usize, media: Option<u8>, extra_flip: bool| {
+            let mut prompt: Vec<u32> = (0..prompt_len as u32).map(|i| i + 10).collect();
+            let (mm_block_hashes, vision_token_positions, vision) = if let Some(m) = media {
+                for p in 120..124 {
+                    prompt[p] = 999;
+                }
+                if extra_flip {
+                    prompt[135] = 777;
+                }
+                let hashes = vec![[m; 32]];
+                (
+                    hashes.clone(),
+                    vec![120, 121, 122, 123],
+                    Some(VisionBatch {
+                        num_images: 1,
+                        tokens_per_image: vec![4],
+                        grid_thw: vec![[1, 4, 4]],
+                        patch_embeds_f16: (0..8).map(|x| x + m as u16 * 100).collect(),
+                        deepstack_embeds: vec![],
+                        mrope_pos_ids: std::array::from_fn(|_| vec![0, 1, 2, 3]),
+                        mrope_position_delta: 0,
+                        mm_block_hashes: hashes,
+                    }),
+                )
+            } else {
+                (vec![], vec![], None)
+            };
+            IncomingRequest {
+                request_id: request_id.into(),
+                prompt_token_ids: prompt,
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes,
+                vision_token_positions,
+                vision,
+            }
+        };
+
+        struct MockSwa<'a> {
+            rings: &'a mut Rings,
+            slot: Option<i32>,
+            page: usize,
+            allow_commit: bool,
+        }
+        impl sm75_scheduler::SwaRestore for MockSwa<'_> {
+            fn prepare(
+                &mut self,
+                kv: &KvCacheManager,
+                _seq_id: SeqId,
+                hashes: &mut [u64],
+            ) -> usize {
+                self.rings.prepare(kv, self.slot.is_none(), hashes)
+            }
+
+            fn commit(
+                &mut self,
+                kv: &mut KvCacheManager,
+                _seq_id: SeqId,
+                matched_hashes: &[u64],
+            ) -> bool {
+                if !self.allow_commit {
+                    return false;
+                }
+                let Some(pending) = self.rings.pending.take() else {
+                    return false;
+                };
+                assert_eq!(pending.keys, matched_hashes);
+                let Ok(slot) = kv.alloc_swa_ring_slot() else {
+                    return false;
+                };
+                if kv
+                    .advance_swa_ring_pos(slot, (matched_hashes.len() * self.page) as u64)
+                    .is_err()
+                {
+                    kv.free_swa_ring_slot(slot);
+                    return false;
+                }
+                self.slot = Some(slot);
+                self.rings.bind_promoted_generations(kv, &pending);
+                true
+            }
+        }
+
+        // Turn 0: pure-text prefix (4 full pages + 1 tail) -> miss, publishes boundary at page*4 (64).
+        let text_len = page * 4 + 1;
+        let id0 = sched
+            .add_request(make_req("u-text", text_len, None, false))
+            .unwrap();
+        let mut published_text = false;
+        loop {
+            let mut hook = MockSwa {
+                rings: &mut rings,
+                slot: None,
+                page,
+                allow_commit: false,
+            };
+            let out0 = sched
+                .schedule_with_swa_atomic(&mut kv, 0, &mut hook)
+                .unwrap();
+            let step0 = &out0.plan.sequences[0];
+            let end = step0.context_len as usize;
+            let done = end == text_len;
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id0,
+                    new_token_ids: if done { vec![42] } else { vec![] },
+                    ..Default::default()
+                }],
+            );
+            if done {
+                break;
+            }
+            if let Some((text_hash, text_keys, text_gens)) = Rings::identity(&kv, &sched, step0) {
+                assert_eq!(text_keys.len(), 4);
+                rings.publish(
+                    Boundary {
+                        hash: text_hash,
+                        keys: text_keys.to_vec(),
+                        generations: text_gens,
+                        payload: entry(text_hash, &[], tp).payload,
+                    },
+                    4,
+                );
+                published_text = true;
+            }
+        }
+        assert!(published_text, "expected pure-text boundary at page*4");
+
+        // Turn 1: identical pure-text prefix + late image A -> hits 64, publishes boundary at 128.
+        let mm_len = page * 8 + 8; // 136 tokens, image A at [120, 124)
+        let id1 = sched
+            .add_request(make_req("u-img-a", mm_len, Some(1u8), false))
+            .unwrap();
+        let mut slot1 = None;
+        let mut img_a_captured = None;
+        loop {
+            let mut hook = MockSwa {
+                rings: &mut rings,
+                slot: slot1,
+                page,
+                allow_commit: true,
+            };
+            let out1 = sched
+                .schedule_with_swa_atomic(&mut kv, 1, &mut hook)
+                .unwrap();
+            if slot1.is_none() {
+                assert_eq!(out1.prefix_hit_tokens, (page * 4) as u64);
+            }
+            slot1 = hook.slot;
+            let step1 = &out1.plan.sequences[0];
+            let end = step1.context_len as usize;
+            let done = end == mm_len;
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id1,
+                    new_token_ids: if done { vec![42] } else { vec![] },
+                    ..Default::default()
+                }],
+            );
+            if done {
+                break;
+            }
+            if let Some((hash, keys, gens)) = Rings::identity(&kv, &sched, step1) {
+                if end == page * 8 {
+                    let keys_vec = keys.to_vec();
+                    let payload = entry(hash, &[], tp).payload;
+                    let plane_bytes: Vec<Vec<u8>> = (0..tp)
+                        .map(|r| vec![(r as u8) ^ 0xA5; 64])
+                        .collect();
+                    for (cell, data) in payload.iter().zip(plane_bytes.iter()) {
+                        let _ = cell.set(data.clone());
+                    }
+                    let orig_blocks: Vec<Vec<u8>> = keys_vec
+                        .iter()
+                        .map(|&h| {
+                            let bid = kv.radix().get(h).unwrap().block_id.unwrap();
+                            let mut buf = vec![0u8; page_bytes];
+                            kv.allocator().read_kv_block_payload(bid, &mut buf).unwrap();
+                            buf
+                        })
+                        .collect();
+                    rings.publish(
+                        Boundary {
+                            hash,
+                            keys: keys_vec.clone(),
+                            generations: gens,
+                            payload,
+                        },
+                        4,
+                    );
+                    img_a_captured = Some((hash, keys_vec, plane_bytes, orig_blocks));
+                }
+            }
+        }
+        kv.free_swa_ring_slot(slot1.unwrap());
+        let (img_a_hash, img_a_keys, img_a_plane_bytes, original_payloads) =
+            img_a_captured.expect("expected boundary at page*8");
+        assert_eq!(img_a_keys.len(), 8);
+
+        // Persist & reload the boundary via MuseBoundarySnapshot using v2 media hash version.
+        let fp = MuseBoundaryFingerprint::from_config(&cfg, "rev-1", "", MUSE_MEDIA_HASH_VERSION);
+        assert_eq!(fp.media_hash_version, 2);
+        let plane_refs: Vec<&[u8]> = img_a_plane_bytes.iter().map(|v| v.as_slice()).collect();
+        let snap = MuseBoundarySnapshot::build(
+            fp.clone(),
+            img_a_hash,
+            img_a_keys.clone(),
+            (img_a_keys.len() * page) as u64,
+            &plane_refs,
+        )
+        .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sm75_muse_unified_test_{}_{}",
+            std::process::id(),
+            img_a_hash
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        snap.persist_to_dir(&tmp_dir, &plane_refs).unwrap();
+
+        let (reloaded_snap, reloaded_planes) =
+            MuseBoundarySnapshot::load_from_dir(&tmp_dir, img_a_hash, &fp).unwrap();
+        assert_eq!(reloaded_snap.logical_hash, img_a_hash);
+        assert_eq!(reloaded_snap.keys, img_a_keys);
+        assert_eq!(reloaded_planes, img_a_plane_bytes);
+
+        // Mismatched legacy v1 media hash version must fail closed.
+        let stale_fp = MuseBoundaryFingerprint::from_config(&cfg, "rev-1", "", 1);
+        assert!(MuseBoundarySnapshot::load_from_dir(&tmp_dir, img_a_hash, &stale_fp).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Evict all unpinned GPU blocks (including Turn 1's boundary) to CPU offload.
+        let evicted = kv.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+        assert!(evicted >= img_a_keys.len());
+        for &h in &img_a_keys {
+            let node = kv.radix().get(h).unwrap();
+            assert_eq!(node.block_id, None, "expected block evicted from GPU");
+            assert!(node.in_cpu_offload, "expected block marked in CPU offload");
+            assert!(
+                kv.offload().unwrap().is_committed(h),
+                "expected block committed in CPU offload"
+            );
+        }
+
+        // Replace published boundary payload with the reloaded snapshot planes before restoring.
+        let img_a_gens_saved = rings
+            .entries
+            .iter()
+            .find(|b| b.hash == img_a_hash)
+            .unwrap()
+            .generations
+            .clone();
+        let reloaded_arc: Arc<[OnceLock<Vec<u8>>]> = reloaded_planes
+            .into_iter()
+            .map(|p| {
+                let cell = std::sync::OnceLock::new();
+                let _ = cell.set(p);
+                cell
+            })
+            .collect::<Vec<_>>()
+            .into();
+        rings.publish(
+            Boundary {
+                hash: img_a_hash,
+                keys: reloaded_snap.keys,
+                generations: img_a_gens_saved,
+                payload: reloaded_arc,
+            },
+            4,
+        );
+
+        // Turn 2: same prefix + image A + flipped tail suffix -> CPU promote + SWA restore hits 128.
+        let id2 = sched
+            .add_request(make_req("u-img-a-cpu", page * 9, Some(1u8), true))
+            .unwrap();
+        let mut hook = MockSwa {
+            rings: &mut rings,
+            slot: None,
+            page,
+            allow_commit: true,
+        };
+        let out2 = sched
+            .schedule_with_swa_atomic(&mut kv, 2, &mut hook)
+            .unwrap();
+        let slot2 = hook.slot.take().unwrap();
+        assert_eq!(out2.prefix_hit_tokens, (page * 8) as u64);
+        assert_eq!(out2.cpu_restored_blocks, 8);
+        assert_eq!(
+            metrics
+                .cpu_kv_restored_bytes_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            (8 * page_bytes) as u64
+        );
+        assert_eq!(kv.swa_ring_pos(slot2), Some((page * 8) as u64));
+        for (idx, &h) in img_a_keys.iter().enumerate() {
+            let node = kv.radix().get(h).unwrap();
+            let _bid = node.block_id.expect("promoted block must be GPU-resident");
+            let mut stored = vec![0u8; page_bytes];
+            assert!(kv.offload().unwrap().restore_block_bytes(h, &mut stored).unwrap());
+            assert_eq!(stored, original_payloads[idx]);
+        }
+        kv.free_swa_ring_slot(slot2);
+        sched.commit_step_outputs(
+            &mut kv,
+            &[SeqStepOutcome {
+                seq_id: id2,
+                new_token_ids: vec![42],
+                ..Default::default()
+            }],
+        );
+
+        // Turn 3: same pure-text prefix + image B must miss image A's boundary (128) and
+        // fail closed (0) against the pre-promotion generation recorded on the earlier
+        // pure-text boundary (64), proving generation rebinding stays scoped to the
+        // promoted boundary.
+        let _id3 = sched
+            .add_request(make_req("u-img-b", mm_len, Some(2u8), false))
+            .unwrap();
+        let mut hook = MockSwa {
+            rings: &mut rings,
+            slot: None,
+            page,
+            allow_commit: true,
+        };
+        let out3 = sched
+            .schedule_with_swa_atomic(&mut kv, 3, &mut hook)
+            .unwrap();
+        assert_eq!(out3.prefix_hit_tokens, 0);
+        if let Some(s) = hook.slot.take() {
+            kv.free_swa_ring_slot(s);
+        }
+    }
 }

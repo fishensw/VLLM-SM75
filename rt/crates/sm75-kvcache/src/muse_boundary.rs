@@ -27,7 +27,10 @@ pub const MUSE_SWA_BOUNDARY_MAGIC: [u8; 8] = *b"MSWABND1";
 pub const MUSE_SWA_BOUNDARY_CONTRACT_VERSION: u32 = 1;
 
 /// Default media block-hash version bound into new boundary snapshots.
-pub const MUSE_MEDIA_HASH_VERSION: u32 = 1;
+///
+/// Matches the per-block overlapping media extra-key domain (`MUSE_MM_BLOCK_EXTRA_DOMAIN`,
+/// `muse-radix-mm-block-v2`).
+pub const MUSE_MEDIA_HASH_VERSION: u32 = 2;
 
 /// Fixed envelope header length: `magic(8) + version(4) + manifest_len(4) + manifest_crc32c(4)`.
 const ENVELOPE_HEADER_BYTES: usize = 8 + 4 + 4 + 4;
