@@ -2886,6 +2886,20 @@ struct Qwen4PrefillP2pState {
     push_step_seq: AtomicU32,
 }
 
+// A fast rank must not enqueue a device-side peer wait while another rank
+// is still inside its first GDN output GEMM submission. Vote on host return,
+// never on GPU completion. Preserve the original error on the failing rank.
+fn agree_first_sp4_mixer(sync: &TpSyncState, rank: usize, local: Result<()>) -> Result<()> {
+    let ready = sync.barrier_all_ok(rank as u32, local.is_ok());
+    local?;
+    if !ready {
+        return Err(Sm75Error::Internal(
+            "SP4 first mixer submission failed on a peer before reduce-scatter".into(),
+        ));
+    }
+    Ok(())
+}
+
 unsafe impl Send for Qwen4PrefillP2pState {}
 unsafe impl Sync for Qwen4PrefillP2pState {}
 
@@ -11999,10 +12013,12 @@ impl Qwen4FullGpuRunner {
             {
                 if let Some(ref sig) = p2p.push_sig {
                     let seq = p2p.push_step_seq.fetch_add(1, Ordering::Relaxed);
-                    self.aot.p2p_push_allgather4_fp16(
+                    // The kernel unpacks into a distinct local output before its completion
+                    // barrier. A later D2D copy from ar_buf races the next peer push.
+                    return self.aot.p2p_push_allgather4_fp16(
                         p2p.peer_ptrs_host.as_ptr(),
                         send_ptr,
-                        p2p.ar_buf.raw_mut_ptr(),
+                        recv_ptr,
                         p2p.push_peer_sigs_host.as_ptr(),
                         sig.raw_mut_ptr() as *mut u32,
                         seq,
@@ -12010,12 +12026,6 @@ impl Qwen4FullGpuRunner {
                         self.tp as i32,
                         shard_elems as i64,
                         self.stream.raw(),
-                    )?;
-                    return self.runtime.memcpy_d2d_async(
-                        recv_ptr,
-                        p2p.ar_buf.as_ptr(),
-                        total_elems * 2,
-                        &self.stream,
                     );
                 }
             }
@@ -22468,7 +22478,7 @@ impl Qwen4FullGpuRunner {
                             tok_offset: mb_tok_start[m],
                             total_kv_tokens: mb_tok_start[m] + mb_tok_len[m],
                         });
-                        self.run_layer_seq_mixer(
+                        let mixer = self.run_layer_seq_mixer(
                             cublas,
                             layer,
                             &mb_views[m],
@@ -22476,7 +22486,12 @@ impl Qwen4FullGpuRunner {
                             bin_ptrs[m] as *const c_void,
                             attn_ptrs[m],
                             share,
-                        )?;
+                        );
+                        if use_pp_push_sp4 && s == 0 {
+                            agree_first_sp4_mixer(&self.tp_sync, self.rank, mixer)?;
+                        } else {
+                            mixer?;
+                        }
                         if m == 2 {
                             if let Some(mk) = qsa_kv_mark.take() {
                                 qsa_kv_pair = None;
@@ -27423,6 +27438,33 @@ mod tests {
     use super::*;
     use sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES;
     use sm75_loader::{encode_safetensors_bytes, f16_bits_to_f32};
+
+    #[test]
+    fn sp4_first_rs_requires_every_submission_and_recovers_next_round() {
+        let sync = TpSyncState::new(4);
+        std::thread::scope(|scope| {
+            for rank in 0..4 {
+                let sync = &sync;
+                scope.spawn(move || {
+                    let local = if rank == 1 || rank == 2 {
+                        Err(Sm75Error::Cuda {
+                            code: 14,
+                            msg: "INT8 projection".into(),
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    let err = agree_first_sp4_mixer(sync, rank, local).unwrap_err();
+                    if rank == 1 || rank == 2 {
+                        assert!(matches!(err, Sm75Error::Cuda { code: 14, .. }));
+                    } else {
+                        assert!(matches!(err, Sm75Error::Internal(_)));
+                    }
+                    agree_first_sp4_mixer(sync, rank, Ok(())).unwrap();
+                });
+            }
+        });
+    }
 
     #[test]
     fn fp8_e4m3fn_roundtrip_and_w13_scale_fusion_exact() {

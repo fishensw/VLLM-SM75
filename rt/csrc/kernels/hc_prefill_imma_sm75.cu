@@ -657,7 +657,10 @@ void hc_stage2_up_imma_gate_mix_kernel(
                             mma_m8n8k16_s8_s32(i_acc[1][wn][0], i_acc[1][wn][1], a1, b);
                         }
                     }
-                    __syncthreads();
+                    // Only the first slice immediately reuses the shared tile.
+                    if (half_g == 0) {
+                        __syncthreads();
+                    }
                 }
 
                 // Exact Group128 FP32 dequantization.
@@ -673,6 +676,9 @@ void hc_stage2_up_imma_gate_mix_kernel(
                             static_cast<float>(i_acc[wm][wn][1]), as_v * sBs[c0 + 1], gate_acc[wm][wn][1]);
                     }
                 }
+                // Keep the last tile and both group scales live until every warp
+                // has consumed them, before any writer starts the next group.
+                __syncthreads();
             }
 
             // Reconstruct xn[r, s, c] from live hc_streams_fp16 * rrms * (1+w) and fuse hc_gate_mix!
