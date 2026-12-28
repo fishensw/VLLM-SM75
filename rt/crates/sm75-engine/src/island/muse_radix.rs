@@ -17,14 +17,29 @@ struct Boundary {
     payload: Planes,
 }
 
+struct PendingRestore {
+    hash: u64,
+    keys: Vec<u64>,
+    generations: Vec<u64>,
+    payload: Planes,
+}
+
 pub(super) struct Rings {
     capacity: usize,
     entries: VecDeque<Boundary>,
+    pending: Option<PendingRestore>,
 }
 
 fn resident_generation(kv: &KvCacheManager, hash: u64) -> Option<u64> {
     let node = kv.radix().get(hash)?;
-    node.block_id.map(|_| node.page_generation)
+    if node.block_id.is_some() {
+        return Some(node.page_generation);
+    }
+    (node.in_cpu_offload
+        && kv
+            .offload()
+            .is_some_and(|offload| offload.is_committed(hash)))
+    .then_some(node.page_generation)
 }
 
 fn ready(payload: &Planes, ranks: usize) -> bool {
@@ -43,6 +58,7 @@ impl Rings {
         Self {
             capacity,
             entries: VecDeque::new(),
+            pending: None,
         }
     }
 
@@ -60,13 +76,12 @@ impl Rings {
         self.entries.push_back(entry);
     }
 
-    fn lookup(
-        &mut self,
+    fn find_best_entry(
+        &self,
         hashes: &[u64],
         generation: impl Fn(u64) -> Option<u64>,
-    ) -> Option<(Vec<u64>, Planes)> {
-        let i = self
-            .entries
+    ) -> Option<usize> {
+        self.entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
@@ -78,39 +93,108 @@ impl Rings {
                         .zip(&e.generations)
                         .all(|(&h, &g)| generation(h) == Some(g))
             })
-            .max_by_key(|(_, e)| e.generations.len())?
-            .0;
+            .max_by_key(|(_, e)| e.generations.len())
+            .map(|(i, _)| i)
+    }
+
+    #[cfg(test)]
+    fn lookup(
+        &mut self,
+        hashes: &[u64],
+        generation: impl Fn(u64) -> Option<u64>,
+    ) -> Option<(Vec<u64>, Planes)> {
+        let i = self.find_best_entry(hashes, generation)?;
         let entry = self.entries.remove(i)?;
         let hit = (entry.keys.clone(), entry.payload.clone());
         self.entries.push_back(entry);
         Some(hit)
     }
 
-    pub(super) fn restore(
+    /// Two-phase atomic SWA restore, phase 1: select the longest boundary whose
+    /// full prefix chain is either GPU-resident or committed in `CpuKvOffloadStore`
+    /// with matching `page_generation`, without touching any SWA ring slot.
+    pub(super) fn prepare(
+        &mut self,
+        kv: &KvCacheManager,
+        can_restore_meta: bool,
+        hashes: &mut [u64],
+    ) -> usize {
+        self.pending = None;
+        if !can_restore_meta {
+            return 0;
+        }
+        let Some(i) = self.find_best_entry(hashes, |h| resident_generation(kv, h)) else {
+            return 0;
+        };
+        let entry = &self.entries[i];
+        let pages = entry.keys.len();
+        if pages == 0 || pages > hashes.len() {
+            return 0;
+        }
+        hashes[..pages].copy_from_slice(&entry.keys);
+        self.pending = Some(PendingRestore {
+            hash: entry.hash,
+            keys: entry.keys.clone(),
+            generations: entry.generations.clone(),
+            payload: entry.payload.clone(),
+        });
+        pages
+    }
+
+    /// Update the matching boundary's stored `page_generation` values after CPU
+    /// promotion allocates new GPU blocks, and promote the entry to MRU.
+    fn bind_promoted_generations(&mut self, kv: &KvCacheManager, pending: &PendingRestore) {
+        let Some(i) = self.entries.iter().position(|e| {
+            e.hash == pending.hash
+                && e.keys == pending.keys
+                && e.generations == pending.generations
+        }) else {
+            return;
+        };
+        let Some(mut entry) = self.entries.remove(i) else {
+            return;
+        };
+        for (&h, gen) in entry.keys.iter().zip(entry.generations.iter_mut()) {
+            if let Some(node) = kv.radix().get(h) {
+                if node.block_id.is_some() {
+                    *gen = node.page_generation;
+                }
+            }
+        }
+        self.entries.push_back(entry);
+    }
+
+    /// Two-phase atomic SWA restore, phase 2: run only after `KvCacheManager`
+    /// has promoted the exact `matched_hashes` chain to GPU. Allocates and
+    /// restores the SWA ring, binds promoted generations, or fails closed.
+    pub(super) fn commit(
         &mut self,
         workers: &WorkerPool,
         kv: &mut KvCacheManager,
         seq_id: SeqId,
         meta: Option<&mut ActiveReqMeta>,
-        hashes: &mut [u64],
-    ) -> usize {
+        matched_hashes: &[u64],
+    ) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        if pending.keys != matched_hashes {
+            return false;
+        }
         let Some(meta) = meta.filter(|m| m.swa_ring_slot.is_none()) else {
-            return 0;
+            return false;
         };
-        let Some((keys, payload)) = self.lookup(hashes, |h| resident_generation(kv, h)) else {
-            return 0;
-        };
-        let pages = keys.len();
+        let pages = pending.keys.len();
         let tokens = pages * kv.logical_page_size() as usize;
         let Ok(slot) = kv.alloc_swa_ring_slot() else {
-            return 0;
+            return false;
         };
-        let result = workers.swa_boundary(seq_id, slot, tokens, payload, false);
+        let result = workers.swa_boundary(seq_id, slot, tokens, pending.payload.clone(), false);
         if matches!(result, Ok(true)) && kv.advance_swa_ring_pos(slot, tokens as u64).is_ok() {
-            hashes[..pages].copy_from_slice(&keys);
             meta.swa_ring_slot = Some(slot);
+            self.bind_promoted_generations(kv, &pending);
             tracing::info!(seq_id, tokens, "Muse Radix SWA restored");
-            pages
+            true
         } else {
             kv.free_swa_ring_slot(slot);
             tracing::warn!(
@@ -119,7 +203,7 @@ impl Rings {
                 ?result,
                 "Muse SWA restore missed; recomputing"
             );
-            0
+            false
         }
     }
 
@@ -676,5 +760,514 @@ mod tests {
                 pos = end;
             }
         }
+    }
+
+    fn test_muse_cpu_offload_env(
+        cpu_slots: usize,
+    ) -> (
+        KvCacheManager,
+        ContinuousBatchScheduler,
+        Arc<sm75_core::EngineMetrics>,
+        usize,
+        usize,
+    ) {
+        use sm75_core::{
+            EngineMetrics, KvCacheDType, ModelArch, ParallelTopology, QuantScheme, Sm75Config,
+            SpecMode,
+        };
+        use sm75_kvcache::{
+            compute_auto_capacity, estimate_available_kv_bytes_per_rank, CpuKvOffloadStore,
+            DEFAULT_PAGE_SIZE,
+        };
+        let arch = ModelArch::MuseGlimmer15_30B;
+        let mut cfg = Sm75Config {
+            arch,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            topology: ParallelTopology::auto_for_gpus(4, arch, false),
+            max_model_len: 16384,
+            max_num_seqs: 2,
+            max_num_batched_tokens: 1536,
+            spec_mode: SpecMode::Off,
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let page_bytes = plan.layout.decoupled_page_bytes as usize;
+        let page = (plan.page_size * plan.dcp_size) as usize;
+        let offload = CpuKvOffloadStore::new_mock_cpu(cpu_slots * page_bytes, page_bytes).unwrap();
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut kv = KvCacheManager::new(plan, Some(offload));
+        kv.attach_metrics(metrics.clone());
+        let sched = ContinuousBatchScheduler::new(cfg).with_prefix_caching_enabled(true);
+        (kv, sched, metrics, page, page_bytes)
+    }
+
+    #[test]
+    fn muse_cpu_offload_promotes_and_rebinds_generation() {
+        use sm75_core::SamplingParams;
+        use sm75_scheduler::{IncomingRequest, SeqStepOutcome};
+
+        let (mut kv, mut sched, metrics, page, page_bytes) = test_muse_cpu_offload_env(32);
+        let mut rings = Rings::new(4);
+        let len = page * 2 + 5;
+        let boundary = page * 2;
+        let mut prompt = vec![11u32; len];
+        prompt[len - 1] = 99;
+
+        // 1. Cold prefill and publish boundary.
+        let id0 = sched
+            .add_request(IncomingRequest {
+                request_id: "cold".into(),
+                prompt_token_ids: prompt.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut published_keys = Vec::new();
+        let mut original_gens = Vec::new();
+        let mut original_payloads = Vec::new();
+        struct MockSwa<'a> {
+            rings: &'a mut Rings,
+            slot: Option<i32>,
+            page: usize,
+            allow_commit: bool,
+        }
+        impl sm75_scheduler::SwaRestore for MockSwa<'_> {
+            fn prepare(
+                &mut self,
+                kv: &KvCacheManager,
+                _seq_id: SeqId,
+                hashes: &mut [u64],
+            ) -> usize {
+                self.rings.prepare(kv, self.slot.is_none(), hashes)
+            }
+
+            fn commit(
+                &mut self,
+                kv: &mut KvCacheManager,
+                _seq_id: SeqId,
+                matched_hashes: &[u64],
+            ) -> bool {
+                if !self.allow_commit {
+                    return false;
+                }
+                let Some(pending) = self.rings.pending.take() else {
+                    return false;
+                };
+                assert_eq!(pending.keys, matched_hashes);
+                let Ok(slot) = kv.alloc_swa_ring_slot() else {
+                    return false;
+                };
+                if kv
+                    .advance_swa_ring_pos(slot, (matched_hashes.len() * self.page) as u64)
+                    .is_err()
+                {
+                    kv.free_swa_ring_slot(slot);
+                    return false;
+                }
+                self.slot = Some(slot);
+                self.rings.bind_promoted_generations(kv, &pending);
+                true
+            }
+        }
+
+        loop {
+            let mut hook = MockSwa {
+                rings: &mut rings,
+                slot: None,
+                page,
+                allow_commit: false,
+            };
+            let out = sched
+                .schedule_with_swa_atomic(&mut kv, 0, &mut hook)
+                .unwrap();
+            let step = &out.plan.sequences[0];
+            let end = step.context_len as usize;
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id0,
+                    new_token_ids: if end == len { vec![42] } else { vec![] },
+                    ..Default::default()
+                }],
+            );
+            if end == len {
+                break;
+            }
+            if let Some((hash, keys, gens)) = Rings::identity(&kv, &sched, step) {
+                if end == boundary {
+                    published_keys = keys.to_vec();
+                    original_gens = gens.clone();
+                    original_payloads.clear();
+                    for &h in &published_keys {
+                        let bid = kv.radix().get(h).unwrap().block_id.unwrap();
+                        let mut pattern = vec![0u8; page_bytes];
+                        kv.allocator().read_kv_block_payload(bid, &mut pattern).unwrap();
+                        original_payloads.push(pattern);
+                    }
+                    rings.publish(
+                        Boundary {
+                            hash,
+                            keys: published_keys.clone(),
+                            generations: gens,
+                            payload: entry(hash, &[], 4).payload,
+                        },
+                        4,
+                    );
+                }
+            }
+        }
+        assert_eq!(published_keys.len(), 2);
+
+        // 2. GPU-resident hit: cpu_restored_blocks and cpu_kv_restored_bytes_total stay 0.
+        let id1 = sched
+            .add_request(IncomingRequest {
+                request_id: "gpu-hit".into(),
+                prompt_token_ids: prompt.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut hook = MockSwa {
+            rings: &mut rings,
+            slot: None,
+            page,
+            allow_commit: true,
+        };
+        let out_gpu = sched
+            .schedule_with_swa_atomic(&mut kv, 1, &mut hook)
+            .unwrap();
+        let gpu_swa_slot = hook.slot.take().unwrap();
+        assert_eq!(out_gpu.cpu_restored_blocks, 0);
+        assert_eq!(out_gpu.prefix_hit_tokens, boundary as u64);
+        assert_eq!(
+            metrics
+                .cpu_kv_restored_bytes_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        kv.free_swa_ring_slot(gpu_swa_slot);
+        sched.commit_step_outputs(
+            &mut kv,
+            &[SeqStepOutcome {
+                seq_id: id1,
+                new_token_ids: vec![42],
+                ..Default::default()
+            }],
+        );
+
+        // 3. Evict all unpinned GPU blocks to CpuKvOffloadStore.
+        let evicted = kv.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+        assert!(evicted >= 2);
+        for &h in &published_keys {
+            let node = kv.radix().get(h).unwrap();
+            assert_eq!(node.block_id, None);
+            assert!(node.in_cpu_offload);
+            assert!(kv.offload().unwrap().is_committed(h));
+        }
+
+        // 4. Re-request promotes from CPU to GPU and restores SWA ring atomically.
+        let id2 = sched
+            .add_request(IncomingRequest {
+                request_id: "cpu-hit".into(),
+                prompt_token_ids: prompt.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut hook = MockSwa {
+            rings: &mut rings,
+            slot: None,
+            page,
+            allow_commit: true,
+        };
+        let out_cpu = sched
+            .schedule_with_swa_atomic(&mut kv, 2, &mut hook)
+            .unwrap();
+        let mut cpu_swa_slot = hook.slot.take();
+        let expected_bytes = (published_keys.len() * page_bytes) as u64;
+        assert_eq!(out_cpu.cpu_restored_blocks, 2);
+        assert_eq!(out_cpu.prefix_hit_tokens, boundary as u64);
+        assert_eq!(kv.offload().unwrap().cpu_to_gpu_bytes(), expected_bytes);
+        assert_eq!(
+            metrics
+                .cpu_kv_restored_bytes_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            expected_bytes
+        );
+        let slot = cpu_swa_slot.unwrap();
+        assert_eq!(kv.swa_ring_pos(slot), Some(boundary as u64));
+
+        // Verify CPU offload retained the exact original block payloads and generations rebound.
+        let mut rebound_gens = Vec::new();
+        for (idx, &h) in published_keys.iter().enumerate() {
+            let node = kv.radix().get(h).unwrap();
+            let _bid = node.block_id.expect("promoted block must be GPU-resident");
+            let mut stored = vec![0u8; page_bytes];
+            assert!(kv.offload().unwrap().restore_block_bytes(h, &mut stored).unwrap());
+            assert_eq!(stored, original_payloads[idx]);
+            assert_ne!(node.page_generation, original_gens[idx]);
+            rebound_gens.push(node.page_generation);
+        }
+        assert_eq!(rings.entries.back().unwrap().generations, rebound_gens);
+
+        kv.free_swa_ring_slot(cpu_swa_slot.take().unwrap());
+        sched.commit_step_outputs(
+            &mut kv,
+            &[SeqStepOutcome {
+                seq_id: id2,
+                new_token_ids: vec![42],
+                ..Default::default()
+            }],
+        );
+
+        // 5. Subsequent request hits newly promoted GPU blocks without another CPU restore.
+        let id3 = sched
+            .add_request(IncomingRequest {
+                request_id: "post-promote-gpu-hit".into(),
+                prompt_token_ids: prompt,
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut hook = MockSwa {
+            rings: &mut rings,
+            slot: None,
+            page,
+            allow_commit: true,
+        };
+        let out_post = sched
+            .schedule_with_swa_atomic(&mut kv, 3, &mut hook)
+            .unwrap();
+        let post_swa_slot = hook.slot.take().unwrap();
+        assert_eq!(out_post.cpu_restored_blocks, 0);
+        assert_eq!(out_post.prefix_hit_tokens, boundary as u64);
+        assert_eq!(
+            metrics
+                .cpu_kv_restored_bytes_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            expected_bytes
+        );
+        kv.free_swa_ring_slot(post_swa_slot);
+        sched.commit_step_outputs(
+            &mut kv,
+            &[SeqStepOutcome {
+                seq_id: id3,
+                new_token_ids: vec![42],
+                ..Default::default()
+            }],
+        );
+    }
+
+    #[test]
+    fn muse_cpu_offload_missing_or_failed_commit_fails_closed() {
+        use sm75_core::SamplingParams;
+        use sm75_scheduler::{IncomingRequest, SeqStepOutcome};
+
+        let (mut kv, mut sched, _metrics, page, _page_bytes) = test_muse_cpu_offload_env(32);
+        let mut rings = Rings::new(4);
+        let len = page * 2 + 3;
+        let boundary = page * 2;
+        let prompt = vec![17u32; len];
+
+        let id0 = sched
+            .add_request(IncomingRequest {
+                request_id: "seed".into(),
+                prompt_token_ids: prompt.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut published_keys = Vec::new();
+        struct FailCommitSwa<'a> {
+            rings: &'a mut Rings,
+            enabled: bool,
+        }
+        impl sm75_scheduler::SwaRestore for FailCommitSwa<'_> {
+            fn prepare(
+                &mut self,
+                kv: &KvCacheManager,
+                _seq_id: SeqId,
+                hashes: &mut [u64],
+            ) -> usize {
+                self.rings.prepare(kv, self.enabled, hashes)
+            }
+
+            fn commit(
+                &mut self,
+                _kv: &mut KvCacheManager,
+                _seq_id: SeqId,
+                _matched_hashes: &[u64],
+            ) -> bool {
+                false
+            }
+        }
+
+        loop {
+            let mut hook = FailCommitSwa {
+                rings: &mut rings,
+                enabled: false,
+            };
+            let out = sched
+                .schedule_with_swa_atomic(&mut kv, 0, &mut hook)
+                .unwrap();
+            let step = &out.plan.sequences[0];
+            let end = step.context_len as usize;
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id0,
+                    new_token_ids: if end == len { vec![7] } else { vec![] },
+                    ..Default::default()
+                }],
+            );
+            if end == len {
+                break;
+            }
+            if end == boundary {
+                let (hash, keys, gens) = Rings::identity(&kv, &sched, step).unwrap();
+                published_keys = keys.to_vec();
+                rings.publish(
+                    Boundary {
+                        hash,
+                        keys: published_keys.clone(),
+                        generations: gens,
+                        payload: entry(hash, &[], 4).payload,
+                    },
+                    4,
+                );
+            }
+        }
+        kv.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+        let free_swa_before = kv.allocator().free_swa_ring_slot_count();
+
+        // Case A: Commit fails after CPU promotion -> promoted blocks released, zero SWA slots leaked.
+        let id1 = sched
+            .add_request(IncomingRequest {
+                request_id: "commit-fail".into(),
+                prompt_token_ids: prompt.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                mm_block_hashes: vec![],
+                vision: None,
+                vision_token_positions: vec![],
+            })
+            .unwrap();
+        let mut fail_hook = FailCommitSwa {
+            rings: &mut rings,
+            enabled: true,
+        };
+        let out_fail = sched
+            .schedule_with_swa_atomic(&mut kv, 1, &mut fail_hook)
+            .unwrap();
+        assert_eq!(out_fail.prefix_hit_tokens, 0);
+        assert_eq!(out_fail.cpu_restored_blocks, 0);
+        assert_eq!(kv.allocator().free_swa_ring_slot_count(), free_swa_before);
+        assert!(published_keys
+            .iter()
+            .all(|&h| kv.radix().get(h).unwrap().ref_count == 0));
+        // Finish the cold prefill sequence cleanly.
+        loop {
+            let mut cold_hook = FailCommitSwa {
+                rings: &mut rings,
+                enabled: false,
+            };
+            let out = sched
+                .schedule_with_swa_atomic(&mut kv, 1, &mut cold_hook)
+                .unwrap();
+            let end = out.plan.sequences[0].context_len as usize;
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id: id1,
+                    new_token_ids: if end == len { vec![7] } else { vec![] },
+                    ..Default::default()
+                }],
+            );
+            if end == len {
+                break;
+            }
+        }
+
+        // Case B: Evict from GPU and remove one CPU block -> prepare rejects, cold recompute.
+        kv.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+        assert!(kv.offload().unwrap().remove(published_keys[1]));
+        let mut hashes = published_keys.clone();
+        assert_eq!(rings.prepare(&kv, true, &mut hashes), 0);
+        assert_eq!(kv.allocator().free_swa_ring_slot_count(), free_swa_before);
+        assert!(published_keys
+            .iter()
+            .all(|&h| kv.radix().get(h).unwrap().ref_count == 0));
+    }
+
+    #[test]
+    fn muse_cpu_offload_rejects_generation_mismatch() {
+        let (mut kv, _sched, _metrics, _page, page_bytes) = test_muse_cpu_offload_env(8);
+        let h0 = 0x1001u64;
+        let h1 = 0x1002u64;
+        let b0 = kv.allocate_block_with_eviction().unwrap();
+        let b1 = kv.allocate_block_with_eviction().unwrap();
+        kv.allocator_mut()
+            .write_kv_block_payload(b0, &vec![1u8; page_bytes])
+            .unwrap();
+        kv.allocator_mut()
+            .write_kv_block_payload(b1, &vec![2u8; page_bytes])
+            .unwrap();
+        kv.register_computed_blocks(&[h0, h1], &[b0, b1], 0, 1.0, None);
+        let g0 = kv.radix().get(h0).unwrap().page_generation;
+        let g1 = kv.radix().get(h1).unwrap().page_generation;
+        kv.release_sequence_blocks(&[h0, h1], &[b0, b1]);
+        kv.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+
+        let mut rings = Rings::new(4);
+        rings.publish(
+            Boundary {
+                hash: h1,
+                keys: vec![h0, h1],
+                generations: vec![g0, g1],
+                payload: entry(h1, &[], 4).payload,
+            },
+            4,
+        );
+
+        // Sanity: matches while evicted to CPU with intact generation.
+        assert_eq!(resident_generation(&kv, h0), Some(g0));
+        assert_eq!(resident_generation(&kv, h1), Some(g1));
+
+        // Mutate h1 with a new GPU block -> bumps page_generation -> rejected cleanly.
+        let b_new = kv.allocate_block_with_eviction().unwrap();
+        kv.radix_mut().insert_or_touch(Some(h0), h1, b_new, 1.0, None);
+        assert_ne!(kv.radix().get(h1).unwrap().page_generation, g1);
+        let mut hashes = vec![h0, h1];
+        assert_eq!(rings.prepare(&kv, true, &mut hashes), 0);
     }
 }

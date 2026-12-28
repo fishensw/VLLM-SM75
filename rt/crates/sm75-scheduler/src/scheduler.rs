@@ -950,6 +950,21 @@ impl std::fmt::Debug for ContinuousBatchScheduler {
     }
 }
 
+/// Two-phase atomic SWA ring restore hook used by `schedule_with_swa_atomic`.
+pub trait SwaRestore {
+    /// Select an eligible boundary and rewrite `hashes[..pages]` without mutating SWA slots.
+    fn prepare(&mut self, kv: &KvCacheManager, seq_id: SeqId, hashes: &mut [BlockHash]) -> usize;
+
+    /// Restore the SWA ring and bind promoted page generations after `KvCacheManager`
+    /// promotes the exact `matched_hashes` chain. Returning `false` fails closed.
+    fn commit(
+        &mut self,
+        kv: &mut KvCacheManager,
+        seq_id: SeqId,
+        matched_hashes: &[BlockHash],
+    ) -> bool;
+}
+
 impl ContinuousBatchScheduler {
     pub fn new(config: Sm75Config) -> Self {
         let spec_enabled = config.spec_mode.num_draft_tokens() > 0;
@@ -1322,11 +1337,39 @@ impl ContinuousBatchScheduler {
         &mut self,
         kv: &mut KvCacheManager,
         now_ms: u64,
-        mut restore_swa: Option<
+        restore_swa: Option<
             &mut dyn FnMut(&mut KvCacheManager, SeqId, &mut [BlockHash]) -> usize,
         >,
     ) -> Result<ScheduleOutput> {
-        let local_swa = restore_swa.is_some() && kv.capacity_plan().pool1a_swa_seq_slots > 0;
+        self.schedule_with_swa_inner(kv, now_ms, restore_swa, None)
+    }
+
+    /// Schedule a step with two-phase atomic SWA ring restore:
+    /// `swa.prepare` selects an eligible boundary and rewrites `hashes[..pages]`
+    /// without mutating SWA ring slots; after `KvCacheManager` promotes the prefix
+    /// (including CPU-offloaded blocks), `swa.commit` restores the SWA ring and
+    /// binds promoted page generations. If promotion falls short or `swa.commit`
+    /// returns `false`, promoted blocks are released and the sequence recomputes cold.
+    pub fn schedule_with_swa_atomic(
+        &mut self,
+        kv: &mut KvCacheManager,
+        now_ms: u64,
+        swa: &mut dyn SwaRestore,
+    ) -> Result<ScheduleOutput> {
+        self.schedule_with_swa_inner(kv, now_ms, None, Some(swa))
+    }
+
+    fn schedule_with_swa_inner(
+        &mut self,
+        kv: &mut KvCacheManager,
+        now_ms: u64,
+        mut restore_swa: Option<
+            &mut dyn FnMut(&mut KvCacheManager, SeqId, &mut [BlockHash]) -> usize,
+        >,
+        mut restore_swa_atomic: Option<&mut dyn SwaRestore>,
+    ) -> Result<ScheduleOutput> {
+        let local_swa = (restore_swa.is_some() || restore_swa_atomic.is_some())
+            && kv.capacity_plan().pool1a_swa_seq_slots > 0;
         let page_size = kv.logical_page_size() as usize;
         let max_seqs = self.config.max_num_seqs.min(MAX_BATCH_SEQS) as usize;
         let max_batched = self.config.max_num_batched_tokens.max(1) as usize;
@@ -1975,23 +2018,53 @@ impl ContinuousBatchScheduler {
                         .iter()
                         .filter_map(|s| (s.ckpt_slot >= 0).then_some(s.ckpt_slot))
                         .collect();
-                    let eligible = if need_swa && !seq.local_swa {
-                        0
-                    } else if need_swa {
-                        restore_swa.as_mut().map_or(0, |restore| {
-                            restore(kv, seq.seq_id, &mut prompt_hashes).min(prompt_hashes.len())
-                        })
-                    } else {
-                        prompt_hashes.len()
-                    };
-                    if need_swa {
+                    let mut restored = if need_swa && !seq.local_swa {
+                        kv.record_prefix_queries(prompt_hashes.len());
+                        sm75_kvcache::PrefixRestoreResult::default()
+                    } else if let Some(swa) =
+                        need_swa.then_some(restore_swa_atomic.as_mut()).flatten()
+                    {
+                        let eligible = swa
+                            .prepare(kv, seq.seq_id, &mut prompt_hashes)
+                            .min(prompt_hashes.len());
                         kv.record_prefix_queries(prompt_hashes.len() - eligible);
-                    }
-                    let mut restored = kv.match_and_restore_prefix_aligned_with_protected(
-                        &prompt_hashes[..eligible],
-                        self.require_pool3_checkpoint,
-                        &protected_restore_slots,
-                    )?;
+                        let restored = kv.match_and_restore_prefix_aligned_with_protected(
+                            &prompt_hashes[..eligible],
+                            self.require_pool3_checkpoint,
+                            &protected_restore_slots,
+                        )?;
+                        if eligible == 0 {
+                            restored
+                        } else if restored.block_ids.len() == eligible
+                            && restored.matched_hashes == prompt_hashes[..eligible]
+                            && swa.commit(kv, seq.seq_id, &restored.matched_hashes)
+                        {
+                            restored
+                        } else {
+                            // Fail closed: unpin any promoted/matched blocks and recompute cold.
+                            kv.release_sequence_blocks(
+                                &restored.matched_hashes,
+                                &restored.block_ids,
+                            );
+                            sm75_kvcache::PrefixRestoreResult::default()
+                        }
+                    } else {
+                        let eligible = if need_swa {
+                            restore_swa.as_mut().map_or(0, |restore| {
+                                restore(kv, seq.seq_id, &mut prompt_hashes).min(prompt_hashes.len())
+                            })
+                        } else {
+                            prompt_hashes.len()
+                        };
+                        if need_swa {
+                            kv.record_prefix_queries(prompt_hashes.len() - eligible);
+                        }
+                        kv.match_and_restore_prefix_aligned_with_protected(
+                            &prompt_hashes[..eligible],
+                            self.require_pool3_checkpoint,
+                            &protected_restore_slots,
+                        )?
+                    };
                     if is_native_mtp {
                         apply_mtp_adoption_guard(
                             kv,

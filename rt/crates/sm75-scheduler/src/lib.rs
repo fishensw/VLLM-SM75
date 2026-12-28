@@ -20,7 +20,7 @@ pub use policy::{
 };
 pub use scheduler::{
     compute_mtp_offset_block_hashes, ContinuousBatchScheduler, ExecutionPlan, IncomingRequest,
-    ScheduleOutput, SeqStepOutcome, MAX_BATCH_SEQS,
+    ScheduleOutput, SeqStepOutcome, SwaRestore, MAX_BATCH_SEQS,
 };
 
 #[cfg(test)]

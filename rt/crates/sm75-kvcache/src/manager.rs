@@ -2268,4 +2268,78 @@ mod tests {
         assert!(!mgr.allocator().is_kv_block_in_use(b_dup2));
         assert!(mgr.allocator().is_kv_block_in_use(b_owner));
     }
+
+    #[test]
+    fn cpu_offload_preserves_generation_until_promoted_and_clears_missing_cpu_flag() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            max_model_len: 16384,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let page_bytes = plan.layout.decoupled_page_bytes as usize;
+        let offload = CpuKvOffloadStore::new_mock_cpu(4 * page_bytes, page_bytes).unwrap();
+        let mut mgr = KvCacheManager::new(plan, Some(offload));
+
+        let (h0, h1) = (101u64, 102u64);
+        let b0 = mgr.allocate_block_with_eviction().unwrap();
+        let b1 = mgr.allocate_block_with_eviction().unwrap();
+        let mut p0_expected = vec![0u8; page_bytes];
+        let mut p1_expected = vec![0u8; page_bytes];
+        mgr.allocator()
+            .read_kv_block_payload(b0, &mut p0_expected)
+            .unwrap();
+        mgr.allocator()
+            .read_kv_block_payload(b1, &mut p1_expected)
+            .unwrap();
+        mgr.register_computed_blocks(&[h0, h1], &[b0, b1], 0, 1.0, None);
+        let g0 = mgr.radix().get(h0).unwrap().page_generation;
+        let g1 = mgr.radix().get(h1).unwrap().page_generation;
+        mgr.release_sequence_blocks(&[h0, h1], &[b0, b1]);
+
+        assert_eq!(mgr.evict_all_unpinned_gpu_blocks_to_cpu().unwrap(), 2);
+        assert_eq!(mgr.radix().get(h0).unwrap().page_generation, g0);
+        assert_eq!(mgr.radix().get(h1).unwrap().page_generation, g1);
+        assert!(mgr.offload().unwrap().is_committed(h0));
+        assert!(mgr.offload().unwrap().is_committed(h1));
+        let mut s0 = vec![0u8; page_bytes];
+        let mut s1 = vec![0u8; page_bytes];
+        assert!(mgr.offload().unwrap().restore_block_bytes(h0, &mut s0).unwrap());
+        assert!(mgr.offload().unwrap().restore_block_bytes(h1, &mut s1).unwrap());
+        assert_eq!(s0, p0_expected);
+        assert_eq!(s1, p1_expected);
+
+        // Promote both back to GPU: generations advance and CPU bytes are counted accurately.
+        let before_restore_bytes = mgr.offload().unwrap().cpu_to_gpu_bytes();
+        let restored = mgr
+            .match_and_restore_prefix_aligned_with_protected(&[h0, h1], false, &[])
+            .unwrap();
+        assert_eq!(restored.gpu_hit_blocks, 0);
+        assert_eq!(restored.cpu_restored_blocks, 2);
+        assert_eq!(restored.matched_hashes, vec![h0, h1]);
+        assert_eq!(
+            mgr.offload().unwrap().cpu_to_gpu_bytes() - before_restore_bytes,
+            (2 * page_bytes) as u64
+        );
+        assert_ne!(mgr.radix().get(h0).unwrap().page_generation, g0);
+        assert_ne!(mgr.radix().get(h1).unwrap().page_generation, g1);
+        mgr.release_sequence_blocks(&restored.matched_hashes, &restored.block_ids);
+
+        // Evict again, remove h1 from CpuKvOffloadStore -> restore stops at h0 and clears flag.
+        assert_eq!(mgr.evict_all_unpinned_gpu_blocks_to_cpu().unwrap(), 2);
+        assert!(mgr.offload().unwrap().remove(h1));
+        let partial = mgr
+            .match_and_restore_prefix_aligned_with_protected(&[h0, h1], false, &[])
+            .unwrap();
+        assert_eq!(partial.matched_hashes, vec![h0]);
+        assert_eq!(partial.cpu_restored_blocks, 1);
+        assert!(mgr.radix().get(h1).is_none());
+        mgr.release_sequence_blocks(&partial.matched_hashes, &partial.block_ids);
+    }
 }

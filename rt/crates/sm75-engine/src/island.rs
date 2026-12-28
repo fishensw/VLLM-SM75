@@ -2014,13 +2014,46 @@ fn island_coordinator_main(
         // Schedule next continuous-batching step with monotonic clock (`pr/08` packed prefill coalesce).
         let now_ms = coord_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let scheduled = if let Some(cache) = rings.as_mut() {
-            scheduler.schedule_with_swa(
-                &mut kv,
-                now_ms,
-                Some(&mut |kv, id, hashes| {
-                    cache.restore(&workers, kv, id, active_reqs.get_mut(&id), hashes)
-                }),
-            )
+            struct MuseSwaHook<'a> {
+                cache: &'a mut muse_radix::Rings,
+                workers: &'a WorkerPool,
+                active_reqs: &'a mut HashMap<SeqId, ActiveReqMeta>,
+            }
+            impl sm75_scheduler::SwaRestore for MuseSwaHook<'_> {
+                fn prepare(
+                    &mut self,
+                    kv: &KvCacheManager,
+                    seq_id: SeqId,
+                    hashes: &mut [u64],
+                ) -> usize {
+                    let can_restore = self
+                        .active_reqs
+                        .get(&seq_id)
+                        .is_some_and(|m| m.swa_ring_slot.is_none());
+                    self.cache.prepare(kv, can_restore, hashes)
+                }
+
+                fn commit(
+                    &mut self,
+                    kv: &mut KvCacheManager,
+                    seq_id: SeqId,
+                    matched_hashes: &[u64],
+                ) -> bool {
+                    self.cache.commit(
+                        self.workers,
+                        kv,
+                        seq_id,
+                        self.active_reqs.get_mut(&seq_id),
+                        matched_hashes,
+                    )
+                }
+            }
+            let mut hook = MuseSwaHook {
+                cache,
+                workers: &workers,
+                active_reqs: &mut active_reqs,
+            };
+            scheduler.schedule_with_swa_atomic(&mut kv, now_ms, &mut hook)
         } else {
             scheduler.schedule_at_ms(&mut kv, now_ms)
         };
