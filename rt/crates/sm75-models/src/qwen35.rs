@@ -6990,8 +6990,10 @@ impl Qwen38FullGpuRunner {
                         // FA2 D=256 Paged Prefill (all 16 gated & ungated full-attention layers,
                         // fused FP32 sigmoid gate, LPT causal tiling, FP16/FP8 KV LUT -> 32x less KV read!).
                         let amark = self.arena.checkpoint();
-                        let bt_for_fa2: *const i32 = if let Some(start) = dense_table_start {
-                            view.d_block_table.add(start * view.table_width)
+                        let bt_for_fa2: *const i32 = if let Some(offset) =
+                            dense_table_start.and_then(|start| start.checked_mul(view.table_width))
+                        {
+                            view.d_block_table.add(offset)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7106,8 +7108,10 @@ impl Qwen38FullGpuRunner {
                         }
 
                         // 2. Compact block_table to dense [num_seqs, table_width] when slots != 0..num_seqs.
-                        let bt_for_fa2: *const i32 = if let Some(start) = dense_table_start {
-                            view.d_block_table.add(start * view.table_width)
+                        let bt_for_fa2: *const i32 = if let Some(offset) =
+                            dense_table_start.and_then(|start| start.checked_mul(view.table_width))
+                        {
+                            view.d_block_table.add(offset)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
