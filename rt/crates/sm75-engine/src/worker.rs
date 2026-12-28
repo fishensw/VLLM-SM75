@@ -502,6 +502,12 @@ enum WorkerCommand {
         grammar_hook: Option<Arc<GrammarMaskHook>>,
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
+    SwaBoundary {
+        slot: i32,
+        tokens: usize,
+        payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
+        save: bool,
+    },
     ExecuteKvBlockDma(Arc<Vec<KvBlockDmaOp>>),
     AttachSharedSsdV5 {
         shared: Arc<dyn Any + Send + Sync>,
@@ -1714,6 +1720,29 @@ impl WorkerPool {
         if ops.is_empty() {
             return Ok(0);
         }
+        self.checkpoint_command(WorkerCommand::ExecutePool3Ops(Arc::new(ops.to_vec())))
+    }
+
+    pub(crate) fn swa_boundary(
+        &self,
+        slot: i32,
+        tokens: usize,
+        payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
+        save: bool,
+    ) -> Result<bool> {
+        if payload.len() != self.shared.world_size || slot < 0 || tokens == 0 {
+            return Ok(false);
+        }
+        self.checkpoint_command(WorkerCommand::SwaBoundary {
+            slot,
+            tokens,
+            payload,
+            save,
+        })
+        .map(|min_completed| min_completed == 1)
+    }
+
+    fn checkpoint_command(&self, command: WorkerCommand) -> Result<usize> {
         if self.shut_down.load(Ordering::Acquire) {
             return Err(Sm75Error::Internal(
                 "WorkerPool::execute_pool3_ops called after shutdown".to_string(),
@@ -1746,7 +1775,7 @@ impl WorkerPool {
 
         let next_gen = guard.generation + 1;
         guard.generation = next_gen;
-        guard.command = Some(WorkerCommand::ExecutePool3Ops(Arc::new(ops.to_vec())));
+        guard.command = Some(command);
         guard.completed_ranks = 0;
         guard.rank0_output = None;
         guard.pool3_completed = None;
@@ -2647,8 +2676,20 @@ fn worker_thread_inner(
         panic_guard.set_active_gen(seen_gen);
 
         let (plan, grammar_hook) = match cmd {
-            WorkerCommand::ExecutePool3Ops(ops) => {
-                let res = model.execute_pool3_ops(&ops);
+            ref
+            command @ (WorkerCommand::ExecutePool3Ops(_) | WorkerCommand::SwaBoundary { .. }) => {
+                let res = match command {
+                    WorkerCommand::ExecutePool3Ops(ops) => model.execute_pool3_ops(ops),
+                    WorkerCommand::SwaBoundary {
+                        slot,
+                        tokens,
+                        payload,
+                        save,
+                    } => model
+                        .transfer_swa_boundary(*slot, *tokens, &payload[rank as usize], *save)
+                        .map(usize::from),
+                    _ => unreachable!(),
+                };
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);

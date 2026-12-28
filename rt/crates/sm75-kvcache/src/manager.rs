@@ -71,6 +71,15 @@ impl std::fmt::Debug for KvCacheManager {
 }
 
 impl KvCacheManager {
+    pub fn record_prefix_queries(&mut self, pages: usize) {
+        let query_tokens = (pages as u64) * (self.logical_page_size() as u64);
+        self.prefix_query_tokens += query_tokens;
+        if let Some(ref m) = self.metrics {
+            m.prefix_cache_queries_total
+                .fetch_add(query_tokens, Ordering::Relaxed);
+        }
+    }
+
     pub fn new(plan: KvCapacityPlan, offload: Option<CpuKvOffloadStore>) -> Self {
         Self::new_with_shared_offload(plan, offload.map(Arc::new))
     }
@@ -1257,13 +1266,7 @@ impl KvCacheManager {
         require_checkpoint: bool,
         protected_ckpt_slots: &[i32],
     ) -> Result<PrefixRestoreResult> {
-        let query_tokens = (block_hashes.len() as u64) * (self.logical_page_size() as u64);
-        self.prefix_query_tokens += query_tokens;
-        if let Some(ref m) = self.metrics {
-            m.prefix_cache_queries_total
-                .fetch_add(query_tokens, Ordering::Relaxed);
-        }
-
+        self.record_prefix_queries(block_hashes.len());
         let m = self.radix.match_prefix(block_hashes);
         let enforce_ckpt = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
 
