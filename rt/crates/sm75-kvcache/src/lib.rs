@@ -45,10 +45,11 @@ pub use pools::{
     POOL3_PERIODIC_RESERVE_NUMERATOR,
 };
 pub use radix::{
-    compute_block_hashes, compute_next_block_hash, BlockHash, DFlashWindowMatch, EvictedBlock,
-    PrefillCostModel, PrefixMatch, PrefixNodeRole, RadixNode, RadixPrefixCache,
-    DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
-    DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K,
+    compute_block_hashes, compute_block_hashes_with_extra, compute_next_block_hash,
+    compute_next_block_hash_with_extra, mm_block_extra_keys, BlockHash, DFlashWindowMatch,
+    EvictedBlock, MmBlockExtraKey, MmItemSpan, PrefillCostModel, PrefixMatch, PrefixNodeRole,
+    RadixNode, RadixPrefixCache, DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
+    DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K, MUSE_MM_BLOCK_EXTRA_DOMAIN,
 };
 pub use state_tier::{
     compute_host_state_budget_bytes, default_host_state_budget_bytes, os_reserve_bytes,

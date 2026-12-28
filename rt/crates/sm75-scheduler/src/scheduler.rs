@@ -18,8 +18,9 @@ use sm75_core::{
     DEFAULT_PLE_PAD_TOKEN_ID,
 };
 use sm75_kvcache::{
-    compute_block_hashes, compute_next_block_hash, BlockHash, KvBlockTransferOp, KvCacheManager,
-    KvTransferDirection, Pool3CheckpointOp, PrefixRestoreResult,
+    compute_block_hashes, compute_block_hashes_with_extra, compute_next_block_hash,
+    compute_next_block_hash_with_extra, mm_block_extra_keys, BlockHash, KvBlockTransferOp,
+    KvCacheManager, KvTransferDirection, MmItemSpan, Pool3CheckpointOp, PrefixRestoreResult,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -143,6 +144,7 @@ struct SeqState {
     generated_token_ids: Vec<u32>,
     sampling: SamplingParams,
     mm_block_hashes: Vec<[u8; 32]>,
+    mm_item_spans: Vec<MmItemSpan>,
     vision: Option<VisionBatch>,
     vision_token_positions: Vec<u32>,
     pub mrope_position_delta: i32,
@@ -901,6 +903,9 @@ fn compute_prefill_block_hash_at(
             mtp_buf.extend_from_slice(&seq.prompt_token_ids[base..end]);
             mtp_buf.push(succ);
             compute_next_block_hash(parent, &mtp_buf, mm_salt)
+        } else if seq.local_swa {
+            let extra = mm_block_extra_keys(&seq.mm_item_spans, base, end);
+            compute_next_block_hash_with_extra(parent, &seq.prompt_token_ids[base..end], &extra)
         } else {
             compute_next_block_hash(parent, &seq.prompt_token_ids[base..end], mm_salt)
         };
@@ -1201,6 +1206,7 @@ impl ContinuousBatchScheduler {
             generated_token_ids: Vec::new(),
             sampling: req.sampling,
             mm_block_hashes: req.mm_block_hashes,
+            mm_item_spans: Vec::new(),
             vision: req.vision,
             vision_token_positions: req.vision_token_positions,
             mrope_position_delta,
@@ -1298,12 +1304,16 @@ impl ContinuousBatchScheduler {
         &self,
         id: SeqId,
         tokens: usize,
-    ) -> Option<(&[BlockHash], &[u32], &[[u8; 32]])> {
+    ) -> Option<(&[BlockHash], &[u32], &[MmItemSpan])> {
         let seq = self.running.iter().find(|s| s.seq_id == id)?;
         (seq.local_swa
             && seq.num_computed_tokens == tokens
             && seq.generated_token_ids.is_empty())
-        .then_some((&seq.cached_block_hashes, &seq.prompt_token_ids, &seq.mm_block_hashes))
+        .then_some((
+            &seq.cached_block_hashes,
+            &seq.prompt_token_ids,
+            &seq.mm_item_spans,
+        ))
     }
 
     /// After restoring a complete TP ring, replace only its matched logical
@@ -1496,6 +1506,15 @@ impl ContinuousBatchScheduler {
                     let (h, _succs, meta) =
                         compute_mtp_offset_block_hashes(&all_toks, page_size, &seq.mm_block_hashes);
                     (h, meta)
+                } else if seq.local_swa {
+                    (
+                        compute_block_hashes_with_extra(
+                            &all_toks[..prefix_limit],
+                            page_size as u32,
+                            &seq.mm_item_spans,
+                        ),
+                        SeqSpecMeta::default(),
+                    )
                 } else {
                     (
                         compute_block_hashes(
@@ -1893,15 +1912,16 @@ impl ContinuousBatchScheduler {
                 }
 
                 seq.local_swa = local_swa && seq.sampling.repetition_penalty == 1.0;
+                seq.mm_item_spans.clear();
                 if seq.local_swa {
                     if let Some(batch) = &seq.vision {
-                        if let Some(salt) = muse_media::salt(
+                        if let Some(spans) = muse_media::item_spans(
                             batch,
                             &seq.vision_token_positions,
                             seq.prompt_token_ids.len(),
                             &seq.mm_block_hashes,
                         ) {
-                            seq.mm_block_hashes.push(salt);
+                            seq.mm_item_spans = spans;
                         } else {
                             seq.local_swa = false;
                         }
@@ -1931,6 +1951,15 @@ impl ContinuousBatchScheduler {
                             &seq.mm_block_hashes,
                         );
                         (h, meta)
+                    } else if seq.local_swa {
+                        (
+                            compute_block_hashes_with_extra(
+                                &seq.prompt_token_ids[..prefix_limit],
+                                page_size as u32,
+                                &seq.mm_item_spans,
+                            ),
+                            SeqSpecMeta::default(),
+                        )
                     } else {
                         (
                             compute_block_hashes(
@@ -2789,12 +2818,17 @@ impl ContinuousBatchScheduler {
                 None
             };
             let parent = seq.cached_block_hashes.last().copied();
-            let mm_salt: &[[u8; 32]] = if parent.is_none() {
-                &seq.mm_block_hashes
+            let mut h = if seq.local_swa && !is_native_mtp {
+                let extra = mm_block_extra_keys(&seq.mm_item_spans, base, base + page_size);
+                compute_next_block_hash_with_extra(parent, &blk_toks, &extra)
             } else {
-                &[]
+                let mm_salt: &[[u8; 32]] = if parent.is_none() {
+                    &seq.mm_block_hashes
+                } else {
+                    &[]
+                };
+                compute_next_block_hash(parent, &blk_toks, mm_salt)
             };
-            let mut h = compute_next_block_hash(parent, &blk_toks, mm_salt);
             // A recomputed Muse page belongs to the new ring, even when
             // another live branch has the same token prefix. Fork once at
             // the collision; the remaining pages chain from the new key.

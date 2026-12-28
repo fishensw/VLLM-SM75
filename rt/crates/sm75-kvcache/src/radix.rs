@@ -90,6 +90,50 @@ fn hash_one_block(
     h.finish()
 }
 
+/// Versioned domain tag isolating per-block multimodal extra keys from legacy root salts.
+pub const MUSE_MM_BLOCK_EXTRA_DOMAIN: &[u8] = b"muse-radix-mm-block-v2";
+
+/// Extra key describing one multimodal item's overlap with a single KV block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmBlockExtraKey {
+    pub item_digest: [u8; 32],
+    pub overlap_rel_start_in_item: u32,
+    pub overlap_len: u32,
+    pub overlap_rel_start_in_block: u32,
+}
+
+/// Ordered token span `[start_pos, end_pos)` for one multimodal item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmItemSpan {
+    pub item_digest: [u8; 32],
+    pub start_pos: usize,
+    pub end_pos: usize,
+}
+
+/// Collect ordered media extra keys for all items overlapping `[block_start, block_end)`.
+///
+/// Returns an empty vector when no media item overlaps the block.
+pub fn mm_block_extra_keys(
+    items: &[MmItemSpan],
+    block_start: usize,
+    block_end: usize,
+) -> Vec<MmBlockExtraKey> {
+    let mut extra = Vec::new();
+    for item in items {
+        let overlap_start = item.start_pos.max(block_start);
+        let overlap_end = item.end_pos.min(block_end);
+        if overlap_start < overlap_end {
+            extra.push(MmBlockExtraKey {
+                item_digest: item.item_digest,
+                overlap_rel_start_in_item: (overlap_start - item.start_pos) as u32,
+                overlap_len: (overlap_end - overlap_start) as u32,
+                overlap_rel_start_in_block: (overlap_start - block_start) as u32,
+            });
+        }
+    }
+    extra
+}
+
 /// Incrementally compute the next chained `BlockHash` in O(page_size) time.
 ///
 /// Injects `mm_block_hashes` ONLY on the root block (`parent_hash.is_none()`);
@@ -109,6 +153,46 @@ pub fn compute_next_block_hash(
     hash_one_block(parent_hash, block_tokens, salt)
 }
 
+/// Incrementally compute the next chained `BlockHash` using per-block media extra keys.
+///
+/// Blocks with no overlapping media items hash identically to pure-text blocks so
+/// prefixes before a late image match regardless of whether a late image is present.
+/// Blocks with overlapping media items mix in `MUSE_MM_BLOCK_EXTRA_DOMAIN`.
+#[inline]
+pub fn compute_next_block_hash_with_extra(
+    parent_hash: Option<BlockHash>,
+    block_tokens: &[u32],
+    mm_extra: &[MmBlockExtraKey],
+) -> BlockHash {
+    if mm_extra.is_empty() {
+        return hash_one_block(parent_hash, block_tokens, &[]);
+    }
+    let state = RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3);
+    let mut h = state.build_hasher();
+    match parent_hash {
+        Some(p) => {
+            h.write_u8(1);
+            h.write_u64(p);
+        }
+        None => {
+            h.write_u8(0);
+        }
+    }
+    h.write_usize(block_tokens.len());
+    for &t in block_tokens {
+        h.write_u32(t);
+    }
+    h.write(MUSE_MM_BLOCK_EXTRA_DOMAIN);
+    h.write_usize(mm_extra.len());
+    for key in mm_extra {
+        h.write(&key.item_digest);
+        h.write_u32(key.overlap_rel_start_in_item);
+        h.write_u32(key.overlap_len);
+        h.write_u32(key.overlap_rel_start_in_block);
+    }
+    h.finish()
+}
+
 /// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
 /// salted with any multimodal image content digests (`mm_block_hashes`).
 pub fn compute_block_hashes(
@@ -125,6 +209,27 @@ pub fn compute_block_hashes(
         let slice = &token_ids[start..start + ps];
         // Inject multimodal image hashes on the root block so all descendant blocks inherit the salt.
         let h = compute_next_block_hash(parent, slice, mm_block_hashes);
+        hashes.push(h);
+        parent = Some(h);
+    }
+    hashes
+}
+
+/// Compute chained `BlockHash`es for all full pages using per-block overlapping media extra keys.
+pub fn compute_block_hashes_with_extra(
+    token_ids: &[u32],
+    page_size: u32,
+    items: &[MmItemSpan],
+) -> Vec<BlockHash> {
+    let ps = page_size.max(1) as usize;
+    let num_full_blocks = token_ids.len() / ps;
+    let mut hashes = Vec::with_capacity(num_full_blocks);
+    let mut parent: Option<BlockHash> = None;
+    for blk in 0..num_full_blocks {
+        let start = blk * ps;
+        let end = start + ps;
+        let extra = mm_block_extra_keys(items, start, end);
+        let h = compute_next_block_hash_with_extra(parent, &token_ids[start..end], &extra);
         hashes.push(h);
         parent = Some(h);
     }
@@ -1784,5 +1889,106 @@ mod tests {
         cache.mark_node_periodic(3);
         let victim = cache.select_checkpoint_eviction_victim_with_policy([3u64, 4u64], 1, None);
         assert_eq!(victim, Some((4, 3)));
+    }
+
+    #[test]
+    fn test_generate_block_hash_extra_keys() {
+        let item1 = MmItemSpan {
+            item_digest: [1u8; 32],
+            start_pos: 0,
+            end_pos: 5,
+        };
+        let item2 = MmItemSpan {
+            item_digest: [2u8; 32],
+            start_pos: 10,
+            end_pos: 15,
+        };
+        let items = [item1, item2];
+
+        // Full overlap
+        assert_eq!(
+            mm_block_extra_keys(&items, 0, 5),
+            vec![MmBlockExtraKey {
+                item_digest: [1u8; 32],
+                overlap_rel_start_in_item: 0,
+                overlap_len: 5,
+                overlap_rel_start_in_block: 0,
+            }]
+        );
+
+        // Partial overlap across block boundary
+        assert_eq!(
+            mm_block_extra_keys(&items, 3, 8),
+            vec![MmBlockExtraKey {
+                item_digest: [1u8; 32],
+                overlap_rel_start_in_item: 3,
+                overlap_len: 2,
+                overlap_rel_start_in_block: 0,
+            }]
+        );
+
+        // No overlap
+        assert!(mm_block_extra_keys(&items, 6, 10).is_empty());
+
+        // Multiple media items in one block
+        assert_eq!(
+            mm_block_extra_keys(&items, 0, 15),
+            vec![
+                MmBlockExtraKey {
+                    item_digest: [1u8; 32],
+                    overlap_rel_start_in_item: 0,
+                    overlap_len: 5,
+                    overlap_rel_start_in_block: 0,
+                },
+                MmBlockExtraKey {
+                    item_digest: [2u8; 32],
+                    overlap_rel_start_in_item: 0,
+                    overlap_len: 5,
+                    overlap_rel_start_in_block: 10,
+                },
+            ]
+        );
+
+        // Order swap changes the block hash
+        let tokens = vec![7u32; 16];
+        let extra_ab = mm_block_extra_keys(&[item1, item2], 0, 16);
+        let extra_ba = mm_block_extra_keys(&[item2, item1], 0, 16);
+        let h_ab = compute_next_block_hash_with_extra(None, &tokens, &extra_ab);
+        let h_ba = compute_next_block_hash_with_extra(None, &tokens, &extra_ba);
+        assert_ne!(h_ab, h_ba);
+
+        // Position shift within identical block changes the block hash
+        let item1_shifted = MmItemSpan {
+            item_digest: [1u8; 32],
+            start_pos: 1,
+            end_pos: 6,
+        };
+        let extra_orig = mm_block_extra_keys(&[item1], 0, 16);
+        let extra_shift = mm_block_extra_keys(&[item1_shifted], 0, 16);
+        assert_ne!(
+            compute_next_block_hash_with_extra(None, &tokens, &extra_orig),
+            compute_next_block_hash_with_extra(None, &tokens, &extra_shift)
+        );
+
+        // Pure-text blocks before a late image match hashes with no media at all,
+        // and the block with media is domain-isolated from legacy root salts.
+        let prompt = vec![42u32; 48];
+        let late_item = [MmItemSpan {
+            item_digest: [9u8; 32],
+            start_pos: 34,
+            end_pos: 40,
+        }];
+        let with_late = compute_block_hashes_with_extra(&prompt, 16, &late_item);
+        let text_only = compute_block_hashes(&prompt, 16, &[]);
+        assert_eq!(with_late[0], text_only[0]);
+        assert_eq!(with_late[1], text_only[1]);
+        assert_ne!(with_late[2], text_only[2]);
+
+        let legacy_mm = compute_block_hashes(&prompt, 16, &[[9u8; 32]]);
+        assert_ne!(with_late[0], legacy_mm[0]);
+        assert_ne!(
+            compute_next_block_hash_with_extra(None, &prompt[..16], &extra_orig),
+            compute_next_block_hash(None, &prompt[..16], &[[1u8; 32]])
+        );
     }
 }

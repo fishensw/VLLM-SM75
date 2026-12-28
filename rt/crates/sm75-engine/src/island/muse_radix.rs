@@ -135,7 +135,8 @@ impl Rings {
             return None;
         }
         // The logical digest must remain independent of private branch keys.
-        let logical = sm75_kvcache::compute_block_hashes(&prompt[..tokens], page as u32, media);
+        let logical =
+            sm75_kvcache::compute_block_hashes_with_extra(&prompt[..tokens], page as u32, media);
         let hash = *logical.last()?;
         if hashes.len() != logical.len() {
             return None;
@@ -538,6 +539,142 @@ mod tests {
                     ..Default::default()
                 }],
             );
+        }
+    }
+
+    #[test]
+    fn late_image_hits_pure_text_prefix_and_same_image_suffix() {
+        use sm75_core::{
+            KvCacheDType, ModelArch, ParallelTopology, QuantScheme, SamplingParams, Sm75Config,
+            VisionBatch,
+        };
+        use sm75_kvcache::{
+            compute_auto_capacity, estimate_available_kv_bytes_per_rank, DEFAULT_PAGE_SIZE,
+        };
+        use sm75_scheduler::{IncomingRequest, SeqStepOutcome};
+
+        let arch = ModelArch::MuseGlimmer15_30B;
+        let mut cfg = Sm75Config {
+            arch,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            topology: ParallelTopology::auto_for_gpus(4, arch, false),
+            max_model_len: 8192,
+            max_num_seqs: 2,
+            max_num_batched_tokens: 64,
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let mut kv = KvCacheManager::new(
+            compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap(),
+            None,
+        );
+        let mut sched = ContinuousBatchScheduler::new(cfg).with_prefix_caching_enabled(true);
+        let mut rings = Rings::new(4);
+
+        // Turn 0: pure-text prefix (4 full pages + 1 tail) -> miss (0), publishes boundary at 64.
+        // Turn 1: identical pure-text prefix + 4 pages ending with image A at [120, 124) -> hits 64, publishes 128.
+        // Turn 2: identical pure-text prefix + image B at [120, 124) -> hits 64, misses image page 128.
+        // Turn 3: identical prefix + image A + new suffix tokens -> boundary after image A hits 128.
+        for (turn, (media, prompt_len, expected_hit)) in [
+            (None, 65usize, 0usize),
+            (Some(1u8), 136usize, 64usize),
+            (Some(2u8), 136usize, 64usize),
+            (Some(1u8), 144usize, 128usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut prompt: Vec<u32> = (0..prompt_len as u32).map(|i| i + 10).collect();
+            let (mm_block_hashes, vision_token_positions, vision) = if let Some(m) = media {
+                for p in 120..124 {
+                    prompt[p] = 999;
+                }
+                if turn == 3 {
+                    prompt[135] = 777;
+                }
+                let hashes = vec![[m; 32]];
+                (
+                    hashes.clone(),
+                    vec![120, 121, 122, 123],
+                    Some(VisionBatch {
+                        num_images: 1,
+                        tokens_per_image: vec![4],
+                        grid_thw: vec![[1, 4, 4]],
+                        patch_embeds_f16: (0..8).map(|x| x + m as u16 * 100).collect(),
+                        deepstack_embeds: vec![],
+                        mrope_pos_ids: std::array::from_fn(|_| vec![0, 1, 2, 3]),
+                        mrope_position_delta: 0,
+                        mm_block_hashes: hashes,
+                    }),
+                )
+            } else {
+                (vec![], vec![], None)
+            };
+            let id = sched
+                .add_request(IncomingRequest {
+                    request_id: format!("late-mm-{turn}"),
+                    prompt_token_ids: prompt,
+                    sampling: SamplingParams {
+                        max_tokens: 4,
+                        ..Default::default()
+                    },
+                    mm_block_hashes,
+                    vision_token_positions,
+                    vision,
+                })
+                .unwrap();
+            let mut pos = expected_hit;
+            loop {
+                let out = sched
+                    .schedule_with_swa(
+                        &mut kv,
+                        0,
+                        Some(&mut |kv, _, logical| {
+                            let Some((keys, _)) =
+                                rings.lookup(logical, |h| resident_generation(kv, h))
+                            else {
+                                return 0;
+                            };
+                            logical[..keys.len()].copy_from_slice(&keys);
+                            keys.len()
+                        }),
+                    )
+                    .unwrap();
+                let step = &out.plan.sequences[0];
+                assert_eq!(
+                    step.context_len as usize - step.token_ids.len(),
+                    pos,
+                    "turn {turn} expected hit/cursor {pos}"
+                );
+                let end = step.context_len as usize;
+                let done = end == prompt_len;
+                sched.commit_step_outputs(
+                    &mut kv,
+                    &[SeqStepOutcome {
+                        seq_id: id,
+                        new_token_ids: if done { vec![42] } else { vec![] },
+                        finish_reason_override: if done { Some("stop".into()) } else { None },
+                        ..Default::default()
+                    }],
+                );
+                if done {
+                    break;
+                }
+                if let Some((hash, keys, generations)) = Rings::identity(&kv, &sched, step) {
+                    rings.publish(
+                        Boundary {
+                            hash,
+                            keys: keys.to_vec(),
+                            generations,
+                            payload: entry(hash, &[], 4).payload,
+                        },
+                        4,
+                    );
+                }
+                pos = end;
+            }
         }
     }
 }
