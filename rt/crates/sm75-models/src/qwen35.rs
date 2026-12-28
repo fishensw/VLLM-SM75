@@ -2509,6 +2509,17 @@ struct Q38EagerMeta<'a> {
     h_mid_ckpt_slots: &'a [i32],
 }
 
+// FA2 addresses rows by batch index. A contiguous slice is already dense,
+// including a single sequence occupying a nonzero persistent state slot.
+fn q38_dense_table_start(slots: &[i32]) -> Option<usize> {
+    let first = usize::try_from(*slots.first()?).ok()?;
+    slots
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| usize::try_from(s).ok() == first.checked_add(i))
+        .then_some(first)
+}
+
 /// Real 64-layer `Qwen3.8-27B` (`Qwen3.8-27B-FP8` & `Qwen3.8-27B-NVFP4`) Multi-GPU (`TP1/2/4/8`)
 /// inference & speculative decode (`DSpark-7` / `MTP3/4`) runner — Frozen Contract `C-R2.2`.
 pub struct Qwen38FullGpuRunner {
@@ -5661,7 +5672,6 @@ impl Qwen38FullGpuRunner {
         residual_inout: *mut c_void,
         norm_weight: *const c_void,
         normed_out: *mut c_void,
-        scratch_red: *mut c_void,
         num_tokens: usize,
         hidden_size: usize,
         in_cuda_graph: bool,
@@ -5684,53 +5694,20 @@ impl Qwen38FullGpuRunner {
                 }
             }
         }
-        if self.tp > 1 {
-            // F06: Reduce directly into `normed_out` when disjoint from `local_in`, eliminating
-            // redundant 40 MiB/layer D2D copies on prefill!
-            let red_dst = if local_in != normed_out as *const c_void {
-                normed_out
-            } else {
-                scratch_red
-            };
-            self.tp_allreduce_fp16(local_in, red_dst, num_tokens, hidden_size, in_cuda_graph)?;
-            self.aot.fused_add_rmsnorm_fp16(
-                red_dst,
-                residual_inout,
-                norm_weight,
-                num_tokens as i64,
-                hidden_size as i32,
-                self.meta.rms_norm_eps,
-                0,
-                self.stream.raw(),
-            )?;
-            if red_dst != normed_out {
-                self.runtime.memcpy_d2d_async(
-                    normed_out,
-                    red_dst as *const c_void,
-                    num_tokens * hidden_size * 2,
-                    &self.stream,
-                )?;
-            }
-        } else {
-            if local_in != normed_out as *const c_void {
-                self.runtime.memcpy_d2d_async(
-                    normed_out,
-                    local_in,
-                    num_tokens * hidden_size * 2,
-                    &self.stream,
-                )?;
-            }
-            self.aot.fused_add_rmsnorm_fp16(
-                normed_out,
-                residual_inout,
-                norm_weight,
-                num_tokens as i64,
-                hidden_size as i32,
-                self.meta.rms_norm_eps,
-                0,
-                self.stream.raw(),
-            )?;
-        }
+        // The transformer allocates local output and normalized output separately.
+        // TP1 uses the same helper to copy into the in-place normalization buffer.
+        debug_assert_ne!(local_in, normed_out as *const c_void);
+        self.tp_allreduce_fp16(local_in, normed_out, num_tokens, hidden_size, in_cuda_graph)?;
+        self.aot.fused_add_rmsnorm_fp16(
+            normed_out,
+            residual_inout,
+            norm_weight,
+            num_tokens as i64,
+            hidden_size as i32,
+            self.meta.rms_norm_eps,
+            0,
+            self.stream.raw(),
+        )?;
         Ok(())
     }
 
@@ -5762,7 +5739,6 @@ impl Qwen38FullGpuRunner {
         let d_residual = self.arena.alloc(total_tokens * h * 2)?;
         let d_normed = self.arena.alloc(total_tokens * h * 2)?;
         let d_local_out = self.arena.alloc(total_tokens * h * 2)?;
-        let d_scratch_red = self.arena.alloc(total_tokens * h * 2)?;
 
         // 1. Vocab-Parallel Embedding Lookup + AllReduce + optional multi-image ViT replacement.
         // Text-only tail chunks after images carry `plan.vision` (with 3D MRoPE) and empty
@@ -5876,6 +5852,9 @@ impl Qwen38FullGpuRunner {
         let num_layers = self.layers.len();
         let mut dspark_tap_idx = 0usize;
 
+        let dense_table_start = eager.map_or(Some(0), |em| {
+            q38_dense_table_start(&em.h_state_indices[..num_seqs])
+        });
         for layer_idx in 0..num_layers {
             // Optional DeepStack injection on matching transformer layers (bounded <= 32 MiB staging).
             if let Some(vb) = vision_batch_opt {
@@ -7011,11 +6990,10 @@ impl Qwen38FullGpuRunner {
                         // FA2 D=256 Paged Prefill (all 16 gated & ungated full-attention layers,
                         // fused FP32 sigmoid gate, LPT causal tiling, FP16/FP8 KV LUT -> 32x less KV read!).
                         let amark = self.arena.checkpoint();
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa2: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa2: *const i32 = if let Some(offset) =
+                            dense_table_start.and_then(|start| start.checked_mul(view.table_width))
+                        {
+                            view.d_block_table.add(offset)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7130,11 +7108,10 @@ impl Qwen38FullGpuRunner {
                         }
 
                         // 2. Compact block_table to dense [num_seqs, table_width] when slots != 0..num_seqs.
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa2: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa2: *const i32 = if let Some(offset) =
+                            dense_table_start.and_then(|start| start.checked_mul(view.table_width))
+                        {
+                            view.d_block_table.add(offset)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7244,11 +7221,8 @@ impl Qwen38FullGpuRunner {
                         // Ungated DCP=1 FP16/FP8 full causal paged FlashAttention-2 (supports up to 262K).
                         // G08: Compact `view.d_block_table` into dense `d_bt_dense` when slots != 0..num_seqs!
                         let amark = self.arena.checkpoint();
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa: *const i32 = if let Some(start) = dense_table_start {
+                            view.d_block_table.add(start * view.table_width)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7865,7 +7839,6 @@ impl Qwen38FullGpuRunner {
                 d_residual.as_mut_ptr(),
                 self.layers[layer_idx].post_attention_layernorm.as_ptr(),
                 d_normed.as_mut_ptr(),
-                d_scratch_red.as_mut_ptr(),
                 total_tokens,
                 h,
                 view.in_cuda_graph,
@@ -8061,7 +8034,6 @@ impl Qwen38FullGpuRunner {
                 d_residual.as_mut_ptr(),
                 next_norm_ptr,
                 d_normed.as_mut_ptr(),
-                d_scratch_red.as_mut_ptr(),
                 total_tokens,
                 h,
                 view.in_cuda_graph,
@@ -9777,6 +9749,16 @@ mod qwen38_full_tests {
     use super::*;
     use sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES;
     use sm75_loader::f16_bits_to_f32;
+
+    #[test]
+    fn q38_dense_table_slice_requires_in_order_adjacent_slots() {
+        assert_eq!(q38_dense_table_start(&[0, 1]), Some(0));
+        assert_eq!(q38_dense_table_start(&[3]), Some(3));
+        assert_eq!(q38_dense_table_start(&[2, 3]), Some(2));
+        for slots in [&[1, 0][..], &[0, 2], &[1, 1], &[-1], &[]] {
+            assert_eq!(q38_dense_table_start(slots), None);
+        }
+    }
 
     fn assert_send_sync_model<T: ModelForward + Send + Sync>() {}
 
