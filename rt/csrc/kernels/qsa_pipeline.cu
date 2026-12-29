@@ -1930,7 +1930,7 @@ void qsa_compress_store_step2_ring_scalar_kernel(
 //    - Writes only positions < visible_blocks[t] (matched by qsa_persistent_topk).
 // =========================================================================
 template <int MAX_Q>
-__global__ __launch_bounds__(kDecodeThreads)
+__global__ __launch_bounds__(kDecodeThreads, 8)
 void qsa_mqa_paged_decode_h4_d128_vec8_kernel(
     const uint4* __restrict__ q_idx,
     const uint4* __restrict__ compressed_k_cache,
