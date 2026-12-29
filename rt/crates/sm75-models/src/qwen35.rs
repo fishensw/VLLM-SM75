@@ -627,6 +627,15 @@ impl Qwen35Model {
 }
 
 impl ModelForward for Qwen35Model {
+    fn execute_pool3_ops(&mut self, ops: &[sm75_core::Pool3OpKind]) -> Result<usize> {
+        // The mock backend has no recurrent device state to transfer.
+        Ok(if self.ctx.runtime.is_mock() {
+            ops.len()
+        } else {
+            0
+        })
+    }
+
     fn geometry(&self) -> &ModelGeometry {
         &self.geometry
     }
@@ -2125,6 +2134,10 @@ impl Q38Pool3CheckpointBank {
     /// without marking the slot committed yet (prevents spilling uninitialized data if cancelled).
     fn register_slot_hash(&mut self, ckpt_slot: usize, block_hash: u64) {
         if block_hash != 0 && ckpt_slot < self.gpu_slot_hashes.len() {
+            // A reservation must not expose a recycled slot under its new hash.
+            if let Some(offset) = self.committed_offset.get_mut(ckpt_slot) {
+                *offset = None;
+            }
             self.gpu_slot_hashes[ckpt_slot] = Some(block_hash);
         }
     }
@@ -9638,6 +9651,7 @@ impl ModelForward for Qwen38FullGpuRunner {
                 }
                 Pool3OpKind::Restore {
                     seq_id,
+                    token_offset,
                     gdn_state_slot,
                     ple_state_slot: _,
                     ckpt_slot,
@@ -9650,7 +9664,10 @@ impl ModelForward for Qwen38FullGpuRunner {
                             *ckpt_slot as usize,
                             *gdn_state_slot,
                             *from_host_payload,
-                        )? {
+                        )? && self
+                            .pool3_bank
+                            .has_committed(*ckpt_slot as usize, *token_offset as i32)
+                        {
                             if *gdn_state_slot >= 0 {
                                 let slot = (*gdn_state_slot as usize) % self.max_seq_slots;
                                 self.clear_non_ckpt_slot_state(slot, *seq_id);

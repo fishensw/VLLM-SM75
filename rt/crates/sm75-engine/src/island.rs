@@ -2264,13 +2264,8 @@ fn island_coordinator_main(
                 island_id,
             ) {
                 Ok(()) => {}
-                Err(Sm75Error::CapacityUnavailable(msg)) => {
-                    tracing::warn!(
-                        island_id,
-                        error = %msg,
-                        "skipping PreForward L2/L3 cache op due to CapacityUnavailable"
-                    );
-                }
+                // Optional spill failures are handled at the write site. A failed
+                // restore must never fall through to suffix-only forward.
                 Err(err) => {
                     tracing::error!(
                         island_id,
@@ -3599,6 +3594,7 @@ fn collect_pre_forward_pool3_restore_ops(ops: &[Pool3CheckpointOp]) -> Vec<Pool3
                 gdn_state_slot,
                 ple_state_slot,
                 ckpt_slot,
+                token_offset,
                 from_host_payload,
                 ..
             } if (*gdn_state_slot >= 0 || *from_host_payload) && *ckpt_slot >= 0 => {
@@ -3608,6 +3604,7 @@ fn collect_pre_forward_pool3_restore_ops(ops: &[Pool3CheckpointOp]) -> Vec<Pool3
                     ple_state_slot: *ple_state_slot,
                     ckpt_slot: *ckpt_slot,
                     block_hash: *block_hash,
+                    token_offset: *token_offset,
                     from_host_payload: *from_host_payload,
                 })
             }
@@ -3947,6 +3944,21 @@ fn execute_pool3_evict_and_commit_spills(
     Ok(())
 }
 
+// WorkerPool reports the minimum completed count across TP ranks. A partial
+// restore cannot be retried as a cold prefill after the suffix was scheduled.
+fn require_pool3_completion(expected: usize, result: Result<usize>) -> Result<()> {
+    match result {
+        Ok(done) if done == expected => Ok(()),
+        Ok(done) => Err(Sm75Error::Internal(format!(
+            "incomplete pre-forward Pool3 operations: {done}/{expected}"
+        ))),
+        Err(Sm75Error::CapacityUnavailable(msg)) => Err(Sm75Error::Internal(format!(
+            "required Pool3 operation unavailable: {msg}"
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
 /// Execute `PreForward` KV block DMA + two-phase Pool 3 ops across all TP workers
 /// strictly BEFORE `workers.execute_step()`:
 /// 1. KV DMA executes strictly in emitted slice order (`GpuToCpu` before `CpuToGpu` on reused `gpu_block_id`).
@@ -3968,7 +3980,10 @@ fn execute_pre_forward_worker_ops(
         collect_pre_forward_pool3_restore_ops(&plan.pool3_checkpoints);
     restore_and_save_ops.extend(collect_pre_forward_pool3_save_ops(&plan.pool3_checkpoints));
     if !restore_and_save_ops.is_empty() {
-        let _ = workers.execute_pool3_ops(&restore_and_save_ops)?;
+        require_pool3_completion(
+            restore_and_save_ops.len(),
+            workers.execute_pool3_ops(&restore_and_save_ops),
+        )?;
     }
     Ok(())
 }
@@ -4095,6 +4110,22 @@ fn notify_router_finished(
 mod tests {
     use super::*;
     use sm75_core::{ModelArch, QuantScheme};
+
+    #[test]
+    fn incomplete_pool3_batch_blocks_suffix_forward() {
+        assert!(require_pool3_completion(2, Ok(2)).is_ok());
+        for result in [
+            Ok(0),
+            Ok(1),
+            Err(Sm75Error::CapacityUnavailable("rank 1".into())),
+            Err(Sm75Error::Internal("rank 2".into())),
+        ] {
+            assert!(matches!(
+                require_pool3_completion(2, result),
+                Err(Sm75Error::Internal(_))
+            ));
+        }
+    }
 
     fn make_submit(id: &str) -> IslandCommand {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -4892,6 +4923,7 @@ mod tests {
                 ple_state_slot: -1,
                 ckpt_slot: 1,
                 block_hash: 2,
+                token_offset: 128,
                 from_host_payload: true,
             },
             Pool3OpKind::Restore {
@@ -4900,6 +4932,7 @@ mod tests {
                 ple_state_slot: 2,
                 ckpt_slot: 1,
                 block_hash: 2,
+                token_offset: 128,
                 from_host_payload: false,
             },
             Pool3OpKind::Save {

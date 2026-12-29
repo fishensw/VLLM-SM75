@@ -100,6 +100,8 @@ pub struct VisionBatch {
 /// Default Qwen4 EOS (`<|im_end|>`) padding token used for `ple_prev2_tokens` when `pos < 2`.
 pub const DEFAULT_PLE_PAD_TOKEN_ID: u32 = 248_046;
 
+pub const QWEN4_PENALTY_CAP: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct SequenceStep {
     pub seq_id: SeqId,
@@ -114,6 +116,8 @@ pub struct SequenceStep {
     pub gdn_state_slot: i32,
     /// Pool 1A fixed FP16 sliding-window attention ring slot (`-1` when unused).
     pub swa_ring_slot: i32,
+    /// Unique cached prompt tokens, oldest last occurrence first, for repetition penalties.
+    pub penalty_prefix: Vec<u32>,
     pub ckpt_offset: i32,
     pub ckpt_slot: i32,
     /// Committed speculative state slot index (`0` after prefill; `0..=K` during spec decode).
@@ -141,6 +145,7 @@ impl Default for SequenceStep {
             slot_mapping: Vec::new(),
             gdn_state_slot: -1,
             swa_ring_slot: -1,
+            penalty_prefix: Vec::new(),
             ckpt_offset: -1,
             ckpt_slot: -1,
             prev_accepted_slot_idx: 0,
@@ -210,6 +215,7 @@ pub enum Pool3OpKind {
         gdn_state_slot: i32,
         ple_state_slot: i32,
         ckpt_slot: i32,
+        token_offset: u32,
         block_hash: u64,
         from_host_payload: bool,
     },

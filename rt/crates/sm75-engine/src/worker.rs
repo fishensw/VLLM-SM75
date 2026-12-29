@@ -1543,6 +1543,7 @@ impl WorkerPool {
                     slot_mapping: (4i64..(4 + toks_per_seq) as i64).collect(),
                     gdn_state_slot: if has_gdn { s as i32 } else { -1 },
                     swa_ring_slot: if has_gdn { -1 } else { s as i32 },
+                    penalty_prefix: Vec::new(),
                     ckpt_offset: -1,
                     ckpt_slot: -1,
                     prev_accepted_slot_idx: 0,
