@@ -2517,8 +2517,28 @@ const PROF_MOE_SHARED: usize = 6;
 const PROF_COMM_AR: usize = 7;
 const PROF_LM_HEAD: usize = 8;
 
+// Count successful BQ launches per sequence, completed paths per layer/microbatch.
+#[derive(Debug, Default, PartialEq)]
+struct PrefillDispatch {
+    microbatch_tokens: Vec<usize>,
+    hc_sp: bool,
+    compact_sp4: bool,
+    push_sp4: bool,
+    overflow_reads: usize,
+    bq2_launches: usize,
+    bq4_launches: usize,
+    direct_completed: usize,
+    fa2_completed: usize,
+    legacy_qsa: usize,
+    nvfp4_2cta: usize,
+    nvfp4_bm128: usize,
+    fused_int8: usize,
+    unfused_moe: usize,
+}
+
 /// Zero-overhead-when-disabled CUDA Event layer profiler (`--profile-layers` / `SM75_PROFILE_LAYERS=1`).
 struct LayerProfiler {
+    dispatch: PrefillDispatch,
     disable_graph: bool,
     eager_decode_done: bool,
     decode_step_counter: u64,
@@ -2884,6 +2904,20 @@ struct Qwen4PrefillP2pState {
     push_sig: Option<DeviceBuffer>,
     push_peer_sigs_host: Vec<*mut u32>,
     push_step_seq: AtomicU32,
+}
+
+// A fast rank must not enqueue a device-side peer wait while another rank
+// is still inside its first GDN output GEMM submission. Vote on host return,
+// never on GPU completion. Preserve the original error on the failing rank.
+fn agree_first_sp4_mixer(sync: &TpSyncState, rank: usize, local: Result<()>) -> Result<()> {
+    let ready = sync.barrier_all_ok(rank as u32, local.is_ok());
+    local?;
+    if !ready {
+        return Err(Sm75Error::Internal(
+            "SP4 first mixer submission failed on a peer before reduce-scatter".into(),
+        ));
+    }
+    Ok(())
 }
 
 unsafe impl Send for Qwen4PrefillP2pState {}
@@ -3823,6 +3857,82 @@ fn env_prefill_hc_sp_mode() -> PrefillHcSpMode {
     }
 }
 
+/// Separate gate for the experimental posted-write SP4 collectives. The
+/// default preserves existing routing; sites with a problematic PCIe fabric
+/// can disable only this transport and keep the lossless C-202 path.
+fn prefill_push_sp4_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off" | "disabled"))
+}
+
+#[cfg(test)]
+#[test]
+fn sp4_transport_gate_selects_only_ready_routes() {
+    assert!(prefill_push_sp4_enabled(None));
+    assert!(!prefill_push_sp4_enabled(Some("0")));
+    assert!(!prefill_push_sp4_enabled(Some(" off ")));
+    assert!(prefill_push_sp4_enabled(Some("1")));
+    assert!(!can_plan_hc_sp4(true, false, false));
+    assert!(can_plan_hc_sp4(true, false, true));
+    assert!(can_plan_hc_sp4(true, true, false));
+    assert!(!can_plan_hc_sp4(false, true, true));
+}
+
+// Experimental diagnostic: keep W8A8 quantization but make the skinny HC
+// projections use the non-Stream-K reduction order. This targets the first
+// observed row divergence before layer-0 sequence mixing. Graph/decode unchanged.
+fn hc_prefill_stream_k_allowed(no_stream_k: bool, in_cuda_graph: bool, tokens: usize) -> bool {
+    !no_stream_k || in_cuda_graph || tokens <= 8
+}
+
+// Experimental localization of the remaining layer-0 MoE drift: only
+// disable Stream-K on shared expert dense projections for eager prefill.
+fn shared_prefill_stream_k_allowed(disable: bool, in_cuda_graph: bool, has_prefill: bool, tokens: usize) -> bool {
+    !disable || in_cuda_graph || !has_prefill || tokens <= 8
+}
+
+fn env_qwen4_shared_no_stream_k() -> bool {
+    std::env::var("SM75_QWEN4_SHARED_NO_STREAM_K").ok().is_some_and(|v|
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(test)]
+#[test]
+fn shared_no_stream_k_only_eager_prefill() {
+    assert!(shared_prefill_stream_k_allowed(false, false, true, 65));
+    assert!(!shared_prefill_stream_k_allowed(true, false, true, 65));
+    assert!(shared_prefill_stream_k_allowed(true, true, true, 65));
+    assert!(shared_prefill_stream_k_allowed(true, false, false, 65));
+    assert!(shared_prefill_stream_k_allowed(true, false, true, 8));
+}
+
+fn env_qwen4_hc_no_stream_k() -> bool {
+    std::env::var("SM75_QWEN4_HC_NO_STREAM_K").ok().is_some_and(|v|
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(test)]
+#[test]
+fn hc_no_stream_k_is_only_eager_prefill() {
+    assert!(hc_prefill_stream_k_allowed(false, false, 65));
+    assert!(!hc_prefill_stream_k_allowed(true, false, 54));
+    assert!(!hc_prefill_stream_k_allowed(true, false, 65));
+    assert!(hc_prefill_stream_k_allowed(true, true, 65));
+    assert!(hc_prefill_stream_k_allowed(true, false, 8));
+}
+
+fn env_prefill_push_sp4_enabled() -> bool {
+    prefill_push_sp4_enabled(std::env::var("SM75_PREFILL_PUSH_SP4").ok().as_deref())
+}
+
+fn env_sp4_trace_enabled() -> bool {
+    std::env::var("SM75_SP4_TRACE").ok().is_some_and(|v|
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn can_plan_hc_sp4(requested: bool, coarse_host_ready: bool, push_ready: bool) -> bool {
+    requested && (coarse_host_ready || push_ready)
+}
+
 /// Resolve `SM75_PREFILL_HC_SP` topology policy:
 /// - Explicit `"1"|"true"|"on"` -> `true` (3-MB SP4-HC)
 /// - Explicit `"0"|"false"|"off"` -> `false` (2-MB Full AR Ping-Pong)
@@ -3977,6 +4087,33 @@ fn qwen4_v5_contiguous_valid_block_runs(
         i += len;
     }
     runs
+}
+
+/// Opt-in diagnostic mode selects ordered token/top-k FP32 MoE reduction and
+/// disables alternate fused/skinny/Stream-K routed expert paths. It does not
+/// promise bitwise determinism for unrelated attention, dense GEMMs or TP collectives.
+#[inline]
+fn parse_deterministic_moe_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+#[inline]
+fn env_deterministic_moe_enabled() -> bool {
+    parse_deterministic_moe_enabled(std::env::var("SM75_DETERMINISTIC_MOE").ok().as_deref())
+}
+
+/// The diagnostic path admits every possible local route, so an atomic
+/// expert cursor can permute compact rows but cannot change route admission.
+#[inline]
+fn moe_compact_capacity(routes: usize, ep: usize, allowance: usize, deterministic: bool) -> usize {
+    if deterministic || routes <= 4096 {
+        routes
+    } else {
+        ((routes / ep) * 2 + allowance).min(routes)
+    }
 }
 
 /// Contract C-106 3-Stage Fused MoE Prefill toggle (`SM75_MOE_PREFILL_FUSED=1`, default ON).
@@ -4307,406 +4444,8 @@ fn select_qsa_prefill_union_group(max_vis: i32, rows: i32, long_g_override: i32)
     }
 }
 
-/// One contiguous microbatch slice inside a 2- or 3-microbatch overlapped Prefill pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PrefillMicrobatchSpec {
-    tok_start: usize,
-    tok_len: usize,
-    seq_start: usize,
-    seq_count: usize,
-    /// Local cumulative sequence lengths (`len == seq_count + 1`) when a packed multi-sequence
-    /// batch is split at arbitrary token boundaries (`is_seq_split == false && seq_count >= 1`).
-    local_cu_seqlens: Vec<i32>,
-    /// Per-local-sequence flag: `true` if this microbatch starts mid-sequence (continuation of a
-    /// sequence already partially processed by an earlier microbatch in the same step).
-    seq_is_continuation: Vec<bool>,
-    mid_ckpt_rel: Vec<i32>,
-    mid_ckpt_slot: Vec<i32>,
-}
-
-/// Deterministic 3-microbatch (when `prefer_3mb && total_tokens >= 1536`, unlocking Single-Stream
-/// HC-SP with 64-aligned `t0, t1` preserving GDN WY chunking + Pool-3 mid-chunk checkpoints +
-/// `tp in {2,4,8}` alignment!) or 2-microbatch (Full-Token AR fallback) Prefill split.
-/// Supports both sequence-boundary splits and arbitrary 64-aligned token-boundary balanced splits
-/// across heterogeneous multi-sequence packed batches.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PrefillPingPongPlan {
-    is_seq_split: bool,
-    mbs: Vec<PrefillMicrobatchSpec>,
-}
-
-/// Helper: build arbitrary token-boundary microbatches `spans = [(tok_start, tok_len), ...]`
-/// across a packed multi-sequence batch `h_cu_seqlens`, ensuring every mid-chunk Pool3 checkpoint
-/// lands strictly inside a single microbatch with valid relative offset.
-fn build_multi_seq_token_boundary_plan(
-    spans: &[(usize, usize)],
-    num_seqs: usize,
-    h_cu_seqlens: &[i32],
-    h_mid_ckpt_rel_offsets: &[i32],
-    h_mid_ckpt_slots: &[i32],
-) -> Option<PrefillPingPongPlan> {
-    if spans.len() < 2 || h_cu_seqlens.len() < num_seqs + 1 {
-        return None;
-    }
-    let mut mbs = Vec::with_capacity(spans.len());
-    for &(mb_s, mb_len) in spans {
-        if mb_len == 0 {
-            return None;
-        }
-        let mb_e = mb_s + mb_len;
-        let mut first_seq: Option<usize> = None;
-        let mut last_seq = 0usize;
-        let mut local_cu = vec![0i32];
-        let mut seq_is_cont = Vec::new();
-        let mut mid_rel = Vec::new();
-        let mut mid_slot = Vec::new();
-        for s in 0..num_seqs {
-            let ss = h_cu_seqlens[s] as usize;
-            let se = h_cu_seqlens[s + 1] as usize;
-            let ov_s = ss.max(mb_s);
-            let ov_e = se.min(mb_e);
-            if ov_e <= ov_s {
-                continue;
-            }
-            if first_seq.is_none() {
-                first_seq = Some(s);
-            }
-            last_seq = s;
-            let cur_len = (ov_e - ov_s) as i32;
-            let prev_cu = *local_cu.last().unwrap();
-            local_cu.push(prev_cu + cur_len);
-            let is_cont = ov_s > ss;
-            seq_is_cont.push(is_cont);
-
-            let rel = h_mid_ckpt_rel_offsets.get(s).copied().unwrap_or(-1);
-            let cslot = h_mid_ckpt_slots.get(s).copied().unwrap_or(-1);
-            if rel > 0 && cslot >= 0 {
-                let ckpt_global = ss + (rel as usize);
-                if ckpt_global == mb_s || ckpt_global == mb_e {
-                    // Never land a mid-chunk Pool3 checkpoint directly on an MB boundary.
-                    return None;
-                }
-                if ckpt_global > ov_s && ckpt_global < ov_e {
-                    let local_rel = (ckpt_global - ov_s) as i32;
-                    // Preserve GDN WY chunk64 alignment when mid-chunk checkpoint is active.
-                    if (rel % 64) == 0 && (local_rel % 64) != 0 {
-                        return None;
-                    }
-                    mid_rel.push(local_rel);
-                    mid_slot.push(cslot);
-                } else {
-                    mid_rel.push(-1);
-                    mid_slot.push(-1);
-                }
-            } else {
-                mid_rel.push(-1);
-                mid_slot.push(-1);
-            }
-        }
-        let seq_start = first_seq?;
-        let seq_count = last_seq - seq_start + 1;
-        if *local_cu.last().unwrap() as usize != mb_len || local_cu.len() != seq_count + 1 {
-            return None;
-        }
-        mbs.push(PrefillMicrobatchSpec {
-            tok_start: mb_s,
-            tok_len: mb_len,
-            seq_start,
-            seq_count,
-            local_cu_seqlens: local_cu,
-            seq_is_continuation: seq_is_cont,
-            mid_ckpt_rel: mid_rel,
-            mid_ckpt_slot: mid_slot,
-        });
-    }
-    Some(PrefillPingPongPlan {
-        is_seq_split: false,
-        mbs,
-    })
-}
-
-fn plan_prefill_pingpong_split(
-    total_tokens: usize,
-    num_seqs: usize,
-    tp: usize,
-    prefer_3mb: bool,
-    h_cu_seqlens: &[i32],
-    h_mid_ckpt_rel_offsets: &[i32],
-    h_mid_ckpt_slots: &[i32],
-) -> Option<PrefillPingPongPlan> {
-    if total_tokens < 1024 || num_seqs == 0 {
-        return None;
-    }
-    let tp_align = tp.max(1);
-    if num_seqs == 1 {
-        let rel = h_mid_ckpt_rel_offsets.first().copied().unwrap_or(-1);
-        let cslot = h_mid_ckpt_slots.first().copied().unwrap_or(-1);
-        let has_valid_ckpt = rel > 0 && cslot >= 0 && (rel as usize) < total_tokens;
-
-        // 3-Microbatch 64-aligned split (`total_tokens >= 1536` & `prefer_3mb`):
-        // aligns `t0` & `t1` to 64 (multiple of `kBT=64` GDN WY chunk AND `tp in {2,4,8}`),
-        // nudging `t0` or `t1` by +/-64 if `rel` lands exactly on a split boundary so
-        // `0 < local_rel < tok_len` and `local_rel % 64 == 0` strictly hold!
-        if prefer_3mb && total_tokens >= 1536 {
-            let mut t0 = ((total_tokens / 3) & !63usize).max(64);
-            let mut t1 = (((total_tokens.saturating_sub(t0)) / 2) & !63usize).max(64);
-            let mut t2 = total_tokens.saturating_sub(t0 + t1);
-            if has_valid_ckpt {
-                let rel_u = rel as usize;
-                if rel_u == t0 {
-                    if t1 >= 256 + 64 {
-                        t0 += 64;
-                        t1 -= 64;
-                    } else if t0 >= 256 + 64 {
-                        t0 -= 64;
-                        t1 += 64;
-                    }
-                }
-                if rel_u == t0 + t1 {
-                    if t2 >= 256 + 64 {
-                        t1 += 64;
-                        t2 -= 64;
-                    } else if t1 >= 256 + 64 {
-                        t1 -= 64;
-                        t2 += 64;
-                    }
-                }
-            }
-            if t0 >= 256
-                && t1 >= 256
-                && t2 >= 256
-                && t0 % tp_align == 0
-                && t1 % tp_align == 0
-                && (!has_valid_ckpt || ((rel as usize) != t0 && (rel as usize) != t0 + t1))
-            {
-                let spans = [(0usize, t0), (t0, t1), (t0 + t1, t2)];
-                let mbs = spans
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (tok_start, tok_len))| {
-                        let (mid_ckpt_rel, mid_ckpt_slot) = if has_valid_ckpt
-                            && (rel as usize) > tok_start
-                            && (rel as usize) < tok_start + tok_len
-                        {
-                            (vec![rel - (tok_start as i32)], vec![cslot])
-                        } else {
-                            (vec![-1], vec![-1])
-                        };
-                        PrefillMicrobatchSpec {
-                            tok_start,
-                            tok_len,
-                            seq_start: 0,
-                            seq_count: 1,
-                            local_cu_seqlens: vec![0, tok_len as i32],
-                            seq_is_continuation: vec![idx > 0],
-                            mid_ckpt_rel,
-                            mid_ckpt_slot,
-                        }
-                    })
-                    .collect();
-                return Some(PrefillPingPongPlan {
-                    is_seq_split: false,
-                    mbs,
-                });
-            }
-        }
-
-        // 2-Microbatch 64-aligned split (`SM75_PREFILL_HC_SP=0`, `T in 1024..1536`, or MTP4).
-        let mut t_a = ((total_tokens / 2) & !63usize).max(64);
-        if has_valid_ckpt && (rel as usize) == t_a {
-            if t_a + 64 + 256 <= total_tokens {
-                t_a += 64;
-            } else if t_a >= 64 + 256 {
-                t_a -= 64;
-            } else {
-                return None;
-            }
-        }
-        let t_b = total_tokens.saturating_sub(t_a);
-        if t_a < 256 || t_b < 256 {
-            return None;
-        }
-        let (rel_a, slot_a, rel_b, slot_b) = if has_valid_ckpt {
-            if (rel as usize) < t_a {
-                (vec![rel], vec![cslot], vec![-1], vec![-1])
-            } else {
-                (vec![-1], vec![-1], vec![rel - (t_a as i32)], vec![cslot])
-            }
-        } else {
-            (vec![-1], vec![-1], vec![-1], vec![-1])
-        };
-        return Some(PrefillPingPongPlan {
-            is_seq_split: false,
-            mbs: vec![
-                PrefillMicrobatchSpec {
-                    tok_start: 0,
-                    tok_len: t_a,
-                    seq_start: 0,
-                    seq_count: 1,
-                    local_cu_seqlens: vec![0, t_a as i32],
-                    seq_is_continuation: vec![false],
-                    mid_ckpt_rel: rel_a,
-                    mid_ckpt_slot: slot_a,
-                },
-                PrefillMicrobatchSpec {
-                    tok_start: t_a,
-                    tok_len: t_b,
-                    seq_start: 0,
-                    seq_count: 1,
-                    local_cu_seqlens: vec![0, t_b as i32],
-                    seq_is_continuation: vec![true],
-                    mid_ckpt_rel: rel_b,
-                    mid_ckpt_slot: slot_b,
-                },
-            ],
-        });
-    }
-
-    // Multi-sequence: prefer a `tp`-aligned 3-way sequence split when `prefer_3mb && num_seqs >= 3`
-    // and reasonably balanced (`max_mb <= 55%` of total tokens) so 3-MB HC-SP runs directly on `C=4`.
-    if prefer_3mb && total_tokens >= 1536 && num_seqs >= 3 {
-        let mut best_pair: Option<(usize, usize)> = None;
-        let mut best_max = usize::MAX;
-        for s1 in 1..num_seqs.saturating_sub(1) {
-            let l0 = h_cu_seqlens[s1] as usize;
-            if l0 < 256 || (l0 % tp_align) != 0 {
-                continue;
-            }
-            for s2 in (s1 + 1)..num_seqs {
-                let l1 = (h_cu_seqlens[s2] as usize).saturating_sub(l0);
-                let l2 = total_tokens.saturating_sub(h_cu_seqlens[s2] as usize);
-                if l1 < 256 || l2 < 256 || (l1 % tp_align) != 0 {
-                    continue;
-                }
-                let mx = l0.max(l1).max(l2);
-                if mx < best_max {
-                    best_max = mx;
-                    best_pair = Some((s1, s2));
-                }
-            }
-        }
-        if let Some((s1, s2)) = best_pair {
-            if best_max * 100 <= total_tokens * 55 {
-                let ranges = [(0usize, s1), (s1, s2), (s2, num_seqs)];
-                let mbs = ranges
-                    .into_iter()
-                    .map(|(sa, sb)| {
-                        let tok_start = h_cu_seqlens[sa] as usize;
-                        let tok_end = h_cu_seqlens[sb] as usize;
-                        let local_cu: Vec<i32> = h_cu_seqlens[sa..=sb]
-                            .iter()
-                            .map(|&c| c - (tok_start as i32))
-                            .collect();
-                        PrefillMicrobatchSpec {
-                            tok_start,
-                            tok_len: tok_end.saturating_sub(tok_start),
-                            seq_start: sa,
-                            seq_count: sb - sa,
-                            local_cu_seqlens: local_cu,
-                            seq_is_continuation: vec![false; sb - sa],
-                            mid_ckpt_rel: h_mid_ckpt_rel_offsets.get(sa..sb).unwrap_or(&[]).to_vec(),
-                            mid_ckpt_slot: h_mid_ckpt_slots.get(sa..sb).unwrap_or(&[]).to_vec(),
-                        }
-                    })
-                    .collect();
-                return Some(PrefillPingPongPlan {
-                    is_seq_split: true,
-                    mbs,
-                });
-            }
-        }
-    }
-
-    // Balanced 2-way sequence split when sequences divide cleanly within 60/40 balance.
-    let mut best_s = 0usize;
-    let mut best_diff = usize::MAX;
-    let half = total_tokens / 2;
-    for s in 1..num_seqs {
-        let ta = h_cu_seqlens[s] as usize;
-        let diff = ta.abs_diff(half);
-        if diff < best_diff {
-            best_diff = diff;
-            best_s = s;
-        }
-    }
-    if best_s > 0 && best_s < num_seqs {
-        let t_a = h_cu_seqlens[best_s] as usize;
-        let t_b = total_tokens.saturating_sub(t_a);
-        if t_a >= 256 && t_b >= 256 && t_a.max(t_b) * 10 <= total_tokens * 6 {
-            let cu_a: Vec<i32> = h_cu_seqlens[0..=best_s].to_vec();
-            let cu_b: Vec<i32> = h_cu_seqlens[best_s..=num_seqs]
-                .iter()
-                .map(|&c| c - (t_a as i32))
-                .collect();
-            let mbs = vec![
-                PrefillMicrobatchSpec {
-                    tok_start: 0,
-                    tok_len: t_a,
-                    seq_start: 0,
-                    seq_count: best_s,
-                    local_cu_seqlens: cu_a,
-                    seq_is_continuation: vec![false; best_s],
-                    mid_ckpt_rel: h_mid_ckpt_rel_offsets.get(..best_s).unwrap_or(&[]).to_vec(),
-                    mid_ckpt_slot: h_mid_ckpt_slots.get(..best_s).unwrap_or(&[]).to_vec(),
-                },
-                PrefillMicrobatchSpec {
-                    tok_start: t_a,
-                    tok_len: t_b,
-                    seq_start: best_s,
-                    seq_count: num_seqs - best_s,
-                    local_cu_seqlens: cu_b,
-                    seq_is_continuation: vec![false; num_seqs - best_s],
-                    mid_ckpt_rel: h_mid_ckpt_rel_offsets
-                        .get(best_s..num_seqs)
-                        .unwrap_or(&[])
-                        .to_vec(),
-                    mid_ckpt_slot: h_mid_ckpt_slots
-                        .get(best_s..num_seqs)
-                        .unwrap_or(&[])
-                        .to_vec(),
-                },
-            ];
-            return Some(PrefillPingPongPlan {
-                is_seq_split: true,
-                mbs,
-            });
-        }
-    }
-
-    // Contract C-106: Arbitrary 64-aligned token-boundary balanced split for heterogeneous
-    // multi-sequence packed batches (e.g., 1 long 10K prompt + short prompts) so ping-pong
-    // & 3-MB SP4-HC stay balanced even when no clean sequence-boundary cut exists!
-    if prefer_3mb && total_tokens >= 1536 {
-        let t0 = ((total_tokens / 3) & !63usize).max(64);
-        let t1 = (((total_tokens.saturating_sub(t0)) / 2) & !63usize).max(64);
-        let t2 = total_tokens.saturating_sub(t0 + t1);
-        if t0 >= 256 && t1 >= 256 && t2 >= 256 && t0 % tp_align == 0 && t1 % tp_align == 0 {
-            if let Some(plan) = build_multi_seq_token_boundary_plan(
-                &[(0, t0), (t0, t1), (t0 + t1, t2)],
-                num_seqs,
-                h_cu_seqlens,
-                h_mid_ckpt_rel_offsets,
-                h_mid_ckpt_slots,
-            ) {
-                return Some(plan);
-            }
-        }
-    }
-    let t_a = ((total_tokens / 2) & !63usize).max(64);
-    let t_b = total_tokens.saturating_sub(t_a);
-    if t_a >= 256 && t_b >= 256 {
-        if let Some(plan) = build_multi_seq_token_boundary_plan(
-            &[(0, t_a), (t_a, t_b)],
-            num_seqs,
-            h_cu_seqlens,
-            h_mid_ckpt_rel_offsets,
-            h_mid_ckpt_slots,
-        ) {
-            return Some(plan);
-        }
-    }
-    None
-}
+mod prefill_plan;
+use prefill_plan::plan_prefill_pingpong_split;
 
 /// Native block-scaled FP8 E4M3FN dense weight (`128x128` block scales) for SM75 SMEM-Swizzle
 /// FP8->FP16 Prefill (`T >= 256`) + `cublasGemmEx(FP16, CUBLAS_COMPUTE_32F)` fast path
@@ -7935,6 +7674,7 @@ impl Qwen4FullGpuRunner {
             * ((2 * moe_local_inter) * (QWEN4_HIDDEN_SIZE / 2 + QWEN4_HIDDEN_SIZE / 16)
                 + QWEN4_HIDDEN_SIZE * (moe_local_inter / 2 + moe_local_inter / 16));
         let use_skinny_vec4 = !is_qwen4_fp8
+            && !env_deterministic_moe_enabled()
             && env_skinny_moe_nvfp4_enabled(total_vram)
             && aot.has_skinny_moe_nvfp4()
             && (2 * moe_local_inter) % 32 == 0
@@ -8742,7 +8482,8 @@ impl Qwen4FullGpuRunner {
 
                     // Contract C-106: Run startup BAR1 UVA canary (`sm75_p2p_sm_uva_canary`) on
                     // full-mesh PCIe-Switch TP4 before unlocking lossless `p2p_push_*4_fp16` SP4-HC.
-                    let want_push_sp4 = switch_full_mesh
+                    let want_push_sp4 = env_prefill_push_sp4_enabled()
+                        && switch_full_mesh
                         && all_pairs_p2p
                         && tp == 4
                         && aot.has_p2p_push_sp4()
@@ -9740,7 +9481,8 @@ impl Qwen4FullGpuRunner {
             })
             .unwrap_or(0);
         let active_dcp2_peer_ce = dcp2_peer_ce_stage.is_some();
-        let active_fused_int8_moe = env_moe_prefill_fused_enabled()
+        let deterministic_moe = env_deterministic_moe_enabled();
+        let active_fused_int8_moe = !deterministic_moe && env_moe_prefill_fused_enabled()
             && aot.has_moe_prefill_fused_int8_g128_sm75()
             && (QWEN4_HIDDEN_SIZE % 128) == 0
             && (moe_local_inter % 128) == 0
@@ -9767,7 +9509,9 @@ impl Qwen4FullGpuRunner {
         } else {
             0
         };
-        let active_moe_nvfp4_2cta_mode = if aot.has_moe_nvfp4_prefill_2cta_fp32_sm75() {
+        let active_moe_nvfp4_2cta_mode = if deterministic_moe {
+            "off"
+        } else if aot.has_moe_nvfp4_prefill_2cta_fp32_sm75() {
             match env_moe_nvfp4_2cta_mode() {
                 MoeNvfp42CtaMode::Auto => "auto",
                 MoeNvfp42CtaMode::Enabled => "on",
@@ -9801,6 +9545,7 @@ impl Qwen4FullGpuRunner {
             lm_head_quant = actual_lm_head_quant.as_str(),
             prefill_ar_route = active_prefill_ar_route_str,
             dcp2_peer_ce = active_dcp2_peer_ce,
+            deterministic_moe,
             fused_int8_moe = active_fused_int8_moe,
             gdn_wy_2cta = active_gdn_wy_2cta,
             dense_int8_fused = active_dense_int8_fused,
@@ -11915,7 +11660,11 @@ impl Qwen4FullGpuRunner {
             {
                 if let Some(ref sig) = p2p.push_sig {
                     let seq = p2p.push_step_seq.fetch_add(1, Ordering::Relaxed);
-                    return self.aot.p2p_push_reducescatter4_fp16(
+                    if env_sp4_trace_enabled() {
+                        tracing::info!(rank = self.rank, seq, shard_elems, total_elems,
+                            "SP4 push RS submit");
+                    }
+                    let rc = self.aot.p2p_push_reducescatter4_fp16(
                         p2p.peer_ptrs_host.as_ptr(),
                         send_ptr,
                         recv_ptr,
@@ -11927,6 +11676,10 @@ impl Qwen4FullGpuRunner {
                         total_elems as i64,
                         self.stream.raw(),
                     );
+                    if env_sp4_trace_enabled() {
+                        tracing::info!(rank = self.rank, seq, ok = rc.is_ok(), "SP4 push RS enqueued");
+                    }
+                    return rc;
                 }
             }
         }
@@ -11999,10 +11752,16 @@ impl Qwen4FullGpuRunner {
             {
                 if let Some(ref sig) = p2p.push_sig {
                     let seq = p2p.push_step_seq.fetch_add(1, Ordering::Relaxed);
-                    self.aot.p2p_push_allgather4_fp16(
+                    // The kernel unpacks into a distinct local output before its completion
+                    // barrier. A later D2D copy from ar_buf races the next peer push.
+                    if env_sp4_trace_enabled() {
+                        tracing::info!(rank = self.rank, seq, shard_elems, total_elems,
+                            "SP4 push AG submit");
+                    }
+                    let rc = self.aot.p2p_push_allgather4_fp16(
                         p2p.peer_ptrs_host.as_ptr(),
                         send_ptr,
-                        p2p.ar_buf.raw_mut_ptr(),
+                        recv_ptr,
                         p2p.push_peer_sigs_host.as_ptr(),
                         sig.raw_mut_ptr() as *mut u32,
                         seq,
@@ -12010,13 +11769,11 @@ impl Qwen4FullGpuRunner {
                         self.tp as i32,
                         shard_elems as i64,
                         self.stream.raw(),
-                    )?;
-                    return self.runtime.memcpy_d2d_async(
-                        recv_ptr,
-                        p2p.ar_buf.as_ptr(),
-                        total_elems * 2,
-                        &self.stream,
                     );
+                    if env_sp4_trace_enabled() {
+                        tracing::info!(rank = self.rank, seq, ok = rc.is_ok(), "SP4 push AG enqueued");
+                    }
+                    return rc;
                 }
             }
         }
@@ -12185,7 +11942,11 @@ impl Qwen4FullGpuRunner {
                 let d_down_s = self
                     .arena
                     .alloc_typed::<f32>((num_tokens * (QWEN4_HC_LOWRANK / INT8_GROUP_SIZE)).max(4))?;
-                let humming_locks = self.humming_locks.raw_mut_ptr() as *mut i32;
+                let humming_locks = if hc_prefill_stream_k_allowed(env_qwen4_hc_no_stream_k(), in_cuda_graph, num_tokens) {
+            self.humming_locks.raw_mut_ptr() as *mut i32
+        } else {
+            std::ptr::null_mut()
+        };
 
                 let t_hc_imma =
                     prof_begin_opt(&mut self.profiler, &self.runtime, &self.stream, prof_on)?;
@@ -12472,7 +12233,11 @@ impl Qwen4FullGpuRunner {
         //     (`hc_down_inj_gemv_w8a16` + `hc_up_gate_mix_gemv_w8a16`, `split_k = 4`, 0 DRAM round-trips!);
         //   * Prefill (`M > 8`, `has_hc_fused_int8`): fused Stage-1 `(q,s)` -> Humming `w_down` (`sk=1`)
         //     + FP16 `w_inj` + fused `hc_silu_div_to_int8_g128` -> Humming `w_up` -> `hc_gate_mix_fp16`!
-        let humming_locks = self.humming_locks.raw_mut_ptr() as *mut i32;
+        let humming_locks = if hc_prefill_stream_k_allowed(env_qwen4_hc_no_stream_k(), in_cuda_graph, num_tokens) {
+            self.humming_locks.raw_mut_ptr() as *mut i32
+        } else {
+            std::ptr::null_mut()
+        };
         let t_hc2 = prof_begin_opt(&mut self.profiler, &self.runtime, &self.stream, prof_on)?;
         {
             let hc = match hc_idx {
@@ -19423,6 +19188,7 @@ impl Qwen4FullGpuRunner {
         let prof_on = !view.in_cuda_graph && self.profiler.is_some();
         let allow_prefill_fast =
             !view.in_cuda_graph && view.has_prefill && is_prefill_fast_token_count(total_tokens);
+        let deterministic_moe = env_deterministic_moe_enabled();
         let top_k = self.config.effective_moe_top_k() as usize;
         let alpha_max = if self.config.moe_norm_calibration {
             self.config.moe_alpha_max
@@ -19476,12 +19242,12 @@ impl Qwen4FullGpuRunner {
                 top_k,
                 256,
             );
-        let can_try_fused_moe_nvfp4 = allow_prefill_fast
+        let can_try_fused_moe_nvfp4 = !deterministic_moe && allow_prefill_fast
             && !view.in_cuda_graph
             && env_moe_prefill_fused_enabled()
             && (use_nvfp4_2cta || self.aot.has_moe_prefill_fused_sm75())
             && matches!(&moe.routed, MoeRoutedExperts::Nvfp4 { .. });
-        let can_try_fused_moe_int8 = allow_prefill_fast
+        let can_try_fused_moe_int8 = !deterministic_moe && allow_prefill_fast
             && !view.in_cuda_graph
             && env_moe_prefill_fused_enabled()
             && self.aot.has_moe_prefill_fused_int8_g128_sm75()
@@ -19910,7 +19676,10 @@ impl Qwen4FullGpuRunner {
                 }
             }
         }
-        let moe_has_weighted_scatter_prefill = allow_prefill_fast
+        if let Some(prof) = &mut self.profiler {
+            prof.dispatch.unfused_moe += 1;
+        }
+        let moe_has_weighted_scatter_prefill = !deterministic_moe && allow_prefill_fast
             && self.aot.has_moe_scatter_add_weighted_compact_fp16()
             && matches!(
                 &moe.routed,
@@ -19958,20 +19727,19 @@ impl Qwen4FullGpuRunner {
         let full_routes = total_tokens * top_k;
         // P0-2: Remove bogus `+ num_local * bm` padding from unpadded `compact_cap` on Prefill
         // (preserving full 2x EP load-imbalance safety margin -> zero dropped routes!).
-        let full_compact_cap = if full_routes <= 4096 {
-            full_routes
-        } else if allow_prefill_fast {
-            ((full_routes / self.ep) * 2 + 512).min(full_routes)
-        } else {
-            ((full_routes / self.ep) * 2 + num_local * bm + 256).min(full_routes)
-        };
+        let full_compact_cap = moe_compact_capacity(
+            full_routes,
+            self.ep,
+            if allow_prefill_fast { 512 } else { num_local * bm + 256 },
+            deterministic_moe,
+        );
         let full_est = total_tokens * per_tok_fixed_bytes
             + full_compact_cap * per_compact_bytes
             + num_local * bm * 8;
         let moe_chunk = if full_est <= avail_bytes || view.in_cuda_graph {
             total_tokens
         } else {
-            let routes_per_tok = if self.ep > 1 {
+            let routes_per_tok = if !deterministic_moe && self.ep > 1 {
                 (top_k * 2).div_ceil(self.ep).min(top_k)
             } else {
                 top_k
@@ -19990,7 +19758,8 @@ impl Qwen4FullGpuRunner {
             let ct = (total_tokens - chunk_start).min(moe_chunk);
             let cmark = self.arena.checkpoint();
             let ct_routes = ct * top_k;
-            let use_skinny_nvfp4 = ct <= (SM75_SKINNY_MOE_MAX_M_V0220 as usize).max(32)
+            let use_skinny_nvfp4 = !deterministic_moe
+                && ct <= (SM75_SKINNY_MOE_MAX_M_V0220 as usize).max(32)
                 && top_k <= 16
                 && (local_inter % 32) == 0
                 && (QWEN4_HIDDEN_SIZE % 32) == 0
@@ -20008,7 +19777,7 @@ impl Qwen4FullGpuRunner {
             // F02 sweet spot measured on 4xT10: `ct <= 2` (`C=1..2`) wins on Skinny W8A16 GEMV
             // (`106.6 vs 103.1 tok/s`, zero act quant & zero bm=16 pad), whereas `ct >= 3` (`C=4+`)
             // wins on Tensor Core Humming INT8 (`w13 sk=1` + fused `silu_mul_to_int8` + fused scatter).
-            let use_skinny_int8 = ct <= 2
+            let use_skinny_int8 = !deterministic_moe && ct <= 2
                 && ct_routes <= 128
                 && self.aot.has_skinny_moe_int8_g128_w8a16()
                 && (QWEN4_HIDDEN_SIZE % INT8_GROUP_SIZE) == 0
@@ -20042,13 +19811,12 @@ impl Qwen4FullGpuRunner {
             } else {
                 16
             };
-            let compact_cap = if ct_routes <= 4096 {
-                ct_routes
-            } else if allow_prefill_fast {
-                ((ct_routes / self.ep) * 2 + 512).min(ct_routes)
-            } else {
-                ((ct_routes / self.ep) * 2 + num_local * ct_bm + 256).min(ct_routes)
-            };
+            let compact_cap = moe_compact_capacity(
+                ct_routes,
+                self.ep,
+                if allow_prefill_fast { 512 } else { num_local * ct_bm + 256 },
+                deterministic_moe,
+            );
             let max_padded = compact_cap + num_local * ct_bm;
             let max_blocks = max_padded.div_ceil(ct_bm);
 
@@ -20151,7 +19919,8 @@ impl Qwen4FullGpuRunner {
             self.aot
                 .topk_softmax_token_alpha(&topk_args, self.stream.raw())?;
 
-            let use_weighted_compact_scatter = !use_skinny_nvfp4
+            let use_weighted_compact_scatter = !deterministic_moe
+                && !use_skinny_nvfp4
                 && !use_skinny_int8
                 && self.aot.has_moe_scatter_add_weighted_compact_fp16()
                 && matches!(
@@ -20458,7 +20227,7 @@ impl Qwen4FullGpuRunner {
                         gemm_kind: Sm75HummingGemmKind::MoeIndexed as i32,
                         weight_dtype: Sm75HummingWeightDType::Nvfp4E2M1 as i32,
                         use_routed_scale: 0,
-                        use_stream_k: if ct <= 32 { 1 } else { 0 },
+                        use_stream_k: i32::from(!deterministic_moe && ct <= 32),
                     };
                     self.aot
                         .humming_gemm_bm(&w13_args, ct_bm as u32, self.stream.raw())?;
@@ -20569,7 +20338,7 @@ impl Qwen4FullGpuRunner {
                             self.stream.raw(),
                         )?;
 
-                        let try_w13_sk = compact_cap <= 256 && !humming_locks.is_null();
+                        let try_w13_sk = !deterministic_moe && compact_cap <= 256 && !humming_locks.is_null();
                         let mut w13_i8_args = Sm75HummingInt8GemmArgs {
                             a: d_a_q.as_ptr() as *const i8,
                             as_: d_a_s.as_ptr() as *const f32,
@@ -20890,6 +20659,13 @@ impl Qwen4FullGpuRunner {
             }
             prof_end_opt(&mut self.profiler, &self.runtime, &self.stream, prof_on, t_moe_r, PROF_MOE_ROUTED)?;
 
+            let shared_humming_locks = if shared_prefill_stream_k_allowed(
+                env_qwen4_shared_no_stream_k(), view.in_cuda_graph, view.has_prefill, ct,
+            ) {
+                humming_locks
+            } else {
+                std::ptr::null_mut()
+            };
             // TP-sharded Shared Expert (`shared_w13` + `shared_w2`):
             // P0-3 wires 596 TOPS `cublasLt` INT8 (or native FP8 SMEM-Swizzle + `cublasGemmEx`)
             // on Prefill (`allow_prefill_fast && ct >= 32`), leaving Decode 100% untouched.
@@ -21318,7 +21094,7 @@ impl Qwen4FullGpuRunner {
         // When a C-202 2-MB Full AR backend (`DirectP2pButterfly`, `HierP2pHostPinned`, or
         // `HostPinnedAsyncCoarse`) is active and `SM75_PREFILL_HC_SP` is `auto`, select 2-MB Full AR;
         // explicit `SM75_PREFILL_HC_SP=1` still selects 3-MB SP4-HC.
-        let prefer_3mb_hc_sp = match env_prefill_hc_sp_mode() {
+        let requested_3mb_hc_sp = match env_prefill_hc_sp_mode() {
             PrefillHcSpMode::Enabled => true,
             PrefillHcSpMode::Disabled => false,
             PrefillHcSpMode::Auto => {
@@ -21327,6 +21103,13 @@ impl Qwen4FullGpuRunner {
             }
         } && total_tokens >= 1536
             && view.d_mtp_multi_hidden.is_null();
+        // Avoid selecting a 3-MB split which cannot actually perform its
+        // communication. Such a split otherwise defeats the ready 2-MB C-202 plan.
+        let prefer_3mb_hc_sp = can_plan_hc_sp4(
+            requested_3mb_hc_sp,
+            self.host_pinned_ar.is_some(),
+            self.prefill_p2p.as_ref().is_some_and(|p| p.push_sp4_ok),
+        );
         let pingpong_plan = if !view.in_cuda_graph
             && view.has_prefill
             && !use_hc_sp
@@ -21647,6 +21430,18 @@ impl Qwen4FullGpuRunner {
             && self.rank == 0
             && total_tokens > 0
             && total_tokens <= 128;
+        if dump_on {
+            tracing::info!(
+                total_tokens, num_seqs, max_vis = view.max_vis,
+                has_prefill = view.has_prefill, allow_prefill_fast, use_hc_sp,
+                per_token_p2p_eligible = self.can_use_p2p(total_tokens, QWEN4_HIDDEN_SIZE),
+                dense = ?self.config.dense_quant, decode_w8a8 = self.decode_w8a8,
+                deterministic_moe = env_deterministic_moe_enabled(),
+                seq_ends = ?eager.map(|meta| meta.h_seq_max_vis),
+                packed_offsets = ?eager.map(|meta| meta.h_cu_seqlens),
+                "[layer-stats] Qwen4 eager batch"
+            );
+        }
         let dump_last_tok = total_tokens.saturating_sub(1);
         let layer_range = match stage {
             TransformerStage::Full => 0..num_layers,
@@ -21683,6 +21478,16 @@ impl Qwen4FullGpuRunner {
                             >= mb_shard_elems.iter().copied().max().unwrap_or(0) * self.tp
                 });
 
+            if use_pp_hc_sp && env_sp4_trace_enabled() {
+                tracing::info!(rank = self.rank, total_tokens, ?mb_tok_len,
+                    ?mb_shard_elems, use_compact_sp4, use_pp_push_sp4, "SP4 prefill plan");
+            }
+            if let Some(prof) = &mut self.profiler {
+                prof.dispatch.microbatch_tokens.clone_from(&mb_tok_len);
+                prof.dispatch.hc_sp = use_pp_hc_sp;
+                prof.dispatch.compact_sp4 = use_compact_sp4;
+                prof.dispatch.push_sp4 = use_pp_push_sp4;
+            }
             let mut hc_ptrs = Vec::with_capacity(n_mb);
             let mut hc_loc_ptrs = Vec::with_capacity(n_mb);
             let mut inj_ptrs = Vec::with_capacity(n_mb);
@@ -22476,7 +22281,12 @@ impl Qwen4FullGpuRunner {
                             bin_ptrs[m] as *const c_void,
                             attn_ptrs[m],
                             share,
-                        )?;
+                        );
+                        if use_pp_push_sp4 && s == 0 {
+                            agree_first_sp4_mixer(&self.tp_sync, self.rank, mixer)?;
+                        } else {
+                            mixer?;
+                        }
                         if m == 2 {
                             if let Some(mk) = qsa_kv_mark.take() {
                                 qsa_kv_pair = None;
@@ -27423,6 +27233,82 @@ mod tests {
     use super::*;
     use sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES;
     use sm75_loader::{encode_safetensors_bytes, f16_bits_to_f32};
+
+    #[test]
+    fn sp4_first_rs_requires_every_submission_and_recovers_next_round() {
+        let sync = TpSyncState::new(4);
+        std::thread::scope(|scope| {
+            for rank in 0..4 {
+                let sync = &sync;
+                scope.spawn(move || {
+                    let local = if rank == 1 || rank == 2 {
+                        Err(Sm75Error::Cuda {
+                            code: 14,
+                            msg: "INT8 projection".into(),
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    let err = agree_first_sp4_mixer(sync, rank, local).unwrap_err();
+                    if rank == 1 || rank == 2 {
+                        assert!(matches!(err, Sm75Error::Cuda { code: 14, .. }));
+                    } else {
+                        assert!(matches!(err, Sm75Error::Internal(_)));
+                    }
+                    agree_first_sp4_mixer(sync, rank, Ok(())).unwrap();
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn prefill_dispatch_resets_between_steps() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let mut prof = LayerProfiler::new(&rt, false).unwrap();
+        prof.dispatch.microbatch_tokens.push(6144);
+        prof.dispatch.nvfp4_bm128 += 1;
+        prof.reset_step();
+        assert_eq!(prof.dispatch, PrefillDispatch::default());
+    }
+
+    #[test]
+    fn prefill_12k_auto_moe_tracks_microbatch_size() {
+        for (sp, size) in [(false, 6144), (true, 4096)] {
+            let plan =
+                plan_prefill_pingpong_split(12288, 1, 4, sp, &[0, 12288], &[-1], &[-1]).unwrap();
+            assert_eq!(plan.mbs.len(), 12288 / size);
+            for mb in plan.mbs {
+                assert_eq!(mb.tok_len, size);
+                assert_eq!(
+                    should_use_moe_nvfp4_2cta_fp32(
+                        MoeNvfp42CtaMode::Auto,
+                        true,
+                        SM75_MOE_PREFILL_ACCUM_FP32_EXACT,
+                        mb.tok_len,
+                        8,
+                        256,
+                    ),
+                    sp
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_moe_opt_in_and_no_route_loss() {
+        for val in [None, Some("0"), Some("false"), Some("unknown")] {
+            assert!(!parse_deterministic_moe_enabled(val));
+        }
+        for val in [Some("1"), Some(" True "), Some("on"), Some("yes")] {
+            assert!(parse_deterministic_moe_enabled(val));
+        }
+        // Preserve the default EP capacity heuristic; diagnostic mode must not
+        // drop routes even if all top-k experts are on one rank.
+        assert_eq!(moe_compact_capacity(4096, 4, 512, false), 4096);
+        assert_eq!(moe_compact_capacity(8192, 4, 512, false), 4608);
+        assert_eq!(moe_compact_capacity(8192, 4, 512, true), 8192);
+        assert_eq!(moe_compact_capacity(8192, 1, 512, false), 8192);
+    }
 
     #[test]
     fn fp8_e4m3fn_roundtrip_and_w13_scale_fusion_exact() {
