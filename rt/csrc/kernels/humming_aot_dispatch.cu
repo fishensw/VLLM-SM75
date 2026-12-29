@@ -268,17 +268,10 @@ const Sm75HummingKernelEntry* lookup_humming_kernel(
     }
     // 2. Non-deterministic Stream-K request may use a deterministic (sk=0) kernel
     //    that matches the active M-bucket (e.g., bm=64 prefill tiles use sk=0).
+    //    Explicit use_stream_k == 0 never falls back to Stream-K even when locks != nullptr.
     if (key.use_stream_k == 1) {
         if (const Sm75HummingKernelEntry* e =
                 lookup_kernel_pass(key, 0, preferred_block_m, true)) {
-            return e;
-        }
-    }
-    // 2b. Dense NVFP4/FP8 fallback when (sk=0, bm=16) is not emitted for this shape:
-    //     prefer (sk=1, bm=16) in the active M-bucket whenever a lock buffer is provided.
-    if (key.gemm_kind == SM75_HUMMING_DENSE && key.use_stream_k == 0 && has_locks) {
-        if (const Sm75HummingKernelEntry* e =
-                lookup_kernel_pass(key, 1, preferred_block_m, true)) {
             return e;
         }
     }
@@ -293,31 +286,23 @@ const Sm75HummingKernelEntry* lookup_humming_kernel(
             return e;
         }
     }
-    // 4. Dense NVFP4/FP8 final fallback when (sk=0, bm=16) is absent:
-    //    try (sk=1, preferred_block_m) if locks != nullptr, else fall back to (sk=0, bm=64)
-    //    (and then any sk=0 / sk=1 dense kernel) instead of returning SM75_ERR_UNSUPPORTED.
+    // 4. Dense NVFP4/FP8 final fallback when preferred_block_m is absent:
+    //    fall back to (sk=0, bm=64) and then any sk=0 dense kernel (and any sk=1 dense kernel
+    //    only when Stream-K was explicitly requested and locks != nullptr).
     //    Never relax preferred_block_m on MOE_INDEXED because sorted_ids alignment depends on bm.
-    if (key.gemm_kind == SM75_HUMMING_DENSE) {
-        if (key.use_stream_k == 0 && has_locks) {
-            if (const Sm75HummingKernelEntry* e =
-                    lookup_kernel_pass(key, 1, preferred_block_m, false)) {
-                return e;
-            }
+    if (key.gemm_kind == SM75_HUMMING_DENSE && preferred_block_m != 0u) {
+        if (const Sm75HummingKernelEntry* e =
+                lookup_kernel_pass(key, 0, 64u, false)) {
+            return e;
         }
-        if (preferred_block_m != 0u) {
+        if (const Sm75HummingKernelEntry* e =
+                lookup_kernel_pass(key, 0, 0u, false)) {
+            return e;
+        }
+        if (key.use_stream_k == 1 && has_locks) {
             if (const Sm75HummingKernelEntry* e =
-                    lookup_kernel_pass(key, 0, 64u, false)) {
+                    lookup_kernel_pass(key, 1, 0u, false)) {
                 return e;
-            }
-            if (const Sm75HummingKernelEntry* e =
-                    lookup_kernel_pass(key, 0, 0u, false)) {
-                return e;
-            }
-            if (has_locks) {
-                if (const Sm75HummingKernelEntry* e =
-                        lookup_kernel_pass(key, 1, 0u, false)) {
-                    return e;
-                }
             }
         }
     }
