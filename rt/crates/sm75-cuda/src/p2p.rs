@@ -8646,6 +8646,18 @@ impl Dcp2PeerCeStage {
 const PREFILL_AR_PROBE_BUDGET_MS: f64 = 10.0;
 const PREFILL_AR_PROBE_ELEMS: usize = 512 * 2048; // 2 MiB FP16 payload
 
+/// Returns `true` when post-setup probe elapsed time remains within `budget_ms * fraction`.
+#[inline]
+fn probe_stage_within_budget(probe_elapsed_ms: f64, budget_ms: f64, fraction: f64) -> bool {
+    probe_elapsed_ms.is_finite()
+        && probe_elapsed_ms >= 0.0
+        && budget_ms.is_finite()
+        && budget_ms > 0.0
+        && fraction.is_finite()
+        && fraction > 0.0
+        && probe_elapsed_ms < budget_ms * fraction
+}
+
 /// Returns `true` when `device_ids` has an even length (`>= 2`) and every adjacent pair
 /// `(2k, 2k + 1)` has bidirectional P2P connectivity (`0<->1`, `2<->3`, ...).
 pub fn has_intra_pair_p2p(
@@ -8789,7 +8801,6 @@ fn run_real_prefill_ar_probe(
     device_ids: &[i32],
     pair_p2p_ok: bool,
     butterfly_p2p_ok: bool,
-    t0: Instant,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let Some(rt) = runtime.cudart.as_ref() else {
         return (None, None, None);
@@ -8863,7 +8874,10 @@ fn run_real_prefill_ar_probe(
         }
     }
 
-    let elapsed_ms = || t0.elapsed().as_secs_f64() * 1000.0;
+    // Start the probe budget timer only after one-time buffer/stream/event allocation
+    // and peer-access setup so initialization latency does not exhaust the budget.
+    let probe_t0 = Instant::now();
+    let probe_elapsed_ms = || probe_t0.elapsed().as_secs_f64() * 1000.0;
     let sync_all = |streams: &[*mut c_void; 4]| -> bool {
         for r in 0..4 {
             if unsafe { (rt.set_device)(devs[r]) } != CUDA_SUCCESS
@@ -8877,7 +8891,10 @@ fn run_real_prefill_ar_probe(
 
     // Candidate A: DirectP2pButterfly (3-step CE-DMA 0.5x RS -> 0.5x swap+reduce -> 0.5x AG)
     let mut direct_us: Option<f64> = None;
-    if has_ce_p2p && butterfly_p2p_ok && elapsed_ms() < PREFILL_AR_PROBE_BUDGET_MS * 0.75 {
+    if has_ce_p2p
+        && butterfly_p2p_ok
+        && probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 0.75)
+    {
         let aot_ref = aot_opt.as_deref();
         let run_butterfly_once = || -> bool {
             unsafe {
@@ -9010,7 +9027,7 @@ fn run_real_prefill_ar_probe(
 
         if run_butterfly_once() {
             for _ in 0..2 {
-                if elapsed_ms() >= PREFILL_AR_PROBE_BUDGET_MS * 0.80 {
+                if !probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 0.80) {
                     break;
                 }
                 let it0 = Instant::now();
@@ -9026,7 +9043,10 @@ fn run_real_prefill_ar_probe(
 
     // Candidate B: HierP2pHostPinned (Step 1 pair CE 0.5x -> Step 2 cross-pair HostPinned 0.5x -> Step 3 pair CE 0.5x)
     let mut hier_us: Option<f64> = None;
-    if has_ce_p2p && pair_p2p_ok && elapsed_ms() < PREFILL_AR_PROBE_BUDGET_MS * 0.85 {
+    if has_ce_p2p
+        && pair_p2p_ok
+        && probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 0.85)
+    {
         let aot_ref = aot_opt.as_deref();
         let run_hier_once = || -> bool {
             unsafe {
@@ -9139,7 +9159,7 @@ fn run_real_prefill_ar_probe(
 
         if run_hier_once() {
             for _ in 0..2 {
-                if elapsed_ms() >= PREFILL_AR_PROBE_BUDGET_MS * 0.90 {
+                if !probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 0.90) {
                     break;
                 }
                 let it0 = Instant::now();
@@ -9155,7 +9175,7 @@ fn run_real_prefill_ar_probe(
 
     // Candidate C: HostPinnedAsyncCoarse (2 coarse chunks: 1.0x D2H -> 4-way SIMD FP32 -> 1.0x H2D)
     let mut hp_us: Option<f64> = None;
-    if elapsed_ms() < PREFILL_AR_PROBE_BUDGET_MS * 0.95 {
+    if probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 0.95) {
         let run_hp_once = || -> bool {
             unsafe {
                 let in_ptrs = [
@@ -9212,7 +9232,7 @@ fn run_real_prefill_ar_probe(
 
         if run_hp_once() {
             for _ in 0..2 {
-                if elapsed_ms() >= PREFILL_AR_PROBE_BUDGET_MS {
+                if !probe_stage_within_budget(probe_elapsed_ms(), PREFILL_AR_PROBE_BUDGET_MS, 1.00) {
                     break;
                 }
                 let it0 = Instant::now();
@@ -9339,7 +9359,7 @@ pub fn probe_best_prefill_ar_route_detailed(
     }
 
     let (direct_us, hier_us, hp_us) =
-        run_real_prefill_ar_probe(runtime, device_ids, pair_p2p_ok, butterfly_p2p_ok, t0);
+        run_real_prefill_ar_probe(runtime, device_ids, pair_p2p_ok, butterfly_p2p_ok);
     let selected = select_best_route_from_timings(direct_us, hier_us, hp_us);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(
@@ -12035,6 +12055,44 @@ mod tests {
         assert_eq!(
             select_best_route_from_timings(None, Some(f64::NAN), Some(-1.0)),
             PrefillArRoute::HostPinnedAsyncCoarse
+        );
+    }
+
+    #[test]
+    fn c202_probe_stage_budget_starts_post_setup() {
+        let budget = PREFILL_AR_PROBE_BUDGET_MS;
+        assert!(probe_stage_within_budget(0.0, budget, 0.75));
+        assert!(probe_stage_within_budget(7.49, budget, 0.75));
+        assert!(!probe_stage_within_budget(7.50, budget, 0.75));
+        assert!(probe_stage_within_budget(7.99, budget, 0.80));
+        assert!(!probe_stage_within_budget(8.00, budget, 0.80));
+        assert!(probe_stage_within_budget(8.49, budget, 0.85));
+        assert!(!probe_stage_within_budget(8.50, budget, 0.85));
+        assert!(probe_stage_within_budget(8.99, budget, 0.90));
+        assert!(!probe_stage_within_budget(9.00, budget, 0.90));
+        assert!(probe_stage_within_budget(9.49, budget, 0.95));
+        assert!(!probe_stage_within_budget(9.50, budget, 0.95));
+        assert!(probe_stage_within_budget(9.99, budget, 1.00));
+        assert!(!probe_stage_within_budget(10.00, budget, 1.00));
+
+        // Guard against invalid/negative elapsed or budget inputs.
+        assert!(!probe_stage_within_budget(-0.1, budget, 0.75));
+        assert!(!probe_stage_within_budget(f64::NAN, budget, 0.75));
+        assert!(!probe_stage_within_budget(0.0, 0.0, 0.75));
+        assert!(!probe_stage_within_budget(0.0, budget, 0.0));
+
+        // Simulate post-setup probe timing where setup exceeded the 10 ms budget
+        // (e.g. srv1 14.7 ms setup), ensuring candidate measurement still selects DirectP2p.
+        let post_setup_elapsed_ms = 0.0;
+        let direct_us = probe_stage_within_budget(post_setup_elapsed_ms, budget, 0.75)
+            .then_some(580.0);
+        let hier_us = probe_stage_within_budget(post_setup_elapsed_ms + 1.5, budget, 0.85)
+            .then_some(710.0);
+        let hp_us = probe_stage_within_budget(post_setup_elapsed_ms + 3.0, budget, 0.95)
+            .then_some(670.0);
+        assert_eq!(
+            select_best_route_from_timings(direct_us, hier_us, hp_us),
+            PrefillArRoute::DirectP2pButterfly
         );
     }
 
