@@ -3904,6 +3904,41 @@ impl MuseGlimmerGpuRunner {
         &self.meta
     }
 
+    // Physical ring order, identical to the V5 [layer][K,V][row] payload.
+    // The caller keeps the slot and host bytes alive through stream completion.
+    fn visit_swa_slot(
+        &self,
+        slot: usize,
+        bytes: usize,
+        mut visit: impl FnMut(*mut c_void, std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        let planes = self.swa_pool.num_layers() * 2;
+        let row = self.shard.kv_local * self.meta.head_dim * 2;
+        let stride = self.swa_ring_cap * row;
+        if slot >= self.max_swa_slots
+            || planes == 0
+            || row == 0
+            || bytes == 0
+            || bytes % (planes * row) != 0
+            || bytes / planes > stride
+        {
+            return Err(Sm75Error::Internal(
+                "invalid Muse SWA boundary geometry".into(),
+            ));
+        }
+        let span = bytes / planes;
+        let mut offset = 0;
+        for layer in 0..self.swa_pool.num_layers() {
+            let (k, v) = self.swa_pool.layer_ptrs(layer);
+            for ptr in [k, v] {
+                let base = (ptr as *mut u8).wrapping_add(slot * stride).cast();
+                visit(base, offset..offset + span)?;
+                offset += span;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_swa_ring_slots(&mut self, slots: Vec<i32>) {
         self.swa_ring_slots = slots;
     }
@@ -4142,28 +4177,11 @@ impl MuseGlimmerGpuRunner {
 
                 // 2. Copy Pool 1A (39L SwaRing(2064) FP16 trailing window snapshot) via pinned bounce D2H.
                 if swa_snapshot_bytes > 0 {
-                    let swa_row_bytes = swa_meta.row_bytes();
-                    let seq_pool_bytes = self.swa_ring_cap * swa_row_bytes;
-                    let copy_bytes = active_swa_rows * swa_row_bytes;
-                    {
-                        let bounce = &mut pinned_bounce.as_mut_slice()[..swa_snapshot_bytes];
-                        let mut cursor = 0usize;
-                        for l in 0..swa_meta.num_swa_layers {
-                            let (pool_k, pool_v) = self.swa_pool.layer_ptrs(l);
-                            for base_ptr in [pool_k as *const u8, pool_v as *const u8] {
-                                unsafe {
-                                    let src = base_ptr.add(swa_slot * seq_pool_bytes) as *const c_void;
-                                    self.runtime.memcpy_d2h_async(
-                                        &mut bounce[cursor..cursor + copy_bytes],
-                                        src,
-                                        &self.stream,
-                                    )?;
-                                }
-                                cursor += copy_bytes;
-                            }
-                        }
-                        debug_assert_eq!(cursor, swa_snapshot_bytes);
-                    }
+                    let bounce = &mut pinned_bounce.as_mut_slice()[..swa_snapshot_bytes];
+                    self.visit_swa_slot(swa_slot, swa_snapshot_bytes, |src, range| unsafe {
+                        self.runtime
+                            .memcpy_d2h_async(&mut bounce[range], src, &self.stream)
+                    })?;
                     self.stream.synchronize()?;
                     payloads.push(pinned_bounce.as_slice()[..swa_snapshot_bytes].to_vec());
                 }
@@ -4354,8 +4372,6 @@ impl MuseGlimmerGpuRunner {
             self.shard.kv_local,
             self.meta.head_dim,
         );
-        let swa_row_bytes = swa_meta.row_bytes();
-        let seq_pool_bytes = self.swa_ring_cap * swa_row_bytes;
         let max_swa_bytes = swa_meta.full_ring_snapshot_bytes();
         let mut restored_swa_bytes = 0usize;
         if let Some(ref swa_blob) = payload.pool1a_swa_blob {
@@ -4414,26 +4430,12 @@ impl MuseGlimmerGpuRunner {
 
             // 2. Upload Pool 1A (39L SwaRing(2064) FP16 trailing window snapshot) via pinned bounce H2D.
             if let Some(ref swa_blob) = payload.pool1a_swa_blob {
-                let copy_bytes = swa_blob.len() / (swa_meta.num_swa_layers * 2);
-                pinned_bounce.as_mut_slice()[..swa_blob.len()].copy_from_slice(swa_blob);
-                {
-                    let bounce = &pinned_bounce.as_slice()[..swa_blob.len()];
-                    let mut cursor = 0usize;
-                    for l in 0..swa_meta.num_swa_layers {
-                        let (pool_k, pool_v) = self.swa_pool.layer_ptrs(l);
-                        for base_ptr in [pool_k as *mut u8, pool_v as *mut u8] {
-                            unsafe {
-                                let dst = base_ptr.add(swa_slot * seq_pool_bytes) as *mut c_void;
-                                self.runtime.memcpy_h2d_async(
-                                    dst,
-                                    &bounce[cursor..cursor + copy_bytes],
-                                    &self.stream,
-                                )?;
-                            }
-                            cursor += copy_bytes;
-                        }
-                    }
-                }
+                let bounce = &mut pinned_bounce.as_mut_slice()[..swa_blob.len()];
+                bounce.copy_from_slice(swa_blob);
+                self.visit_swa_slot(swa_slot, swa_blob.len(), |dst, range| unsafe {
+                    self.runtime
+                        .memcpy_h2d_async(dst, &bounce[range], &self.stream)
+                })?;
                 self.stream.synchronize()?;
             }
             Ok(())
@@ -9154,6 +9156,89 @@ impl ModelForward for MuseGlimmerGpuRunner {
     fn set_grammar_mask_hook(&mut self, hook: Option<&GrammarMaskHook>) -> Result<()> {
         self.grammar_mask_hook = hook.cloned();
         Ok(())
+    }
+
+    fn transfer_swa_boundary(
+        &mut self,
+        seq_id: u64,
+        slot: i32,
+        tokens: usize,
+        payload: &std::sync::OnceLock<Vec<u8>>,
+        save: bool,
+    ) -> Result<bool> {
+        let target_bytes = MuseV5SwaRingSnapshotMeta::new(
+            self.swa_pool.num_layers(),
+            self.swa_ring_cap,
+            self.shard.kv_local,
+            self.meta.head_dim,
+        )
+        .snapshot_bytes_for_context(tokens);
+        if target_bytes == 0 || slot < 0 || slot as usize >= self.max_swa_slots {
+            return Ok(false);
+        }
+        let slot = slot as usize;
+        if save && self.slot_owner[slot] != Some(seq_id) {
+            return Ok(false);
+        }
+        let draft_bytes = match self.dflash2.as_ref() {
+            Some(d) => {
+                let Some(n) = d.muse_boundary_bytes(slot, tokens, save) else {
+                    return Ok(false);
+                };
+                n
+            }
+            None if self.dflash2_capture_enabled => return Ok(false),
+            None => 0,
+        };
+        let Some(bytes) = target_bytes.checked_add(draft_bytes) else {
+            return Ok(false);
+        };
+        self.runtime.set_device(self.device_id)?;
+        if !save {
+            self.reset_seq_slot(slot);
+        }
+        let visit =
+            |mut copy: &mut dyn FnMut(*mut c_void, std::ops::Range<usize>) -> Result<()>| {
+                self.visit_swa_slot(slot, target_bytes, &mut copy)?;
+                if let Some(d) = &self.dflash2 {
+                    d.visit_muse_boundary(slot, draft_bytes, |ptr, range| {
+                        copy(ptr, target_bytes + range.start..target_bytes + range.end)
+                    })?;
+                }
+                Ok::<(), Sm75Error>(())
+            };
+        let mut host = Vec::new();
+        let queued = if save {
+            if payload.get().is_some() || host.try_reserve_exact(bytes).is_err() {
+                return Ok(false);
+            }
+            host.resize(bytes, 0u8);
+            visit(&mut |src, range| unsafe {
+                self.runtime
+                    .memcpy_d2h_async(&mut host[range], src, &self.stream)
+            })
+        } else {
+            let Some(data) = payload.get().filter(|data| data.len() == bytes) else {
+                return Ok(false);
+            };
+            visit(&mut |dst, range| unsafe {
+                self.runtime
+                    .memcpy_h2d_async(dst, &data[range], &self.stream)
+            })
+        };
+        // Drain any successfully enqueued copies even on a later submission failure.
+        self.stream.synchronize()?;
+        queued?;
+        if save {
+            return Ok(payload.set(host).is_ok());
+        }
+        // Bind the new owner only after both planes are complete. The first
+        // suffix chunk must not reset the restored assistant context.
+        if let Some(d) = &mut self.dflash2 {
+            d.commit_muse_boundary(slot, tokens, seq_id);
+        }
+        self.slot_owner[slot] = Some(seq_id);
+        Ok(true)
     }
 
     fn pack_cache_status(&self) -> Option<PackCacheStatus> {

@@ -6,6 +6,7 @@ pub mod capacity;
 pub mod disk_v5;
 pub mod disk_v5_coord;
 pub mod manager;
+pub mod muse_boundary;
 pub mod offload;
 pub mod pools;
 pub mod radix;
@@ -32,6 +33,10 @@ pub use disk_v5_coord::{
     DEFAULT_MAX_TERMINAL_RECORDS, DEFAULT_PINNED_SLOTS, DEFAULT_SLOT_BYTES,
 };
 pub use manager::{KvCacheManager, PrefixRestoreResult};
+pub use muse_boundary::{
+    snapshot_storage_key, MuseBoundaryFingerprint, MuseBoundarySnapshot, MuseRankPlaneMeta,
+    MUSE_MEDIA_HASH_VERSION, MUSE_SWA_BOUNDARY_CONTRACT_VERSION, MUSE_SWA_BOUNDARY_MAGIC,
+};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
     CpuOffloadStats, KvBlockTransferOp, KvOffloadBatchEntry, KvOffloadBatchItem, KvReplicaGroup,
@@ -45,10 +50,11 @@ pub use pools::{
     POOL3_PERIODIC_RESERVE_NUMERATOR,
 };
 pub use radix::{
-    compute_block_hashes, compute_next_block_hash, BlockHash, DFlashWindowMatch, EvictedBlock,
-    PrefillCostModel, PrefixMatch, PrefixNodeRole, RadixNode, RadixPrefixCache,
-    DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
-    DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K,
+    compute_block_hashes, compute_block_hashes_with_extra, compute_next_block_hash,
+    compute_next_block_hash_with_extra, mm_block_extra_keys, BlockHash, DFlashWindowMatch,
+    EvictedBlock, MmBlockExtraKey, MmItemSpan, PrefillCostModel, PrefixMatch, PrefixNodeRole,
+    RadixNode, RadixPrefixCache, DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
+    DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K, MUSE_MM_BLOCK_EXTRA_DOMAIN,
 };
 pub use state_tier::{
     compute_host_state_budget_bytes, default_host_state_budget_bytes, os_reserve_bytes,

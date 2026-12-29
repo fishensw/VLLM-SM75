@@ -5,6 +5,8 @@
 //! - Optional `SpecDrafter` (`MTP3/4`, `DFlash2-7`, `DSpark-7`) with rollback
 //! - Live `EngineMetrics` and async `TokenDelta` streaming channels.
 
+mod muse_radix;
+
 use crate::engine::BoxedTokenGrammar;
 use crate::worker::WorkerPool;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -1189,7 +1191,26 @@ fn island_coordinator_main(
         && aot.is_some()
         && is_supported_real_model(config.arch, config.quant)
         && is_real_safetensors_dir(&config.model_path);
-    let mut prefix_caching_enabled = if config.arch == ModelArch::MuseGlimmer15_30B {
+    let ring_limit = std::env::var("SM75_MUSE_RADIX_SLOTS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(16);
+    let muse_opt_in = config.arch == ModelArch::MuseGlimmer15_30B
+        && use_real_weights
+        && config.topology.dp == 1
+        && !config.ssd_cache.is_enabled()
+        && match &config.spec_mode {
+            sm75_core::SpecMode::Off => true,
+            sm75_core::SpecMode::DFlash2 {
+                draft_model_path, ..
+            } => !draft_model_path.trim().is_empty(),
+            _ => false,
+        }
+        && ring_limit > 0
+        && resolve_prefix_caching_enabled();
+    let mut prefix_caching_enabled = if config.arch == ModelArch::MuseGlimmer15_30B && !muse_opt_in
+    {
         tracing::info!(
             island_id,
             "disabling skip-style Radix prefix caching for Muse-Glimmer Pool 1A SWA-2048 ring safety"
@@ -1502,7 +1523,13 @@ fn island_coordinator_main(
     if let Some(pack_status) = workers.pack_cache_status() {
         metrics.record_pack_cache_status(pack_status);
     }
-    if prefix_caching_enabled && kv.capacity_plan().pool1a_swa_seq_slots > 0 {
+    let mut rings =
+        (muse_opt_in && kv.ssd_store().is_none() && kv.capacity_plan().pool1a_swa_seq_slots > 0)
+            .then(|| muse_radix::Rings::new(ring_limit));
+    if muse_opt_in && rings.is_none() {
+        prefix_caching_enabled = false;
+    }
+    if prefix_caching_enabled && kv.capacity_plan().pool1a_swa_seq_slots > 0 && rings.is_none() {
         tracing::info!(
             island_id,
             swa_ring_slots = kv.capacity_plan().pool1a_swa_seq_slots,
@@ -1986,7 +2013,51 @@ fn island_coordinator_main(
 
         // Schedule next continuous-batching step with monotonic clock (`pr/08` packed prefill coalesce).
         let now_ms = coord_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let mut sched_out = match scheduler.schedule_at_ms(&mut kv, now_ms) {
+        let scheduled = if let Some(cache) = rings.as_mut() {
+            struct MuseSwaHook<'a> {
+                cache: &'a mut muse_radix::Rings,
+                workers: &'a WorkerPool,
+                active_reqs: &'a mut HashMap<SeqId, ActiveReqMeta>,
+            }
+            impl sm75_scheduler::SwaRestore for MuseSwaHook<'_> {
+                fn prepare(
+                    &mut self,
+                    kv: &KvCacheManager,
+                    seq_id: SeqId,
+                    hashes: &mut [u64],
+                ) -> usize {
+                    let can_restore = self
+                        .active_reqs
+                        .get(&seq_id)
+                        .is_some_and(|m| m.swa_ring_slot.is_none());
+                    self.cache.prepare(kv, can_restore, hashes)
+                }
+
+                fn commit(
+                    &mut self,
+                    kv: &mut KvCacheManager,
+                    seq_id: SeqId,
+                    matched_hashes: &[u64],
+                ) -> bool {
+                    self.cache.commit(
+                        self.workers,
+                        kv,
+                        seq_id,
+                        self.active_reqs.get_mut(&seq_id),
+                        matched_hashes,
+                    )
+                }
+            }
+            let mut hook = MuseSwaHook {
+                cache,
+                workers: &workers,
+                active_reqs: &mut active_reqs,
+            };
+            scheduler.schedule_with_swa_atomic(&mut kv, now_ms, &mut hook)
+        } else {
+            scheduler.schedule_at_ms(&mut kv, now_ms)
+        };
+        let mut sched_out = match scheduled {
             Ok(out) => {
                 for &preempted_id in &out.preempted_seqs {
                     if let Some(meta) = active_reqs.get_mut(&preempted_id) {
@@ -2867,6 +2938,11 @@ fn island_coordinator_main(
 
         // Commit outputs into scheduler + Radix KV cache + Pool 3 checkpoints FIRST.
         let (deltas, commit_exec_plan) = scheduler.commit_step_outputs_with_plan(&mut kv, &outcomes);
+        if let (Some(cache), Some(completed)) = (rings.as_mut(), prev_plan.as_ref()) {
+            for seq in &completed.sequences {
+                cache.capture(&workers, &kv, &scheduler, seq);
+            }
+        }
         drain_and_sync_l2_events(&mut kv, &metrics, island_id);
         let now = Instant::now();
         for delta in deltas {
