@@ -35,7 +35,7 @@ constexpr int kImmaBN = 64;
 constexpr int kImmaBK = 64;
 constexpr int kImmaMaxResK = 256;            // Full Qwen4 bottleneck_dim=256 resident in sA
 constexpr int kImmaAStrideU32 = (kImmaMaxResK / 4) + 4;  // 68 u32 = 272 B (conflict-free)
-constexpr int kImmaBStrideU32 = (kImmaBK / 4) + 1;       // 17 u32 =  68 B (conflict-free)
+constexpr int kImmaBStrideU32 = (kImmaBK / 4);           // 16 u32 =  64 B (XOR-swizzled, conflict-free)
 constexpr float kLog2E = 1.44269504088896340736f;
 constexpr float kMinQuantAmax = 1e-30f;
 
@@ -46,8 +46,8 @@ constexpr size_t kStage2SmemBytes =
     kImmaBN * sizeof(float) +
     kImmaBN * sizeof(float) +
     kImmaBM * sizeof(float);
-static_assert(kStage2SmemBytes == 13824 && kStage2SmemBytes <= 28 * 1024,
-              "HC Stage 2 IMMA SMEM must be 13,824 B <= 28 KiB for >=2 CTAs/SM on SM75");
+static_assert(kStage2SmemBytes == 13568 && kStage2SmemBytes <= 28 * 1024,
+              "HC Stage 2 IMMA SMEM must be 13,568 B <= 28 KiB for >=2 CTAs/SM on SM75");
 
 __host__ __forceinline__ bool is_aligned_16(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
@@ -499,6 +499,13 @@ __device__ __forceinline__ void load_sa_slice64_i8(
     sA[r][col_u32 + 3] = w3;
 }
 
+// Conflict-free XOR swizzle for sB[64][16] (u32 words):
+//   - m8n8k16 reads (q = lane >> 2, t = lane & 3, col = ks*4 + t) hit all 32 banks (0-way).
+//   - STS.128 writes in load_sb_slice64_i8 preserve 16B alignment (0-way).
+__device__ __forceinline__ int sb_swizzle_col(int n_loc, int col_u32) {
+    return col_u32 ^ (((n_loc >> 1) & 3) << 2);
+}
+
 __device__ __forceinline__ void load_sb_slice64_i8(
     const int4* __restrict__ w_up_v4,
     uint32_t (*sB)[kImmaBStrideU32],
@@ -516,16 +523,13 @@ __device__ __forceinline__ void load_sb_slice64_i8(
     for (int sub = 0; sub < 2; ++sub) {
         const int kc_loc = kc_half * 2 + sub;
         const int4 w = __ldg(w_up_v4 + static_cast<int64_t>(kc0 + kc_loc) * N_tot + n);
-        const int col_u32 = kc_loc * 4;
-        sB[n_loc][col_u32 + 0] = static_cast<uint32_t>(w.x);
-        sB[n_loc][col_u32 + 1] = static_cast<uint32_t>(w.y);
-        sB[n_loc][col_u32 + 2] = static_cast<uint32_t>(w.z);
-        sB[n_loc][col_u32 + 3] = static_cast<uint32_t>(w.w);
+        const int col_u32 = sb_swizzle_col(n_loc, kc_loc * 4);
+        *reinterpret_cast<int4*>(&sB[n_loc][col_u32]) = w;
     }
 }
 
 template <bool ALIGNED_A>
-__global__ __launch_bounds__(kStage2Threads, 2)
+__global__ __launch_bounds__(kStage2Threads, 4)
 void hc_stage2_up_imma_gate_mix_kernel(
     const int8_t* __restrict__ down_q_int8,
     const float* __restrict__ down_s_fp32,
@@ -644,10 +648,11 @@ void hc_stage2_up_imma_gate_mix_kernel(
                     __syncthreads();
 
                     const int sa_k_base = resident_a ? (k0 >> 2) : 0;
+                    const int sb_q_swiz = ((q >> 1) & 3) << 2;
 #pragma unroll
                     for (int ks = 0; ks < 4; ++ks) {
                         const int sa_col = sa_k_base + ks * 4 + t;
-                        const int sb_col = ks * 4 + t;
+                        const int sb_col = (ks * 4 + t) ^ sb_q_swiz;
                         const uint32_t a0 = sA[m_base_w + 0 + q][sa_col];
                         const uint32_t a1 = sA[m_base_w + 8 + q][sa_col];
 #pragma unroll
