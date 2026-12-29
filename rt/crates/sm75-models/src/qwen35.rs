@@ -627,6 +627,15 @@ impl Qwen35Model {
 }
 
 impl ModelForward for Qwen35Model {
+    fn execute_pool3_ops(&mut self, ops: &[sm75_core::Pool3OpKind]) -> Result<usize> {
+        // The mock backend has no recurrent device state to transfer.
+        Ok(if self.ctx.runtime.is_mock() {
+            ops.len()
+        } else {
+            0
+        })
+    }
+
     fn geometry(&self) -> &ModelGeometry {
         &self.geometry
     }
@@ -1946,6 +1955,7 @@ fn resolve_q38_pool3_max_host_spill_slots() -> usize {
 
 /// Host-RAM backup snapshot of one evicted Qwen3.8 GPU Pool3 checkpoint slot.
 struct Q38HostPool3Snapshot {
+    lifetime: Arc<()>,
     token_offset: i32,
     gdn_ssm: Vec<Vec<u8>>,
     gdn_conv: Vec<Vec<u8>>,
@@ -2065,19 +2075,44 @@ impl Q38Pool3CheckpointBank {
         self.host_spill_lru.push_back(key);
     }
 
-    fn insert_host_spill(&mut self, key: u64, snap: Q38HostPool3Snapshot) {
-        if self.max_host_spill_slots == 0 {
-            return;
+    // Validate the selected source before any H2D or copy into a live sequence.
+    fn restore_offset_matches(&self, slot: usize, hash: u64, offset: u32, from_host: bool) -> bool {
+        let Ok(expected) = i32::try_from(offset) else {
+            return false;
+        };
+        if hash != 0 && self.gpu_slot_matches_hash(slot, hash)
+            || hash == 0 && !from_host && self.has_committed(slot, -1)
+        {
+            return self.has_committed(slot, expected);
         }
-        self.host_spill.insert(key, snap);
-        self.touch_host_lru(key);
-        while self.host_spill.len() > self.max_host_spill_slots {
-            if let Some(old) = self.host_spill_lru.pop_front() {
-                self.host_spill.remove(&old);
-            } else {
-                break;
-            }
+        let key = if hash == 0 {
+            Self::fallback_slot_key(slot)
+        } else {
+            hash
+        };
+        self.host_spill
+            .get(&key)
+            .is_some_and(|snap| snap.token_offset == expected)
+    }
+
+    fn host_snapshot(&self, key: u64) -> Option<(u32, std::sync::Weak<()>)> {
+        let snap = self.host_spill.get(&key)?;
+        Some((
+            snap.token_offset.try_into().ok()?,
+            Arc::downgrade(&snap.lifetime),
+        ))
+    }
+
+    // Worker commands are serialized with scheduling. A second strong reference
+    // means a later Restore in this batch already depends on this generation.
+    fn spill_victim(&self, key: u64) -> Option<u64> {
+        if let Some(existing) = self.host_spill.get(&key) {
+            return (Arc::strong_count(&existing.lifetime) == 1).then_some(key);
         }
+        self.host_spill_lru
+            .iter()
+            .copied()
+            .find(|h| Arc::strong_count(&self.host_spill[h].lifetime) == 1)
     }
 
     fn ensure_slot(
@@ -2125,6 +2160,10 @@ impl Q38Pool3CheckpointBank {
     /// without marking the slot committed yet (prevents spilling uninitialized data if cancelled).
     fn register_slot_hash(&mut self, ckpt_slot: usize, block_hash: u64) {
         if block_hash != 0 && ckpt_slot < self.gpu_slot_hashes.len() {
+            // A reservation must not expose a recycled slot under its new hash.
+            if let Some(offset) = self.committed_offset.get_mut(ckpt_slot) {
+                *offset = None;
+            }
             self.gpu_slot_hashes[ckpt_slot] = Some(block_hash);
         }
     }
@@ -2185,6 +2224,19 @@ impl Q38Pool3CheckpointBank {
         if self.max_host_spill_slots > 0 && self.num_gdn_layers > 0 {
             let ssm_b = self.ssm_slot_bytes();
             let conv_b = self.conv_slot_bytes();
+            let victim = if self.host_spill.contains_key(&spill_key)
+                || self.host_spill.len() >= self.max_host_spill_slots
+            {
+                let Some(victim) = self.spill_victim(spill_key) else {
+                    // Never evict a pending restore or grow the bounded cache.
+                    self.evict(ckpt_slot);
+                    return Ok(false);
+                };
+                Some(victim)
+            } else {
+                None
+            };
+
             let mut gdn_ssm = Vec::with_capacity(self.num_gdn_layers);
             let mut gdn_conv = Vec::with_capacity(self.num_gdn_layers);
             unsafe {
@@ -2203,9 +2255,15 @@ impl Q38Pool3CheckpointBank {
                 }
             }
             stream.synchronize()?;
-            self.insert_host_spill(
+            if let Some(old) = victim {
+                self.host_spill.remove(&old);
+                self.host_spill_lru.retain(|&h| h != old);
+            }
+            self.host_spill_lru.push_back(spill_key);
+            self.host_spill.insert(
                 spill_key,
                 Q38HostPool3Snapshot {
+                    lifetime: Arc::new(()),
                     token_offset,
                     gdn_ssm,
                     gdn_conv,
@@ -2509,9 +2567,66 @@ struct Q38EagerMeta<'a> {
     h_mid_ckpt_slots: &'a [i32],
 }
 
+// FA2 addresses rows by batch index. A contiguous slice is already dense,
+// including a single sequence occupying a nonzero persistent state slot.
+fn q38_dense_table_start(slots: &[i32]) -> Option<usize> {
+    let first = usize::try_from(*slots.first()?).ok()?;
+    slots
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| s as usize == first + i)
+        .then_some(first)
+}
+
+// Rank zero only. Adjacent events partition one prefill without per-layer fences.
+struct Q38PrefillProfile {
+    events: Vec<CudaEvent>,
+    phases: Vec<&'static str>,
+}
+
+impl Q38PrefillProfile {
+    fn new(runtime: &Arc<CudaRuntime>, layers: usize) -> Result<Self> {
+        // Up to six attention markers, two reductions, two residual norms and one MLP.
+        let capacity = layers * 11 + 2;
+        let events = (0..capacity)
+            .map(|_| runtime.create_timing_event())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            events,
+            phases: Vec::with_capacity(capacity),
+        })
+    }
+
+    fn begin(&mut self, stream: &CudaStream) -> Result<()> {
+        self.phases.clear();
+        self.events[0].record(stream)
+    }
+
+    fn mark(&mut self, stream: &CudaStream, phase: &'static str) -> Result<()> {
+        let event = self.events.get(self.phases.len() + 1).ok_or_else(|| {
+            Sm75Error::Internal("Qwen3.8 prefill profiler capacity exceeded".into())
+        })?;
+        event.record(stream)?;
+        self.phases.push(phase);
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<std::collections::BTreeMap<&'static str, (usize, f32)>> {
+        self.events[self.phases.len()].synchronize()?;
+        let mut totals = std::collections::BTreeMap::new();
+        for (&phase, pair) in self.phases.iter().zip(self.events.windows(2)) {
+            let entry = totals.entry(phase).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += pair[1].elapsed_ms_since(&pair[0])?;
+        }
+        Ok(totals)
+    }
+}
+
 /// Real 64-layer `Qwen3.8-27B` (`Qwen3.8-27B-FP8` & `Qwen3.8-27B-NVFP4`) Multi-GPU (`TP1/2/4/8`)
 /// inference & speculative decode (`DSpark-7` / `MTP3/4`) runner — Frozen Contract `C-R2.2`.
 pub struct Qwen38FullGpuRunner {
+    prefill_profile: Option<Q38PrefillProfile>,
     config: Sm75Config,
     geom: ModelGeometry,
     meta: Qwen38RuntimeMeta,
@@ -2538,6 +2653,7 @@ pub struct Qwen38FullGpuRunner {
     runtime: Arc<CudaRuntime>,
     aot: Arc<Sm75AotLibrary>,
     stream: CudaStream,
+    peer_copy: Option<crate::peer_kv::RankCopy>,
     cublas: Arc<Mutex<CublasHandle>>,
     arena: StaticArena,
     nccl_comm: Option<Mutex<NcclComm>>,
@@ -5010,7 +5126,13 @@ impl Qwen38FullGpuRunner {
             "Qwen38FullGpuRunner ready on GPU"
         );
 
+        let prefill_profile = if config.profile_layers && rank == 0 {
+            Some(Q38PrefillProfile::new(&runtime, meta.num_layers)?)
+        } else {
+            None
+        };
         Ok(Self {
+            prefill_profile,
             config,
             geom,
             meta,
@@ -5032,6 +5154,10 @@ impl Qwen38FullGpuRunner {
             vocab_local: shard.vocab_local,
             num_sms,
             decode_w8a8,
+            peer_copy: ctx
+                .peer_kv
+                .map(|tier| crate::peer_kv::RankCopy::new(tier, &runtime, device_id))
+                .transpose()?,
             runtime,
             aot,
             stream,
@@ -5264,9 +5390,17 @@ impl Qwen38FullGpuRunner {
                     gdn_state_slot,
                     ckpt_slot,
                     from_host_payload,
+                    token_offset,
                     ..
                 } => {
-                    if *ckpt_slot >= 0 {
+                    if *ckpt_slot >= 0
+                        && self.pool3_bank.restore_offset_matches(
+                            *ckpt_slot as usize,
+                            *block_hash,
+                            *token_offset,
+                            *from_host_payload,
+                        )
+                    {
                         if self.restore_pool3_checkpoint_with_hash(
                             Some(*block_hash),
                             *ckpt_slot as usize,
@@ -5582,14 +5716,14 @@ impl Qwen38FullGpuRunner {
         num_tokens: usize,
         hidden_size: usize,
         in_cuda_graph: bool,
-    ) -> Result<()> {
+    ) -> Result<&'static str> {
         let elems = num_tokens * hidden_size;
         if self.tp <= 1 || elems == 0 {
             if in_ptr != out_ptr as *const c_void && elems > 0 {
                 self.runtime
                     .memcpy_d2d_async(out_ptr, in_ptr, elems * 2, &self.stream)?;
             }
-            return Ok(());
+            return Ok("tp_local_copy");
         }
         if let Some(ref p2p) = self.p2p_buffers {
             if p2p.peers_initialized && (in_cuda_graph || num_tokens <= P2P_PER_TOK_MAX_TOKENS) {
@@ -5611,14 +5745,15 @@ impl Qwen38FullGpuRunner {
                         .p2p_allreduce_fp16_residual_rmsnorm(&args, self.stream.raw())?;
                     off += ct;
                 }
-                return Ok(());
+                return Ok("tp_uva");
             }
         }
         if let Some(ref comm_mtx) = self.nccl_comm {
             let comm = comm_mtx
                 .lock()
                 .map_err(|_| Sm75Error::Internal("NcclComm mutex poisoned".to_string()))?;
-            return comm.all_reduce_f16(in_ptr, out_ptr, elems, &self.stream);
+            comm.all_reduce_f16(in_ptr, out_ptr, elems, &self.stream)?;
+            return Ok("tp_nccl");
         }
         if let Some(ref p2p) = self.p2p_buffers {
             if p2p.peers_initialized {
@@ -5640,7 +5775,7 @@ impl Qwen38FullGpuRunner {
                         .p2p_allreduce_fp16_residual_rmsnorm(&args, self.stream.raw())?;
                     off += ct;
                 }
-                return Ok(());
+                return Ok("tp_uva");
             }
         }
         // G08: Never silently copy local shard when `tp > 1` lacks both Direct UVA P2P and NCCL!
@@ -5656,15 +5791,15 @@ impl Qwen38FullGpuRunner {
     /// Execute TP AllReduce + Residual Add + RMSNorm (single fused P2P kernel on decode / graph!).
     #[allow(clippy::too_many_arguments)]
     unsafe fn tp_allreduce_add_rmsnorm(
-        &self,
+        &mut self,
         local_in: *const c_void,
         residual_inout: *mut c_void,
         norm_weight: *const c_void,
         normed_out: *mut c_void,
-        scratch_red: *mut c_void,
         num_tokens: usize,
         hidden_size: usize,
         in_cuda_graph: bool,
+        profiling: bool,
     ) -> Result<()> {
         if self.tp > 1 && self.can_use_p2p(num_tokens, hidden_size) {
             if let Some(ref p2p) = self.p2p_buffers {
@@ -5684,53 +5819,27 @@ impl Qwen38FullGpuRunner {
                 }
             }
         }
-        if self.tp > 1 {
-            // F06: Reduce directly into `normed_out` when disjoint from `local_in`, eliminating
-            // redundant 40 MiB/layer D2D copies on prefill!
-            let red_dst = if local_in != normed_out as *const c_void {
-                normed_out
-            } else {
-                scratch_red
-            };
-            self.tp_allreduce_fp16(local_in, red_dst, num_tokens, hidden_size, in_cuda_graph)?;
-            self.aot.fused_add_rmsnorm_fp16(
-                red_dst,
-                residual_inout,
-                norm_weight,
-                num_tokens as i64,
-                hidden_size as i32,
-                self.meta.rms_norm_eps,
-                0,
-                self.stream.raw(),
-            )?;
-            if red_dst != normed_out {
-                self.runtime.memcpy_d2d_async(
-                    normed_out,
-                    red_dst as *const c_void,
-                    num_tokens * hidden_size * 2,
-                    &self.stream,
-                )?;
-            }
-        } else {
-            if local_in != normed_out as *const c_void {
-                self.runtime.memcpy_d2d_async(
-                    normed_out,
-                    local_in,
-                    num_tokens * hidden_size * 2,
-                    &self.stream,
-                )?;
-            }
-            self.aot.fused_add_rmsnorm_fp16(
-                normed_out,
-                residual_inout,
-                norm_weight,
-                num_tokens as i64,
-                hidden_size as i32,
-                self.meta.rms_norm_eps,
-                0,
-                self.stream.raw(),
-            )?;
+        // The transformer allocates local output and normalized output separately.
+        // TP1 uses the same helper to copy into the in-place normalization buffer.
+        debug_assert_ne!(local_in, normed_out as *const c_void);
+        let route =
+            self.tp_allreduce_fp16(local_in, normed_out, num_tokens, hidden_size, in_cuda_graph)?;
+        if profiling {
+            self.prefill_profile
+                .as_mut()
+                .unwrap()
+                .mark(&self.stream, route)?;
         }
+        self.aot.fused_add_rmsnorm_fp16(
+            normed_out,
+            residual_inout,
+            norm_weight,
+            num_tokens as i64,
+            hidden_size as i32,
+            self.meta.rms_norm_eps,
+            0,
+            self.stream.raw(),
+        )?;
         Ok(())
     }
 
@@ -5742,6 +5851,20 @@ impl Qwen38FullGpuRunner {
         view: &Q38StepView,
         eager: Option<&Q38EagerMeta<'_>>,
     ) -> Result<()> {
+        let profiling = view.has_prefill && !view.in_cuda_graph && self.prefill_profile.is_some();
+        if profiling {
+            self.prefill_profile.as_mut().unwrap().begin(&self.stream)?;
+        }
+        macro_rules! mark {
+            ($phase:expr) => {
+                if profiling {
+                    self.prefill_profile
+                        .as_mut()
+                        .unwrap()
+                        .mark(&self.stream, $phase)?;
+                }
+            };
+        }
         let total_tokens = view.total_tokens;
         let num_seqs = view.num_seqs;
         let h = self.meta.hidden_size;
@@ -5762,7 +5885,6 @@ impl Qwen38FullGpuRunner {
         let d_residual = self.arena.alloc(total_tokens * h * 2)?;
         let d_normed = self.arena.alloc(total_tokens * h * 2)?;
         let d_local_out = self.arena.alloc(total_tokens * h * 2)?;
-        let d_scratch_red = self.arena.alloc(total_tokens * h * 2)?;
 
         // 1. Vocab-Parallel Embedding Lookup + AllReduce + optional multi-image ViT replacement.
         // Text-only tail chunks after images carry `plan.vision` (with 3D MRoPE) and empty
@@ -5876,6 +5998,10 @@ impl Qwen38FullGpuRunner {
         let num_layers = self.layers.len();
         let mut dspark_tap_idx = 0usize;
 
+        let dense_table_start = eager.map_or(Some(0), |em| {
+            q38_dense_table_start(&em.h_state_indices[..num_seqs])
+        });
+        mark!("embedding");
         for layer_idx in 0..num_layers {
             // Optional DeepStack injection on matching transformer layers (bounded <= 32 MiB staging).
             if let Some(vb) = vision_batch_opt {
@@ -5967,6 +6093,7 @@ impl Qwen38FullGpuRunner {
                         &w.in_proj_qkvz,
                         d_qkvz.as_mut_ptr(),
                     )?;
+                    mark!("gdn_projection");
                     let (d_qkv_ptr, d_z_ptr) = if total_tokens == 1 {
                         let base = d_qkvz.as_ptr() as *const u8;
                         (
@@ -6236,6 +6363,7 @@ impl Qwen38FullGpuRunner {
                         self.stream.raw(),
                     )?;
 
+                    mark!("gdn_conv_and_gates");
                     let scale = 1.0f32 / (128.0f32).sqrt();
                     let ssm_per_slot_elems = self.max_spec_slots * v_h * 128 * 128;
                     let has_mid_ckpt = eager.is_some_and(|em| {
@@ -6252,12 +6380,12 @@ impl Qwen38FullGpuRunner {
                                 .all(|(&o, &s)| o <= 0 || s < 0 || (o % 64) == 0)
                         });
 
-                    if !view.in_cuda_graph
+                    let chunked_gdn = !view.in_cuda_graph
                         && !view.is_spec_verify
                         && view.max_seq_tokens >= 64
                         && total_tokens >= 64
-                        && mid_ckpt_all_chunk64
-                    {
+                        && mid_ckpt_all_chunk64;
+                    if chunked_gdn {
                         let em = eager.expect("eager meta required for chunked GDN");
                         let nt_total: usize = (0..num_seqs)
                             .map(|s| {
@@ -6713,6 +6841,13 @@ impl Qwen38FullGpuRunner {
                         self.arena.restore(fmark);
                     }
 
+                    mark!(if !chunked_gdn {
+                        "gdn_recurrent"
+                    } else if self.aot.has_gdn_wy_prefill() {
+                        "gdn_wy"
+                    } else {
+                        "gdn_chunk"
+                    });
                     if self.meta.gdn_gate_sigmoid {
                         self.aot.gdn_rmsnorm_sigmoid_gate_fp16(
                             d_o_raw.as_ptr(),
@@ -6756,6 +6891,7 @@ impl Qwen38FullGpuRunner {
                         &w.out_proj,
                         d_local_out.as_mut_ptr(),
                     )?;
+                    mark!("gdn_output");
                 }
                 Q38MixerWeights::FullAttn { attn_idx, w } => {
                     let attn_idx = *attn_idx;
@@ -6993,6 +7129,7 @@ impl Qwen38FullGpuRunner {
                     let stride_kv_head = kv_row_elems;
                     let stride_kv_page = (kv_h as i64) * stride_kv_head;
                     let stride_kv_block = (QWEN38_PAGE_SIZE as i64) * stride_kv_page;
+                    mark!("attention_projection_kv");
                     let dcp_single_shot_mem_ok = if self.dcp > 1 {
                         total_tokens * (self.dcp * q_h) * hd * 6 <= 96 * 1024 * 1024
                     } else {
@@ -7011,11 +7148,8 @@ impl Qwen38FullGpuRunner {
                         // FA2 D=256 Paged Prefill (all 16 gated & ungated full-attention layers,
                         // fused FP32 sigmoid gate, LPT causal tiling, FP16/FP8 KV LUT -> 32x less KV read!).
                         let amark = self.arena.checkpoint();
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa2: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa2: *const i32 = if let Some(start) = dense_table_start {
+                            view.d_block_table.add(start * view.table_width)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7129,12 +7263,10 @@ impl Qwen38FullGpuRunner {
                             ag_off += ct;
                         }
 
+                        mark!("dcp_gather");
                         // 2. Compact block_table to dense [num_seqs, table_width] when slots != 0..num_seqs.
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa2: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa2: *const i32 = if let Some(start) = dense_table_start {
+                            view.d_block_table.add(start * view.table_width)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7196,6 +7328,7 @@ impl Qwen38FullGpuRunner {
                             self.stream.raw(),
                         )?;
 
+                        mark!("fa2_dcp");
                         // 4. Direct UVA DCP FP32 LSE All-to-All Reduce (base-e LSE!) + optional sigmoid gate -> FP16.
                         let gate_mode = if w.is_gated_q { 0i32 } else { -1i32 };
                         let mut dcp_off = 0usize;
@@ -7231,6 +7364,7 @@ impl Qwen38FullGpuRunner {
                             )?;
                             dcp_off += ct;
                         }
+                        mark!("dcp_reduce");
                         self.arena.restore(amark);
                     } else if self.dcp <= 1
                         && !w.is_gated_q
@@ -7244,11 +7378,8 @@ impl Qwen38FullGpuRunner {
                         // Ungated DCP=1 FP16/FP8 full causal paged FlashAttention-2 (supports up to 262K).
                         // G08: Compact `view.d_block_table` into dense `d_bt_dense` when slots != 0..num_seqs!
                         let amark = self.arena.checkpoint();
-                        let slots_identity = eager.is_none_or(|em| {
-                            (0..num_seqs).all(|s| em.h_state_indices[s] as usize == s)
-                        });
-                        let bt_for_fa: *const i32 = if slots_identity {
-                            view.d_block_table
+                        let bt_for_fa: *const i32 = if let Some(start) = dense_table_start {
+                            view.d_block_table.add(start * view.table_width)
                         } else if let Some(em) = eager {
                             let d_bt_dense =
                                 self.arena.alloc_typed::<i32>(num_seqs * view.table_width)?;
@@ -7838,6 +7969,7 @@ impl Qwen38FullGpuRunner {
                         self.arena.restore(amark);
                     }
 
+                    mark!("attention_remaining");
                     q38_dispatch_linear(
                         &self.runtime,
                         &self.aot,
@@ -7855,6 +7987,7 @@ impl Qwen38FullGpuRunner {
                         &w.o_proj,
                         d_local_out.as_mut_ptr(),
                     )?;
+                    mark!("attention_output");
                 }
             }
             self.arena.restore(mix_mark);
@@ -7865,12 +7998,13 @@ impl Qwen38FullGpuRunner {
                 d_residual.as_mut_ptr(),
                 self.layers[layer_idx].post_attention_layernorm.as_ptr(),
                 d_normed.as_mut_ptr(),
-                d_scratch_red.as_mut_ptr(),
                 total_tokens,
                 h,
                 view.in_cuda_graph,
+                profiling,
             )?;
 
+            mark!("tp_post_attention");
             // --- B. Dense SwiGLU MLP (NVFP4 on Qwen3.8-NVFP4, Humming INT8 / W8A16 on FP8) ---
             let mlp_mark = self.arena.checkpoint();
             let mlp = &self.layers[layer_idx].mlp;
@@ -8048,6 +8182,7 @@ impl Qwen38FullGpuRunner {
                     d_local_out.as_mut_ptr(),
                 )?;
             }
+            mark!("mlp");
             self.arena.restore(mlp_mark);
 
             // AllReduce + Residual Add + Next Layer Input RMSNorm (or Final RMSNorm on layer 63).
@@ -8061,11 +8196,12 @@ impl Qwen38FullGpuRunner {
                 d_residual.as_mut_ptr(),
                 next_norm_ptr,
                 d_normed.as_mut_ptr(),
-                d_scratch_red.as_mut_ptr(),
                 total_tokens,
                 h,
                 view.in_cuda_graph,
+                profiling,
             )?;
+            mark!("tp_post_mlp");
             normed_int8_ready = false;
 
             // Capture DSpark-7 5-layer auxiliary hidden states `[T, 5, H]` at [5, 19, 33, 47, 61].
@@ -8084,6 +8220,14 @@ impl Qwen38FullGpuRunner {
                 )?;
                 dspark_tap_idx += 1;
             }
+        }
+
+        if profiling {
+            let phases = self.prefill_profile.as_ref().unwrap().finish()?;
+            tracing::info!(
+                total_tokens, num_seqs, max_vis = view.max_vis, dcp = self.dcp,
+                phase_calls_ms = ?phases, "Qwen3.8 prefill CUDA profile"
+            );
         }
 
         // Capture last-layer post-final-norm hidden `[T, H]` for MTP3/4.
@@ -9619,6 +9763,10 @@ impl ModelForward for Qwen38FullGpuRunner {
         )
     }
 
+    fn pool3_host_snapshot(&self, hash: u64) -> Option<(u32, std::sync::Weak<()>)> {
+        self.pool3_bank.host_snapshot(hash)
+    }
+
     fn execute_pool3_ops(&mut self, ops: &[Pool3OpKind]) -> Result<usize> {
         let mut count = 0usize;
         for op in ops {
@@ -9638,19 +9786,39 @@ impl ModelForward for Qwen38FullGpuRunner {
                 }
                 Pool3OpKind::Restore {
                     seq_id,
+                    token_offset,
                     gdn_state_slot,
                     ple_state_slot: _,
                     ckpt_slot,
                     block_hash,
                     from_host_payload,
                 } => {
+                    if *ckpt_slot >= 0
+                        && !self.pool3_bank.restore_offset_matches(
+                            *ckpt_slot as usize,
+                            *block_hash,
+                            *token_offset,
+                            *from_host_payload,
+                        )
+                    {
+                        tracing::warn!(
+                            rank = self.rank, seq_id, block_hash, ckpt_slot, token_offset, from_host_payload,
+                            host_slots = self.pool3_bank.host_spill.len(),
+                            host_cap = self.pool3_bank.max_host_spill_slots,
+                            "Q38 Pool3 restore rejected before state copy: missing or mismatched source"
+                        );
+                        continue;
+                    }
                     if *ckpt_slot >= 0 {
                         if self.restore_pool3_checkpoint_with_hash(
                             Some(*block_hash),
                             *ckpt_slot as usize,
                             *gdn_state_slot,
                             *from_host_payload,
-                        )? {
+                        )? && self
+                            .pool3_bank
+                            .has_committed(*ckpt_slot as usize, *token_offset as i32)
+                        {
                             if *gdn_state_slot >= 0 {
                                 let slot = (*gdn_state_slot as usize) % self.max_seq_slots;
                                 self.clear_non_ckpt_slot_state(slot, *seq_id);
@@ -9692,7 +9860,11 @@ impl ModelForward for Qwen38FullGpuRunner {
         let mut copied_per_op = Vec::with_capacity(ops.len());
         let mut any_copied = false;
 
-        for op in ops {
+        if let Some(copy) = &self.peer_copy {
+            copy.begin(&self.stream)?;
+        }
+        while copied_per_op.len() < ops.len() {
+            let op = &ops[copied_per_op.len()];
             if op.gpu_block_id < 0 || op.host_ptr_addr == 0 || payload_per_rank == 0 {
                 copied_per_op.push(0);
                 continue;
@@ -9707,6 +9879,37 @@ impl ModelForward for Qwen38FullGpuRunner {
             let rank_base =
                 compute_rank_kv_dma_offset(self.rank, self.tp, payload_per_rank, op.byte_len)?;
 
+            if let Some(copy) = &self.peer_copy {
+                // SAFETY: the block index and rank payload were validated above.
+                let transferred = unsafe {
+                    let segments = self.kv_pools.iter().flat_map(|pool| {
+                        let segment = |buf: &DeviceBuffer, len: usize| {
+                            (
+                                buf.raw_mut_ptr()
+                                    .cast::<u8>()
+                                    .add(op.gpu_block_id as usize * len),
+                                len,
+                            )
+                        };
+                        let kv = [
+                            segment(&pool.k_cache, one_kv_block),
+                            segment(&pool.v_cache, one_kv_block),
+                        ];
+                        kv.into_iter()
+                    });
+                    copy.transfer(
+                        &ops[copied_per_op.len()..],
+                        payload_per_rank,
+                        self.num_kv_blocks,
+                        segments,
+                    )?
+                };
+                if transferred > 0 {
+                    any_copied = true;
+                    copied_per_op.resize(copied_per_op.len() + transferred, payload_per_rank);
+                    continue;
+                }
+            }
             let mut host_off = 0usize;
             unsafe {
                 for pool in &self.kv_pools {
@@ -9752,6 +9955,9 @@ impl ModelForward for Qwen38FullGpuRunner {
             copied_per_op.push(host_off);
         }
 
+        if let Some(copy) = &self.peer_copy {
+            copy.finish(&self.stream)?;
+        }
         if any_copied {
             self.stream.synchronize()?;
         }
@@ -9777,6 +9983,53 @@ mod qwen38_full_tests {
     use super::*;
     use sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES;
     use sm75_loader::f16_bits_to_f32;
+
+    #[test]
+    fn q38_dense_table_slice_requires_in_order_adjacent_slots() {
+        assert_eq!(q38_dense_table_start(&[0, 1]), Some(0));
+        assert_eq!(q38_dense_table_start(&[3]), Some(3));
+        assert_eq!(q38_dense_table_start(&[2, 3]), Some(2));
+        for slots in [&[1, 0][..], &[0, 2], &[1, 1], &[-1], &[]] {
+            assert_eq!(q38_dense_table_start(slots), None);
+        }
+    }
+
+    #[test]
+    fn q38_profile_reuses_events_and_resets_phase_totals() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let stream = rt.create_stream().unwrap();
+        let mut profile = Q38PrefillProfile::new(&rt, 1).unwrap();
+        profile.begin(&stream).unwrap();
+        for phase in ["mlp", "tp_post_mlp", "mlp"] {
+            profile.mark(&stream, phase).unwrap();
+        }
+        let totals = profile.finish().unwrap();
+        assert_eq!(totals["mlp"], (2, 0.0));
+        assert_eq!(totals["tp_post_mlp"].0, 1);
+        profile.begin(&stream).unwrap();
+        profile.mark(&stream, "fa2_dcp").unwrap();
+        let totals = profile.finish().unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals["fa2_dcp"].0, 1);
+        profile.begin(&stream).unwrap();
+        for phase in [
+            "embedding",
+            "attention_projection_kv",
+            "dcp_gather",
+            "fa2_dcp",
+            "dcp_reduce",
+            "attention_remaining",
+            "attention_output",
+            "tp_nccl",
+            "tp_post_attention",
+            "mlp",
+            "tp_nccl",
+            "tp_post_mlp",
+        ] {
+            profile.mark(&stream, phase).unwrap();
+        }
+        assert_eq!(profile.finish().unwrap()["tp_nccl"].0, 2);
+    }
 
     fn assert_send_sync_model<T: ModelForward + Send + Sync>() {}
 
@@ -9878,6 +10131,46 @@ mod qwen38_full_tests {
         let full_attn_count = (0..meta.num_layers).filter(|&l| meta.is_full_attn(l)).count();
         assert_eq!(full_attn_count, 16);
         assert_eq!(meta.num_layers - full_attn_count, 48);
+    }
+
+    #[test]
+    fn q38_pool3_eviction_skips_pinned_snapshots_and_rejects_full_batch() {
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        let stream = rt.create_stream().unwrap();
+        let mut bank = Q38Pool3CheckpointBank::with_host_spill_cap(1, 1, 16, 1, 2);
+        bank.ensure_slot(&rt, &stream, 0).unwrap();
+        let spill = |bank: &mut Q38Pool3CheckpointBank, hash| {
+            bank.mark_committed_with_hash(0, 384, Some(hash));
+            bank.spill_slot_to_host(&rt, &stream, Some(hash), 0)
+                .unwrap()
+        };
+        assert!(spill(&mut bank, 1));
+        assert!(spill(&mut bank, 2));
+        assert!(bank.restore_offset_matches(0, 1, 384, true));
+        assert!(!bank.restore_offset_matches(0, 1, 320, true));
+        assert!(!bank.restore_offset_matches(0, 7, 384, true));
+        let (offset, first) = bank.host_snapshot(1).unwrap();
+        assert_eq!(offset, 384);
+        let second = bank.host_snapshot(2).unwrap().1;
+        let pin = first.upgrade().unwrap();
+        assert!(spill(&mut bank, 3));
+        assert!(second.upgrade().is_none());
+        let third = bank.host_snapshot(3).unwrap().1.upgrade().unwrap();
+        assert!(!spill(&mut bank, 4));
+        assert!(!spill(&mut bank, 1));
+        assert_eq!(bank.host_spill.len(), 2);
+        assert!(!bank.has_committed(0, -1));
+        assert!(bank
+            .restore_host_to_gpu_slot(&rt, &stream, Some(1), 0)
+            .unwrap());
+        assert!(bank.restore_offset_matches(0, 1, 384, false));
+        assert!(!bank.restore_offset_matches(0, 1, 320, false));
+        assert!(!bank.restore_offset_matches(0, 1, u32::MAX, false));
+        drop(pin);
+        assert!(spill(&mut bank, 4));
+        assert!(first.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&third), 2);
+        assert_eq!(bank.host_spill_lru, [3, 4]);
     }
 
     #[test]

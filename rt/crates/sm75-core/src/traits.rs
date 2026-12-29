@@ -80,6 +80,12 @@ pub trait ModelForward: Send + Sync {
         Ok(0)
     }
 
+    /// Identity of the exact rank-local snapshot produced by a bounded host spill.
+    /// The owner drops its token when the LRU removes or replaces the snapshot.
+    fn pool3_host_snapshot(&self, _hash: u64) -> Option<(u32, std::sync::Weak<()>)> {
+        None
+    }
+
     /// Execute scheduler-planned Pool3 recurrent checkpoint operations (`Save`, `Restore`, `Evict`)
     /// directly on this worker rank's live GDN + PLE recurrent pools.
     fn execute_pool3_ops(&mut self, _ops: &[Pool3OpKind]) -> Result<usize> {

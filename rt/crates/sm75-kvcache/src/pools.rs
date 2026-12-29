@@ -973,6 +973,15 @@ pub fn periodic_reserve_quota(capacity: usize) -> usize {
     }
 }
 
+#[derive(Debug)]
+enum HostPayload {
+    External,
+    RankLocal {
+        offset: u32,
+        owners: Vec<std::sync::Weak<()>>,
+    },
+}
+
 /// Atomic Pool 3 hybrid checkpoint store indexed by `(block_hash, layer_idx)` per state kind
 /// (`GdnSsmAndConv` vs `PleConv`, so layers carrying BOTH GDN and PLE state such as Qwen4 layer 1
 /// never overwrite each other) + sliding window index (`block_index -> Vec<BlockHash>`).
@@ -987,7 +996,7 @@ pub struct Pool3CheckpointStore {
     staged: AHashMap<BlockHash, PendingPool3Checkpoint>,
     /// Tracks blocks whose Pool 3 GDN/PLE checkpoint has been truly D2H-spilled into an external
     /// GPU runner's bounded Host-RAM spill store (`R2-03` `Pool3GpuCheckpointBank`).
-    external_host_payloads: AHashMap<BlockHash, bool>,
+    external_host_payloads: AHashMap<BlockHash, HostPayload>,
     /// Monotonic commit sequence number per block for oldest-first GPU checkpoint slot recycling.
     commit_order: AHashMap<BlockHash, u64>,
     commit_clock: u64,
@@ -1324,7 +1333,8 @@ impl Pool3CheckpointStore {
             return false;
         }
         if present {
-            self.external_host_payloads.insert(hash, true);
+            self.external_host_payloads
+                .insert(hash, HostPayload::External);
             if let Some(manifest) = self.blocks.get_mut(&hash) {
                 manifest.cpu_offloaded = true;
             }
@@ -1334,6 +1344,49 @@ impl Pool3CheckpointStore {
         true
     }
 
+    pub(crate) fn mark_local_spill(
+        &mut self,
+        hash: BlockHash,
+        ranks: usize,
+        snapshots: Vec<(u32, std::sync::Weak<()>)>,
+    ) -> bool {
+        self.external_host_payloads.remove(&hash);
+        let Some(block) = self.blocks.get_mut(&hash) else {
+            return false;
+        };
+        if ranks == 0
+            || snapshots.len() != ranks
+            || snapshots
+                .iter()
+                .any(|(offset, owner)| *offset != block.token_offset || owner.strong_count() == 0)
+        {
+            return false;
+        }
+        block.cpu_offloaded = true;
+        self.external_host_payloads.insert(
+            hash,
+            HostPayload::RankLocal {
+                offset: block.token_offset,
+                owners: snapshots.into_iter().map(|(_, owner)| owner).collect(),
+            },
+        );
+        true
+    }
+
+    // Upgrade all ranks atomically from the scheduler's perspective. A partial
+    // collection drops its strong references before trying a shorter prefix.
+    pub(crate) fn pin_local_spill(&self, hash: BlockHash, expected: u32) -> Option<Vec<Arc<()>>> {
+        match self.external_host_payloads.get(&hash) {
+            Some(HostPayload::RankLocal { offset, owners }) => {
+                if *offset != expected {
+                    return None;
+                }
+                owners.iter().map(std::sync::Weak::upgrade).collect()
+            }
+            _ => None,
+        }
+    }
+
     /// Return `true` iff `block_hash` has a committed manifest with >= 1 layer AND either:
     /// - an external GPU runner committed a real D2H host-RAM spill (`mark_external_host_payload`), OR
     /// - every committed GDN/PLE layer carries non-empty in-memory host payload bytes.
@@ -1341,13 +1394,13 @@ impl Pool3CheckpointStore {
         let Some(manifest) = self.blocks.get(&block_hash) else {
             return false;
         };
-        if self
-            .external_host_payloads
-            .get(&block_hash)
-            .copied()
-            .unwrap_or(false)
-        {
-            return true;
+        match self.external_host_payloads.get(&block_hash) {
+            Some(HostPayload::External) => return true,
+            Some(HostPayload::RankLocal { offset, owners }) => {
+                return *offset == manifest.token_offset
+                    && owners.iter().all(|o| o.strong_count() > 0);
+            }
+            None => {}
         }
         if manifest.gdn_layer_indices.is_empty() && manifest.ple_layer_indices.is_empty() {
             return false;

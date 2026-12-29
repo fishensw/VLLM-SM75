@@ -33,6 +33,8 @@ pub struct PrefixRestoreResult {
     pub restored_transfers: Vec<KvBlockTransferOp>,
 }
 
+type CheckpointProbe = Box<dyn Fn(BlockHash, u32) -> Option<Vec<Arc<()>>> + Send + Sync>;
+
 /// Top-level KV cache manager integrating decoupled 4-pool GPU storage, Radix prefix tree
 /// (GDS + Leaf-Last + `leaf_idle_seconds`), Pool 3 atomic GDN/PLE checkpoints, and
 /// `/dev/shm`-free host-pinned CPU KV offload.
@@ -49,6 +51,9 @@ pub struct KvCacheManager {
     prefix_query_tokens: u64,
     preemptions: u64,
     external_gpu_dma: bool,
+    local_spill_ranks: Option<usize>,
+    checkpoint_probe: Option<CheckpointProbe>,
+    checkpoint_leases: Vec<Arc<()>>,
     evict_staging_buf: Vec<u8>,
     restore_staging_buf: Vec<u8>,
     pending_kv_transfers: Vec<KvBlockTransferOp>,
@@ -71,6 +76,55 @@ impl std::fmt::Debug for KvCacheManager {
 }
 
 impl KvCacheManager {
+    pub fn set_shared_checkpoint_probe(&mut self, probe: CheckpointProbe) {
+        self.checkpoint_probe = Some(probe);
+    }
+
+    pub fn release_checkpoint_leases(&mut self) {
+        self.checkpoint_leases.clear();
+    }
+
+    // A foreign radix node is usable only if every KV page is committed and
+    // the exact checkpoint boundary can be pinned on all TP ranks.
+    fn extend_shared_prefix(&mut self, hashes: &[BlockHash], m: &mut crate::radix::PrefixMatch) {
+        let (Some(probe), Some(store)) = (&self.checkpoint_probe, &self.offload) else {
+            return;
+        };
+        let start = m.matched_gpu_blocks;
+        let mut end = start;
+        for &hash in &hashes[start..] {
+            if self.radix.get(hash).is_some_and(|n| n.block_id.is_some())
+                || !store.is_committed(hash)
+            {
+                break;
+            }
+            end += 1;
+        }
+        m.cpu_offload_hashes.clear();
+        m.cpu_offload_hashes.extend_from_slice(&hashes[start..end]);
+        m.matched_cpu_blocks = end - start;
+        let min = m.best_checkpoint.map_or(0, |(i, _)| i + 1);
+        for idx in (min..end).rev() {
+            let hash = hashes[idx];
+            if self.pool3.get_block(hash).is_some_and(|b| b.gpu_resident) {
+                break;
+            }
+            let Some(offset) = u32::try_from(idx + 1)
+                .ok()
+                .and_then(|n| n.checked_mul(self.logical_page_size()))
+            else {
+                continue;
+            };
+            if let Some(leases) = probe(hash, offset) {
+                self.checkpoint_leases.extend(leases);
+                self.commit_planned_pool3_checkpoint(hash, -1, offset, idx);
+                self.commit_external_pool3_host_spill(hash);
+                break;
+            }
+            self.pool3.mark_external_host_payload(hash, false);
+        }
+    }
+
     pub fn new(plan: KvCapacityPlan, offload: Option<CpuKvOffloadStore>) -> Self {
         Self::new_with_shared_offload(plan, offload.map(Arc::new))
     }
@@ -91,6 +145,9 @@ impl KvCacheManager {
             radix: RadixPrefixCache::new(),
             pool3,
             offload,
+            local_spill_ranks: None,
+            checkpoint_probe: None,
+            checkpoint_leases: Vec::new(),
             state_tier: None,
             ssd_store: None,
             ssd_coord: None,
@@ -134,6 +191,9 @@ impl KvCacheManager {
             radix: RadixPrefixCache::new(),
             pool3,
             offload,
+            local_spill_ranks: None,
+            checkpoint_probe: None,
+            checkpoint_leases: Vec::new(),
             state_tier: None,
             ssd_store: None,
             ssd_coord: None,
@@ -687,10 +747,35 @@ impl KvCacheManager {
     /// GPU -> Host-RAM D2H spill of `block_hash`'s Pool 3 GDN/PLE checkpoint during `Evict`.
     /// Only after this commit does `pool3().is_restorable_from_cpu(block_hash)` return `true`!
     pub fn commit_external_pool3_host_spill(&mut self, block_hash: BlockHash) -> bool {
-        if block_hash == 0 {
+        if block_hash == 0 || self.local_spill_ranks.is_some() {
             return false;
         }
         self.pool3.mark_external_host_payload(block_hash, true)
+    }
+
+    pub fn require_local_pool3_snapshots(&mut self, ranks: usize) {
+        self.local_spill_ranks = Some(ranks);
+    }
+
+    /// A rank-local spill is only as durable as its shortest-lived worker snapshot.
+    pub fn commit_worker_pool3_host_spill(
+        &mut self,
+        hash: BlockHash,
+        snapshots: Vec<(u32, std::sync::Weak<()>)>,
+    ) -> bool {
+        match self.local_spill_ranks {
+            Some(ranks) => hash != 0 && self.pool3.mark_local_spill(hash, ranks, snapshots),
+            None => self.commit_external_pool3_host_spill(hash),
+        }
+    }
+
+    // Premix tracks its own slab. It cannot supply a missing worker-local GDN snapshot.
+    fn can_restore_from_state_tier(&self, hash: BlockHash) -> bool {
+        self.local_spill_ranks.is_none()
+            && self
+                .state_tier
+                .as_ref()
+                .is_some_and(|t| t.is_l2_ready(hash))
     }
 
     /// Commit a pre-forward planned Pool 3 checkpoint AFTER forward succeeds, binding
@@ -1027,7 +1112,9 @@ impl KvCacheManager {
             let Some(ref offload) = self.offload else {
                 return Ok(None);
             };
-            let (sref, evicted) = offload.reserve_slot(hash, page_bytes)?;
+            let Some((sref, evicted)) = offload.reserve_external(hash, page_bytes, true)? else {
+                return Ok(None);
+            };
             (sref, evicted, false)
         } else if let Some(slice) = self.allocator.kv_block_device_ptrs(block_id)? {
             let Some(ref offload) = self.offload else {
@@ -1264,25 +1351,22 @@ impl KvCacheManager {
                 .fetch_add(query_tokens, Ordering::Relaxed);
         }
 
-        let m = self.radix.match_prefix(block_hashes);
+        let mut m = self.radix.match_prefix(block_hashes);
         let enforce_ckpt = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
 
+        if enforce_ckpt && self.external_gpu_dma && self.checkpoint_probe.is_some() {
+            self.extend_shared_prefix(block_hashes, &mut m);
+        }
         let keep_limit = if enforce_ckpt {
             let mut deepest_ckpt: Option<usize> = m.best_checkpoint.map(|(i, _)| i);
             for (idx, &h) in m.gpu_hashes.iter().enumerate() {
-                let l2_ready = self
-                    .state_tier
-                    .as_ref()
-                    .is_some_and(|t| t.is_l2_ready(h));
+                let l2_ready = self.can_restore_from_state_tier(h);
                 if self.pool3.is_restorable_from_cpu(h) || l2_ready {
                     deepest_ckpt = Some(deepest_ckpt.map_or(idx, |prev| prev.max(idx)));
                 }
             }
             for (offset, &h) in m.cpu_offload_hashes.iter().enumerate() {
-                let l2_ready = self
-                    .state_tier
-                    .as_ref()
-                    .is_some_and(|t| t.is_l2_ready(h));
+                let l2_ready = self.can_restore_from_state_tier(h);
                 if self.pool3.is_restorable_from_cpu(h) || l2_ready {
                     deepest_ckpt = Some(m.matched_gpu_blocks + offset);
                 }
@@ -1466,7 +1550,7 @@ impl KvCacheManager {
                     let Ok(bid) = self.allocate_block_with_eviction() else {
                         break;
                     };
-                    let Some(sref) = self.offload.as_ref().and_then(|o| o.slot_ref(cpu_hash))
+                    let Some(sref) = self.offload.as_ref().and_then(|o| o.pin_restore(cpu_hash))
                     else {
                         self.allocator.free_kv_block(bid);
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
@@ -1620,25 +1704,36 @@ impl KvCacheManager {
             for idx in (min_host_ckpt_idx..matched_hashes.len()).rev() {
                 let h = matched_hashes[idx];
                 if let Some(b) = self.pool3.get_block(h) {
-                    let l2_ready = self
-                        .state_tier
-                        .as_ref()
-                        .is_some_and(|t| t.is_l2_ready(h));
+                    let l2_ready = self.can_restore_from_state_tier(h);
                     if (!b.gpu_resident || b.ckpt_slot < 0)
                         && (self.pool3.has_host_payload(h) || l2_ready)
                     {
+                        let leases = if self.local_spill_ranks.is_some() {
+                            let expected =
+                                (idx + 1).saturating_mul(self.logical_page_size() as usize);
+                            if b.token_offset as usize != expected {
+                                continue;
+                            }
+                            let Some(pins) = self.pool3.pin_local_spill(h, b.token_offset) else {
+                                continue;
+                            };
+                            pins
+                        } else {
+                            Vec::new()
+                        };
                         target_host_ckpt = Some((
                             idx,
                             h,
                             b.token_offset,
                             b.gdn_layer_indices.clone(),
                             b.ple_layer_indices.clone(),
+                            leases,
                         ));
                         break;
                     }
                 }
             }
-            if let Some((idx, h, token_offset, gdn_layers, ple_layers)) = target_host_ckpt {
+            if let Some((idx, h, token_offset, gdn_layers, ple_layers, leases)) = target_host_ckpt {
                 if let Some(slot) =
                     self.alloc_or_evict_pool3_ckpt_slot_excluding(protected_ckpt_slots)
                 {
@@ -1650,6 +1745,7 @@ impl KvCacheManager {
                     if !self.external_gpu_dma {
                         self.restore_pool3_host_payload_to_gpu(h, slot)?;
                     }
+                    self.checkpoint_leases.extend(leases);
                     self.pool3.reattach_gpu_slot(h, slot);
                     self.radix.bind_checkpoint(h, slot);
                     self.pending_pool3_ops.push(Pool3CheckpointOp::Restore {
@@ -1852,6 +1948,118 @@ mod tests {
     use crate::radix::compute_block_hashes;
     use sm75_core::{KvCacheDType, ModelArch, ParallelTopology, QuantScheme, Sm75Config};
 
+    fn local_pool3_manager(slots: u32) -> KvCacheManager {
+        let cfg = Sm75Config {
+            arch: ModelArch::Qwen38Dense27B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            topology: ParallelTopology {
+                tp: 4,
+                ep: 1,
+                dcp: 1,
+                dp: 1,
+            },
+            ..Default::default()
+        };
+        let layout = KvPoolLayout::compute(&cfg, DEFAULT_PAGE_SIZE);
+        let mut plan = compute_auto_capacity(
+            &cfg,
+            layout.gdn_slot_bytes_per_rank * 2 + layout.decoupled_page_bytes * 8,
+            DEFAULT_PAGE_SIZE,
+        )
+        .unwrap();
+        plan.pool3_ckpt_slots = slots;
+        let mut mgr = KvCacheManager::new(plan, None);
+        mgr.set_external_gpu_dma(true);
+        mgr.require_local_pool3_snapshots(4);
+        mgr
+    }
+
+    fn local_spill(mgr: &mut KvCacheManager, hash: u64, offset: u32) -> Vec<Arc<()>> {
+        let ranks: Vec<_> = (0..4).map(|_| Arc::new(())).collect();
+        let snapshots = ranks.iter().map(|r| (offset, Arc::downgrade(r))).collect();
+        assert!(mgr.commit_worker_pool3_host_spill(hash, snapshots));
+        ranks
+    }
+
+    #[test]
+    fn pool3_worker_lru_invalidates_stale_host_even_with_ready_l2() {
+        use crate::state_tier::{HostStateSlab, PremixStateTierManager};
+        let mut mgr = local_pool3_manager(2);
+        let ps = mgr.logical_page_size();
+        let h = 5599996713292704484;
+        let bid = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&[h], &[bid], 0, 1.0, None);
+        mgr.commit_planned_pool3_checkpoint(h, -1, ps, 0);
+        let mut tier = PremixStateTierManager::new(HostStateSlab::new_mock_cpu(1024, 1).unwrap());
+        tier.register_l1_resident(h, 0, ps, 128, 1.0, 1, false, false);
+        tier.demote_from_l1(h).unwrap().unwrap();
+        tier.write_l2_payload(h, &[7; 128]).unwrap();
+        assert!(tier.is_l2_ready(h));
+        mgr.attach_state_tier(tier);
+        assert!(!mgr.commit_external_pool3_host_spill(h));
+        let mut ranks = local_spill(&mut mgr, h, ps);
+        assert!(mgr.pool3.is_restorable_from_cpu(h));
+        ranks.pop();
+        assert!(!mgr.pool3.is_restorable_from_cpu(h));
+        let miss = mgr.match_and_restore_prefix_aligned(&[h], true).unwrap();
+        assert!(miss.block_ids.is_empty() && miss.best_checkpoint.is_none());
+        assert!(mgr.drain_pending_pool3_ops().is_empty());
+        assert!(mgr.checkpoint_leases.is_empty());
+        assert!(ranks.iter().all(|r| Arc::strong_count(r) == 1));
+        let mut proof: Vec<_> = ranks.iter().map(|r| (ps, Arc::downgrade(r))).collect();
+        assert!(!mgr.commit_worker_pool3_host_spill(h, proof.clone()));
+        proof.push((ps + 1, Arc::downgrade(&ranks[0])));
+        assert!(!mgr.commit_worker_pool3_host_spill(h, proof));
+        assert!(mgr
+            .match_and_restore_prefix_aligned(&[h], true)
+            .unwrap()
+            .block_ids
+            .is_empty());
+    }
+
+    #[test]
+    fn pool3_local_spill_batch_pins_only_selected_ranks_and_protects_gpu_slots() {
+        let mut mgr = local_pool3_manager(2);
+        let ps = mgr.logical_page_size();
+        let ids: Vec<_> = (0..3)
+            .map(|_| mgr.allocate_block_with_eviction().unwrap())
+            .collect();
+        mgr.register_computed_blocks(&[10, 11], &ids[..2], 0, 1.0, None);
+        mgr.register_computed_blocks(&[20], &ids[2..], 0, 1.0, None);
+        mgr.commit_planned_pool3_checkpoint(10, -1, ps, 0);
+        mgr.commit_planned_pool3_checkpoint(11, -1, ps * 2, 1);
+        mgr.commit_planned_pool3_checkpoint(20, -1, ps, 0);
+        let a = local_spill(&mut mgr, 10, ps);
+        drop(local_spill(&mut mgr, 11, ps * 2));
+        let b = local_spill(&mut mgr, 20, ps);
+        let first = mgr
+            .match_and_restore_prefix_aligned(&[10, 11], true)
+            .unwrap();
+        assert_eq!(first.matched_hashes, [10]);
+        let slot = first.best_checkpoint.unwrap().1;
+        let second = mgr
+            .match_and_restore_prefix_aligned_with_protected(&[20], true, &[slot])
+            .unwrap();
+        let other = second.best_checkpoint.unwrap().1;
+        assert_ne!(slot, other);
+        assert!(mgr
+            .reserve_pool3_ckpt_slot_excluding(&[slot, other])
+            .is_none());
+        let repeat = mgr
+            .match_and_restore_prefix_aligned_with_protected(&[10], true, &[slot, other])
+            .unwrap();
+        assert_eq!(repeat.best_checkpoint, Some((0, slot)));
+        assert_eq!(mgr.drain_pending_pool3_ops().len(), 2);
+        assert!(a.iter().chain(&b).all(|r| Arc::strong_count(r) == 2));
+        mgr.release_checkpoint_leases();
+        assert!(a.iter().chain(&b).all(|r| Arc::strong_count(r) == 1));
+        drop(a);
+        assert!(!mgr.pool3.has_host_payload(10));
+        assert!(mgr.pool3.is_restorable_from_cpu(10));
+    }
+
     #[test]
     fn external_dma_cpu_offload_and_pool3_host_spill_roundtrip_restores_kv_and_pool3() {
         let cfg = Sm75Config {
@@ -1881,7 +2089,10 @@ mod tests {
         let offload =
             CpuKvOffloadStore::new_mock_cpu((page_bytes as usize) * 8, page_bytes as usize)
                 .unwrap();
-        let mut mgr = KvCacheManager::new(plan, Some(offload));
+        let store = Arc::new(offload);
+        let mut peer = KvCacheManager::new_with_shared_offload(plan.clone(), Some(store.clone()));
+        peer.set_external_gpu_dma(true);
+        let mut mgr = KvCacheManager::new_with_shared_offload(plan, Some(store));
         mgr.set_external_gpu_dma(true);
         mgr.set_leaf_idle_seconds(None);
 
@@ -1947,6 +2158,21 @@ mod tests {
         }
         assert_eq!(mgr.stats().gpu_to_cpu_bytes, page_bytes * 2);
         assert!(mgr.pool3().is_restorable_from_cpu(hashes_a[1]));
+
+        let endpoint = hashes_a[1];
+        peer.set_shared_checkpoint_probe(Box::new(move |hash, offset| {
+            (hash == endpoint && offset == 64).then(|| vec![Arc::new(())])
+        }));
+        let remote = peer
+            .match_and_restore_prefix_aligned(&hashes_a, true)
+            .unwrap();
+        assert_eq!(remote.cpu_restored_blocks, 2);
+        assert_eq!(remote.best_checkpoint_hash, Some(endpoint));
+        assert_eq!(peer.checkpoint_leases.len(), 1);
+        peer.release_checkpoint_leases();
+        for op in peer.drain_pending_kv_transfers() {
+            peer.offload().unwrap().cancel_reserved_slot(op.block_hash);
+        }
 
         // 4. Re-hit Request A -> restores BOTH CPU KV blocks AND emits Pool 3 host-payload Restore!
         let restored = mgr
