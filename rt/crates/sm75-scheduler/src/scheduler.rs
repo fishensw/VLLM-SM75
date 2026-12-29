@@ -2377,12 +2377,10 @@ impl ContinuousBatchScheduler {
                         }
                     }
                 }
-                planned.unwrap_or_else(|| {
-                    if seq.ckpt_slot >= 0 {
-                        (seq.ckpt_slot, seq.ckpt_offset)
-                    } else {
-                        (-1, -1)
-                    }
+                planned.unwrap_or(if seq.ckpt_slot >= 0 {
+                    (seq.ckpt_slot, seq.ckpt_offset)
+                } else {
+                    (-1, -1)
                 })
             } else if seq.ckpt_slot >= 0 {
                 (seq.ckpt_slot, seq.ckpt_offset)
@@ -2633,11 +2631,11 @@ impl ContinuousBatchScheduler {
             Ordering::Relaxed,
         );
         let stats = kv.stats();
-        let permille = if stats.total_blocks > 0 {
-            ((stats.used_blocks * 1000) / stats.total_blocks).min(1000)
-        } else {
-            0
-        };
+        let permille = stats
+            .used_blocks
+            .saturating_mul(1000)
+            .checked_div(stats.total_blocks)
+            .map_or(0, |p| p.min(1000));
         metrics
             .kv_cache_usage_permille
             .store(permille, Ordering::Relaxed);

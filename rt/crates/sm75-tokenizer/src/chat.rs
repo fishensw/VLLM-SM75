@@ -301,7 +301,7 @@ fn tool_to_schema_value(tool: &ToolDefinition) -> serde_json::Value {
         if obj
             .get("type")
             .and_then(serde_json::Value::as_str)
-            .map_or(true, str::is_empty)
+            .is_none_or(str::is_empty)
         {
             obj.insert(
                 "type".to_string(),
@@ -344,7 +344,7 @@ fn reorder_tool_results(messages: &mut [ChatMessage]) {
                 let all_mapped = run.iter().all(|m| {
                     m.tool_call_id
                         .as_deref()
-                        .map_or(false, |id| last_tool_order.contains_key(id))
+                        .is_some_and(|id| last_tool_order.contains_key(id))
                 });
                 if all_mapped {
                     run.sort_by_key(|m| {
@@ -1484,7 +1484,7 @@ impl Qwen38ChatTemplate {
 
         let mut out = rendered.strip_prefix('\n').unwrap_or(&rendered).to_string();
         if sentinelize_user_text && !sentinel_prefix.is_empty() {
-            out.push_str("\u{E002}");
+            out.push('\u{E002}');
             out.push_str(&sentinel_prefix);
         }
         Ok(RenderedTemplateInternal {
@@ -1726,7 +1726,7 @@ fn muse_esc(value: &str) -> String {
 
 #[inline]
 fn muse_esc_header(value: &str) -> String {
-    muse_esc(value).replace('\r', " ").replace('\n', " ")
+    muse_esc(value).replace(['\r', '\n'], " ")
 }
 
 #[inline]
@@ -1827,7 +1827,7 @@ fn muse_json_truthy(val: Option<&serde_json::Value>) -> bool {
         None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
         Some(serde_json::Value::Bool(true)) => true,
         Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(serde_json::Value::Number(n)) => n.as_f64().map_or(false, |f| f != 0.0),
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
         Some(serde_json::Value::Array(a)) => !a.is_empty(),
         Some(serde_json::Value::Object(o)) => !o.is_empty(),
     }

@@ -1285,7 +1285,7 @@ fn build_spec_response(state: &ServerState) -> SpecDecodeResponse {
         enabled,
         desired_enabled: enabled,
         pending: false,
-        auth_required: cfg.api_key.as_deref().map_or(false, |k| !k.is_empty()),
+        auth_required: cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()),
     }
 }
 

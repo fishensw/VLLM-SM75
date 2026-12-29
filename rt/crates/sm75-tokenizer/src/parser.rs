@@ -83,11 +83,8 @@ pub struct ParsedDelta {
 
 impl ParsedDelta {
     pub fn is_empty(&self) -> bool {
-        self.content.as_deref().map_or(true, str::is_empty)
-            && self
-                .reasoning_content
-                .as_deref()
-                .map_or(true, str::is_empty)
+        self.content.as_deref().is_none_or(str::is_empty)
+            && self.reasoning_content.as_deref().is_none_or(str::is_empty)
             && self.tool_calls.is_empty()
     }
 
@@ -316,7 +313,7 @@ impl StreamOutputParser {
             match self.state {
                 ParserState::Normal => {
                     if self.trim_leading_after_think {
-                        let trimmed = self.pending.trim_start_matches(|c| c == '\r' || c == '\n');
+                        let trimmed = self.pending.trim_start_matches(['\r', '\n']);
                         if trimmed.is_empty() {
                             self.pending.clear();
                             break;
@@ -893,7 +890,7 @@ fn parse_atem_calls(
             || name == recipient
             || name
                 .strip_prefix(recipient)
-                .map_or(false, |rest| rest.starts_with('.'));
+                .is_some_and(|rest| rest.starts_with('.'));
         if !recipient_ok {
             return Vec::new();
         }

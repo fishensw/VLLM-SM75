@@ -276,8 +276,8 @@ pub(crate) async fn drive_anthropic_messages_sse(
         let has_text = parsed.content.as_deref().is_some_and(|s| !s.is_empty());
         let has_tools = !parsed.tool_calls.is_empty();
 
-        if has_thinking || has_text || has_tools {
-            if !send_anthropic_start_if_needed(
+        if (has_thinking || has_text || has_tools)
+            && !send_anthropic_start_if_needed(
                 &sse_tx,
                 &mut sent_message_start,
                 &ctx.message_id,
@@ -286,11 +286,10 @@ pub(crate) async fn drive_anthropic_messages_sse(
                 cached_tokens,
             )
             .await
-            {
-                telemetry.abort();
-                ctx.executor.cancel(&ctx.message_id);
-                return;
-            }
+        {
+            telemetry.abort();
+            ctx.executor.cancel(&ctx.message_id);
+            return;
         }
 
         if let Some(thinking) = parsed.reasoning_content.filter(|s| !s.is_empty()) {

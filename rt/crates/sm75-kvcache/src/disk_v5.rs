@@ -282,7 +282,7 @@ impl Drop for AlignedBuf {
 fn round_up_4k(value: u64) -> u64 {
     value
         .checked_add(K_BLOCK - 1)
-        .map_or(u64::MAX & !(K_BLOCK - 1), |v| v & !(K_BLOCK - 1))
+        .map_or(!(K_BLOCK - 1), |v| v & !(K_BLOCK - 1))
 }
 
 #[inline]
@@ -1349,7 +1349,6 @@ struct CkptRec {
     identity: String,
     family: String,
     kind: String,
-    prefix: String,
     provenance: String,
     kv_dtype: String,
     length: u32,
@@ -1878,7 +1877,6 @@ fn parse_ckpt_record(text: &str, file_inc: u64, slot: i32) -> Option<Arc<CkptRec
         identity: rec.identity.clone(),
         family: rec.family.clone(),
         kind: rec.kind.clone(),
-        prefix: rec.prefix.clone(),
         provenance: rec.provenance.clone(),
         kv_dtype: rec.kv_dtype.clone(),
         length: rec.length,

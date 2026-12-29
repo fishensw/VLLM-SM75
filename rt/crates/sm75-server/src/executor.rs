@@ -348,7 +348,7 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
                         .get(idx)
                         .copied()
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| (idx as f32) / fallback_fps);
+                        .unwrap_or((idx as f32) / fallback_fps);
                     let n_tok = estimate_muse_image_tokens_pure(frame.height, frame.width, 4096)?;
                     slices.push((ts, n_tok));
                 }
@@ -360,7 +360,7 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
                             .get(i)
                             .copied()
                             .filter(|v| v.is_finite())
-                            .unwrap_or_else(|| (i as f32) / fallback_fps)
+                            .unwrap_or((i as f32) / fallback_fps)
                     })
                     .collect();
                 if padded_ts.len() % 2 != 0 {
