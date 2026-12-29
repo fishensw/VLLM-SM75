@@ -148,6 +148,9 @@ pub struct RadixNode {
     pub hash: BlockHash,
     pub parent: Option<BlockHash>,
     pub children: Vec<BlockHash>,
+    /// Changes on page replacement, never on a hit or a pin.
+    pub page_generation: u64,
+    pub(crate) cpu_generation: Option<u64>,
     pub block_id: Option<i32>,
     pub in_cpu_offload: bool,
     pub ref_count: u32,
@@ -501,6 +504,22 @@ impl RadixPrefixCache {
         self.gds_clock
     }
 
+    pub(crate) fn bind_cpu_generation(&mut self, hash: BlockHash, tag: Option<u64>) {
+        if let Some(node) = self.nodes.get_mut(&hash) {
+            node.cpu_generation = tag;
+        }
+    }
+
+    pub(crate) fn promote_swa_page(&mut self, hash: BlockHash, bid: i32) {
+        let node = &self.nodes[&hash];
+        let generation = node.page_generation;
+        let tag = node.cpu_generation;
+        self.insert_or_touch(node.parent, hash, bid, node.recompute_cost, None);
+        let node = self.nodes.get_mut(&hash).unwrap();
+        node.page_generation = generation;
+        node.cpu_generation = tag;
+    }
+
     pub fn get(&self, hash: BlockHash) -> Option<&RadixNode> {
         self.nodes.get(&hash)
     }
@@ -537,6 +556,10 @@ impl RadixPrefixCache {
             }
             let was_gpu = node.block_id.is_some();
 
+            if node.block_id != Some(block_id) {
+                node.page_generation = now;
+                node.cpu_generation = None;
+            }
             node.block_id = Some(block_id);
             if node.parent.is_none() {
                 node.parent = safe_parent;
@@ -584,6 +607,8 @@ impl RadixPrefixCache {
             let cost = recompute_cost.max(0.1);
             let prio = compute_gds_priority(clock, cost, 1, checkpoint_slot.is_some(), false);
             let mut new_node = RadixNode {
+                page_generation: now,
+                cpu_generation: None,
                 hash,
                 parent: safe_parent,
                 children: Vec::new(),

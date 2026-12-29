@@ -327,6 +327,7 @@ pub struct Sm75Engine {
     vision_embed_cache: Arc<VisionEmbedCache>,
     islands: Vec<EngineIsland>,
     router: Arc<Mutex<DpIslandRouter>>,
+    active_prefix: Option<(String, Arc<sm75_models::peer_kv::ActiveTier>)>,
     request_routing: Arc<Mutex<HashMap<RequestId, (usize, u64)>>>,
     last_route_decision: Mutex<Option<RouteDecision>>,
     ready: AtomicBool,
@@ -536,6 +537,61 @@ impl Sm75Engine {
             VisionResidencyMode::Disabled
         };
 
+        let shared_caches = (dp > 1
+            && std::env::var("SM75_DP_SHARED_CPU_KV").as_deref() == Ok("1"))
+        .then(|| {
+            let mut caches = crate::island::IslandCaches::new(cfg.topology.tp as usize);
+            let active_mib = std::env::var("SM75_DP_ACTIVE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if (1..=1024).contains(&active_mib) && !runtime.is_mock() {
+                let tiers = (0..caches.ranks.len())
+                    .map(|rank| {
+                        let devices: Vec<_> = topology_plan
+                            .island_plans
+                            .iter()
+                            .map(|p| p.device_ids[rank])
+                            .collect();
+                        sm75_models::peer_kv::ActiveTier::allocate(
+                            &runtime,
+                            &devices,
+                            active_mib << 20,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>();
+                match tiers {
+                    Ok(tiers) => {
+                        for (rank, tier) in caches.ranks.iter_mut().zip(tiers) {
+                            rank.active = Some(tier);
+                        }
+                        tracing::info!(active_mib, "enabled active GPU prefix snapshots");
+                    }
+                    Err(err) => tracing::warn!(%err, "active GPU prefix snapshots unavailable"),
+                }
+            }
+            let mib = std::env::var("SM75_DP_PEER_KV_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if (1..=1024).contains(&mib) && cfg.cpu_kv_offload_gib > 0.0 && !runtime.is_mock() {
+                for (rank, cache) in caches.ranks.iter_mut().enumerate() {
+                    let devices: Vec<_> = topology_plan
+                        .island_plans
+                        .iter()
+                        .map(|p| p.device_ids[rank])
+                        .collect();
+                    match sm75_models::peer_kv::PeerKv::allocate(&runtime, &devices, mib << 20) {
+                        Ok(tier) => {
+                            tracing::info!(rank, ?devices, mib, "enabled peer KV backing");
+                            cache.peer = Some(tier);
+                        }
+                        Err(err) => tracing::warn!(rank, %err, "using pinned CPU KV backing"),
+                    }
+                }
+            }
+            Arc::new(caches)
+        });
         let mut islands = Vec::with_capacity(dp);
         for island_plan in &topology_plan.island_plans {
             let island = EngineIsland::start_with_resources(
@@ -549,6 +605,7 @@ impl Sm75Engine {
                 Arc::clone(&metrics),
                 Arc::clone(&spec_enabled),
                 Some(router_hooks.clone()),
+                shared_caches.clone(),
                 shared_ssd.clone(),
                 Some(Arc::clone(&vision_embed_cache)),
             )?;
@@ -567,7 +624,13 @@ impl Sm75Engine {
             island_topologies.push(domain);
         }
 
+        let active_prefix = shared_caches
+            .as_ref()
+            .and_then(|c| c.ranks.first())
+            .and_then(|rank| rank.active.clone())
+            .map(|tier| (crate::island::ssd_v5_identity_key(&cfg), tier));
         let engine = Self {
+            active_prefix,
             config: cfg,
             topology_plan,
             island_topologies,
@@ -761,6 +824,11 @@ impl Sm75Engine {
             .map(|v| v.mm_block_hashes.clone())
             .unwrap_or_default();
 
+        // Hash outside the router lock. The destination revalidates all shards.
+        let portable = vision_batch.is_none()
+            && self.active_prefix.as_ref().is_some_and(|(identity, tier)| {
+                crate::island::active_candidate(tier, identity, &prompt_tokens).is_some()
+            });
         // Fixed lock order: always acquire `request_routing` BEFORE `router` so `dispatch_request`
         // and `request_routing.insert()` execute atomically without deadlock against `island.rs`.
         let (island_idx, decision) = {
@@ -771,7 +839,8 @@ impl Sm75Engine {
                     "all DP islands are currently unhealthy".to_string(),
                 ));
             }
-            let decision = router.dispatch_request(&prompt_tokens, &mm_block_hashes);
+            let decision =
+                router.dispatch_with_snapshot(&prompt_tokens, &mm_block_hashes, portable);
             let island_idx = decision.island_id.min(self.islands.len().saturating_sub(1));
             routing.insert(req_id.clone(), (island_idx, prompt_tokens.len() as u64));
             (island_idx, decision)

@@ -184,6 +184,7 @@ pub struct KvBlockTransferOp {
 
 #[derive(Debug, Clone, Copy)]
 struct SlotRecord {
+    allocation_tick: u64,
     slot_idx: usize,
     payload_len: usize,
     last_tick: u64,
@@ -228,6 +229,7 @@ impl OffloadState {
             let old_tick = existing.last_tick;
             self.lru_order.remove(&(old_tick, hash));
             existing.payload_len = payload_len;
+            existing.allocation_tick = now;
             existing.last_tick = now;
             existing.data_ready = data_ready;
             self.lru_order.insert((now, hash));
@@ -238,6 +240,7 @@ impl OffloadState {
             self.entries.insert(
                 hash,
                 SlotRecord {
+                    allocation_tick: now,
                     slot_idx: free,
                     payload_len,
                     last_tick: now,
@@ -268,6 +271,7 @@ impl OffloadState {
         self.entries.insert(
             hash,
             SlotRecord {
+                allocation_tick: now,
                 slot_idx: removed.slot_idx,
                 payload_len,
                 last_tick: now,
@@ -511,6 +515,17 @@ impl CpuKvOffloadStore {
         hash: BlockHash,
         payload_len: usize,
     ) -> Result<(CpuOffloadSlotRef, Option<BlockHash>)> {
+        self.reserve_external(hash, payload_len, false)?
+            .ok_or_else(|| Sm75Error::Internal("missing CPU KV reservation".into()))
+    }
+
+    // A concurrent writer owns the only reservation until its DMA commits.
+    pub(crate) fn reserve_external(
+        &self,
+        hash: BlockHash,
+        payload_len: usize,
+        deduplicate: bool,
+    ) -> Result<Option<(CpuOffloadSlotRef, Option<BlockHash>)>> {
         if payload_len > self.slot_bytes {
             return Err(Sm75Error::InvalidConfig(format!(
                 "CpuKvOffloadStore reserve payload {payload_len} B > slot_bytes {} B",
@@ -519,12 +534,15 @@ impl CpuKvOffloadStore {
         }
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let mut inner = self.state.lock();
+        if deduplicate && inner.touch_existing(hash).is_some() {
+            return Ok(None);
+        }
         let (slot_idx, evicted_hash) =
             inner.alloc_or_reuse_slot(hash, payload_len, false, &self.evicted_blocks_total)?;
         if let Some(rec) = inner.entries.get_mut(&hash) {
             rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
         }
-        Ok((
+        Ok(Some((
             CpuOffloadSlotRef {
                 block_hash: hash,
                 cpu_slot_idx: slot_idx,
@@ -533,7 +551,35 @@ impl CpuKvOffloadStore {
                 stream_idx,
             },
             evicted_hash,
-        ))
+        )))
+    }
+
+    pub(crate) fn ready_generation(&self, hash: BlockHash) -> Option<u64> {
+        let state = self.state.lock();
+        let rec = state.entries.get(&hash)?;
+        rec.data_ready.then_some(rec.allocation_tick)
+    }
+
+    pub(crate) fn reservation_generation(&self, hash: BlockHash) -> Option<u64> {
+        self.state.lock().entries.get(&hash).map(|r| r.allocation_tick)
+    }
+
+    // Pin under the same lock as the readiness check. An LRU touch alone
+    // cannot protect a pointer while another island allocates slots.
+    pub(crate) fn pin_restore(&self, hash: BlockHash) -> Option<CpuOffloadSlotRef> {
+        let mut inner = self.state.lock();
+        let rec = inner.entries.get_mut(&hash)?;
+        if !rec.data_ready {
+            return None;
+        }
+        rec.in_flight_refs = rec.in_flight_refs.checked_add(1)?;
+        Some(CpuOffloadSlotRef {
+            block_hash: hash,
+            cpu_slot_idx: rec.slot_idx,
+            host_ptr_addr: self.pinned_base_addr + rec.slot_idx * self.slot_bytes,
+            byte_len: rec.payload_len,
+            stream_idx: rec.slot_idx % OFFLOAD_QOS_STREAMS,
+        })
     }
 
     /// Cancel an uncommitted external DMA reservation, decrementing `in_flight_refs` and reclaiming
@@ -620,6 +666,7 @@ impl CpuKvOffloadStore {
                 "CpuKvOffloadStore commit_restored_slot {copied_bytes} B > stored payload {payload_len} B"
             )));
         }
+        inner.clear_in_flight(hash);
         let _ = inner.touch_existing(hash);
         drop(inner);
         if copied_bytes > 0 {
@@ -1413,4 +1460,29 @@ pub fn build_replica_group_offload_stores(
         out.push((group, store));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod shared_slot_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_writers_and_concurrent_readers_share_one_pinned_slot() {
+        let store = CpuKvOffloadStore::new_mock_cpu(4096, 4096).unwrap();
+        let (slot, _) = store.reserve_external(1, 4096, true).unwrap().unwrap();
+        assert!(store.reserve_external(1, 4096, true).unwrap().is_none());
+        assert!(store.pin_restore(1).is_none());
+        store.commit_saved_slot(1, 4096).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                store.pin_restore(1).unwrap().host_ptr_addr,
+                slot.host_ptr_addr
+            );
+        }
+        for _ in 0..2 {
+            assert!(store.reserve_slot(2, 4096).is_err());
+            assert!(store.commit_restored_slot(1, 4096).unwrap());
+        }
+        assert_eq!(store.reserve_slot(2, 4096).unwrap().1, Some(1));
+    }
 }

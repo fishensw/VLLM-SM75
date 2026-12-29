@@ -24,6 +24,20 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 pub const MAX_BATCH_SEQS: u32 = 64;
+
+fn penalty_prefix(tokens: &[u32]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut recent: Vec<_> = tokens
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&token| seen.insert(token))
+        .take(sm75_core::step::QWEN4_PENALTY_CAP)
+        .collect();
+    recent.reverse();
+    recent
+}
+
 const MAX_TRACKED_MTP_SUCCESSORS: usize = 131_072;
 
 #[derive(Debug, Clone)]
@@ -136,6 +150,8 @@ struct SeqState {
     seq_id: SeqId,
     request_id: RequestId,
     prompt_token_ids: Vec<u32>,
+    replay_end: usize,
+    local_swa: bool,
     generated_token_ids: Vec<u32>,
     sampling: SamplingParams,
     mm_block_hashes: Vec<[u8; 32]>,
@@ -312,8 +328,12 @@ impl SeqState {
         self.prompt_token_ids.len() + self.generated_token_ids.len()
     }
 
+    fn prefill_end(&self) -> usize {
+        self.prompt_token_ids.len().max(self.replay_end)
+    }
+
     fn is_prefill(&self) -> bool {
-        self.num_computed_tokens < self.prompt_token_ids.len()
+        self.num_computed_tokens < self.prefill_end()
     }
 
     fn token_at(&self, pos: usize) -> u32 {
@@ -905,6 +925,7 @@ fn compute_prefill_block_hash_at(
 pub struct ContinuousBatchScheduler {
     config: Sm75Config,
     prefix_caching_enabled: bool,
+    active_snapshots: bool,
     require_pool3_checkpoint: bool,
     external_pool3_ready: bool,
     spec_enabled: bool,
@@ -944,6 +965,7 @@ impl ContinuousBatchScheduler {
         Self {
             config,
             prefix_caching_enabled: true,
+            active_snapshots: false,
             require_pool3_checkpoint: false,
             external_pool3_ready: false,
             spec_enabled,
@@ -975,6 +997,11 @@ impl ContinuousBatchScheduler {
 
     pub fn with_require_pool3_checkpoint(mut self, require: bool) -> Self {
         self.require_pool3_checkpoint = require;
+        self
+    }
+
+    pub fn with_active_snapshots(mut self, enabled: bool) -> Self {
+        self.active_snapshots = enabled;
         self
     }
 
@@ -1187,6 +1214,8 @@ impl ContinuousBatchScheduler {
         self.waiting.push_back(SeqState {
             seq_id,
             request_id: req.request_id,
+            replay_end: 0,
+            local_swa: false,
             prompt_token_ids: req.prompt_token_ids,
             generated_token_ids: Vec::new(),
             sampling: req.sampling,
@@ -1280,6 +1309,26 @@ impl ContinuousBatchScheduler {
         kv: &mut KvCacheManager,
         now_ms: u64,
     ) -> Result<ScheduleOutput> {
+        self.schedule_with_swa(kv, now_ms, None)
+    }
+
+    /// Only committed, non-final text boundaries can acquire an SWA snapshot.
+    pub fn swa_boundary(&self, id: SeqId, tokens: usize) -> Option<(&[BlockHash], &[u32])> {
+        let seq = self.running.iter().find(|s| s.seq_id == id)?;
+        (seq.num_computed_tokens == tokens && seq.mm_block_hashes.is_empty()
+            && seq.vision.is_none() && seq.generated_token_ids.is_empty())
+            .then_some((&seq.cached_block_hashes, &seq.prompt_token_ids))
+    }
+
+    /// After restoring a complete TP ring, replace only its matched logical
+    /// prefix with the exact physical Radix chain pinned by the scheduler.
+    pub fn schedule_with_swa(
+        &mut self,
+        kv: &mut KvCacheManager,
+        now_ms: u64,
+        mut restore_swa: Option<&mut dyn FnMut(&mut KvCacheManager, SeqId, &mut [BlockHash]) -> usize>,
+    ) -> Result<ScheduleOutput> {
+        let local_swa = restore_swa.is_some() && kv.capacity_plan().pool1a_swa_seq_slots > 0;
         let page_size = kv.logical_page_size() as usize;
         let max_seqs = self.config.max_num_seqs.min(MAX_BATCH_SEQS) as usize;
         let max_batched = self.config.max_num_batched_tokens.max(1) as usize;
@@ -1290,8 +1339,13 @@ impl ContinuousBatchScheduler {
             self.config.long_prefill_token_threshold as usize
         };
         let total_blocks = kv.capacity_plan().pool1_blocks as usize;
-        let ssd_active_for_snap = self.config.ssd_cache.is_enabled() || kv.ssd_store().is_some();
+        let ssd_active_for_snap =
+            local_swa || self.active_snapshots || self.config.ssd_cache.is_enabled() || kv.ssd_store().is_some();
         let supports_mid_chunk_pool3 = self.supports_mid_chunk_pool3_export(kv);
+        let snap_min = if local_swa { page_size } else {
+            self.config.ssd_cache.ssd_cache_min_context_tokens as usize
+        };
+        let snap_interval = self.config.ssd_cache.ssd_cache_interval_tokens as usize;
         let ssd_snap_prompt_end = !supports_mid_chunk_pool3;
         let is_native_mtp = self.is_native_mtp();
         let cfg_spec_k = self.config.spec_mode.num_draft_tokens();
@@ -1410,35 +1464,10 @@ impl ContinuousBatchScheduler {
                 };
                 let ple_slot = Self::alloc_min_ple_slot(kv).unwrap_or(-1);
 
-                if need_swa {
-                    // Pool 1A SWA-2048 rings cannot be reconstructed from global Radix blocks alone;
-                    // reset `num_computed_tokens = 0` to refill the fresh ring cleanly without dirty KV.
-                    seq.gdn_state_slot = gdn_slot;
-                    seq.ple_state_slot = ple_slot;
-                    seq.spec_meta = SeqSpecMeta::default();
-                    seq.block_table.clear();
-                    seq.cached_block_hashes.clear();
-                    seq.num_computed_tokens = 0;
-                    seq.cached_prompt_tokens = 0;
-                    seq.ckpt_slot = -1;
-                    seq.ckpt_offset = -1;
-
-                    let next_needed_blocks = div_ceil(1, page_size);
-                    while seq.block_table.len() < next_needed_blocks {
-                        match kv.allocate_block_with_eviction() {
-                            Ok(bid) => seq.block_table.push(bid),
-                            Err(_) => break,
-                        }
-                    }
-
-                    output.swapped_in_seqs.push(seq.seq_id);
-                    self.running.push(seq);
-                    continue;
-                }
 
                 let all_toks = seq.all_tokens_vec();
                 let prefix_limit = all_toks.len().saturating_sub(1);
-                let (hashes, mtp_meta) = if is_native_mtp {
+                let (mut hashes, mtp_meta) = if is_native_mtp {
                     let (h, _succs, meta) =
                         compute_mtp_offset_block_hashes(&all_toks, page_size, &seq.mm_block_hashes);
                     (h, meta)
@@ -1452,13 +1481,25 @@ impl ContinuousBatchScheduler {
                         SeqSpecMeta::default(),
                     )
                 };
+                let hashes = if need_swa {
+                    let limit = seq.prompt_token_ids.len().saturating_sub(1) / page_size;
+                    let count = limit.min(hashes.len());
+                    let candidates = &mut hashes[..count];
+                    let n = restore_swa.as_mut().map_or(0, |restore| {
+                        restore(kv, seq.seq_id, candidates).min(candidates.len())
+                    });
+                    kv.record_prefix_queries(candidates.len() - n);
+                    &candidates[..n]
+                } else {
+                    hashes.as_slice()
+                };
                 let protected_restore_slots: Vec<i32> = self
                     .running
                     .iter()
                     .filter_map(|s| (s.ckpt_slot >= 0).then_some(s.ckpt_slot))
                     .collect();
                 let mut restored = kv.match_and_restore_prefix_aligned_with_protected(
-                    &hashes,
+                    hashes,
                     self.require_pool3_checkpoint,
                     &protected_restore_slots,
                 )?;
@@ -1480,6 +1521,10 @@ impl ContinuousBatchScheduler {
                 seq.cached_block_hashes = restored.matched_hashes;
                 seq.num_computed_tokens =
                     (seq.cached_block_hashes.len() * page_size).min(prefix_limit);
+                if need_swa {
+                    seq.replay_end = seq.total_tokens();
+                    seq.cached_prompt_tokens = seq.num_computed_tokens as u32;
+                }
                 if let Some((blk_idx, ckpt_slot)) = restored.best_checkpoint {
                     seq.ckpt_slot = ckpt_slot;
                     seq.ckpt_offset = ((blk_idx + 1) * page_size) as i32;
@@ -1838,6 +1883,7 @@ impl ContinuousBatchScheduler {
                     seq.ple_state_slot = ple_slot;
                 }
 
+                seq.local_swa = local_swa;
                 if !seq.block_table.is_empty() && seq.num_computed_tokens > 0 {
                     // Externally preloaded KV (e.g. Muse V5 SSD restore of Pool 1B + Pool 1A SwaRing):
                     // preserve `block_table`, `num_computed_tokens`, and `cached_prompt_tokens`
@@ -1851,7 +1897,7 @@ impl ContinuousBatchScheduler {
                 } else if self.prefix_caching_enabled {
                     // Prefix cache lookup (+ automatic CPU KV restore) leaving >= 1 token to compute.
                     let prefix_limit = seq.prompt_token_ids.len().saturating_sub(1);
-                    let (prompt_hashes, mtp_meta) = if is_native_mtp {
+                    let (mut prompt_hashes, mtp_meta) = if is_native_mtp {
                         let (h, _succs, meta) = compute_mtp_offset_block_hashes(
                             &seq.prompt_token_ids,
                             page_size,
@@ -1873,8 +1919,18 @@ impl ContinuousBatchScheduler {
                         .iter()
                         .filter_map(|s| (s.ckpt_slot >= 0).then_some(s.ckpt_slot))
                         .collect();
+                    let eligible = if need_swa {
+                        restore_swa.as_mut().map_or(0, |restore| {
+                            restore(kv, seq.seq_id, &mut prompt_hashes).min(prompt_hashes.len())
+                        })
+                    } else {
+                        prompt_hashes.len()
+                    };
+                    if need_swa {
+                        kv.record_prefix_queries(prompt_hashes.len() - eligible);
+                    }
                     let mut restored = kv.match_and_restore_prefix_aligned_with_protected(
-                        &prompt_hashes,
+                        &prompt_hashes[..eligible],
                         self.require_pool3_checkpoint,
                         &protected_restore_slots,
                     )?;
@@ -1988,7 +2044,7 @@ impl ContinuousBatchScheduler {
                 let caps: Vec<(usize, usize)> = prefill_indices
                     .iter()
                     .map(|&i| {
-                        let rem = self.running[i].prompt_token_ids.len()
+                        let rem = self.running[i].prefill_end()
                             - self.running[i].num_computed_tokens;
                         (i, rem.min(prefill_budget))
                     })
@@ -2041,11 +2097,15 @@ impl ContinuousBatchScheduler {
                     if ssd_active_for_snap && feasible > 0 {
                         let snapped_end = snap_prefill_chunk_for_ssd(
                             start_pos,
-                            start_pos + feasible,
-                            self.running[i].prompt_token_ids.len(),
+                            if local_swa {
+                                (start_pos + feasible).min((start_pos / 8192 + 1) * 8192)
+                            } else {
+                                start_pos + feasible
+                            },
+                            self.running[i].prefill_end(),
                             page_size,
-                            self.config.ssd_cache.ssd_cache_min_context_tokens as usize,
-                            self.config.ssd_cache.ssd_cache_interval_tokens as usize,
+                            snap_min,
+                            snap_interval,
                             ssd_snap_prompt_end,
                         );
                         feasible = snapped_end.saturating_sub(start_pos);
@@ -2113,7 +2173,7 @@ impl ContinuousBatchScheduler {
                         let caps: Vec<(usize, usize)> = prefill_indices
                             .iter()
                             .map(|&i| {
-                                let rem = self.running[i].prompt_token_ids.len()
+                                let rem = self.running[i].prefill_end()
                                     - self.running[i].num_computed_tokens;
                                 (i, rem.min(per_seq_cap))
                             })
@@ -2163,11 +2223,15 @@ impl ContinuousBatchScheduler {
                             if ssd_active_for_snap && feasible > 0 {
                                 let snapped_end = snap_prefill_chunk_for_ssd(
                                     start_pos,
-                                    start_pos + feasible,
-                                    self.running[i].prompt_token_ids.len(),
+                                    if local_swa {
+                                        (start_pos + feasible).min((start_pos / 8192 + 1) * 8192)
+                                    } else {
+                                        start_pos + feasible
+                                    },
+                                    self.running[i].prefill_end(),
                                     page_size,
-                                    self.config.ssd_cache.ssd_cache_min_context_tokens as usize,
-                                    self.config.ssd_cache.ssd_cache_interval_tokens as usize,
+                                    snap_min,
+                                    snap_interval,
                                     ssd_snap_prompt_end,
                                 );
                                 feasible = snapped_end.saturating_sub(start_pos);
@@ -2193,7 +2257,7 @@ impl ContinuousBatchScheduler {
             .iter()
             .filter_map(|s| (s.ckpt_slot >= 0).then_some(s.ckpt_slot))
             .collect();
-        let has_ssd_store = kv.ssd_store().is_some();
+        let has_ssd_store = self.active_snapshots || kv.ssd_store().is_some();
         let ssd_min_ctx = self.config.ssd_cache.ssd_cache_min_context_tokens as usize;
         let ssd_interval = self.config.ssd_cache.ssd_cache_interval_tokens as usize;
         let ssd_interval_aligned = if page_size > 0 && ssd_interval >= page_size {
@@ -2212,7 +2276,7 @@ impl ContinuousBatchScheduler {
             let is_prefill = seq.is_prefill();
             let (prefill_start_pos, prefill_end_pos) = if is_prefill {
                 let start = seq.num_computed_tokens;
-                let end = (start + count).min(seq.prompt_token_ids.len());
+                let end = (start + count).min(seq.prefill_end());
                 (start, end)
             } else {
                 (0, 0)
@@ -2242,10 +2306,14 @@ impl ContinuousBatchScheduler {
 
             let (token_ids, start_pos, is_final_prefill_chunk, draft_token_ids) = if is_prefill {
                 let start = seq.num_computed_tokens;
-                let end = (start + count).min(seq.prompt_token_ids.len());
-                let is_final = end >= seq.prompt_token_ids.len();
+                let end = (start + count).min(seq.prefill_end());
+                let is_final = end >= seq.prefill_end();
                 (
-                    seq.prompt_token_ids[start..end].to_vec(),
+                    if end <= seq.prompt_token_ids.len() {
+                        seq.prompt_token_ids[start..end].to_vec()
+                    } else {
+                        (start..end).map(|i| seq.token_at(i)).collect()
+                    },
                     start,
                     is_final,
                     Vec::new(),
@@ -2400,6 +2468,16 @@ impl ContinuousBatchScheduler {
                 slot_mapping,
                 gdn_state_slot: seq.gdn_state_slot,
                 swa_ring_slot: -1,
+                penalty_prefix: if is_prefill
+                    && start_pos > 0
+                    && start_pos == seq.cached_prompt_tokens as usize
+                    && matches!(self.config.arch, sm75_core::ModelArch::Qwen4Moe35BA3B | sm75_core::ModelArch::MuseGlimmer15_30B)
+                    && (seq.sampling.repetition_penalty - 1.0).abs() > 1e-5
+                {
+                    penalty_prefix(&seq.prompt_token_ids[..start_pos])
+                } else {
+                    Vec::new()
+                },
                 ckpt_offset: step_ckpt_offset,
                 ckpt_slot: step_ckpt_slot,
                 prev_accepted_slot_idx,
@@ -2504,7 +2582,7 @@ impl ContinuousBatchScheduler {
             if seq.was_prefill_step {
                 seq.num_computed_tokens = (seq.num_computed_tokens
                     + seq.last_scheduled_chunk_tokens)
-                    .min(seq.prompt_token_ids.len());
+                    .min(seq.prefill_end());
                 // Clear one-shot restored prefix checkpoint after the first prefill chunk runs.
                 seq.ckpt_slot = -1;
                 seq.ckpt_offset = -1;
@@ -2705,7 +2783,19 @@ impl ContinuousBatchScheduler {
             } else {
                 &[]
             };
-            let h = compute_next_block_hash(parent, &blk_toks, mm_salt);
+            let mut h = compute_next_block_hash(parent, &blk_toks, mm_salt);
+            // A recomputed Muse page belongs to the new ring, even when
+            // another live branch has the same token prefix. Fork once at
+            // the collision; the remaining pages chain from the new key.
+            if seq.local_swa
+                && kv.radix().get(h).is_some_and(|node| node.block_id != Some(seq.block_table[blk]))
+            {
+                use std::hash::BuildHasher;
+                let branch = std::collections::hash_map::RandomState::new();
+                while kv.radix().get(h).is_some() {
+                    h = branch.hash_one((seq.seq_id, blk, h));
+                }
+            }
             seq.cached_block_hashes.push(h);
             if let Some(succ) = succ_opt {
                 mtp_lru.record(h, succ);
@@ -2832,6 +2922,73 @@ mod tests {
     };
 
     #[test]
+    fn qwen4_tool_turn_restores_256_then_replays_320() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Nvfp4,
+            max_num_seqs: 4,
+            max_model_len: 4096,
+            spec_mode: SpecMode::Off,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut kv = KvCacheManager::new(plan, None);
+        let mut sched = ContinuousBatchScheduler::new(cfg)
+            .with_require_pool3_checkpoint(true)
+            .with_external_pool3_ready(true);
+        let prompt: Vec<u32> = (1..=335).collect();
+        for (turn, len, hit) in [(0, 284, 0), (1, 335, 256), (2, 335, 320)] {
+            let seq_id = sched
+                .add_request(IncomingRequest {
+                    request_id: format!("tool-{turn}"),
+                    prompt_token_ids: prompt[..len].to_vec(),
+                    sampling: SamplingParams {
+                        max_tokens: 1,
+                        repetition_penalty: if turn == 1 { 1.2 } else { 1.0 },
+                        ..Default::default()
+                    },
+                    mm_block_hashes: Vec::new(),
+                    vision: None,
+                    vision_token_positions: Vec::new(),
+                })
+                .unwrap();
+            let out = sched.schedule(&mut kv).unwrap();
+            let step = &out.plan.sequences[0];
+            assert_eq!(out.prefix_hit_tokens as usize, hit);
+            assert_eq!(step.token_ids, prompt[hit..len]);
+            if hit > 0 {
+                assert_eq!(step.ple_prev2_tokens, prompt[hit - 2..hit]);
+                assert!(out
+                    .execution_plan
+                    .pool3_checkpoints
+                    .iter()
+                    .any(|op| matches!(
+                        op, Pool3CheckpointOp::Restore { token_offset, .. }
+                        if *token_offset as usize == hit
+                    )));
+            }
+            if turn == 1 {
+                assert_eq!(step.penalty_prefix, prompt[..hit]);
+                assert_eq!(step.ckpt_offset, 320);
+            } else {
+                assert!(step.penalty_prefix.is_empty());
+            }
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id,
+                    new_token_ids: vec![42],
+                    ..Default::default()
+                }],
+            );
+        }
+    }
+
+    #[test]
     fn long_80k_16chunk_prefill_recycles_pool3_slots_and_hits_over_99_percent_on_repeat() {
         let mut cfg = Sm75Config {
             arch: ModelArch::Qwen4Moe35BA3B,
@@ -2924,6 +3081,7 @@ mod tests {
             request_id: "long-85k-warm".to_string(),
             prompt_token_ids: prompt,
             sampling: SamplingParams {
+                repetition_penalty: 1.2,
                 max_tokens: 1,
                 ..Default::default()
             },
@@ -2934,6 +3092,10 @@ mod tests {
         let _id2 = sched.add_request(req2).unwrap();
         let warm = sched.schedule(&mut kv).unwrap();
         assert_eq!(warm.prefix_hit_tokens, 84_992);
+        assert_eq!(penalty_prefix(&[1, 2, 1, 3]), [2, 1, 3]);
+        let history = &warm.plan.sequences[0].penalty_prefix;
+        assert!(!history.is_empty());
+        assert!(history.len() <= sm75_core::step::QWEN4_PENALTY_CAP);
         assert_eq!(warm.plan.sequences[0].token_ids.len(), prompt_len - 84_992);
         assert!(warm.plan.sequences[0].token_ids.len() <= 64);
         assert_eq!(warm.plan.sequences[0].ckpt_slot, final_ckpt_slot);
@@ -4108,6 +4270,76 @@ mod tests {
             snap_prefill_chunk_for_ssd(0, 1280, 2060, 32, 2048, 98_304, true),
             1280
         );
+    }
+
+    #[test]
+    fn muse_radix_restores_only_exact_swa_boundaries() {
+        for len in [2047usize, 2048, 2049, 4161] {
+            let mut cfg = Sm75Config {
+                arch: ModelArch::MuseGlimmer15_30B,
+                quant: QuantScheme::Nvfp4Mixed,
+                kv_dtype: KvCacheDType::Fp8,
+                max_model_len: 8192,
+                max_num_seqs: 2,
+                max_num_batched_tokens: 2048,
+                spec_mode: SpecMode::Off,
+                topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+                ..Default::default()
+            };
+            cfg.normalize_and_validate().unwrap();
+            let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+            let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+            let mut kv = KvCacheManager::new(plan, None);
+            let page = kv.logical_page_size() as usize;
+            let end = (len - 1) / page * page;
+            let mut sched = ContinuousBatchScheduler::new(cfg).with_prefix_caching_enabled(true);
+            let mut prompt: Vec<u32> = (1..=len as u32).collect();
+            let mut saved = Vec::new();
+            for turn in 0..3 {
+                prompt[len - 1] += 1;
+                let id = sched.add_request(IncomingRequest {
+                    request_id: format!("muse-{turn}"),
+                    prompt_token_ids: prompt.clone(),
+                    sampling: SamplingParams { max_tokens: 1, repetition_penalty: 1.1, ..Default::default() },
+                    mm_block_hashes: Vec::new(),
+                    vision: None,
+                    vision_token_positions: Vec::new(),
+                }).unwrap();
+                let mut expected = prompt.clone();
+                let mut pos = if turn == 1 { end } else { 0 };
+                loop {
+                    let out = sched.schedule_with_swa(&mut kv, 0, Some(&mut |_, _, hashes| {
+                        if turn != 2 && !saved.is_empty() && hashes == saved { hashes.len() } else { 0 }
+                    })).unwrap();
+                    let step = &out.plan.sequences[0];
+                    if pos == end && turn != 2 {
+                        assert_eq!(step.penalty_prefix, prompt[end.saturating_sub(1024)..end]);
+                    }
+                    assert_eq!(step.token_ids, expected[pos..step.context_len as usize]);
+                    pos = step.context_len as usize;
+                    let done = pos == expected.len();
+                    sched.commit_step_outputs(&mut kv, &[SeqStepOutcome {
+                        seq_id: id,
+                        new_token_ids: if done { vec![42] } else { vec![] },
+                        ..Default::default()
+                    }]);
+                    if turn == 0 && pos == end {
+                        saved = sched.swa_boundary(id, pos).unwrap().0.to_vec();
+                        assert_eq!(saved.len() * page, end);
+                        let mut seq = sched.running.pop().unwrap();
+                        seq.generated_token_ids.extend([81, 82, 83]);
+                        expected.extend([81, 82, 83]);
+                        kv.release_sequence_blocks(&seq.cached_block_hashes, &seq.block_table);
+                        seq.block_table.clear();
+                        sched.swapped.push_back(seq);
+                    }
+                    if done { break; }
+                }
+                assert!(!saved.is_empty());
+                assert_eq!(kv.radix().get(saved[0]).unwrap().ref_count, 0);
+            }
+            assert_eq!(kv.stats().prefix_hit_tokens, 2 * end as u64);
+        }
     }
 
     #[test]

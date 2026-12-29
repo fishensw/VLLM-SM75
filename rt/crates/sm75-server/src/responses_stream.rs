@@ -165,13 +165,42 @@ async fn close_open_reasoning(
     let Some(rs) = open.take() else {
         return true;
     };
+    let part = json!({
+        "type": "summary_text",
+        "text": rs.text,
+    });
+    if !emitter
+        .emit(
+            "response.reasoning_summary_text.done",
+            json!({
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "text": rs.text,
+            }),
+        )
+        .await
+    {
+        return false;
+    }
+    if !emitter
+        .emit(
+            "response.reasoning_summary_part.done",
+            json!({
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "part": part.clone(),
+            }),
+        )
+        .await
+    {
+        return false;
+    }
     let done_item = json!({
         "id": rs.item_id,
         "type": "reasoning",
-        "summary": [{
-            "type": "summary_text",
-            "text": rs.text,
-        }],
+        "summary": [part],
     });
     if !emitter
         .emit(
@@ -350,6 +379,25 @@ pub(crate) async fn drive_responses_sse(
                     ctx.executor.cancel(&ctx.response_id);
                     return;
                 }
+                if !emitter
+                    .emit(
+                        "response.reasoning_summary_part.added",
+                        json!({
+                            "item_id": item_id,
+                            "output_index": out_idx,
+                            "summary_index": 0,
+                            "part": {
+                                "type": "summary_text",
+                                "text": "",
+                            },
+                        }),
+                    )
+                    .await
+                {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.response_id);
+                    return;
+                }
                 open_reasoning = Some(OpenReasoningItem {
                     item_id,
                     output_index: out_idx,
@@ -359,6 +407,22 @@ pub(crate) async fn drive_responses_sse(
             acc_reasoning.push_str(&reasoning);
             if let Some(rs) = open_reasoning.as_mut() {
                 rs.text.push_str(&reasoning);
+                if !emitter
+                    .emit(
+                        "response.reasoning_summary_text.delta",
+                        json!({
+                            "item_id": rs.item_id,
+                            "output_index": rs.output_index,
+                            "summary_index": 0,
+                            "delta": reasoning,
+                        }),
+                    )
+                    .await
+                {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.response_id);
+                    return;
+                }
             }
         }
 

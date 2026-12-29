@@ -5,6 +5,8 @@
 //! - Optional `SpecDrafter` (`MTP3/4`, `DFlash2-7`, `DSpark-7`) with rollback
 //! - Live `EngineMetrics` and async `TokenDelta` streaming channels.
 
+mod muse_radix;
+
 use crate::engine::BoxedTokenGrammar;
 use crate::worker::WorkerPool;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -344,6 +346,21 @@ fn resolve_external_pool3_ready_from_str(
         // real Pool 3 Save/Restore/Evict & multi-rank KV DMA end-to-end, so default to `true`
         // unless explicitly disabled via `SM75_EXTERNAL_POOL3_READY=0/false/off/no`.
         _ => true,
+    }
+}
+
+// One engine owns one model, TP layout and dtype. Slots contain all rank slices.
+pub(crate) struct IslandCaches {
+    cpu: std::sync::OnceLock<Option<Arc<CpuKvOffloadStore>>>,
+    pub ranks: Vec<crate::worker::RankCaches>,
+}
+
+impl IslandCaches {
+    pub(crate) fn new(tp: usize) -> Self {
+        Self {
+            cpu: Default::default(),
+            ranks: vec![Default::default(); tp],
+        }
     }
 }
 
@@ -745,6 +762,7 @@ impl EngineIsland {
             router_hooks,
             None,
             None,
+            None,
         )
     }
 
@@ -762,6 +780,7 @@ impl EngineIsland {
         metrics: Arc<EngineMetrics>,
         spec_enabled: Arc<AtomicBool>,
         router_hooks: Option<IslandRouterHooks>,
+        shared_caches: Option<Arc<IslandCaches>>,
         shared_ssd: Option<(Arc<V5DiskPrefixStore>, Arc<V5WriteCoordinator>)>,
         vision_embed_cache: Option<Arc<VisionEmbedCache>>,
     ) -> Result<Self> {
@@ -811,6 +830,7 @@ impl EngineIsland {
                     metrics,
                     spec_enabled,
                     router_hooks,
+                    shared_caches,
                     shared_ssd,
                     vision_embed_cache,
                     inbox_clone,
@@ -1171,6 +1191,7 @@ fn island_coordinator_main(
     metrics: Arc<EngineMetrics>,
     spec_enabled: Arc<AtomicBool>,
     router_hooks: Option<IslandRouterHooks>,
+    shared_caches: Option<Arc<IslandCaches>>,
     shared_ssd: Option<(Arc<V5DiskPrefixStore>, Arc<V5WriteCoordinator>)>,
     vision_embed_cache: Option<Arc<VisionEmbedCache>>,
     inbox: Arc<IslandInbox>,
@@ -1185,11 +1206,19 @@ fn island_coordinator_main(
     ssd_drained_flag: Arc<AtomicBool>,
     init_tx: std_mpsc::Sender<Result<IslandInitReport>>,
 ) {
+    let active_tier = shared_caches
+        .as_ref()
+        .and_then(|c| c.ranks.first())
+        .and_then(|r| r.active.clone());
     let use_real_weights = !runtime.is_mock()
         && aot.is_some()
         && is_supported_real_model(config.arch, config.quant)
         && is_real_safetensors_dir(&config.model_path);
-    let mut prefix_caching_enabled = if config.arch == ModelArch::MuseGlimmer15_30B {
+    let ring_limit = std::env::var("SM75_MUSE_RADIX_SLOTS").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(16);
+    let muse_opt_in = config.arch == ModelArch::MuseGlimmer15_30B && use_real_weights
+        && ring_limit > 0 && resolve_prefix_caching_enabled();
+    let mut prefix_caching_enabled = if config.arch == ModelArch::MuseGlimmer15_30B && !muse_opt_in {
         tracing::info!(
             island_id,
             "disabling skip-style Radix prefix caching for Muse-Glimmer Pool 1A SWA-2048 ring safety"
@@ -1207,7 +1236,7 @@ fn island_coordinator_main(
         // Real-weight path: spawn WorkerPool FIRST so all N GPUs load all real layers in parallel
         // and allocate per-rank KV pools from actual remaining `cudaMemGetInfo` free VRAM
         // (prevents OOM from pre-allocating 10 GiB on GPU 0 before weight load!).
-        let workers = match WorkerPool::spawn_with_options(
+        let workers = match WorkerPool::spawn_with_caches(
             config.clone(),
             device_ids,
             Arc::clone(&runtime),
@@ -1216,6 +1245,7 @@ fn island_coordinator_main(
             KvPoolAddrs::default(),
             real_ple_table,
             true,
+            shared_caches.as_ref().map_or(&[], |s| s.ranks.as_slice()),
         ) {
             Ok(w) => w,
             Err(err) => {
@@ -1242,14 +1272,48 @@ fn island_coordinator_main(
         };
         let startup_lines = plan.stats.vllm_compat_startup_lines();
         // Attach real `/dev/shm`-free 16 GiB pinned `CpuKvOffloadStore` for GPU eviction & restore!
-        let offload = init_cpu_kv_offload_store(island_id, &config, &runtime, offload_slot_bytes);
+        let offload = if let Some(shared) = &shared_caches {
+            let store = shared.cpu.get_or_init(|| {
+                let mut budget = config.clone();
+                budget.topology.dp = 1;
+                init_cpu_kv_offload_store(island_id, &budget, &runtime, offload_slot_bytes)
+                    .map(Arc::new)
+            });
+            if store
+                .as_ref()
+                .is_some_and(|s| s.slot_bytes() != offload_slot_bytes)
+            {
+                let _ = init_tx.send(Err(Sm75Error::InvalidConfig(
+                    "shared CPU KV requires identical rank layouts".into(),
+                )));
+                return;
+            }
+            store.clone()
+        } else {
+            init_cpu_kv_offload_store(island_id, &config, &runtime, offload_slot_bytes)
+                .map(Arc::new)
+        };
         // Logical KvCacheManager managing physical block IDs in `0..min_blocks`, Pool 3 GDN/PLE
         // atomic checkpoints, GDS/Leaf-Last Radix prefix reuse, and pinned CPU KV offload.
         // CRITICAL: Enable external GPU DMA immediately on real-weight path because real KV pools
         // live on per-rank GPU workers; this prevents falling back to synthetic metadata-only
         // `block_id.to_le_bytes()` tags or inflating `gpu_to_cpu_bytes` / `cpu_to_gpu_bytes`!
-        let mut kv = KvCacheManager::new(plan, offload);
+        let mut kv = KvCacheManager::new_with_shared_offload(plan, offload);
+        if config.arch == ModelArch::Qwen38Dense27B {
+            kv.require_local_pool3_snapshots(workers.world_size() as usize);
+        }
         kv.set_external_gpu_dma(true);
+        if config.arch == ModelArch::Qwen4Moe35BA3B {
+            if let Some(shared) = shared_caches {
+                kv.set_shared_checkpoint_probe(Box::new(move |hash, offset| {
+                    shared
+                        .ranks
+                        .iter()
+                        .map(|rank| rank.pool3.lock().ok()?.pin(hash, offset))
+                        .collect()
+                }));
+            }
+        }
         kv.set_leaf_idle_seconds(leaf_idle_seconds);
         kv.attach_metrics(Arc::clone(&metrics));
         (kv, workers, startup_lines)
@@ -1404,7 +1468,14 @@ fn island_coordinator_main(
     }
     // Attach shared L3 V5 SSD prefix store/coordinator when provided by `Sm75Engine`, or
     // initialize an island-owned store/coordinator when `EngineIsland::start` is used directly.
-    let island_owns_ssd = if let Some((store, coord)) = shared_ssd {
+    let ssd_identity_key = ssd_v5_identity_key(&config);
+    let island_owns_ssd = if ssd_identity_key.is_empty() {
+        tracing::warn!(
+            island_id,
+            "unverified model revision, disabling persistent KV reuse"
+        );
+        false
+    } else if let Some((store, coord)) = shared_ssd {
         kv.attach_ssd_v5(store, coord);
         false
     } else if config.ssd_cache.is_enabled() {
@@ -1502,7 +1573,12 @@ fn island_coordinator_main(
     if let Some(pack_status) = workers.pack_cache_status() {
         metrics.record_pack_cache_status(pack_status);
     }
-    if prefix_caching_enabled && kv.capacity_plan().pool1a_swa_seq_slots > 0 {
+    let mut rings = (muse_opt_in && kv.capacity_plan().pool1a_swa_seq_slots > 0)
+        .then(|| muse_radix::Rings::new(ring_limit));
+    if muse_opt_in && rings.is_none() {
+        prefix_caching_enabled = false;
+    }
+    if prefix_caching_enabled && kv.capacity_plan().pool1a_swa_seq_slots > 0 && rings.is_none() {
         tracing::info!(
             island_id,
             swa_ring_slots = kv.capacity_plan().pool1a_swa_seq_slots,
@@ -1513,12 +1589,12 @@ fn island_coordinator_main(
     let max_num_seqs = config.max_num_seqs.max(1) as usize;
     let idle_coalesce_env = std::env::var("SM75_IDLE_COALESCE_MS").ok();
     let ssd_drain_timeout_ms = config.ssd_cache.ssd_cache_drain_timeout_ms;
-    let ssd_identity_key = ssd_v5_identity_key(&config);
     let ssd_min_ctx = config.ssd_cache.ssd_cache_min_context_tokens;
     let ssd_interval_tokens = config.ssd_cache.ssd_cache_interval_tokens;
     let prefill_coalesce = PrefillCoalesceConfig::from_env();
     let mut scheduler = ContinuousBatchScheduler::new(config)
         .with_prefix_caching_enabled(prefix_caching_enabled)
+        .with_active_snapshots(active_tier.is_some())
         .with_require_pool3_checkpoint(require_pool3_ckpt)
         .with_external_pool3_ready(external_pool3_ready_init)
         .with_prefill_coalesce(prefill_coalesce);
@@ -1731,11 +1807,14 @@ fn island_coordinator_main(
                     let prompt_len = incoming.prompt_token_ids.len() as u32;
                     let last_token = *incoming.prompt_token_ids.last().unwrap_or(&0);
                     let sampling = incoming.sampling.clone();
-                    let ssd_active = kv.ssd_store().is_some() && prompt_len >= ssd_min_ctx;
+                    // The text checkpoint identity does not encode image or video content.
+                    let ssd_active = (active_tier.is_some() || kv.ssd_store().is_some())
+                        && incoming.mm_block_hashes.is_empty()
+                        && prompt_len >= ssd_min_ctx;
                     let ssd_prompt_tokens = ssd_active.then(|| incoming.prompt_token_ids.clone());
                     let (ssd_restored_len, restored_swa_slot, preloaded_blocks, preloaded_gdn_slot) =
                         if ssd_active && prompt_len > 1 {
-                            let existing_hit_tokens = if prefix_caching_enabled {
+                            let existing_hit_tokens = if prefix_caching_enabled && rings.is_none() {
                                 probe_radix_hit_tokens(
                                     &kv,
                                     &incoming.prompt_token_ids,
@@ -1747,6 +1826,7 @@ fn island_coordinator_main(
                                 0
                             };
                             try_restore_ssd_v5_for_request(
+                                active_tier.as_deref(),
                                 &workers,
                                 &mut kv,
                                 &metrics,
@@ -1986,7 +2066,16 @@ fn island_coordinator_main(
 
         // Schedule next continuous-batching step with monotonic clock (`pr/08` packed prefill coalesce).
         let now_ms = coord_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let mut sched_out = match scheduler.schedule_at_ms(&mut kv, now_ms) {
+        // Also retire pins left by an aborted step that never reached wait_step.
+        kv.release_checkpoint_leases();
+        let scheduled = if let Some(cache) = rings.as_mut() {
+            scheduler.schedule_with_swa(&mut kv, now_ms, Some(&mut |kv, id, hashes| {
+                cache.restore(&workers, kv, id, active_reqs.get_mut(&id), hashes)
+            }))
+        } else {
+            scheduler.schedule_at_ms(&mut kv, now_ms)
+        };
+        let mut sched_out = match scheduled {
             Ok(out) => {
                 for &preempted_id in &out.preempted_seqs {
                     if let Some(meta) = active_reqs.get_mut(&preempted_id) {
@@ -2264,13 +2353,8 @@ fn island_coordinator_main(
                 island_id,
             ) {
                 Ok(()) => {}
-                Err(Sm75Error::CapacityUnavailable(msg)) => {
-                    tracing::warn!(
-                        island_id,
-                        error = %msg,
-                        "skipping PreForward L2/L3 cache op due to CapacityUnavailable"
-                    );
-                }
+                // Optional spill failures are handled at the write site. A failed
+                // restore must never fall through to suffix-only forward.
                 Err(err) => {
                     tracing::error!(
                         island_id,
@@ -2442,7 +2526,9 @@ fn island_coordinator_main(
             }
         }
 
-        let forward_out = match workers.wait_step(inflight) {
+        let completed = workers.wait_step(inflight);
+        kv.release_checkpoint_leases();
+        let forward_out = match completed {
             Ok(out) => {
                 let ws = workers.world_size().max(1) as u64;
                 cuda_graph_captures.store(workers.total_graph_captures() / ws, Ordering::Relaxed);
@@ -2801,7 +2887,7 @@ fn island_coordinator_main(
         // (after `commit_step_outputs_with_plan` and flushing `TokenDelta`s to HTTP SSE) and
         // strictly BEFORE `execute_post_commit_worker_ops` evicts any released `pool3_ckpt_slot`.
         pending_ssd_exports.clear();
-        if kv.ssd_store().is_some() && !plan.is_pure_decode {
+        if (active_tier.is_some() || kv.ssd_store().is_some()) && !plan.is_pure_decode {
             let logical_ps = kv.logical_page_size().max(1);
             for seq in &plan.sequences {
                 if !seq.is_prefill {
@@ -2845,7 +2931,38 @@ fn island_coordinator_main(
                             is_pool3_ckpt_slot: cand.is_pool3_ckpt_slot,
                             prefix_tokens,
                         };
-                        if pending.is_pool3_ckpt_slot {
+                        if let Some(tier) = active_tier.as_ref() {
+                            let key = format!(
+                                "gpu:{island_id}:{step_epoch}:{}:{}",
+                                pending.seq_id,
+                                ssd_v5_checkpoint_key(&ssd_identity_key, &pending.prefix_tokens)
+                            );
+                            match workers.export_ssd_v5_checkpoint_with_slot_kind(
+                                &ssd_identity_key,
+                                &key,
+                                pending.export_len,
+                                false,
+                                &pending.block_ids,
+                                pending.state_slot,
+                                pending.swa_ring_slot,
+                                pending.is_pool3_ckpt_slot,
+                            ) {
+                                Ok(true) if tier.commit(&key) => tracing::info!(
+                                    island_id,
+                                    tokens = pending.export_len,
+                                    "published active GPU prefix"
+                                ),
+                                Ok(_) => {
+                                    tracing::debug!(island_id, "active GPU prefix skipped")
+                                }
+                                Err(err) => {
+                                    tracing::warn!(island_id, %err, "active GPU prefix publication failed")
+                                }
+                            }
+                        }
+                        if kv.ssd_store().is_none() {
+                            meta.ssd_last_exported_len = pending.export_len;
+                        } else if pending.is_pool3_ckpt_slot {
                             // Case 1 uses a dedicated `pool3_ckpt_slot` (guarded fail-closed by
                             // `pool3_bank.has_committed(cs, off)`). Defer until `delta.finished`
                             // so Decode ITL suffers zero D2H stall while prompt KV blocks stay pinned.
@@ -2867,6 +2984,11 @@ fn island_coordinator_main(
 
         // Commit outputs into scheduler + Radix KV cache + Pool 3 checkpoints FIRST.
         let (deltas, commit_exec_plan) = scheduler.commit_step_outputs_with_plan(&mut kv, &outcomes);
+        if let (Some(cache), Some(completed)) = (rings.as_mut(), prev_plan.as_ref()) {
+            for seq in &completed.sequences {
+                cache.capture(&workers, &kv, &scheduler, seq);
+            }
+        }
         drain_and_sync_l2_events(&mut kv, &metrics, island_id);
         let now = Instant::now();
         for delta in deltas {
@@ -3134,12 +3256,78 @@ fn island_coordinator_main(
     sync_ssd_kv_metrics(&kv, &metrics);
 }
 
-fn ssd_v5_identity_key(cfg: &Sm75Config) -> String {
+pub(crate) fn ssd_v5_identity_key(cfg: &Sm75Config) -> String {
     let raw = format!(
-        "sm75:v5:id:{:?}:{:?}:{:?}:tp{}:ep{}:dcp{}",
-        cfg.arch, cfg.quant, cfg.kv_dtype, cfg.topology.tp, cfg.topology.ep, cfg.topology.dcp
+        "sm75:v5:id:{:?}:{:?}:{:?}:tp{}:ep{}:dcp{}:{:?}:{:?}:{}",
+        cfg.arch,
+        cfg.quant,
+        cfg.kv_dtype,
+        cfg.topology.tp,
+        cfg.topology.ep,
+        cfg.topology.dcp,
+        cfg.dense_quant,
+        cfg.lm_head_quant,
+        cfg.model_path
     );
-    sha256_hex(raw.as_bytes())
+    let revision = if cfg.ssd_cache.is_enabled() {
+        let Some(revision) = v5_model_revision(std::path::Path::new(&cfg.model_path)) else {
+            // No store will be attached. Active snapshots are engine-local only.
+            return String::new();
+        };
+        revision
+    } else {
+        String::new()
+    };
+    let mut scope = format!(
+        "v5-kv-2:{raw:?}:dp{}:{:?}:{:?}:{:?}:{}:{:?}:{}:{}:{:?}:{}",
+        cfg.topology.dp,
+        cfg.model_path,
+        cfg.dense_quant,
+        cfg.lm_head_quant,
+        cfg.int8_sqnr_min_db.to_bits(),
+        cfg.moe_top_k,
+        cfg.moe_norm_calibration,
+        cfg.moe_alpha_max.to_bits(),
+        cfg.spec_mode,
+        revision,
+    );
+    for key in [
+        "SM75_RT_INT8_DECODE_W8A8",
+        "SM75_RT_TRANSPOSED_TC_MIN_M",
+        "SM75_INT8_CUBLASLT_PREFILL",
+        "SM75_DENSE_INT8_FUSED_PREFILL",
+        "SM75_QWEN4_INT8_CUBLASLT",
+        "SM75_PREFILL_HC_SP",
+        "SM75_PREFILL_PUSH_SP4",
+        "SM75_QWEN4_HC_NO_STREAM_K",
+        "SM75_QWEN4_SHARED_NO_STREAM_K",
+        "SM75_NATIVE_FP8_DENSE",
+        "SM75_PREFILL_HC_IMMA",
+        "SM75_DUAL_FP16_CACHE",
+        "SM75_KV_MODEL_REVISION",
+        "SM75_MOE_PREFILL_ACCUM",
+        "SM75_DETERMINISTIC_MOE",
+    ] {
+        scope.push_str(&format!(":{key}={:?}", std::env::var_os(key)));
+    }
+    sha256_hex(scope.as_bytes())
+}
+
+pub(crate) fn active_candidate(
+    tier: &sm75_models::peer_kv::ActiveTier,
+    identity: &str,
+    prompt: &[u32],
+) -> Option<(String, u32)> {
+    tier.candidates()
+        .into_iter()
+        .filter(|(key, len)| {
+            let n = *len as usize;
+            n > 0
+                && n < prompt.len()
+                && sm75_models::peer_kv::active_snapshot_key_parts(key)
+                    .is_some_and(|(_, digest)| digest == ssd_v5_checkpoint_key(identity, &prompt[..n]))
+        })
+        .max_by_key(|(_, len)| *len)
 }
 
 fn ssd_v5_checkpoint_key(identity_key: &str, prefix_tokens: &[u32]) -> String {
@@ -3194,6 +3382,52 @@ fn probe_radix_hit_tokens(
     (matched_blocks * logical_ps).min(u32::MAX as usize) as u32
 }
 
+// Match the loader's sorted shard inventory, with finer timestamps for in-place
+// updates. Avoid hashing multi-GiB payloads during every engine initialization.
+fn v5_model_revision(root: &std::path::Path) -> Option<String> {
+    let config = std::fs::read(root.join("config.json")).ok()?;
+    let shards = sm75_loader::collect_source_shards(root).ok()?;
+    if config.is_empty() || shards.is_empty() {
+        return None;
+    }
+    let mut manifest = sha256_hex(&config);
+    for file in ["model.safetensors.index.json", "hf_quant_config.json"] {
+        match std::fs::read(root.join(file)) {
+            Ok(bytes) => manifest.push_str(&format!(":{file}:{}", sha256_hex(&bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    for shard in shards {
+        let meta = std::fs::metadata(root.join(&shard.name)).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() != shard.size {
+            return None;
+        }
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        manifest.push_str(&format!(
+            ":{:?}:{}:{}",
+            shard.name,
+            shard.size,
+            modified.as_nanos()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            manifest.push_str(&format!(
+                ":{}:{}:{}",
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            ));
+        }
+    }
+    Some(sha256_hex(manifest.as_bytes()))
+}
+
 /// Probe the shared L3 V5 SSD store for the longest block-aligned checkpoint strictly extending
 /// past `existing_hit_tokens` (`existing_hit_tokens < row.length <= prompt_len - 1`), restore
 /// GPU KV pages + Pool 3 `state_slot` (Qwen4) and/or Pool 1A `swa_ring_slot` (Muse), and return
@@ -3202,6 +3436,7 @@ fn probe_radix_hit_tokens(
 /// Pool 3 `Save` ops.
 #[allow(clippy::too_many_arguments)]
 fn try_restore_ssd_v5_for_request(
+    tier: Option<&sm75_models::peer_kv::ActiveTier>,
     workers: &WorkerPool,
     kv: &mut KvCacheManager,
     metrics: &EngineMetrics,
@@ -3220,24 +3455,30 @@ fn try_restore_ssd_v5_for_request(
     if existing_hit_tokens >= max_len {
         return (0, None, Vec::new(), -1);
     }
-    let matched = {
-        let Some(store) = kv.ssd_store() else {
-            return (0, None, Vec::new(), -1);
-        };
-        let rows = store.list_checkpoints(Some(identity_key), None, max_len, "prefix");
-        rows.into_iter().find(|row| {
-            row.length > existing_hit_tokens
-                && row.length <= max_len
-                && row.length % logical_ps_u32 == 0
-                && row.key
-                    == ssd_v5_checkpoint_key(identity_key, &prompt_tokens[..row.length as usize])
-        })
-    };
-    let Some(row) = matched else {
+    let valid = |len: u32| len > existing_hit_tokens && len <= max_len && len % logical_ps_u32 == 0;
+    let active = tier
+        .and_then(|t| active_candidate(t, identity_key, prompt_tokens))
+        .filter(|(_, len)| valid(*len));
+    let matched = active.or_else(|| {
+        kv.ssd_store()?
+            .list_checkpoints(Some(identity_key), None, max_len, "prefix")
+            .into_iter()
+            .filter(|r| {
+                valid(r.length)
+                    && r.key
+                        == ssd_v5_checkpoint_key(identity_key, &prompt_tokens[..r.length as usize])
+            })
+            .max_by_key(|r| r.length)
+            .map(|r| (r.key, r.length))
+    });
+    let Some((key, length)) = matched else {
         return (0, None, Vec::new(), -1);
     };
-
-    let num_blocks = (row.length as usize) / logical_ps;
+    let mut from_gpu = key.starts_with("gpu:");
+    let num_blocks = (length as usize) / logical_ps;
+    if from_gpu && num_blocks as u64 > kv.allocator().free_kv_blocks() {
+        return (0, None, Vec::new(), -1);
+    }
     let mut restored_blocks: Vec<i32> = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
         match kv.allocate_block_with_eviction() {
@@ -3317,8 +3558,8 @@ fn try_restore_ssd_v5_for_request(
 
     let restored_tokens = match workers.restore_ssd_v5_checkpoint(
         identity_key,
-        &row.key,
-        row.length,
+        &key,
+        length,
         &restored_blocks,
         state_slot,
         swa_ring_slot,
@@ -3342,7 +3583,34 @@ fn try_restore_ssd_v5_for_request(
         }
     };
 
-    let aligned_restored = ((restored_tokens / logical_ps_u32) * logical_ps_u32).min(row.length);
+    // A publisher may replace a snapshot between the routing hint and
+    // acquisition. Never admit a partial TP restore.
+    let restored_tokens = if from_gpu && restored_tokens != length {
+        if let Some(digest) = sm75_models::peer_kv::active_snapshot_key_parts(&key)
+            .map(|(_, digest)| digest)
+            .filter(|digest| {
+                kv.ssd_store()
+                    .is_some_and(|store| store.has_checkpoint(digest, identity_key))
+            })
+        {
+            from_gpu = false;
+            workers
+                .restore_ssd_v5_checkpoint(
+                    identity_key,
+                    digest,
+                    length,
+                    &restored_blocks,
+                    state_slot,
+                    swa_ring_slot,
+                )
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        restored_tokens
+    };
+    let aligned_restored = ((restored_tokens / logical_ps_u32) * logical_ps_u32).min(length);
     let full_blocks = ((aligned_restored as usize) / logical_ps).min(restored_blocks.len());
     if aligned_restored > existing_hit_tokens && full_blocks > 0 {
         let kept_swa_slot = if swa_ring_slot >= 0 {
@@ -3377,16 +3645,17 @@ fn try_restore_ssd_v5_for_request(
         for &extra_bid in &restored_blocks[full_blocks..] {
             kv.free_kv_block_deferred(extra_bid, step_epoch);
         }
-        if let Some(coord) = kv.ssd_coord() {
+        if let Some(coord) = kv.ssd_coord().filter(|_| !from_gpu) {
             coord.metrics().record_hit_tokens(aligned_restored as u64);
         }
         tracing::info!(
             island_id,
             aligned_restored,
-            row_len = row.length,
+            row_len = length,
             existing_hit_tokens,
             full_blocks,
-            "restored prefix from L3 V5 SSD cache"
+            from_gpu,
+            "restored prefix checkpoint"
         );
         sync_ssd_kv_metrics(kv, metrics);
         (aligned_restored, kept_swa_slot, kept_vec, state_slot)
@@ -3599,6 +3868,7 @@ fn collect_pre_forward_pool3_restore_ops(ops: &[Pool3CheckpointOp]) -> Vec<Pool3
                 gdn_state_slot,
                 ple_state_slot,
                 ckpt_slot,
+                token_offset,
                 from_host_payload,
                 ..
             } if (*gdn_state_slot >= 0 || *from_host_payload) && *ckpt_slot >= 0 => {
@@ -3608,6 +3878,7 @@ fn collect_pre_forward_pool3_restore_ops(ops: &[Pool3CheckpointOp]) -> Vec<Pool3
                     ple_state_slot: *ple_state_slot,
                     ckpt_slot: *ckpt_slot,
                     block_hash: *block_hash,
+                    token_offset: *token_offset,
                     from_host_payload: *from_host_payload,
                 })
             }
@@ -3870,7 +4141,12 @@ fn execute_worker_kv_dma(
         let batch = &dma_ops[run_start..run_end];
         let copied = match workers.execute_kv_block_dma(batch) {
             Ok(v) => v,
-            Err(Sm75Error::CapacityUnavailable(msg)) => {
+            Err(Sm75Error::CapacityUnavailable(msg)) if matches!(dir, KvDmaDirection::GpuToCpu) => {
+                if let Some(store) = offload {
+                    for op in batch {
+                        store.cancel_reserved_slot(op.block_hash);
+                    }
+                }
                 tracing::warn!(
                     island_id,
                     error = %msg,
@@ -3882,8 +4158,14 @@ fn execute_worker_kv_dma(
             Err(err) => return Err(err),
         };
         for (op, &bytes) in batch.iter().zip(copied.iter()) {
-            if bytes == 0 {
-                continue;
+            if bytes != op.byte_len {
+                if let Some(store) = offload {
+                    store.cancel_reserved_slot(op.block_hash);
+                }
+                return Err(Sm75Error::Internal(format!(
+                    "incomplete KV DMA for slot {}: {bytes}/{} bytes",
+                    op.cpu_slot_idx, op.byte_len
+                )));
             }
             match op.direction {
                 KvDmaDirection::GpuToCpu => {
@@ -3928,7 +4210,7 @@ fn execute_pool3_evict_and_commit_spills(
     ops: &[Pool3CheckpointOp],
 ) -> Result<()> {
     for (op, block_hash) in collect_pool3_evict_ops(ops) {
-        let done = match workers.execute_pool3_ops(&[op]) {
+        let (done, snapshots) = match workers.execute_pool3_ops_with_snapshots(&[op]) {
             Ok(n) => n,
             Err(Sm75Error::CapacityUnavailable(msg)) => {
                 tracing::warn!(
@@ -3941,10 +4223,25 @@ fn execute_pool3_evict_and_commit_spills(
             Err(err) => return Err(err),
         };
         if done == 1 && block_hash != 0 && kv.external_gpu_dma() {
-            let _ = kv.commit_external_pool3_host_spill(block_hash);
+            kv.commit_worker_pool3_host_spill(block_hash, snapshots);
         }
     }
     Ok(())
+}
+
+// WorkerPool reports the minimum completed count across TP ranks. A partial
+// restore cannot be retried as a cold prefill after the suffix was scheduled.
+fn require_pool3_completion(expected: usize, result: Result<usize>) -> Result<()> {
+    match result {
+        Ok(done) if done == expected => Ok(()),
+        Ok(done) => Err(Sm75Error::Internal(format!(
+            "incomplete pre-forward Pool3 operations: {done}/{expected}"
+        ))),
+        Err(Sm75Error::CapacityUnavailable(msg)) => Err(Sm75Error::Internal(format!(
+            "required Pool3 operation unavailable: {msg}"
+        ))),
+        Err(err) => Err(err),
+    }
 }
 
 /// Execute `PreForward` KV block DMA + two-phase Pool 3 ops across all TP workers
@@ -3968,7 +4265,10 @@ fn execute_pre_forward_worker_ops(
         collect_pre_forward_pool3_restore_ops(&plan.pool3_checkpoints);
     restore_and_save_ops.extend(collect_pre_forward_pool3_save_ops(&plan.pool3_checkpoints));
     if !restore_and_save_ops.is_empty() {
-        let _ = workers.execute_pool3_ops(&restore_and_save_ops)?;
+        require_pool3_completion(
+            restore_and_save_ops.len(),
+            workers.execute_pool3_ops(&restore_and_save_ops),
+        )?;
     }
     Ok(())
 }
@@ -4095,6 +4395,22 @@ fn notify_router_finished(
 mod tests {
     use super::*;
     use sm75_core::{ModelArch, QuantScheme};
+
+    #[test]
+    fn incomplete_pool3_batch_blocks_suffix_forward() {
+        assert!(require_pool3_completion(2, Ok(2)).is_ok());
+        for result in [
+            Ok(0),
+            Ok(1),
+            Err(Sm75Error::CapacityUnavailable("rank 1".into())),
+            Err(Sm75Error::Internal("rank 2".into())),
+        ] {
+            assert!(matches!(
+                require_pool3_completion(2, result),
+                Err(Sm75Error::Internal(_))
+            ));
+        }
+    }
 
     fn make_submit(id: &str) -> IslandCommand {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -4892,6 +5208,7 @@ mod tests {
                 ple_state_slot: -1,
                 ckpt_slot: 1,
                 block_hash: 2,
+                token_offset: 128,
                 from_host_payload: true,
             },
             Pool3OpKind::Restore {
@@ -4900,6 +5217,7 @@ mod tests {
                 ple_state_slot: 2,
                 ckpt_slot: 1,
                 block_hash: 2,
+                token_offset: 128,
                 from_host_payload: false,
             },
             Pool3OpKind::Save {
@@ -5264,6 +5582,64 @@ mod tests {
             free_swa_ring_slot_for_meta(&mut kv, &mut meta);
         }
         assert_eq!(kv.allocator().free_swa_ring_slot_count(), 2);
+    }
+
+    #[test]
+    fn v5_namespace_isolates_topology_precision_and_model_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "sm75-v5-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut cfg = Sm75Config {
+            model_path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        cfg.ssd_cache.ssd_cache_dir = Some(root.to_string_lossy().into_owned());
+        assert!(ssd_v5_identity_key(&cfg).is_empty());
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        assert!(ssd_v5_identity_key(&cfg).is_empty());
+        let weights = root.join("model.safetensors");
+        std::fs::write(&weights, b"weights").unwrap();
+        let base = ssd_v5_identity_key(&cfg);
+        assert_eq!(base.len(), 64);
+        for file in ["model.safetensors.index.json", "hf_quant_config.json"] {
+            let path = root.join(file);
+            std::fs::write(&path, b"{}").unwrap();
+            assert_ne!(base, ssd_v5_identity_key(&cfg));
+            std::fs::remove_file(path).unwrap();
+        }
+        let mut restarted = cfg.clone();
+        restarted.port += 1;
+        assert_eq!(base, ssd_v5_identity_key(&restarted));
+        let mutations: [fn(&mut Sm75Config); 10] = [
+            |c| c.topology.tp += 1,
+            |c| c.topology.dp += 1,
+            |c| c.topology.ep += 1,
+            |c| c.topology.dcp += 1,
+            |c| c.kv_dtype = sm75_core::KvCacheDType::Fp16,
+            |c| c.int8_sqnr_min_db += 1.0,
+            |c| c.dense_quant = sm75_core::DenseQuantMode::Fp16,
+            |c| c.lm_head_quant = sm75_core::LmHeadQuantMode::Fp16,
+            |c| c.moe_norm_calibration = !c.moe_norm_calibration,
+            |c| c.spec_mode = SpecMode::Mtp { num_spec_tokens: 3 },
+        ];
+        for (index, mutate) in mutations.iter().enumerate() {
+            let mut changed = cfg.clone();
+            mutate(&mut changed);
+            assert_ne!(base, ssd_v5_identity_key(&changed), "mutation {index}");
+        }
+        std::fs::write(root.join("config.json"), br#"{"revision":2}"#).unwrap();
+        assert_ne!(base, ssd_v5_identity_key(&cfg));
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("replacement"), b"newfile").unwrap();
+        std::fs::rename(root.join("replacement"), &weights).unwrap();
+        assert_ne!(base, ssd_v5_identity_key(&cfg));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

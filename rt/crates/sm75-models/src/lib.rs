@@ -3,6 +3,7 @@
 
 pub mod context;
 pub mod muse_glimmer;
+pub mod peer_kv;
 pub mod qwen35;
 pub mod qwen4;
 pub mod qwen4_full;
