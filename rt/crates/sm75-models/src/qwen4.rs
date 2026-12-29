@@ -788,6 +788,15 @@ impl Qwen4ExpModel {
 }
 
 impl ModelForward for Qwen4ExpModel {
+    fn execute_pool3_ops(&mut self, ops: &[sm75_core::Pool3OpKind]) -> Result<usize> {
+        // The mock backend has no recurrent device state to transfer.
+        Ok(if self.ctx.runtime.is_mock() {
+            ops.len()
+        } else {
+            0
+        })
+    }
+
     fn geometry(&self) -> &ModelGeometry {
         &self.geometry
     }

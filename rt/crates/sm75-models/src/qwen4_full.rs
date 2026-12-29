@@ -152,10 +152,16 @@ const MAX_DECODE_GRAPH_TOKENS: usize = 64;
 const fn is_prefill_fast_token_count(total_tokens: usize) -> bool {
     total_tokens > MAX_DECODE_GRAPH_TOKENS
 }
+
+#[inline]
+fn expand_sorted_qsa_indices(has_sorted_blocks: bool, direct_flash_done: bool) -> bool {
+    has_sorted_blocks && !direct_flash_done
+}
+
 /// Maximum concurrent sequences in a decode CUDA Graph batch.
 const MAX_DECODE_GRAPH_SEQS: usize = 64;
 /// Maximum tracked unique penalty tokens uploaded per row for GPU repetition penalty.
-const MAX_GPU_PENALTY_LEN: usize = 1024;
+const MAX_GPU_PENALTY_LEN: usize = sm75_core::step::QWEN4_PENALTY_CAP;
 /// Per-rank Top-K extracted on GPU for stochastic / rep-penalty TP sampling.
 const GPU_STOCHASTIC_EXTRACT_K: usize = 64;
 /// Prefill QSA Indexer outer compressed-K tile (`4096` compressed blocks = `16,384` logical tokens).
@@ -2049,6 +2055,10 @@ impl Pool3GpuCheckpointBank {
     /// without marking the slot committed yet (prevents spilling uninitialized data if cancelled).
     fn register_slot_hash(&mut self, ckpt_slot: usize, block_hash: u64) {
         if block_hash != 0 && ckpt_slot < self.gpu_slot_hashes.len() {
+            // A reservation must not expose a recycled slot under its new hash.
+            if let Some(offset) = self.committed_offset.get_mut(ckpt_slot) {
+                *offset = None;
+            }
             self.gpu_slot_hashes[ckpt_slot] = Some(block_hash);
         }
     }
@@ -17372,7 +17382,6 @@ impl Qwen4FullGpuRunner {
                 // BQ=4 planner can consume it directly (eliminating `qsa_expand_block_indices`
                 // AND `qsa_dcp_localize_packed_i32` on Prefill!).
                 let mut d_v0220_sorted_blocks_ptr: *const i32 = std::ptr::null();
-                let mut v0220_indices_expanded = true;
                 let idx_mark = self.arena.checkpoint();
                 if let (Some(ref idxw), Some(ref comp_k_cache), Some(ref raw_k_ring)) = (
                     &w.indexer,
@@ -17750,7 +17759,6 @@ impl Qwen4FullGpuRunner {
 
                         d_v0220_sorted_blocks_ptr = d_block_indices.as_ptr() as *const i32;
                         // Defer `qsa_expand_block_indices` so direct BQ=4 sparse prefill skips it!
-                        v0220_indices_expanded = false;
                     } else {
                         // Eager Prefill & Decode (P0-4):
                         // - `seq_vis_blocks <= 512`: `qsa_topk_fast` 0-score-read fast path
@@ -18496,28 +18504,27 @@ impl Qwen4FullGpuRunner {
                     }
                 }
 
-                // Lazily expand v0.2.2.0 sorted block IDs ONLY if we fell back to legacy QSA paths!
-                if !qsa_prefill_fa2_done && !v0220_indices_expanded && !d_v0220_sorted_blocks_ptr.is_null() {
-                    let need_expand = use_local_fp16_qsa_prefill
-                        || view.max_vis > QWEN4_QSA_OUTPUT_WIDTH as i32;
-                    if need_expand {
-                        if d_indices_ptr.is_null() {
-                            let d_idx_fb =
-                                self.arena.alloc_typed::<i32>(total_tokens * idx_stride)?;
-                            d_indices_ptr = d_idx_fb.as_mut_ptr() as *mut i32;
-                        }
-                        self.aot.qsa_expand_block_indices(
-                            d_v0220_sorted_blocks_ptr,
-                            view.d_positions_i64,
-                            view.d_visible_blocks,
-                            d_indices_ptr,
-                            total_tokens as i32,
-                            block_topk,
-                            QWEN4_QSA_BLOCK_TOPK as i32,
-                            QWEN4_QSA_COMPRESS_RATIO as i32,
-                            self.stream.raw(),
-                        )?;
+                // Short cached extensions also reach paged attention (in particular NVFP4).
+                // Keep sorted blocks alive until their token indices are fully materialized.
+                if expand_sorted_qsa_indices(
+                    !d_v0220_sorted_blocks_ptr.is_null(),
+                    qsa_prefill_fa2_done,
+                ) {
+                    if d_indices_ptr.is_null() {
+                        let d_idx_fb = self.arena.alloc_typed::<i32>(total_tokens * idx_stride)?;
+                        d_indices_ptr = d_idx_fb.as_mut_ptr() as *mut i32;
                     }
+                    self.aot.qsa_expand_block_indices(
+                        d_v0220_sorted_blocks_ptr,
+                        view.d_positions_i64,
+                        view.d_visible_blocks,
+                        d_indices_ptr,
+                        total_tokens as i32,
+                        block_topk,
+                        QWEN4_QSA_BLOCK_TOPK as i32,
+                        QWEN4_QSA_COMPRESS_RATIO as i32,
+                        self.stream.raw(),
+                    )?;
                     if !defer_d_indices {
                         self.arena.restore(idx_mark);
                         qsa_exec_mark = idx_mark;
@@ -24407,6 +24414,11 @@ impl ModelForward for Qwen4FullGpuRunner {
                 }
             }
 
+            // Restore only this request's history after clearing any previous slot owner.
+            for &token in &seq.penalty_prefix {
+                self.seq_seen_tokens[slot].insert(token);
+            }
+
             // Plan mid-chunk or chunk-boundary Pool3 GDN/PLE checkpoint export when requested.
             if seq.ckpt_slot >= 0 && seq.ckpt_offset > 0 {
                 let cslot = seq.ckpt_slot as usize;
@@ -25241,6 +25253,7 @@ impl ModelForward for Qwen4FullGpuRunner {
                 }
                 Pool3OpKind::Restore {
                     seq_id,
+                    token_offset,
                     gdn_state_slot,
                     ple_state_slot,
                     ckpt_slot,
@@ -25254,7 +25267,10 @@ impl ModelForward for Qwen4FullGpuRunner {
                             *gdn_state_slot,
                             *ple_state_slot,
                             *from_host_payload,
-                        )? {
+                        )? && self
+                            .pool3_bank
+                            .has_committed(*ckpt_slot as usize, *token_offset as i32)
+                        {
                             if *gdn_state_slot >= 0 {
                                 let slot = (*gdn_state_slot as usize) % self.max_seq_slots;
                                 self.clear_non_ckpt_slot_state(slot, *seq_id)?;
@@ -28185,6 +28201,17 @@ mod tests {
     }
 
     #[test]
+    fn sorted_qsa_indices_cover_short_cached_tool_extensions() {
+        // 335 rendered tokens with a 256-token checkpoint enter the fast indexer.
+        // NVFP4 cannot consume sorted blocks through direct FP8 flash attention.
+        assert!(is_prefill_fast_token_count(335 - 256));
+        assert!(!is_prefill_fast_token_count(335 - 320));
+        assert!(expand_sorted_qsa_indices(true, false));
+        assert!(!expand_sorted_qsa_indices(true, true));
+        assert!(!expand_sorted_qsa_indices(false, false));
+    }
+
+    #[test]
     fn pool3_gpu_checkpoint_bank_enforces_max_slots_single_alloc_and_preserves_kv_gate() {
         let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
         let stream = rt.create_stream().unwrap();
@@ -28208,6 +28235,11 @@ mod tests {
         assert!(bank.has_committed(2, -1));
         assert!(!bank.has_committed(2, 8192));
 
+        bank.register_slot_hash(2, 42);
+        assert!(!bank.gpu_slot_matches_hash(2, 42));
+        bank.mark_committed(2, 320);
+        assert!(bank.gpu_slot_matches_hash(2, 42));
+        assert!(!bank.has_committed(2, 256));
         bank.evict(2);
         assert!(!bank.has_committed(2, 4096));
 

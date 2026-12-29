@@ -24,6 +24,20 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 pub const MAX_BATCH_SEQS: u32 = 64;
+
+fn penalty_prefix(tokens: &[u32]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut recent: Vec<_> = tokens
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&token| seen.insert(token))
+        .take(sm75_core::step::QWEN4_PENALTY_CAP)
+        .collect();
+    recent.reverse();
+    recent
+}
+
 const MAX_TRACKED_MTP_SUCCESSORS: usize = 131_072;
 
 #[derive(Debug, Clone)]
@@ -2400,6 +2414,16 @@ impl ContinuousBatchScheduler {
                 slot_mapping,
                 gdn_state_slot: seq.gdn_state_slot,
                 swa_ring_slot: -1,
+                penalty_prefix: if is_prefill
+                    && start_pos > 0
+                    && start_pos == seq.cached_prompt_tokens as usize
+                    && self.config.arch == sm75_core::ModelArch::Qwen4Moe35BA3B
+                    && (seq.sampling.repetition_penalty - 1.0).abs() > 1e-5
+                {
+                    penalty_prefix(&seq.prompt_token_ids[..start_pos])
+                } else {
+                    Vec::new()
+                },
                 ckpt_offset: step_ckpt_offset,
                 ckpt_slot: step_ckpt_slot,
                 prev_accepted_slot_idx,
@@ -2832,6 +2856,73 @@ mod tests {
     };
 
     #[test]
+    fn qwen4_tool_turn_restores_256_then_replays_320() {
+        let mut cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Nvfp4,
+            max_num_seqs: 4,
+            max_model_len: 4096,
+            spec_mode: SpecMode::Off,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 << 30);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut kv = KvCacheManager::new(plan, None);
+        let mut sched = ContinuousBatchScheduler::new(cfg)
+            .with_require_pool3_checkpoint(true)
+            .with_external_pool3_ready(true);
+        let prompt: Vec<u32> = (1..=335).collect();
+        for (turn, len, hit) in [(0, 284, 0), (1, 335, 256), (2, 335, 320)] {
+            let seq_id = sched
+                .add_request(IncomingRequest {
+                    request_id: format!("tool-{turn}"),
+                    prompt_token_ids: prompt[..len].to_vec(),
+                    sampling: SamplingParams {
+                        max_tokens: 1,
+                        repetition_penalty: if turn == 1 { 1.2 } else { 1.0 },
+                        ..Default::default()
+                    },
+                    mm_block_hashes: Vec::new(),
+                    vision: None,
+                    vision_token_positions: Vec::new(),
+                })
+                .unwrap();
+            let out = sched.schedule(&mut kv).unwrap();
+            let step = &out.plan.sequences[0];
+            assert_eq!(out.prefix_hit_tokens as usize, hit);
+            assert_eq!(step.token_ids, prompt[hit..len]);
+            if hit > 0 {
+                assert_eq!(step.ple_prev2_tokens, prompt[hit - 2..hit]);
+                assert!(out
+                    .execution_plan
+                    .pool3_checkpoints
+                    .iter()
+                    .any(|op| matches!(
+                        op, Pool3CheckpointOp::Restore { token_offset, .. }
+                        if *token_offset as usize == hit
+                    )));
+            }
+            if turn == 1 {
+                assert_eq!(step.penalty_prefix, prompt[..hit]);
+                assert_eq!(step.ckpt_offset, 320);
+            } else {
+                assert!(step.penalty_prefix.is_empty());
+            }
+            sched.commit_step_outputs(
+                &mut kv,
+                &[SeqStepOutcome {
+                    seq_id,
+                    new_token_ids: vec![42],
+                    ..Default::default()
+                }],
+            );
+        }
+    }
+
+    #[test]
     fn long_80k_16chunk_prefill_recycles_pool3_slots_and_hits_over_99_percent_on_repeat() {
         let mut cfg = Sm75Config {
             arch: ModelArch::Qwen4Moe35BA3B,
@@ -2924,6 +3015,7 @@ mod tests {
             request_id: "long-85k-warm".to_string(),
             prompt_token_ids: prompt,
             sampling: SamplingParams {
+                repetition_penalty: 1.2,
                 max_tokens: 1,
                 ..Default::default()
             },
@@ -2934,6 +3026,10 @@ mod tests {
         let _id2 = sched.add_request(req2).unwrap();
         let warm = sched.schedule(&mut kv).unwrap();
         assert_eq!(warm.prefix_hit_tokens, 84_992);
+        assert_eq!(penalty_prefix(&[1, 2, 1, 3]), [2, 1, 3]);
+        let history = &warm.plan.sequences[0].penalty_prefix;
+        assert!(!history.is_empty());
+        assert!(history.len() <= sm75_core::step::QWEN4_PENALTY_CAP);
         assert_eq!(warm.plan.sequences[0].token_ids.len(), prompt_len - 84_992);
         assert!(warm.plan.sequences[0].token_ids.len() <= 64);
         assert_eq!(warm.plan.sequences[0].ckpt_slot, final_ckpt_slot);
