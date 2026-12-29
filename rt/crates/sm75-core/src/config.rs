@@ -287,10 +287,10 @@ impl SsdPrefixCacheConfig {
 
 /// Pure helper parsing `SM75_VISION` value (`0|off|false|no` -> `false`, everything else -> `true`).
 pub fn parse_vision_env_value(raw: Option<&str>) -> bool {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
-        _ => true,
-    }
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// Parse `SM75_VISION` environment variable for shared CLI/planner Vision enablement.
@@ -1461,20 +1461,20 @@ impl Sm75Config {
                 self.topology.ep, self.topology.tp
             )));
         }
-        if self.topology.dcp == 0 || self.topology.tp % self.topology.dcp != 0 {
+        if self.topology.dcp == 0 || !self.topology.tp.is_multiple_of(self.topology.dcp) {
             return Err(Sm75Error::InvalidConfig(format!(
                 "topology.dcp={} must divide tp={}",
                 self.topology.dcp, self.topology.tp
             )));
         }
-        if g.num_attention_heads % self.topology.tp != 0 {
+        if !g.num_attention_heads.is_multiple_of(self.topology.tp) {
             return Err(Sm75Error::InvalidConfig(format!(
                 "num_attention_heads={} must be divisible by tp={}",
                 g.num_attention_heads, self.topology.tp
             )));
         }
         if self.arch == ModelArch::Qwen4Moe35BA3B {
-            if g.num_experts % self.topology.ep != 0 {
+            if !g.num_experts.is_multiple_of(self.topology.ep) {
                 return Err(Sm75Error::InvalidConfig(format!(
                     "topology.ep={} must divide num_experts={} for Qwen4Moe35BA3B",
                     self.topology.ep, g.num_experts

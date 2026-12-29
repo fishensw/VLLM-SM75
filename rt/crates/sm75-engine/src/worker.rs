@@ -3333,13 +3333,12 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
                 panic!("simulated rank 0 CUDA OOM panic");
             }));
-            if let Err(payload) = res {
-                poison_broadcast_state(
-                    &shared_w,
-                    1,
-                    format!("rank=0 panic: {}", format_panic_payload(payload.as_ref())),
-                );
-            }
+            let Err(payload) = res;
+            poison_broadcast_state(
+                &shared_w,
+                1,
+                format!("rank=0 panic: {}", format_panic_payload(payload.as_ref())),
+            );
         });
 
         started_rx.recv().unwrap();

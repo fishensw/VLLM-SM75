@@ -1368,11 +1368,10 @@ impl EngineMetrics {
         if let Some((sum_run, sum_wait, sum_used, sum_total)) = self.aggregated_island_gauges() {
             self.num_requests_running.store(sum_run, Ordering::Relaxed);
             self.num_requests_waiting.store(sum_wait, Ordering::Relaxed);
-            let permille = if sum_total > 0 {
-                ((sum_used.saturating_mul(1000)) / sum_total).min(1000)
-            } else {
-                0
-            };
+            let permille = sum_used
+                .saturating_mul(1000)
+                .checked_div(sum_total)
+                .map_or(0, |p| p.min(1000));
             self.kv_cache_usage_permille
                 .store(permille, Ordering::Relaxed);
         }
@@ -1986,8 +1985,7 @@ impl EngineMetrics {
         if total > 0 {
             return (cum, total, sum_us as f64 / 1e6);
         }
-        if legacy_count > 0 {
-            let mean_us = legacy_sum_us / legacy_count;
+        if let Some(mean_us) = legacy_sum_us.checked_div(legacy_count) {
             let idx = bounds.partition_point(|&b| b < mean_us);
             let mut synth = [0u64; N];
             for slot in synth.iter_mut().skip(idx) {
@@ -2286,8 +2284,8 @@ impl EngineMetrics {
             .load(Ordering::Relaxed)
             .max(ctx.num_spec_tokens as u64)
             .min(16) as usize;
-        for pos in 0..k {
-            let v = self.spec_accepted_by_pos[pos].load(Ordering::Relaxed);
+        for (pos, counter) in self.spec_accepted_by_pos.iter().enumerate().take(k) {
+            let v = counter.load(Ordering::Relaxed);
             let _ = writeln!(
                 out,
                 "vllm:spec_decode_num_accepted_tokens_per_pos_total{{engine=\"0\",model_name=\"{m}\",position=\"{pos}\"}} {v}"

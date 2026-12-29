@@ -439,9 +439,7 @@ fn parse_http_url_host(url: &str) -> Result<(String, String, Option<u16>)> {
     };
     let scheme = trimmed[..scheme_end].to_ascii_lowercase();
     let after = &trimmed[scheme_end + 3..];
-    let auth_end = after
-        .find(|c| matches!(c, '/' | '?' | '#'))
-        .unwrap_or(after.len());
+    let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
     let authority = &after[..auth_end];
     if authority.is_empty() {
         return Err(Sm75Error::Vision(format!(

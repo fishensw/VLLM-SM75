@@ -8,18 +8,13 @@ use sm75_tokenizer::{ParserKind, ToolDefinition, TOK_TOOL_CALL_END, TOK_TOOL_CAL
 use std::collections::HashSet;
 
 /// Protocol-agnostic `tool_choice` representation shared by OpenAI and Anthropic gateways.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ToolChoiceSpec {
+    #[default]
     Auto,
     None,
     Required,
     Function(String),
-}
-
-impl Default for ToolChoiceSpec {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl ToolChoiceSpec {
@@ -393,19 +388,14 @@ fn xml_param_value_with_close_expr(
                         Ok(format!("({})", alts.join(" | ")))
                     }
                 }
-                None => {
-                    if map.contains_key("properties")
-                        || map.contains_key("additionalProperties")
-                        || map.contains_key("required")
-                        || map.contains_key("items")
-                        || map.contains_key("prefixItems")
-                    {
-                        let sub = hoist_json_subrule(schema, root_defs, rule_prefix, terms, rules)?;
-                        Ok(format!("{sub} {CLOSE}"))
-                    } else {
-                        terms.xml_str = true;
-                        Ok("xml_str_end".to_string())
-                    }
+                None if map.contains_key("properties")
+                    || map.contains_key("additionalProperties")
+                    || map.contains_key("required")
+                    || map.contains_key("items")
+                    || map.contains_key("prefixItems") =>
+                {
+                    let sub = hoist_json_subrule(schema, root_defs, rule_prefix, terms, rules)?;
+                    Ok(format!("{sub} {CLOSE}"))
                 }
                 _ => {
                     terms.xml_str = true;
