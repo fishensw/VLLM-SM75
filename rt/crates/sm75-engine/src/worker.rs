@@ -533,6 +533,7 @@ struct BroadcastPayload {
     command: Option<WorkerCommand>,
     completed_ranks: usize,
     rank0_output: Option<ForwardOutput>,
+    pool3_snapshots: Vec<(u32, std::sync::Weak<()>)>,
     pool3_completed: Option<usize>,
     kv_dma_bytes_per_op: Vec<usize>,
     ssd_exported_any: bool,
@@ -586,6 +587,7 @@ impl BroadcastState {
                 command: None,
                 completed_ranks: 0,
                 rank0_output: None,
+                pool3_snapshots: Vec::new(),
                 pool3_completed: None,
                 kv_dma_bytes_per_op: Vec::new(),
                 ssd_exported_any: false,
@@ -1210,6 +1212,31 @@ impl WorkerPool {
         real_ple_table: Option<Arc<RealPleDiskTable>>,
         load_real_weights: bool,
     ) -> Result<Self> {
+        Self::spawn_with_caches(
+            config,
+            device_ids,
+            runtime,
+            aot,
+            engram_table,
+            kv_pools,
+            real_ple_table,
+            load_real_weights,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_caches(
+        config: Sm75Config,
+        device_ids: Vec<i32>,
+        runtime: Arc<CudaRuntime>,
+        aot: Option<Arc<Sm75AotLibrary>>,
+        engram_table: Option<Arc<PinnedEngramTable>>,
+        kv_pools: KvPoolAddrs,
+        real_ple_table: Option<Arc<RealPleDiskTable>>,
+        load_real_weights: bool,
+        caches: &[RankCaches],
+    ) -> Result<Self> {
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(
                 "WorkerPool requires at least 1 GPU device_id".to_string(),
@@ -1335,6 +1362,7 @@ impl WorkerPool {
             let rt_clone = Arc::clone(&runtime);
             let aot_clone = aot.clone();
             let engram_clone = engram_table.clone();
+            let rank_caches = caches.get(rank_idx).cloned();
             let ple_clone = if config.arch == ModelArch::Qwen4Moe35BA3B {
                 real_ple_table.clone()
             } else {
@@ -1355,6 +1383,7 @@ impl WorkerPool {
                     aot_clone,
                     engram_clone,
                     ple_clone,
+                    rank_caches,
                     kv_pools,
                     rank_topo,
                     intra_pix_dcp_ok,
@@ -1543,6 +1572,7 @@ impl WorkerPool {
                     slot_mapping: (4i64..(4 + toks_per_seq) as i64).collect(),
                     gdn_state_slot: if has_gdn { s as i32 } else { -1 },
                     swa_ring_slot: if has_gdn { -1 } else { s as i32 },
+                    penalty_prefix: Vec::new(),
                     ckpt_offset: -1,
                     ckpt_slot: -1,
                     prev_accepted_slot_idx: 0,
@@ -1711,8 +1741,15 @@ impl WorkerPool {
     /// Broadcast Pool3 recurrent checkpoint operations (`Save`/`Restore`/`Evict`) to all TP
     /// worker ranks in lockstep outside CUDA Graph capture.
     pub fn execute_pool3_ops(&self, ops: &[Pool3OpKind]) -> Result<usize> {
+        self.execute_pool3_ops_with_snapshots(ops).map(|r| r.0)
+    }
+
+    pub(crate) fn execute_pool3_ops_with_snapshots(
+        &self,
+        ops: &[Pool3OpKind],
+    ) -> Result<(usize, Vec<(u32, std::sync::Weak<()>)>)> {
         if ops.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         if self.shut_down.load(Ordering::Acquire) {
             return Err(Sm75Error::Internal(
@@ -1746,6 +1783,7 @@ impl WorkerPool {
 
         let next_gen = guard.generation + 1;
         guard.generation = next_gen;
+        guard.pool3_snapshots.clear();
         guard.command = Some(WorkerCommand::ExecutePool3Ops(Arc::new(ops.to_vec())));
         guard.completed_ranks = 0;
         guard.rank0_output = None;
@@ -1771,6 +1809,7 @@ impl WorkerPool {
             || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
         let aborted = guard.shutdown && guard.completed_ranks < self.shared.world_size;
         let err = guard.first_error.take();
+        let snapshots = std::mem::take(&mut guard.pool3_snapshots);
         let completed = guard.pool3_completed.take();
         guard.command = None;
         drop(guard);
@@ -1788,7 +1827,7 @@ impl WorkerPool {
                 "WorkerPool shut down during execute_pool3_ops".to_string(),
             ));
         }
-        Ok(completed.unwrap_or(0))
+        Ok((completed.unwrap_or(0), snapshots))
     }
 
     /// Broadcast physical KV block pinned-DMA transfers (`GpuToCpu`/`CpuToGpu`) to all TP ranks
@@ -2358,6 +2397,7 @@ fn worker_thread_main(
     aot: Option<Arc<Sm75AotLibrary>>,
     engram_table: Option<Arc<PinnedEngramTable>>,
     real_ple_table: Option<Arc<RealPleDiskTable>>,
+    rank_caches: Option<RankCaches>,
     kv_pools: KvPoolAddrs,
     rank_topo: RankTopologyInfo,
     intra_pix_dcp_ok: bool,
@@ -2380,6 +2420,7 @@ fn worker_thread_main(
             aot,
             engram_table,
             real_ple_table,
+            rank_caches,
             kv_pools,
             rank_topo,
             intra_pix_dcp_ok,
@@ -2418,6 +2459,7 @@ fn worker_thread_inner(
     aot: Option<Arc<Sm75AotLibrary>>,
     engram_table: Option<Arc<PinnedEngramTable>>,
     real_ple_table: Option<Arc<RealPleDiskTable>>,
+    rank_caches: Option<RankCaches>,
     kv_pools: KvPoolAddrs,
     rank_topo: RankTopologyInfo,
     intra_pix_dcp_ok: bool,
@@ -2505,6 +2547,10 @@ fn worker_thread_inner(
         dual_root_complex = rank_topo.dual_root_complex,
         "initialized worker rank topology context"
     );
+    if let Some(caches) = rank_caches {
+        ctx.shared_pool3 = Some(caches.pool3);
+        ctx.peer_kv = caches.peer;
+    }
     if let Some(engram) = engram_table {
         ctx = ctx.with_engram_table(engram);
     }
@@ -2656,6 +2702,11 @@ fn worker_thread_inner(
                 let mut guard = shared.mu.lock();
                 match res {
                     Ok(done) => {
+                        if let [Pool3OpKind::Evict { block_hash, .. }] = ops.as_slice() {
+                            if let Some(snapshot) = model.pool3_host_snapshot(*block_hash) {
+                                guard.pool3_snapshots.push(snapshot);
+                            }
+                        }
                         guard.pool3_completed = Some(match guard.pool3_completed {
                             Some(prev) => prev.min(done),
                             None => done,
@@ -3440,4 +3491,10 @@ mod tests {
         assert_eq!(domain.ranks[5].dcp_group_id, 1);
         assert_eq!(domain.ranks[5].dcp_rank, 1);
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RankCaches {
+    pub pool3: Arc<std::sync::Mutex<sm75_models::qwen4_full::Pool3HostCache>>,
+    pub peer: Option<Arc<sm75_models::peer_kv::PeerKv>>,
 }
