@@ -1121,7 +1121,7 @@ void gdn_rmsnorm_gate_general_kernel(
 // =========================================================================
 // 9. sm75_qsa_split_qgate_fp16
 // =========================================================================
-__global__ __launch_bounds__(kBlock128)
+__global__ __launch_bounds__(kBlock128, 8)
 void qsa_split_qgate_vec8_kernel(
     const uint4* __restrict__ q_gate_in,
     uint4* __restrict__ q_out,
