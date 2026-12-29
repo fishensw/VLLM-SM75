@@ -905,6 +905,7 @@ fn compute_prefill_block_hash_at(
 pub struct ContinuousBatchScheduler {
     config: Sm75Config,
     prefix_caching_enabled: bool,
+    active_snapshots: bool,
     require_pool3_checkpoint: bool,
     external_pool3_ready: bool,
     spec_enabled: bool,
@@ -944,6 +945,7 @@ impl ContinuousBatchScheduler {
         Self {
             config,
             prefix_caching_enabled: true,
+            active_snapshots: false,
             require_pool3_checkpoint: false,
             external_pool3_ready: false,
             spec_enabled,
@@ -975,6 +977,11 @@ impl ContinuousBatchScheduler {
 
     pub fn with_require_pool3_checkpoint(mut self, require: bool) -> Self {
         self.require_pool3_checkpoint = require;
+        self
+    }
+
+    pub fn with_active_snapshots(mut self, enabled: bool) -> Self {
+        self.active_snapshots = enabled;
         self
     }
 
@@ -1290,7 +1297,8 @@ impl ContinuousBatchScheduler {
             self.config.long_prefill_token_threshold as usize
         };
         let total_blocks = kv.capacity_plan().pool1_blocks as usize;
-        let ssd_active_for_snap = self.config.ssd_cache.is_enabled() || kv.ssd_store().is_some();
+        let ssd_active_for_snap =
+            self.active_snapshots || self.config.ssd_cache.is_enabled() || kv.ssd_store().is_some();
         let supports_mid_chunk_pool3 = self.supports_mid_chunk_pool3_export(kv);
         let ssd_snap_prompt_end = !supports_mid_chunk_pool3;
         let is_native_mtp = self.is_native_mtp();
@@ -2193,7 +2201,7 @@ impl ContinuousBatchScheduler {
             .iter()
             .filter_map(|s| (s.ckpt_slot >= 0).then_some(s.ckpt_slot))
             .collect();
-        let has_ssd_store = kv.ssd_store().is_some();
+        let has_ssd_store = self.active_snapshots || kv.ssd_store().is_some();
         let ssd_min_ctx = self.config.ssd_cache.ssd_cache_min_context_tokens as usize;
         let ssd_interval = self.config.ssd_cache.ssd_cache_interval_tokens as usize;
         let ssd_interval_aligned = if page_size > 0 && ssd_interval >= page_size {

@@ -422,7 +422,7 @@ impl DpIslandRouter {
             return self.single_island_decision();
         }
         let hashes = compute_block_hashes(token_ids, self.page_size, mm_block_hashes);
-        self.route_with_hashes(&hashes, token_ids.len())
+        self.route_with_hashes(&hashes, token_ids.len(), false)
     }
 
     fn single_island_decision(&self) -> RouteDecision {
@@ -443,7 +443,12 @@ impl DpIslandRouter {
         }
     }
 
-    fn route_with_hashes(&self, hashes: &[BlockHash], token_count: usize) -> RouteDecision {
+    fn route_with_hashes(
+        &self,
+        hashes: &[BlockHash],
+        token_count: usize,
+        portable: bool,
+    ) -> RouteDecision {
         if self.islands.len() == 1 {
             return self.single_island_decision();
         }
@@ -481,7 +486,13 @@ impl DpIslandRouter {
             (min_a, min_q)
         };
 
-        let active_gap = self.max_active_imbalance.max(1);
+        // A transferable checkpoint can be consumed on an idle island without
+        // interrupting the island already decoding its source request.
+        let active_gap = if portable {
+            1
+        } else {
+            self.max_active_imbalance.max(1)
+        };
         let tie_seed = hashes.first().copied().unwrap_or(token_count as u64);
         let preferred = (tie_seed as usize) % self.islands.len();
 
@@ -634,6 +645,15 @@ impl DpIslandRouter {
         token_ids: &[u32],
         mm_block_hashes: &[[u8; 32]],
     ) -> RouteDecision {
+        self.dispatch_with_snapshot(token_ids, mm_block_hashes, false)
+    }
+
+    pub fn dispatch_with_snapshot(
+        &mut self,
+        token_ids: &[u32],
+        mm_block_hashes: &[[u8; 32]],
+        portable: bool,
+    ) -> RouteDecision {
         if self.islands.len() == 1 {
             let decision = self.single_island_decision();
             self.on_request_dispatched(0, token_ids.len() as u64, &[]);
@@ -641,7 +661,7 @@ impl DpIslandRouter {
         }
 
         let hashes = compute_block_hashes(token_ids, self.page_size, mm_block_hashes);
-        let decision = self.route_with_hashes(&hashes, token_ids.len());
+        let decision = self.route_with_hashes(&hashes, token_ids.len(), portable);
         self.on_request_dispatched(decision.island_id, token_ids.len() as u64, &hashes);
         if decision.prefix_affinity_hit {
             self.total_prefix_hits = self.total_prefix_hits.saturating_add(1);
@@ -759,6 +779,22 @@ fn count_contiguous_prefix_blocks(isl: &IslandState, hashes: &[BlockHash]) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_prefix_uses_idle_healthy_peer_only() {
+        let mut router = DpIslandRouter::dp2_default();
+        let input = vec![7; 4096];
+        let source = router.dispatch_request(&input, &[]).island_id;
+        router.update_island_telemetry(source, 1, 0, 0.1);
+        assert_eq!(router.route_request(&input, &[]).island_id, source);
+        let dest = router.dispatch_with_snapshot(&input, &[], true).island_id;
+        assert_ne!(dest, source);
+        router.set_island_healthy(dest, false);
+        assert_eq!(
+            router.dispatch_with_snapshot(&input, &[], true).island_id,
+            source
+        );
+    }
 
     #[test]
     fn single_island_bypass_skips_hashing_and_tracks_load() {
@@ -1051,14 +1087,14 @@ mod tests {
         // 1. Healthy prefix home is KV-saturated -> MUST report KvWatermarkOverflow, NOT UnhealthyFailover.
         router.update_island_telemetry(0, 1, 128, 0.95);
         router.update_island_telemetry(1, 1, 128, 0.20);
-        let d_kv = router.route_with_hashes(&shared, 128);
+        let d_kv = router.route_with_hashes(&shared, 128, false);
         assert_eq!(d_kv.island_id, 1);
         assert_eq!(d_kv.reason, RouteReason::KvWatermarkOverflow);
 
         // 2. Healthy prefix home is active-load overloaded -> MUST report ActiveLoadOverflow, NOT UnhealthyFailover.
         router.update_island_telemetry(0, 3, 128, 0.20);
         router.update_island_telemetry(1, 1, 128, 0.20);
-        let d_load = router.route_with_hashes(&shared, 128);
+        let d_load = router.route_with_hashes(&shared, 128, false);
         assert_eq!(d_load.island_id, 1);
         assert_eq!(d_load.reason, RouteReason::ActiveLoadOverflow);
 
@@ -1066,7 +1102,7 @@ mod tests {
         let longer = vec![101u64, 102, 103, 104, 105, 106];
         router.on_request_dispatched(2, 192, &longer);
         router.update_island_telemetry(0, 1, 128, 0.20);
-        let d_fail = router.route_with_hashes(&longer, 192);
+        let d_fail = router.route_with_hashes(&longer, 192, false);
         assert_eq!(d_fail.reason, RouteReason::UnhealthyFailover);
     }
 }
