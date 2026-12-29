@@ -80,6 +80,12 @@ pub trait ModelForward: Send + Sync {
         Ok(0)
     }
 
+    /// Identity of the exact rank-local snapshot produced by a bounded host spill.
+    /// The owner drops its token when the LRU removes or replaces the snapshot.
+    fn pool3_host_snapshot(&self, _hash: u64) -> Option<(u32, std::sync::Weak<()>)> {
+        None
+    }
+
     /// Execute scheduler-planned Pool3 recurrent checkpoint operations (`Save`, `Restore`, `Evict`)
     /// directly on this worker rank's live GDN + PLE recurrent pools.
     fn execute_pool3_ops(&mut self, _ops: &[Pool3OpKind]) -> Result<usize> {
@@ -119,6 +125,21 @@ pub trait ModelForward: Send + Sync {
         Ok(())
     }
 
+    /// Publish an immutable device snapshot or pull it from a peer on this rank.
+    #[allow(clippy::too_many_arguments)]
+    fn active_prefix(
+        &mut self,
+        _key: &str,
+        _tokens: u32,
+        _blocks: &[i32],
+        _slot: i32,
+        _swa: i32,
+        _checkpoint: bool,
+        _publish: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Persist a non-blocking L3 V5 SSD prefix checkpoint from live GPU KV + Pool 2/3/4 (Qwen4)
     /// or Pool 1B Global leader-only + Pool 1A SWA-2048 ring (Muse) on this rank.
     /// Returns `Ok(true)` if admitted to the background write coordinator, `Ok(false)` if skipped.
@@ -132,6 +153,17 @@ pub trait ModelForward: Send + Sync {
         _block_ids: &[i32],
         _state_slot: i32,
         _swa_ring_slot: i32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Transfer one rank's immutable SWA boundary. A short or unsupported transfer is a miss.
+    fn transfer_swa_boundary(
+        &mut self,
+        _slot: i32,
+        _tokens: usize,
+        _payload: &std::sync::OnceLock<Vec<u8>>,
+        _save: bool,
     ) -> Result<bool> {
         Ok(false)
     }

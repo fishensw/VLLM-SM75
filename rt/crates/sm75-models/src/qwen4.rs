@@ -757,16 +757,19 @@ impl Qwen4ExpModel {
             .ctx
             .weight_ptr(&format!("{layer_prefix}.post_attention_layernorm.weight"))
             .unwrap_or(std::ptr::null());
-        let (used_p2p, used_nccl) = self.ctx.collective_allreduce_residual_norm(
-            branch_buf_ptr as *const c_void,
-            residual_ptr,
-            norm_w,
-            branch_buf_ptr,
-            num_tokens,
-            hidden,
-            eps,
-            plan.is_pure_decode,
-        )?;
+        // SAFETY: Rank-local buffers cover the scheduled rows and outlive stream execution.
+        let (used_p2p, used_nccl) = unsafe {
+            self.ctx.collective_allreduce_residual_norm(
+                branch_buf_ptr as *const c_void,
+                residual_ptr,
+                norm_w,
+                branch_buf_ptr,
+                num_tokens,
+                hidden,
+                eps,
+                plan.is_pure_decode,
+            )
+        }?;
 
         // 7. HyperConnection post-mix folding branch output back into 4 residual streams.
         unsafe {
@@ -788,6 +791,15 @@ impl Qwen4ExpModel {
 }
 
 impl ModelForward for Qwen4ExpModel {
+    fn execute_pool3_ops(&mut self, ops: &[sm75_core::Pool3OpKind]) -> Result<usize> {
+        // The mock backend has no recurrent device state to transfer.
+        Ok(if self.ctx.runtime.is_mock() {
+            ops.len()
+        } else {
+            0
+        })
+    }
+
     fn geometry(&self) -> &ModelGeometry {
         &self.geometry
     }
@@ -902,16 +914,19 @@ impl ModelForward for Qwen4ExpModel {
                 res
             } else {
                 // Execute collective guard even on MockCpu so zero-NCCL capture invariant is verified!
-                let (p2p, nccl) = self.ctx.collective_allreduce_residual_norm(
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    num_tokens,
-                    self.geometry.hidden_size as i32,
-                    self.geometry.rms_norm_eps,
-                    plan.is_pure_decode,
-                )?;
+                // SAFETY: Rank-local buffers cover the scheduled rows and outlive stream execution.
+                let (p2p, nccl) = unsafe {
+                    self.ctx.collective_allreduce_residual_norm(
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        num_tokens,
+                        self.geometry.hidden_size as i32,
+                        self.geometry.rms_norm_eps,
+                        plan.is_pure_decode,
+                    )
+                }?;
                 (p2p, nccl, is_qsa && dcp > 1)
             };
 
