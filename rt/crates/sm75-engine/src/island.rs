@@ -1404,7 +1404,14 @@ fn island_coordinator_main(
     }
     // Attach shared L3 V5 SSD prefix store/coordinator when provided by `Sm75Engine`, or
     // initialize an island-owned store/coordinator when `EngineIsland::start` is used directly.
-    let island_owns_ssd = if let Some((store, coord)) = shared_ssd {
+    let ssd_identity_key = ssd_v5_identity_key(&config);
+    let island_owns_ssd = if ssd_identity_key.is_empty() {
+        tracing::warn!(
+            island_id,
+            "unverified model revision, disabling persistent KV reuse"
+        );
+        false
+    } else if let Some((store, coord)) = shared_ssd {
         kv.attach_ssd_v5(store, coord);
         false
     } else if config.ssd_cache.is_enabled() {
@@ -1513,7 +1520,6 @@ fn island_coordinator_main(
     let max_num_seqs = config.max_num_seqs.max(1) as usize;
     let idle_coalesce_env = std::env::var("SM75_IDLE_COALESCE_MS").ok();
     let ssd_drain_timeout_ms = config.ssd_cache.ssd_cache_drain_timeout_ms;
-    let ssd_identity_key = ssd_v5_identity_key(&config);
     let ssd_min_ctx = config.ssd_cache.ssd_cache_min_context_tokens;
     let ssd_interval_tokens = config.ssd_cache.ssd_cache_interval_tokens;
     let prefill_coalesce = PrefillCoalesceConfig::from_env();
@@ -3139,7 +3145,44 @@ fn ssd_v5_identity_key(cfg: &Sm75Config) -> String {
         "sm75:v5:id:{:?}:{:?}:{:?}:tp{}:ep{}:dcp{}",
         cfg.arch, cfg.quant, cfg.kv_dtype, cfg.topology.tp, cfg.topology.ep, cfg.topology.dcp
     );
-    sha256_hex(raw.as_bytes())
+    let revision = if cfg.ssd_cache.is_enabled() {
+        let Some(revision) = v5_model_revision(std::path::Path::new(&cfg.model_path)) else {
+            // No store will be attached. Active snapshots are engine-local only.
+            return String::new();
+        };
+        revision
+    } else {
+        String::new()
+    };
+    let mut scope = format!(
+        "v5-kv-2:{raw:?}:dp{}:{:?}:{:?}:{:?}:{}:{:?}:{}:{}:{:?}:{}",
+        cfg.topology.dp,
+        cfg.model_path,
+        cfg.dense_quant,
+        cfg.lm_head_quant,
+        cfg.int8_sqnr_min_db.to_bits(),
+        cfg.moe_top_k,
+        cfg.moe_norm_calibration,
+        cfg.moe_alpha_max.to_bits(),
+        cfg.spec_mode,
+        revision,
+    );
+    for key in [
+        "SM75_RT_INT8_DECODE_W8A8",
+        "SM75_RT_TRANSPOSED_TC_MIN_M",
+        "SM75_INT8_CUBLASLT_PREFILL",
+        "SM75_DENSE_INT8_FUSED_PREFILL",
+        "SM75_QWEN4_INT8_CUBLASLT",
+        "SM75_NATIVE_FP8_DENSE",
+        "SM75_PREFILL_HC_IMMA",
+        "SM75_DUAL_FP16_CACHE",
+        "SM75_KV_MODEL_REVISION",
+        "SM75_MOE_PREFILL_ACCUM",
+        "SM75_DETERMINISTIC_MOE",
+    ] {
+        scope.push_str(&format!(":{key}={:?}", std::env::var_os(key)));
+    }
+    sha256_hex(scope.as_bytes())
 }
 
 fn ssd_v5_checkpoint_key(identity_key: &str, prefix_tokens: &[u32]) -> String {
@@ -3192,6 +3235,52 @@ fn probe_radix_hit_tokens(
         contiguous_blocks
     };
     (matched_blocks * logical_ps).min(u32::MAX as usize) as u32
+}
+
+// Match the loader's sorted shard inventory, with finer timestamps for in-place
+// updates. Avoid hashing multi-GiB payloads during every engine initialization.
+fn v5_model_revision(root: &std::path::Path) -> Option<String> {
+    let config = std::fs::read(root.join("config.json")).ok()?;
+    let shards = sm75_loader::collect_source_shards(root).ok()?;
+    if config.is_empty() || shards.is_empty() {
+        return None;
+    }
+    let mut manifest = sha256_hex(&config);
+    for file in ["model.safetensors.index.json", "hf_quant_config.json"] {
+        match std::fs::read(root.join(file)) {
+            Ok(bytes) => manifest.push_str(&format!(":{file}:{}", sha256_hex(&bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    for shard in shards {
+        let meta = std::fs::metadata(root.join(&shard.name)).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() != shard.size {
+            return None;
+        }
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        manifest.push_str(&format!(
+            ":{:?}:{}:{}",
+            shard.name,
+            shard.size,
+            modified.as_nanos()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            manifest.push_str(&format!(
+                ":{}:{}:{}",
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            ));
+        }
+    }
+    Some(sha256_hex(manifest.as_bytes()))
 }
 
 /// Probe the shared L3 V5 SSD store for the longest block-aligned checkpoint strictly extending
@@ -5264,6 +5353,64 @@ mod tests {
             free_swa_ring_slot_for_meta(&mut kv, &mut meta);
         }
         assert_eq!(kv.allocator().free_swa_ring_slot_count(), 2);
+    }
+
+    #[test]
+    fn v5_namespace_isolates_topology_precision_and_model_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "sm75-v5-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut cfg = Sm75Config {
+            model_path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        cfg.ssd_cache.ssd_cache_dir = Some(root.to_string_lossy().into_owned());
+        assert!(ssd_v5_identity_key(&cfg).is_empty());
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        assert!(ssd_v5_identity_key(&cfg).is_empty());
+        let weights = root.join("model.safetensors");
+        std::fs::write(&weights, b"weights").unwrap();
+        let base = ssd_v5_identity_key(&cfg);
+        assert_eq!(base.len(), 64);
+        for file in ["model.safetensors.index.json", "hf_quant_config.json"] {
+            let path = root.join(file);
+            std::fs::write(&path, b"{}").unwrap();
+            assert_ne!(base, ssd_v5_identity_key(&cfg));
+            std::fs::remove_file(path).unwrap();
+        }
+        let mut restarted = cfg.clone();
+        restarted.port += 1;
+        assert_eq!(base, ssd_v5_identity_key(&restarted));
+        let mutations: [fn(&mut Sm75Config); 10] = [
+            |c| c.topology.tp += 1,
+            |c| c.topology.dp += 1,
+            |c| c.topology.ep += 1,
+            |c| c.topology.dcp += 1,
+            |c| c.kv_dtype = sm75_core::KvCacheDType::Fp16,
+            |c| c.int8_sqnr_min_db += 1.0,
+            |c| c.dense_quant = sm75_core::DenseQuantMode::Fp16,
+            |c| c.lm_head_quant = sm75_core::LmHeadQuantMode::Fp16,
+            |c| c.moe_norm_calibration = !c.moe_norm_calibration,
+            |c| c.spec_mode = SpecMode::Mtp { num_spec_tokens: 3 },
+        ];
+        for (index, mutate) in mutations.iter().enumerate() {
+            let mut changed = cfg.clone();
+            mutate(&mut changed);
+            assert_ne!(base, ssd_v5_identity_key(&changed), "mutation {index}");
+        }
+        std::fs::write(root.join("config.json"), br#"{"revision":2}"#).unwrap();
+        assert_ne!(base, ssd_v5_identity_key(&cfg));
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("replacement"), b"newfile").unwrap();
+        std::fs::rename(root.join("replacement"), &weights).unwrap();
+        assert_ne!(base, ssd_v5_identity_key(&cfg));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
