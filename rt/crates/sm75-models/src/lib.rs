@@ -1,3 +1,4 @@
+pub mod peer_kv;
 //! Model graph orchestration (`Qwen4ExpModel`, `Qwen35Model`, `MuseGlimmerModel`) and full
 //! speculative decoding suite (`MtpDrafter`, `DFlash2Drafter`, `DSparkDrafter`) for VLLM-SM75-RT.
 
