@@ -2123,6 +2123,376 @@ type FnMoeNvfp4Prefill2CtaFp32Sm75 = unsafe extern "C" fn(
     Sm75Stream,
 ) -> Sm75Status;
 
+// Section 16: v0.2.2-beta9
+// Fused FP16 HC prefill, QSA Rev32K indexer, strided/gated MoE/GDN, and split prefill MoE
+type FnHcStage1CombineNormInjFp16 = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnHcStage2aDownHmmaFp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnHcStage2UpHmmaGateMixFp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnQsaIndexerRev32kWorkspaceBytes = unsafe extern "C" fn(i32, i32, *mut u64) -> Sm75Status;
+type FnQsaIndexerRev32kTopk512Fp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const i32,
+    *const c_void,
+    *mut i32,
+    *mut c_void,
+    u64,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnTopkSoftmaxStridedFp16 = unsafe extern "C" fn(
+    *const c_void,
+    i32,
+    *mut c_void,
+    *mut i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnSiluAndMulGatedFp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnSiluMulGatedToInt8G128 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    i32,
+    *mut i8,
+    *mut c_void,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnGdnConv1dSplitL2normStridedFp16 = unsafe extern "C" fn(
+    *const c_void,
+    i32,
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnGdnRmsnormSigmoidGateStridedFp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    i32,
+    *const c_void,
+    *mut c_void,
+    i64,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnGdnFusedSigmoidGatingStridedFp16 = unsafe extern "C" fn(
+    *const c_void,
+    i32,
+    *const f32,
+    *const f32,
+    *mut f32,
+    *mut f32,
+    i64,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoeNvfp4Prefill2CtaFp32GateupSm75 = unsafe extern "C" fn(
+    *const c_void,
+    *const i32,
+    *const c_void,
+    *const c_void,
+    *const f32,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoeNvfp4Prefill2CtaFp32DownSm75 = unsafe extern "C" fn(
+    *const f32,
+    *const c_void,
+    *const c_void,
+    *const f32,
+    *mut c_void,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoePrefillFusedGateupSm75 = unsafe extern "C" fn(
+    *const c_void,
+    *const i32,
+    *const c_void,
+    *const c_void,
+    *const f32,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoePrefillFusedDownSm75 = unsafe extern "C" fn(
+    *const f32,
+    *const c_void,
+    *const c_void,
+    *const f32,
+    *mut c_void,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoePrefillFusedInt8G128GateupSm75 = unsafe extern "C" fn(
+    *const c_void,
+    *const i32,
+    *const i8,
+    *const f32,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnMoePrefillFusedInt8G128DownSm75 = unsafe extern "C" fn(
+    *const f32,
+    *const i8,
+    *const f32,
+    *mut c_void,
+    *mut c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+
+// Section 17: v0.2.2-beta10 QSA Head-Split DCP2 Flash Prefill (Bq=4 & Bq=2)
+type FnQsaFlashHeadSplitPtx = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const f32,
+    *const f32,
+    *const i32,
+    *const i32,
+    *const u8,
+    *const i32,
+    *mut c_void,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+
+// Section 18: v0.2.2-beta11 PR #797 Full INT8 Turbo (Pillar A AR, Pillar B QSA, Pillar C-1 HC)
+type FnArQuantFp16ToInt8G128 =
+    unsafe extern "C" fn(*const c_void, *mut c_void, i64, Sm75Stream) -> Sm75Status;
+type FnArDequantInt8G128ToFp16 =
+    unsafe extern "C" fn(*const c_void, *mut c_void, i64, Sm75Stream) -> Sm75Status;
+type FnP2pPairReduceInt8G128 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *mut c_void,
+    i64,
+    Sm75Stream,
+) -> Sm75Status;
+type FnP2pPushSp4Int8G128 = unsafe extern "C" fn(
+    *const *mut c_void,
+    *const c_void,
+    *mut c_void,
+    *const *mut u32,
+    *mut u32,
+    u32,
+    i32,
+    i32,
+    i64,
+    Sm75Stream,
+) -> Sm75Status;
+type FnQsaCompressStoreInt8Soa = unsafe extern "C" fn(
+    *const c_void,
+    *const i64,
+    *const i64,
+    *const i32,
+    *mut c_void,
+    *const c_void,
+    *const i32,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    f32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnQsaScorerDp4aInt8Soa = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const i32,
+    *const i32,
+    *const i32,
+    *const f32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnQsaDequantPool2Int8SoaToFp16 = unsafe extern "C" fn(
+    *const c_void,
+    *const i32,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnQsaIndexerRev32kInt8SoaSm75 = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const i32,
+    *const c_void,
+    *mut i32,
+    *mut c_void,
+    u64,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    Sm75Stream,
+) -> Sm75Status;
+type FnHcStage2aDownImmaSiluSm75 = unsafe extern "C" fn(
+    *const i8,
+    *const f32,
+    *const i8,
+    *const f32,
+    *mut i8,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Sm75Stream,
+) -> Sm75Status;
+
 /// Dynamically loaded `libvllm_sm75_aot.so` holding verified C-ABI v1 entry points.
 pub struct Sm75AotLibrary {
     loaded_path: PathBuf,
@@ -2303,9 +2673,40 @@ pub struct Sm75AotLibrary {
     fn_qsa_flash_bq2_g8_bn32_ptx: Option<FnQsaFlashBq2G8Bn32Ptx>,
     fn_moe_nvfp4_gateup_bm64_fp32_2cta: Option<FnMoeNvfp4GateupBm64Fp322Cta>,
     fn_moe_nvfp4_prefill_2cta_fp32_sm75: Option<FnMoeNvfp4Prefill2CtaFp32Sm75>,
-    // Kept last so symbols remain valid for the lifetime of this struct.
-    _humming_lib: Option<Library>,
-    _lib: Library,
+    fn_hc_stage1_combine_norm_inj_fp16: Option<FnHcStage1CombineNormInjFp16>,
+    fn_hc_stage2a_down_hmma_fp16: Option<FnHcStage2aDownHmmaFp16>,
+    fn_hc_stage2_up_hmma_gate_mix_fp16: Option<FnHcStage2UpHmmaGateMixFp16>,
+    fn_qsa_indexer_rev32k_workspace_bytes: Option<FnQsaIndexerRev32kWorkspaceBytes>,
+    fn_qsa_indexer_rev32k_topk512_fp16: Option<FnQsaIndexerRev32kTopk512Fp16>,
+    fn_topk_softmax_strided_fp16: Option<FnTopkSoftmaxStridedFp16>,
+    fn_silu_and_mul_gated_fp16: Option<FnSiluAndMulGatedFp16>,
+    fn_silu_mul_gated_to_int8_g128: Option<FnSiluMulGatedToInt8G128>,
+    fn_gdn_conv1d_split_l2norm_strided_fp16: Option<FnGdnConv1dSplitL2normStridedFp16>,
+    fn_gdn_rmsnorm_sigmoid_gate_strided_fp16: Option<FnGdnRmsnormSigmoidGateStridedFp16>,
+    fn_gdn_fused_sigmoid_gating_strided_fp16: Option<FnGdnFusedSigmoidGatingStridedFp16>,
+    fn_moe_nvfp4_prefill_2cta_fp32_gateup_sm75: Option<FnMoeNvfp4Prefill2CtaFp32GateupSm75>,
+    fn_moe_nvfp4_prefill_2cta_fp32_down_sm75: Option<FnMoeNvfp4Prefill2CtaFp32DownSm75>,
+    fn_moe_prefill_fused_gateup_sm75: Option<FnMoePrefillFusedGateupSm75>,
+    fn_moe_prefill_fused_down_sm75: Option<FnMoePrefillFusedDownSm75>,
+    fn_moe_prefill_fused_int8_g128_gateup_sm75: Option<FnMoePrefillFusedInt8G128GateupSm75>,
+    fn_moe_prefill_fused_int8_g128_down_sm75: Option<FnMoePrefillFusedInt8G128DownSm75>,
+    fn_qsa_flash_bq4_g8_bn32_headsplit_ptx: Option<FnQsaFlashHeadSplitPtx>,
+    fn_qsa_flash_bq2_g8_bn32_headsplit_ptx: Option<FnQsaFlashHeadSplitPtx>,
+    fn_ar_quant_fp16_to_int8_g128: Option<FnArQuantFp16ToInt8G128>,
+    fn_ar_dequant_int8_g128_to_fp16: Option<FnArDequantInt8G128ToFp16>,
+    fn_p2p_pair_reduce_int8_g128_to_int8_g128: Option<FnP2pPairReduceInt8G128>,
+    fn_p2p_pair_reduce_int8_g128_to_fp16: Option<FnP2pPairReduceInt8G128>,
+    fn_p2p_push_reducescatter4_int8_g128: Option<FnP2pPushSp4Int8G128>,
+    fn_p2p_push_allgather4_int8_g128: Option<FnP2pPushSp4Int8G128>,
+    fn_qsa_compress_store_int8_soa: Option<FnQsaCompressStoreInt8Soa>,
+    fn_qsa_scorer_dp4a_int8_soa: Option<FnQsaScorerDp4aInt8Soa>,
+    fn_qsa_dequant_pool2_int8_soa_to_fp16: Option<FnQsaDequantPool2Int8SoaToFp16>,
+    fn_qsa_indexer_rev32k_int8_soa_sm75: Option<FnQsaIndexerRev32kInt8SoaSm75>,
+    fn_hc_stage2a_down_imma_silu_sm75: Option<FnHcStage2aDownImmaSiluSm75>,
+    // Kept last and intentionally never dlclose()d: unloading CUDA fatbin DSOs during process
+    // teardown races with CUDA runtime/driver atexit handlers and causes SIGSEGV (exit=139).
+    _humming_lib: Option<std::mem::ManuallyDrop<Library>>,
+    _lib: std::mem::ManuallyDrop<Library>,
 }
 
 // SAFETY: `libloading::Library` keeps the shared object mapped, and all loaded C-ABI
@@ -2341,9 +2742,15 @@ fn load_opt<T: Copy>(lib: &Library, sym: &[u8]) -> Option<T> {
 }
 
 impl Sm75AotLibrary {
-    /// Ordered search path candidates for `libvllm_sm75_aot.so`.
-    pub fn search_candidates() -> Vec<PathBuf> {
-        let mut candidates = Vec::with_capacity(4);
+    /// Ordered search path candidates for `libvllm_sm75_aot.so`, honoring an optional explicit
+    /// path override first, then `SM75_AOT_LIB_PATH`, then executable directory and standard paths.
+    pub fn search_candidates_with_override(aot_override: Option<&Path>) -> Vec<PathBuf> {
+        let mut candidates = Vec::with_capacity(5);
+        if let Some(p) = aot_override {
+            if !p.as_os_str().is_empty() {
+                candidates.push(p.to_path_buf());
+            }
+        }
         if let Ok(env_path) = std::env::var("SM75_AOT_LIB_PATH") {
             let trimmed = env_path.trim();
             if !trimmed.is_empty() {
@@ -2360,13 +2767,32 @@ impl Sm75AotLibrary {
         candidates
     }
 
-    /// Ordered search path candidates for companion `libhumming_sm75_aot.so`.
-    pub fn humming_search_candidates(aot_path: &Path) -> Vec<PathBuf> {
-        let mut candidates = Vec::with_capacity(4);
-        if let Ok(env_path) = std::env::var("SM75_HUMMING_LIB_PATH") {
-            let trimmed = env_path.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
+    /// Ordered search path candidates for `libvllm_sm75_aot.so`.
+    pub fn search_candidates() -> Vec<PathBuf> {
+        Self::search_candidates_with_override(None)
+    }
+
+    /// Ordered search path candidates for companion `libhumming_sm75_aot.so`, accepting an optional
+    /// explicit override first, then `SM75_HUMMING_LIB_PATH`, then legacy `SM75_HUMMING_AOT_LIB_PATH`.
+    pub fn humming_search_candidates_with_override(
+        aot_path: &Path,
+        humming_override: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut candidates = Vec::with_capacity(6);
+        if let Some(p) = humming_override {
+            if !p.as_os_str().is_empty() {
+                candidates.push(p.to_path_buf());
+            }
+        }
+        for env_key in ["SM75_HUMMING_LIB_PATH", "SM75_HUMMING_AOT_LIB_PATH"] {
+            if let Ok(env_path) = std::env::var(env_key) {
+                let trimmed = env_path.trim();
+                if !trimmed.is_empty() {
+                    let pb = PathBuf::from(trimmed);
+                    if !candidates.contains(&pb) {
+                        candidates.push(pb);
+                    }
+                }
             }
         }
         if let Some(parent) = aot_path.parent() {
@@ -2379,12 +2805,20 @@ impl Sm75AotLibrary {
         candidates
     }
 
-    /// Load `libvllm_sm75_aot.so` using the canonical search order and verify ABI v1.
-    pub fn load_default() -> Result<Self> {
-        let candidates = Self::search_candidates();
+    /// Ordered search path candidates for companion `libhumming_sm75_aot.so`.
+    pub fn humming_search_candidates(aot_path: &Path) -> Vec<PathBuf> {
+        Self::humming_search_candidates_with_override(aot_path, None)
+    }
+
+    /// Load `libvllm_sm75_aot.so` using optional explicit AOT/Humming path overrides.
+    pub fn load_default_with_overrides(
+        aot_override: Option<&Path>,
+        humming_override: Option<&Path>,
+    ) -> Result<Self> {
+        let candidates = Self::search_candidates_with_override(aot_override);
         let mut errors = Vec::new();
         for candidate in candidates {
-            match Self::load_from_path(&candidate) {
+            match Self::load_from_path_with_humming_override(&candidate, humming_override) {
                 Ok(lib) => return Ok(lib),
                 Err(e) => errors.push(format!("{}: {}", candidate.display(), e)),
             }
@@ -2395,8 +2829,21 @@ impl Sm75AotLibrary {
         )))
     }
 
+    /// Load `libvllm_sm75_aot.so` using the canonical search order and verify ABI v1.
+    pub fn load_default() -> Result<Self> {
+        Self::load_default_with_overrides(None, None)
+    }
+
     /// Load `libvllm_sm75_aot.so` from an explicit path and verify `sm75_aot_abi_version() == 1`.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_from_path_with_humming_override(path, None)
+    }
+
+    /// Load `libvllm_sm75_aot.so` from an explicit path with an optional Humming library override.
+    pub fn load_from_path_with_humming_override(
+        path: impl AsRef<Path>,
+        humming_override: Option<&Path>,
+    ) -> Result<Self> {
         let path_ref = path.as_ref();
         // SAFETY: Opening a dynamic library with `libloading::Library::new`.
         let lib = unsafe { Library::new(path_ref) }.map_err(|e| {
@@ -2456,7 +2903,7 @@ impl Sm75AotLibrary {
         let mut humming_lib: Option<Library> = None;
         let mut humming_lib_path: Option<PathBuf> = None;
 
-        for cand in Self::humming_search_candidates(path_ref) {
+        for cand in Self::humming_search_candidates_with_override(path_ref, humming_override) {
             if cand.as_path() == path_ref || !cand.is_file() {
                 continue;
             }
@@ -2780,8 +3227,119 @@ impl Sm75AotLibrary {
                 &lib,
                 b"sm75_moe_nvfp4_prefill_2cta_fp32_sm75\0",
             ),
-            _humming_lib: humming_lib,
-            _lib: lib,
+            fn_hc_stage1_combine_norm_inj_fp16: load_opt(
+                &lib,
+                b"sm75_hc_stage1_combine_norm_inj_fp16\0",
+            ),
+            fn_hc_stage2a_down_hmma_fp16: load_opt(
+                &lib,
+                b"sm75_hc_stage2a_down_hmma_fp16\0",
+            ),
+            fn_hc_stage2_up_hmma_gate_mix_fp16: load_opt(
+                &lib,
+                b"sm75_hc_stage2_up_hmma_gate_mix_fp16\0",
+            ),
+            fn_qsa_indexer_rev32k_workspace_bytes: load_opt(
+                &lib,
+                b"sm75_qsa_indexer_rev32k_workspace_bytes\0",
+            ),
+            fn_qsa_indexer_rev32k_topk512_fp16: load_opt(
+                &lib,
+                b"sm75_qsa_indexer_rev32k_topk512_fp16\0",
+            ),
+            fn_topk_softmax_strided_fp16: load_opt(
+                &lib,
+                b"sm75_topk_softmax_strided_fp16\0",
+            ),
+            fn_silu_and_mul_gated_fp16: load_opt(
+                &lib,
+                b"sm75_silu_and_mul_gated_fp16\0",
+            ),
+            fn_silu_mul_gated_to_int8_g128: load_opt(
+                &lib,
+                b"sm75_silu_mul_gated_to_int8_g128\0",
+            ),
+            fn_gdn_conv1d_split_l2norm_strided_fp16: load_opt(
+                &lib,
+                b"sm75_gdn_conv1d_split_l2norm_strided_fp16\0",
+            ),
+            fn_gdn_rmsnorm_sigmoid_gate_strided_fp16: load_opt(
+                &lib,
+                b"sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16\0",
+            ),
+            fn_gdn_fused_sigmoid_gating_strided_fp16: load_opt(
+                &lib,
+                b"sm75_gdn_fused_sigmoid_gating_strided_fp16\0",
+            ),
+            fn_moe_nvfp4_prefill_2cta_fp32_gateup_sm75: load_opt(
+                &lib,
+                b"sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75\0",
+            ),
+            fn_moe_nvfp4_prefill_2cta_fp32_down_sm75: load_opt(
+                &lib,
+                b"sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75\0",
+            ),
+            fn_moe_prefill_fused_gateup_sm75: load_opt(
+                &lib,
+                b"sm75_moe_prefill_fused_gateup_sm75\0",
+            ),
+            fn_moe_prefill_fused_down_sm75: load_opt(
+                &lib,
+                b"sm75_moe_prefill_fused_down_sm75\0",
+            ),
+            fn_moe_prefill_fused_int8_g128_gateup_sm75: load_opt(
+                &lib,
+                b"sm75_moe_prefill_fused_int8_g128_gateup_sm75\0",
+            ),
+            fn_moe_prefill_fused_int8_g128_down_sm75: load_opt(
+                &lib,
+                b"sm75_moe_prefill_fused_int8_g128_down_sm75\0",
+            ),
+            fn_qsa_flash_bq4_g8_bn32_headsplit_ptx: load_opt(
+                &lib,
+                b"sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx\0",
+            ),
+            fn_qsa_flash_bq2_g8_bn32_headsplit_ptx: load_opt(
+                &lib,
+                b"sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx\0",
+            ),
+            fn_ar_quant_fp16_to_int8_g128: load_opt(&lib, b"sm75_ar_quant_fp16_to_int8_g128\0"),
+            fn_ar_dequant_int8_g128_to_fp16: load_opt(
+                &lib,
+                b"sm75_ar_dequant_int8_g128_to_fp16\0",
+            ),
+            fn_p2p_pair_reduce_int8_g128_to_int8_g128: load_opt(
+                &lib,
+                b"sm75_p2p_pair_reduce_int8_g128_to_int8_g128\0",
+            ),
+            fn_p2p_pair_reduce_int8_g128_to_fp16: load_opt(
+                &lib,
+                b"sm75_p2p_pair_reduce_int8_g128_to_fp16\0",
+            ),
+            fn_p2p_push_reducescatter4_int8_g128: load_opt(
+                &lib,
+                b"sm75_p2p_push_reducescatter4_int8_g128\0",
+            ),
+            fn_p2p_push_allgather4_int8_g128: load_opt(
+                &lib,
+                b"sm75_p2p_push_allgather4_int8_g128\0",
+            ),
+            fn_qsa_compress_store_int8_soa: load_opt(&lib, b"sm75_qsa_compress_store_int8_soa\0"),
+            fn_qsa_scorer_dp4a_int8_soa: load_opt(&lib, b"sm75_qsa_scorer_dp4a_int8_soa\0"),
+            fn_qsa_dequant_pool2_int8_soa_to_fp16: load_opt(
+                &lib,
+                b"sm75_qsa_dequant_pool2_int8_soa_to_fp16\0",
+            ),
+            fn_qsa_indexer_rev32k_int8_soa_sm75: load_opt(
+                &lib,
+                b"sm75_qsa_indexer_rev32k_int8_soa_sm75\0",
+            ),
+            fn_hc_stage2a_down_imma_silu_sm75: load_opt(
+                &lib,
+                b"sm75_hc_stage2a_down_imma_silu_sm75\0",
+            ),
+            _humming_lib: humming_lib.map(std::mem::ManuallyDrop::new),
+            _lib: std::mem::ManuallyDrop::new(lib),
         })
     }
 
@@ -3202,6 +3760,123 @@ impl Sm75AotLibrary {
         check_sym!(
             fn_moe_nvfp4_prefill_2cta_fp32_sm75,
             "sm75_moe_nvfp4_prefill_2cta_fp32_sm75"
+        );
+        check_sym!(
+            fn_hc_stage1_combine_norm_inj_fp16,
+            "sm75_hc_stage1_combine_norm_inj_fp16"
+        );
+        check_sym!(
+            fn_hc_stage2a_down_hmma_fp16,
+            "sm75_hc_stage2a_down_hmma_fp16"
+        );
+        check_sym!(
+            fn_hc_stage2_up_hmma_gate_mix_fp16,
+            "sm75_hc_stage2_up_hmma_gate_mix_fp16"
+        );
+        check_sym!(
+            fn_qsa_indexer_rev32k_workspace_bytes,
+            "sm75_qsa_indexer_rev32k_workspace_bytes"
+        );
+        check_sym!(
+            fn_qsa_indexer_rev32k_topk512_fp16,
+            "sm75_qsa_indexer_rev32k_topk512_fp16"
+        );
+        check_sym!(
+            fn_topk_softmax_strided_fp16,
+            "sm75_topk_softmax_strided_fp16"
+        );
+        check_sym!(fn_silu_and_mul_gated_fp16, "sm75_silu_and_mul_gated_fp16");
+        check_sym!(
+            fn_silu_mul_gated_to_int8_g128,
+            "sm75_silu_mul_gated_to_int8_g128"
+        );
+        check_sym!(
+            fn_gdn_conv1d_split_l2norm_strided_fp16,
+            "sm75_gdn_conv1d_split_l2norm_strided_fp16"
+        );
+        check_sym!(
+            fn_gdn_rmsnorm_sigmoid_gate_strided_fp16,
+            "sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16"
+        );
+        check_sym!(
+            fn_gdn_fused_sigmoid_gating_strided_fp16,
+            "sm75_gdn_fused_sigmoid_gating_strided_fp16"
+        );
+        check_sym!(
+            fn_moe_nvfp4_prefill_2cta_fp32_gateup_sm75,
+            "sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75"
+        );
+        check_sym!(
+            fn_moe_nvfp4_prefill_2cta_fp32_down_sm75,
+            "sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75"
+        );
+        check_sym!(
+            fn_moe_prefill_fused_gateup_sm75,
+            "sm75_moe_prefill_fused_gateup_sm75"
+        );
+        check_sym!(
+            fn_moe_prefill_fused_down_sm75,
+            "sm75_moe_prefill_fused_down_sm75"
+        );
+        check_sym!(
+            fn_moe_prefill_fused_int8_g128_gateup_sm75,
+            "sm75_moe_prefill_fused_int8_g128_gateup_sm75"
+        );
+        check_sym!(
+            fn_moe_prefill_fused_int8_g128_down_sm75,
+            "sm75_moe_prefill_fused_int8_g128_down_sm75"
+        );
+        check_sym!(
+            fn_qsa_flash_bq4_g8_bn32_headsplit_ptx,
+            "sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx"
+        );
+        check_sym!(
+            fn_qsa_flash_bq2_g8_bn32_headsplit_ptx,
+            "sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx"
+        );
+        check_sym!(
+            fn_ar_quant_fp16_to_int8_g128,
+            "sm75_ar_quant_fp16_to_int8_g128"
+        );
+        check_sym!(
+            fn_ar_dequant_int8_g128_to_fp16,
+            "sm75_ar_dequant_int8_g128_to_fp16"
+        );
+        check_sym!(
+            fn_p2p_pair_reduce_int8_g128_to_int8_g128,
+            "sm75_p2p_pair_reduce_int8_g128_to_int8_g128"
+        );
+        check_sym!(
+            fn_p2p_pair_reduce_int8_g128_to_fp16,
+            "sm75_p2p_pair_reduce_int8_g128_to_fp16"
+        );
+        check_sym!(
+            fn_p2p_push_reducescatter4_int8_g128,
+            "sm75_p2p_push_reducescatter4_int8_g128"
+        );
+        check_sym!(
+            fn_p2p_push_allgather4_int8_g128,
+            "sm75_p2p_push_allgather4_int8_g128"
+        );
+        check_sym!(
+            fn_qsa_compress_store_int8_soa,
+            "sm75_qsa_compress_store_int8_soa"
+        );
+        check_sym!(
+            fn_qsa_scorer_dp4a_int8_soa,
+            "sm75_qsa_scorer_dp4a_int8_soa"
+        );
+        check_sym!(
+            fn_qsa_dequant_pool2_int8_soa_to_fp16,
+            "sm75_qsa_dequant_pool2_int8_soa_to_fp16"
+        );
+        check_sym!(
+            fn_qsa_indexer_rev32k_int8_soa_sm75,
+            "sm75_qsa_indexer_rev32k_int8_soa_sm75"
+        );
+        check_sym!(
+            fn_hc_stage2a_down_imma_silu_sm75,
+            "sm75_hc_stage2a_down_imma_silu_sm75"
         );
         out
     }
@@ -8800,6 +9475,117 @@ impl Sm75AotLibrary {
         self.fn_moe_nvfp4_prefill_2cta_fp32_sm75.is_some()
     }
 
+    #[inline]
+    pub fn has_hc_prefill_fp16(&self) -> bool {
+        self.fn_hc_stage1_combine_norm_inj_fp16.is_some()
+            && self.fn_hc_stage2a_down_hmma_fp16.is_some()
+            && self.fn_hc_stage2_up_hmma_gate_mix_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_qsa_indexer_rev32k(&self) -> bool {
+        self.fn_qsa_indexer_rev32k_workspace_bytes.is_some()
+            && self.fn_qsa_indexer_rev32k_topk512_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_beta9_moe_gdn_strided(&self) -> bool {
+        self.fn_topk_softmax_strided_fp16.is_some()
+            && self.fn_silu_and_mul_gated_fp16.is_some()
+            && self.fn_silu_mul_gated_to_int8_g128.is_some()
+            && self.fn_gdn_conv1d_split_l2norm_strided_fp16.is_some()
+            && self.fn_gdn_rmsnorm_sigmoid_gate_strided_fp16.is_some()
+            && self.fn_gdn_fused_sigmoid_gating_strided_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_moe_nvfp4_2cta_split(&self) -> bool {
+        self.fn_moe_nvfp4_prefill_2cta_fp32_gateup_sm75.is_some()
+            && self.fn_moe_nvfp4_prefill_2cta_fp32_down_sm75.is_some()
+    }
+
+    #[inline]
+    pub fn has_moe_prefill_fused_split(&self) -> bool {
+        self.fn_moe_prefill_fused_gateup_sm75.is_some()
+            && self.fn_moe_prefill_fused_down_sm75.is_some()
+    }
+
+    #[inline]
+    pub fn has_moe_int8_g128_split(&self) -> bool {
+        self.fn_moe_prefill_fused_int8_g128_gateup_sm75.is_some()
+            && self.fn_moe_prefill_fused_int8_g128_down_sm75.is_some()
+    }
+
+    #[inline]
+    pub fn has_moe_prefill_split(&self) -> bool {
+        self.has_moe_nvfp4_2cta_split()
+            && self.has_moe_prefill_fused_split()
+            && self.has_moe_int8_g128_split()
+    }
+
+    #[inline]
+    pub fn has_qsa_flash_bq4_headsplit(&self) -> bool {
+        self.fn_qsa_flash_bq4_g8_bn32_headsplit_ptx.is_some()
+    }
+
+    #[inline]
+    pub fn has_qsa_flash_bq2_headsplit(&self) -> bool {
+        self.fn_qsa_flash_bq2_g8_bn32_headsplit_ptx.is_some()
+    }
+
+    #[inline]
+    pub fn has_ar_quant_int8_g128(&self) -> bool {
+        self.fn_ar_quant_fp16_to_int8_g128.is_some()
+            && self.fn_ar_dequant_int8_g128_to_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_p2p_pair_reduce_int8_g128(&self) -> bool {
+        self.fn_p2p_pair_reduce_int8_g128_to_int8_g128.is_some()
+            && self.fn_p2p_pair_reduce_int8_g128_to_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_p2p_push_sp4_int8_g128(&self) -> bool {
+        self.fn_p2p_push_reducescatter4_int8_g128.is_some()
+            && self.fn_p2p_push_allgather4_int8_g128.is_some()
+    }
+
+    #[inline]
+    pub fn has_p2p_int8_ar_all(&self) -> bool {
+        self.has_ar_quant_int8_g128()
+            && self.has_p2p_pair_reduce_int8_g128()
+            && self.has_p2p_push_sp4_int8_g128()
+    }
+
+    #[inline]
+    pub fn has_qsa_pool2_int8_soa(&self) -> bool {
+        self.fn_qsa_compress_store_int8_soa.is_some()
+            && self.fn_qsa_scorer_dp4a_int8_soa.is_some()
+            && self.fn_qsa_dequant_pool2_int8_soa_to_fp16.is_some()
+    }
+
+    #[inline]
+    pub fn has_qsa_indexer_rev32k_int8_soa(&self) -> bool {
+        self.fn_qsa_indexer_rev32k_int8_soa_sm75.is_some()
+            && self.fn_qsa_indexer_rev32k_workspace_bytes.is_some()
+    }
+
+    #[inline]
+    pub fn has_qsa_int8_indexer_all(&self) -> bool {
+        self.has_qsa_pool2_int8_soa() && self.has_qsa_indexer_rev32k_int8_soa()
+    }
+
+    #[inline]
+    pub fn has_hc_stage2a_down_imma_silu_sm75(&self) -> bool {
+        self.fn_hc_stage2a_down_imma_silu_sm75.is_some()
+    }
+
+    #[inline]
+    pub fn has_hc_prefill_imma_full(&self) -> bool {
+        self.has_hc_prefill_imma() && self.has_hc_stage2a_down_imma_silu_sm75()
+    }
+
     /// Contract C-001.1: 100% lossless FP16 Direct UVA balanced FP32 ReduceScatter + Push4 AllGather.
     ///
     /// # Safety
@@ -10368,6 +11154,1338 @@ impl Sm75AotLibrary {
                 stream,
             ),
             "sm75_moe_nvfp4_prefill_2cta_fp32_sm75",
+        )
+    }
+
+    /* ===================================================================== */
+    /* 16. v0.2.2-beta9: FP16 HC Prefill, QSA Rev32K, Strided/Gated & Split  */
+    /* ===================================================================== */
+
+    /// v0.2.2-beta9: Single-pass FP16 HC residual combine + (1+w) RMSNorm + optional xn + w_inj.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_stage1_combine_norm_inj_fp16(
+        &self,
+        hc_streams_fp16: *mut c_void,
+        block_out_fp16: *const c_void,
+        prev_inj_fp16: *const c_void,
+        norm_w_fp16: *const c_void,
+        w_inj_fp16: *const c_void,
+        out_rrms_fp32: *mut c_void,
+        out_inj_fp16: *mut c_void,
+        out_xn_fp16_opt: *mut c_void,
+        num_tokens: i32,
+        hidden_size: i32,
+        eps: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_hc_stage1_combine_norm_inj_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_hc_stage1_combine_norm_inj_fp16",
+            })?;
+        check_status(
+            f(
+                hc_streams_fp16,
+                block_out_fp16,
+                prev_inj_fp16,
+                norm_w_fp16,
+                w_inj_fp16,
+                out_rrms_fp32,
+                out_inj_fp16,
+                out_xn_fp16_opt,
+                num_tokens,
+                hidden_size,
+                eps,
+                stream,
+            ),
+            "sm75_hc_stage1_combine_norm_inj_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Zero-d_xn SM75 HMMA m16n8k8 HC Stage 2a down projection (`split_k` in `{1, 4}`).
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_stage2a_down_hmma_fp16(
+        &self,
+        hc_streams_fp16: *const c_void,
+        rrms_fp32: *const c_void,
+        norm_w_fp16: *const c_void,
+        w_down_fp16: *const c_void,
+        out_down_fp16: *mut c_void,
+        workspace_fp32_opt: *mut c_void,
+        num_tokens: i32,
+        hidden_size: i32,
+        rank_dim: i32,
+        split_k: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_hc_stage2a_down_hmma_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_hc_stage2a_down_hmma_fp16",
+            })?;
+        check_status(
+            f(
+                hc_streams_fp16,
+                rrms_fp32,
+                norm_w_fp16,
+                w_down_fp16,
+                out_down_fp16,
+                workspace_fp32_opt,
+                num_tokens,
+                hidden_size,
+                rank_dim,
+                split_k,
+                stream,
+            ),
+            "sm75_hc_stage2a_down_hmma_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: SM75 HMMA m16n8k8 fused silu(d_down/4) + w_up + gate_mix FP16 kernel.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_stage2_up_hmma_gate_mix_fp16(
+        &self,
+        down_fp16: *const c_void,
+        w_up_fp16: *const c_void,
+        hc_streams_fp16: *const c_void,
+        rrms_fp32: *const c_void,
+        norm_w_fp16: *const c_void,
+        xn_fp16_opt: *const c_void,
+        out_block_in_fp16: *mut c_void,
+        num_tokens: i32,
+        hidden_size: i32,
+        rank_dim: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_hc_stage2_up_hmma_gate_mix_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_hc_stage2_up_hmma_gate_mix_fp16",
+            })?;
+        check_status(
+            f(
+                down_fp16,
+                w_up_fp16,
+                hc_streams_fp16,
+                rrms_fp32,
+                norm_w_fp16,
+                xn_fp16_opt,
+                out_block_in_fp16,
+                num_tokens,
+                hidden_size,
+                rank_dim,
+                stream,
+            ),
+            "sm75_hc_stage2_up_hmma_gate_mix_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Query device workspace bytes for `sm75_qsa_indexer_rev32k_topk512_fp16`.
+    ///
+    /// # Safety
+    /// `out_bytes` must be a valid writable host pointer.
+    pub unsafe fn qsa_indexer_rev32k_workspace_bytes(
+        &self,
+        max_row_chunk: i32,
+        max_vis_blocks: i32,
+        out_bytes: *mut u64,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_indexer_rev32k_workspace_bytes
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_indexer_rev32k_workspace_bytes",
+            })?;
+        check_status(
+            f(max_row_chunk, max_vis_blocks, out_bytes),
+            "sm75_qsa_indexer_rev32k_workspace_bytes",
+        )
+    }
+
+    /// v0.2.2-beta9: QSA10 Reverse-Latest-32K lossless FP16+FP32 indexer + Top-512.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_indexer_rev32k_topk512_fp16(
+        &self,
+        q_idx_fp16: *const c_void,
+        comp_k_cache_fp16: *const c_void,
+        block_table: *const i32,
+        head_weights_fp32_opt: *const c_void,
+        out_sorted_blocks_i32: *mut i32,
+        workspace: *mut c_void,
+        workspace_bytes: u64,
+        num_rows: i32,
+        row_start_offset: i32,
+        seq_start_pos: i32,
+        max_vis_blocks: i32,
+        comp_page_size: i32,
+        max_blocks_per_seq: i32,
+        idx_dim: i32,
+        scale: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_indexer_rev32k_topk512_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_indexer_rev32k_topk512_fp16",
+            })?;
+        check_status(
+            f(
+                q_idx_fp16,
+                comp_k_cache_fp16,
+                block_table,
+                head_weights_fp32_opt,
+                out_sorted_blocks_i32,
+                workspace,
+                workspace_bytes,
+                num_rows,
+                row_start_offset,
+                seq_start_pos,
+                max_vis_blocks,
+                comp_page_size,
+                max_blocks_per_seq,
+                idx_dim,
+                scale,
+                stream,
+            ),
+            "sm75_qsa_indexer_rev32k_topk512_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Strided warp-level Top-K softmax FP16 router.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn topk_softmax_strided_fp16(
+        &self,
+        gating_fp16: *const c_void,
+        gate_row_stride: i32,
+        out_weights_fp32: *mut c_void,
+        out_ids_i32: *mut i32,
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        renormalize: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_topk_softmax_strided_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_topk_softmax_strided_fp16",
+            })?;
+        check_status(
+            f(
+                gating_fp16,
+                gate_row_stride,
+                out_weights_fp32,
+                out_ids_i32,
+                num_tokens,
+                num_experts,
+                top_k,
+                renormalize,
+                stream,
+            ),
+            "sm75_topk_softmax_strided_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Fused `fp16(sigmoid(scalar_gate) * silu(g) * u)`.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn silu_and_mul_gated_fp16(
+        &self,
+        gate_up_fp16: *const c_void,
+        scalar_gate_fp16: *const c_void,
+        gate_row_stride: i32,
+        out_fp16: *mut c_void,
+        num_tokens: i32,
+        inter_dim: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_silu_and_mul_gated_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_silu_and_mul_gated_fp16",
+            })?;
+        check_status(
+            f(
+                gate_up_fp16,
+                scalar_gate_fp16,
+                gate_row_stride,
+                out_fp16,
+                num_tokens,
+                inter_dim,
+                stream,
+            ),
+            "sm75_silu_and_mul_gated_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Fused `sigmoid(scalar_gate) * silu(g) * u` quantized to INT8 DynamicGroup128.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn silu_mul_gated_to_int8_g128(
+        &self,
+        gate_up_fp16: *const c_void,
+        scalar_gate_fp16: *const c_void,
+        gate_row_stride: i32,
+        out_q_i8: *mut i8,
+        out_scale_fp32: *mut c_void,
+        num_tokens: i32,
+        inter_dim: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_silu_mul_gated_to_int8_g128
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_silu_mul_gated_to_int8_g128",
+            })?;
+        check_status(
+            f(
+                gate_up_fp16,
+                scalar_gate_fp16,
+                gate_row_stride,
+                out_q_i8,
+                out_scale_fp32,
+                num_tokens,
+                inter_dim,
+                stream,
+            ),
+            "sm75_silu_mul_gated_to_int8_g128",
+        )
+    }
+
+    /// v0.2.2-beta9: Strided GDN causal Conv1D + SiLU + Q/K/V split + Q/K L2Norm FP16.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_conv1d_split_l2norm_strided_fp16(
+        &self,
+        x_qkv_fp16: *const c_void,
+        x_row_stride: i32,
+        conv_w_fp16: *const c_void,
+        conv_b_fp16: *const c_void,
+        conv_state_fp16: *mut c_void,
+        cu_seqlens: *const i32,
+        state_indices: *const i32,
+        out_q_fp16: *mut c_void,
+        out_k_fp16: *mut c_void,
+        out_v_fp16: *mut c_void,
+        num_seqs: i32,
+        total_tokens: i32,
+        q_heads: i32,
+        v_heads: i32,
+        head_dim: i32,
+        kernel_size: i32,
+        l2_eps: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_gdn_conv1d_split_l2norm_strided_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_gdn_conv1d_split_l2norm_strided_fp16",
+            })?;
+        check_status(
+            f(
+                x_qkv_fp16,
+                x_row_stride,
+                conv_w_fp16,
+                conv_b_fp16,
+                conv_state_fp16,
+                cu_seqlens,
+                state_indices,
+                out_q_fp16,
+                out_k_fp16,
+                out_v_fp16,
+                num_seqs,
+                total_tokens,
+                q_heads,
+                v_heads,
+                head_dim,
+                kernel_size,
+                l2_eps,
+                stream,
+            ),
+            "sm75_gdn_conv1d_split_l2norm_strided_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Strided GDN plain RMSNorm * sigmoid(z) gate FP16.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_rmsnorm_sigmoid_gate_strided_fp16(
+        &self,
+        o_in: *const c_void,
+        z_in: *const c_void,
+        z_tok_stride: i32,
+        norm_w: *const c_void,
+        out: *mut c_void,
+        num_tokens: i64,
+        v_heads: i32,
+        head_dim: i32,
+        eps: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_gdn_rmsnorm_sigmoid_gate_strided_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16",
+            })?;
+        check_status(
+            f(
+                o_in,
+                z_in,
+                z_tok_stride,
+                norm_w,
+                out,
+                num_tokens,
+                v_heads,
+                head_dim,
+                eps,
+                stream,
+            ),
+            "sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Strided GDN fused sigmoid gating (`ab_in` -> FP32 `g_out`, `beta_out`).
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_fused_sigmoid_gating_strided_fp16(
+        &self,
+        ab_in: *const c_void,
+        ab_tok_stride: i32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        g_out: *mut f32,
+        beta_out: *mut f32,
+        num_tokens: i64,
+        v_heads: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_gdn_fused_sigmoid_gating_strided_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_gdn_fused_sigmoid_gating_strided_fp16",
+            })?;
+        check_status(
+            f(
+                ab_in,
+                ab_tok_stride,
+                a_log,
+                dt_bias,
+                g_out,
+                beta_out,
+                num_tokens,
+                v_heads,
+                stream,
+            ),
+            "sm75_gdn_fused_sigmoid_gating_strided_fp16",
+        )
+    }
+
+    /// v0.2.2-beta9: Split GateUp+SwiGLU stage for 2-CTA/SM FP32_EXACT NVFP4 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_nvfp4_prefill_2cta_fp32_gateup_sm75(
+        &self,
+        x_fp16: *const c_void,
+        topk_ids: *const i32,
+        w13_packed: *const c_void,
+        w13_scales: *const c_void,
+        w13_gscales: *const f32,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        expert_offset: i32,
+        top_k: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_nvfp4_prefill_2cta_fp32_gateup_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75",
+            })?;
+        check_status(
+            f(
+                x_fp16,
+                topk_ids,
+                w13_packed,
+                w13_scales,
+                w13_gscales,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                expert_offset,
+                top_k,
+                stream,
+            ),
+            "sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75",
+        )
+    }
+
+    /// v0.2.2-beta9: Split Down+reduce stage for 2-CTA/SM FP32_EXACT NVFP4 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_nvfp4_prefill_2cta_fp32_down_sm75(
+        &self,
+        topk_weights: *const f32,
+        w2_packed: *const c_void,
+        w2_scales: *const c_void,
+        w2_gscales: *const f32,
+        out_with_shared_fp16: *mut c_void,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        top_k: i32,
+        down_band_n_tiles: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_nvfp4_prefill_2cta_fp32_down_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75",
+            })?;
+        check_status(
+            f(
+                topk_weights,
+                w2_packed,
+                w2_scales,
+                w2_gscales,
+                out_with_shared_fp16,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                top_k,
+                down_band_n_tiles,
+                stream,
+            ),
+            "sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75",
+        )
+    }
+
+    /// v0.2.2-beta9: Split GateUp+SwiGLU stage for fused NVFP4/FP8 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_prefill_fused_gateup_sm75(
+        &self,
+        x_fp16: *const c_void,
+        topk_ids: *const i32,
+        w13_packed: *const c_void,
+        w13_scales: *const c_void,
+        w13_gscales: *const f32,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        expert_offset: i32,
+        top_k: i32,
+        quant_kind: i32,
+        accum_mode: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_prefill_fused_gateup_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_prefill_fused_gateup_sm75",
+            })?;
+        check_status(
+            f(
+                x_fp16,
+                topk_ids,
+                w13_packed,
+                w13_scales,
+                w13_gscales,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                expert_offset,
+                top_k,
+                quant_kind,
+                accum_mode,
+                stream,
+            ),
+            "sm75_moe_prefill_fused_gateup_sm75",
+        )
+    }
+
+    /// v0.2.2-beta9: Split Down+reduce stage for fused NVFP4/FP8 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_prefill_fused_down_sm75(
+        &self,
+        topk_weights: *const f32,
+        w2_packed: *const c_void,
+        w2_scales: *const c_void,
+        w2_gscales: *const f32,
+        out_with_shared_fp16: *mut c_void,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        top_k: i32,
+        quant_kind: i32,
+        accum_mode: i32,
+        down_band_n_tiles: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_prefill_fused_down_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_prefill_fused_down_sm75",
+            })?;
+        check_status(
+            f(
+                topk_weights,
+                w2_packed,
+                w2_scales,
+                w2_gscales,
+                out_with_shared_fp16,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                top_k,
+                quant_kind,
+                accum_mode,
+                down_band_n_tiles,
+                stream,
+            ),
+            "sm75_moe_prefill_fused_down_sm75",
+        )
+    }
+
+    /// v0.2.2-beta9: Split GateUp+SwiGLU stage for fused INT8-g128 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_prefill_fused_int8_g128_gateup_sm75(
+        &self,
+        x_fp16: *const c_void,
+        topk_ids: *const i32,
+        w13_int8: *const i8,
+        w13_scales_f32: *const f32,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        expert_offset: i32,
+        top_k: i32,
+        accum_mode: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_prefill_fused_int8_g128_gateup_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_prefill_fused_int8_g128_gateup_sm75",
+            })?;
+        check_status(
+            f(
+                x_fp16,
+                topk_ids,
+                w13_int8,
+                w13_scales_f32,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                expert_offset,
+                top_k,
+                accum_mode,
+                stream,
+            ),
+            "sm75_moe_prefill_fused_int8_g128_gateup_sm75",
+        )
+    }
+
+    /// v0.2.2-beta9: Split Down+reduce stage for fused INT8-g128 prefill MoE.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn moe_prefill_fused_int8_g128_down_sm75(
+        &self,
+        topk_weights: *const f32,
+        w2_int8: *const i8,
+        w2_scales_f32: *const f32,
+        out_with_shared_fp16: *mut c_void,
+        workspace: *mut c_void,
+        ws_bytes: usize,
+        num_tokens: i32,
+        hidden_size: i32,
+        inter_size: i32,
+        num_experts_local: i32,
+        top_k: i32,
+        accum_mode: i32,
+        down_band_n_tiles: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_moe_prefill_fused_int8_g128_down_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_moe_prefill_fused_int8_g128_down_sm75",
+            })?;
+        check_status(
+            f(
+                topk_weights,
+                w2_int8,
+                w2_scales_f32,
+                out_with_shared_fp16,
+                workspace,
+                ws_bytes,
+                num_tokens,
+                hidden_size,
+                inter_size,
+                num_experts_local,
+                top_k,
+                accum_mode,
+                down_band_n_tiles,
+                stream,
+            ),
+            "sm75_moe_prefill_fused_int8_g128_down_sm75",
+        )
+    }
+
+    /// v0.2.2-beta10: Companion Head-Split DCP2 QSA Bq=4 G=8 BN=32 PTX sparse flash prefill.
+    ///
+    /// Writes `[2, out_row_stride, num_q_heads / 2, 256]` FP16 output and optional FP32 `(m, l)`
+    /// head-split LSE slices for non-blocking pair P2P exchange.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_flash_bq4_g8_bn32_headsplit_ptx(
+        &self,
+        q_fp16: *const c_void,
+        k_cache_fp8: *const c_void,
+        v_cache_fp8: *const c_void,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        block_table: *const i32,
+        plan_blocks: *const i32,
+        plan_masks8: *const u8,
+        plan_counts: *const i32,
+        local_o_headsplit_fp16: *mut c_void,
+        local_lse_headsplit_f32_2: *mut f32,
+        num_queries: i32,
+        num_q_heads: i32,
+        page_size: i32,
+        max_blocks_per_seq: i32,
+        max_union_blocks: i32,
+        group_offset: i32,
+        group_count: i32,
+        out_row_offset: i32,
+        out_row_stride: i32,
+        softmax_scale: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_flash_bq4_g8_bn32_headsplit_ptx
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx",
+            })?;
+        check_status(
+            f(
+                q_fp16,
+                k_cache_fp8,
+                v_cache_fp8,
+                k_scales,
+                v_scales,
+                block_table,
+                plan_blocks,
+                plan_masks8,
+                plan_counts,
+                local_o_headsplit_fp16,
+                local_lse_headsplit_f32_2,
+                num_queries,
+                num_q_heads,
+                page_size,
+                max_blocks_per_seq,
+                max_union_blocks,
+                group_offset,
+                group_count,
+                out_row_offset,
+                out_row_stride,
+                softmax_scale,
+                stream,
+            ),
+            "sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx",
+        )
+    }
+
+    /// v0.2.2-beta10: Companion Head-Split DCP2 QSA Bq=2 G=8 BN=32 PTX sparse flash prefill.
+    ///
+    /// Writes `[2, out_row_stride, num_q_heads / 2, 256]` FP16 output and optional FP32 `(m, l)`
+    /// head-split LSE slices for non-blocking pair P2P exchange.
+    ///
+    /// # Safety
+    /// All device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_flash_bq2_g8_bn32_headsplit_ptx(
+        &self,
+        q_fp16: *const c_void,
+        k_cache_fp8: *const c_void,
+        v_cache_fp8: *const c_void,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        block_table: *const i32,
+        plan_blocks: *const i32,
+        plan_masks8: *const u8,
+        plan_counts: *const i32,
+        local_o_headsplit_fp16: *mut c_void,
+        local_lse_headsplit_f32_2: *mut f32,
+        num_queries: i32,
+        num_q_heads: i32,
+        page_size: i32,
+        max_blocks_per_seq: i32,
+        max_union_blocks: i32,
+        group_offset: i32,
+        group_count: i32,
+        out_row_offset: i32,
+        out_row_stride: i32,
+        softmax_scale: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_flash_bq2_g8_bn32_headsplit_ptx
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx",
+            })?;
+        check_status(
+            f(
+                q_fp16,
+                k_cache_fp8,
+                v_cache_fp8,
+                k_scales,
+                v_scales,
+                block_table,
+                plan_blocks,
+                plan_masks8,
+                plan_counts,
+                local_o_headsplit_fp16,
+                local_lse_headsplit_f32_2,
+                num_queries,
+                num_q_heads,
+                page_size,
+                max_blocks_per_seq,
+                max_union_blocks,
+                group_offset,
+                group_count,
+                out_row_offset,
+                out_row_stride,
+                softmax_scale,
+                stream,
+            ),
+            "sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx",
+        )
+    }
+
+    /* ===================================================================== */
+    /* 18. v0.2.2-beta11 PR #797 Full INT8 Turbo (Opt-In Int8Speed Only)     */
+    /* ===================================================================== */
+
+    /// v0.2.2-beta11 (Pillar A): Quantize FP16 `[num_elems]` -> packed dual-section INT8-g128
+    /// `[int8_t q[num_elems] | float scale[num_elems/128]]` (`132 B / 128 elems`).
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    pub unsafe fn ar_quant_fp16_to_int8_g128(
+        &self,
+        in_fp16: *const c_void,
+        out_packed: *mut c_void,
+        num_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_ar_quant_fp16_to_int8_g128
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_ar_quant_fp16_to_int8_g128",
+            })?;
+        check_status(
+            f(in_fp16, out_packed, num_elems, stream),
+            "sm75_ar_quant_fp16_to_int8_g128",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar A): Dequantize packed dual-section INT8-g128 -> FP16 `[num_elems]`.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    pub unsafe fn ar_dequant_int8_g128_to_fp16(
+        &self,
+        in_packed: *const c_void,
+        out_fp16: *mut c_void,
+        num_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_ar_dequant_int8_g128_to_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_ar_dequant_int8_g128_to_fp16",
+            })?;
+        check_status(
+            f(in_packed, out_fp16, num_elems, stream),
+            "sm75_ar_dequant_int8_g128_to_fp16",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar A): Fused P2P pair reduce of two INT8-g128 halves in FP32 -> INT8-g128
+    /// (alias-safe for `out_packed == local_a_packed`).
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    pub unsafe fn p2p_pair_reduce_int8_g128_to_int8_g128(
+        &self,
+        local_a_packed: *const c_void,
+        peer_b_packed: *const c_void,
+        out_packed: *mut c_void,
+        num_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_p2p_pair_reduce_int8_g128_to_int8_g128
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_p2p_pair_reduce_int8_g128_to_int8_g128",
+            })?;
+        check_status(
+            f(local_a_packed, peer_b_packed, out_packed, num_elems, stream),
+            "sm75_p2p_pair_reduce_int8_g128_to_int8_g128",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar A): Fused P2P pair reduce of two INT8-g128 halves in FP32 -> FP16.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    pub unsafe fn p2p_pair_reduce_int8_g128_to_fp16(
+        &self,
+        local_a_packed: *const c_void,
+        peer_b_packed: *const c_void,
+        out_fp16: *mut c_void,
+        num_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_p2p_pair_reduce_int8_g128_to_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_p2p_pair_reduce_int8_g128_to_fp16",
+            })?;
+        check_status(
+            f(local_a_packed, peer_b_packed, out_fp16, num_elems, stream),
+            "sm75_p2p_pair_reduce_int8_g128_to_fp16",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar A): BAR1 SP4 INT8-g128 ReduceScatter (quant-on-push, FP32 balanced sum).
+    ///
+    /// # Safety
+    /// Peer pointers, signal pointers, device buffers, and `stream` must be valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn p2p_push_reducescatter4_int8_g128(
+        &self,
+        peer_stage_ptrs: *const *mut c_void,
+        local_in_fp16: *const c_void,
+        local_shard_out_fp16: *mut c_void,
+        peer_signal_ptrs: *const *mut u32,
+        local_signal_ptr: *mut u32,
+        step_seq: u32,
+        rank: i32,
+        world_size: i32,
+        total_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_p2p_push_reducescatter4_int8_g128
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_p2p_push_reducescatter4_int8_g128",
+            })?;
+        check_status(
+            f(
+                peer_stage_ptrs,
+                local_in_fp16,
+                local_shard_out_fp16,
+                peer_signal_ptrs,
+                local_signal_ptr,
+                step_seq,
+                rank,
+                world_size,
+                total_elems,
+                stream,
+            ),
+            "sm75_p2p_push_reducescatter4_int8_g128",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar A): BAR1 SP4 INT8-g128 AllGather (quant-on-push, dequant-on-recv).
+    ///
+    /// # Safety
+    /// Peer pointers, signal pointers, device buffers, and `stream` must be valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn p2p_push_allgather4_int8_g128(
+        &self,
+        peer_out_ptrs: *const *mut c_void,
+        local_shard_in_fp16: *const c_void,
+        local_out_fp16: *mut c_void,
+        peer_signal_ptrs: *const *mut u32,
+        local_signal_ptr: *mut u32,
+        step_seq: u32,
+        rank: i32,
+        world_size: i32,
+        shard_elems: i64,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_p2p_push_allgather4_int8_g128
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_p2p_push_allgather4_int8_g128",
+            })?;
+        check_status(
+            f(
+                peer_out_ptrs,
+                local_shard_in_fp16,
+                local_out_fp16,
+                peer_signal_ptrs,
+                local_signal_ptr,
+                step_seq,
+                rank,
+                world_size,
+                shard_elems,
+                stream,
+            ),
+            "sm75_p2p_push_allgather4_int8_g128",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar B): QSA Pool-2 Compress4 Store into Page-Local SoA INT8 (`132 B/blk`).
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_compress_store_int8_soa(
+        &self,
+        raw_k_in: *const c_void,
+        positions: *const i64,
+        rope_positions: *const i64,
+        token_to_req: *const i32,
+        raw_k_ring: *mut c_void,
+        k_ln_weight: *const c_void,
+        comp_block_table: *const i32,
+        compressed_k_cache: *mut c_void,
+        num_tokens: i32,
+        idx_dim: i32,
+        compress_ratio: i32,
+        ring_cap: i32,
+        page_size: i32,
+        comp_table_width: i32,
+        rotary_dim: i32,
+        rope_theta: f32,
+        rms_eps: f32,
+        gemma_mode: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_compress_store_int8_soa
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_compress_store_int8_soa",
+            })?;
+        check_status(
+            f(
+                raw_k_in,
+                positions,
+                rope_positions,
+                token_to_req,
+                raw_k_ring,
+                k_ln_weight,
+                comp_block_table,
+                compressed_k_cache,
+                num_tokens,
+                idx_dim,
+                compress_ratio,
+                ring_cap,
+                page_size,
+                comp_table_width,
+                rotary_dim,
+                rope_theta,
+                rms_eps,
+                gemma_mode,
+                stream,
+            ),
+            "sm75_qsa_compress_store_int8_soa",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar B): CUDA-Graph-safe `__dp4a` Decode/Verify (`M=1..8`) Pool-2 INT8-SoA scorer.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_scorer_dp4a_int8_soa(
+        &self,
+        q_idx: *const c_void,
+        compressed_k_cache: *const c_void,
+        comp_block_table: *const i32,
+        token_to_req: *const i32,
+        visible_blocks: *const i32,
+        index_weights: *const f32,
+        scores_out: *mut f32,
+        num_tokens: i32,
+        num_reqs: i32,
+        decode_query_len: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        page_size: i32,
+        comp_table_width: i32,
+        max_comp_blocks: i32,
+        scale: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_scorer_dp4a_int8_soa
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_scorer_dp4a_int8_soa",
+            })?;
+        check_status(
+            f(
+                q_idx,
+                compressed_k_cache,
+                comp_block_table,
+                token_to_req,
+                visible_blocks,
+                index_weights,
+                scores_out,
+                num_tokens,
+                num_reqs,
+                decode_query_len,
+                idx_heads,
+                idx_dim,
+                page_size,
+                comp_table_width,
+                max_comp_blocks,
+                scale,
+                stream,
+            ),
+            "sm75_qsa_scorer_dp4a_int8_soa",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar B): Ranged Pool-2 INT8-SoA -> FP16 dequant for rare eager fallback & tests.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_dequant_pool2_int8_soa_to_fp16(
+        &self,
+        compressed_k_cache: *const c_void,
+        block_table: *const i32,
+        out_fp16: *mut c_void,
+        k_start: i32,
+        num_blocks_out: i32,
+        num_kv_blocks: i32,
+        comp_page_size: i32,
+        max_blocks_per_seq: i32,
+        idx_dim: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_dequant_pool2_int8_soa_to_fp16
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_dequant_pool2_int8_soa_to_fp16",
+            })?;
+        check_status(
+            f(
+                compressed_k_cache,
+                block_table,
+                out_fp16,
+                k_start,
+                num_blocks_out,
+                num_kv_blocks,
+                comp_page_size,
+                max_blocks_per_seq,
+                idx_dim,
+                stream,
+            ),
+            "sm75_qsa_dequant_pool2_int8_soa_to_fp16",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar B): 130-TOPS SM75 INT8 IMMA (`m8n8k16.s8`) Rev32K Top-512 QSA Indexer.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_indexer_rev32k_int8_soa_sm75(
+        &self,
+        q_idx_fp16: *const c_void,
+        comp_k_cache_int8_soa: *const c_void,
+        block_table: *const i32,
+        head_weights_fp32_opt: *const c_void,
+        out_sorted_blocks_i32: *mut i32,
+        workspace: *mut c_void,
+        workspace_bytes: u64,
+        num_rows: i32,
+        row_start_offset: i32,
+        seq_start_pos: i32,
+        max_vis_blocks: i32,
+        comp_page_size: i32,
+        max_blocks_per_seq: i32,
+        idx_dim: i32,
+        scale: f32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_qsa_indexer_rev32k_int8_soa_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_qsa_indexer_rev32k_int8_soa_sm75",
+            })?;
+        check_status(
+            f(
+                q_idx_fp16,
+                comp_k_cache_int8_soa,
+                block_table,
+                head_weights_fp32_opt,
+                out_sorted_blocks_i32,
+                workspace,
+                workspace_bytes,
+                num_rows,
+                row_start_offset,
+                seq_start_pos,
+                max_vis_blocks,
+                comp_page_size,
+                max_blocks_per_seq,
+                idx_dim,
+                scale,
+                stream,
+            ),
+            "sm75_qsa_indexer_rev32k_int8_soa_sm75",
+        )
+    }
+
+    /// v0.2.2-beta11 (Pillar C-1): Fused 256T 130-TOPS HC Stage 2a Down IMMA + `silu(x / hc_count)` +
+    /// DynamicGroup128 INT8 quantize directly into `(out_down_q_int8, out_down_s_fp32)`.
+    ///
+    /// # Safety
+    /// Device pointers and `stream` must be valid for the active CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_stage2a_down_imma_silu_sm75(
+        &self,
+        x_q_int8: *const i8,
+        x_s_fp32: *const f32,
+        w_down_int8: *const i8,
+        w_down_s_fp32: *const f32,
+        out_down_q_int8: *mut i8,
+        out_down_s_fp32: *mut f32,
+        rows: i32,
+        bottleneck_dim: i32,
+        k_dim: i32,
+        hc_count: i32,
+        bs_is_humming_layout: i32,
+        stream: Sm75Stream,
+    ) -> Result<()> {
+        let f = self
+            .fn_hc_stage2a_down_imma_silu_sm75
+            .ok_or(Sm75Error::AotKernel {
+                status: SM75_ERR_UNSUPPORTED,
+                op: "sm75_hc_stage2a_down_imma_silu_sm75",
+            })?;
+        check_status(
+            f(
+                x_q_int8,
+                x_s_fp32,
+                w_down_int8,
+                w_down_s_fp32,
+                out_down_q_int8,
+                out_down_s_fp32,
+                rows,
+                bottleneck_dim,
+                k_dim,
+                hc_count,
+                bs_is_humming_layout,
+                stream,
+            ),
+            "sm75_hc_stage2a_down_imma_silu_sm75",
         )
     }
 }

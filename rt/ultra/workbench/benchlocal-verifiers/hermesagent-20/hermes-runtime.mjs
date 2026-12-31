@@ -33,11 +33,45 @@ export async function pathExists(targetPath) {
   }
 }
 
+function resolveAgentTimeoutMs(request) {
+  const explicitMs = Number(request?.requestTimeoutMs);
+  const genSec = Number(request?.generation?.request_timeout_seconds);
+  const reqMs = Number.isFinite(explicitMs) && explicitMs > 0
+    ? explicitMs
+    : (Number.isFinite(genSec) && genSec > 0 ? genSec * 1000 : 0);
+  return Math.max(10 * 60 * 1000, reqMs > 0 ? 3 * reqMs : 0);
+}
+
+function terminateCommandTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  const send = (sig) => {
+    try {
+      if (process.platform !== "win32" && child.pid) {
+        process.kill(-child.pid, sig);
+        return;
+      }
+    } catch {}
+    try {
+      child.kill(sig);
+    } catch {}
+  };
+  send("SIGTERM");
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      send("SIGKILL");
+    }
+  }, 2000);
+  killTimer.unref?.();
+}
+
 export function runCommand(file, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, [...args], {
       cwd: options.cwd,
       env: options.env,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -62,7 +96,7 @@ export function runCommand(file, args, options = {}) {
     };
 
     const abortListener = () => {
-      child.kill("SIGTERM");
+      terminateCommandTree(child);
       finish(() => reject(new Error(`Command aborted: ${commandLabel(file, args)}`)));
     };
 
@@ -76,7 +110,7 @@ export function runCommand(file, args, options = {}) {
 
     if (options.timeoutMs && options.timeoutMs > 0) {
       timeout = setTimeout(() => {
-        child.kill("SIGTERM");
+        terminateCommandTree(child);
         finish(() => reject(new Error(`Command timed out after ${options.timeoutMs}ms: ${commandLabel(file, args)}`)));
       }, options.timeoutMs);
     }
@@ -108,13 +142,21 @@ async function getGitRevision(repoDir) {
     timeoutMs: 10000
   });
 
-  if (result.exitCode !== 0) {
-    throw new Error(
-      `Failed to read git revision for ${repoDir}.\ncommand=${commandLabel("git", ["rev-parse", "HEAD"])}\nstdout=${result.stdout}\nstderr=${result.stderr}`
-    );
+  if (result.exitCode === 0 && result.stdout.trim()) {
+    return result.stdout.trim();
   }
 
-  return result.stdout.trim();
+  const stampPath = path.join(repoDir, ".sm75-hermes-commit");
+  if (await pathExists(stampPath)) {
+    const stamped = (await readFile(stampPath, "utf8")).trim();
+    if (stamped) {
+      return stamped;
+    }
+  }
+
+  throw new Error(
+    `Failed to read git revision for ${repoDir}.\ncommand=${commandLabel("git", ["rev-parse", "HEAD"])}\nstdout=${result.stdout}\nstderr=${result.stderr}`
+  );
 }
 
 function yamlScalar(value) {
@@ -281,7 +323,7 @@ export async function executeHermesQuietQuery(request) {
       HERMES_SESSION_SOURCE: "benchlocal-hermesagent-20"
     },
     signal: request.signal,
-    timeoutMs: 10 * 60 * 1000
+    timeoutMs: resolveAgentTimeoutMs(request)
   });
 
   await writeFile(stdoutPath, result.stdout, "utf8");
@@ -365,7 +407,7 @@ export async function executeHermesAgentRun(request) {
       HERMES_SESSION_SOURCE: "benchlocal-hermesagent-20"
     },
     signal: request.signal,
-    timeoutMs: 10 * 60 * 1000
+    timeoutMs: resolveAgentTimeoutMs(request)
   });
 
   await writeFile(stdoutPath, result.stdout, "utf8");

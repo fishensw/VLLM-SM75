@@ -1,7 +1,6 @@
-# 本地工作文件（不提交）
+# Local working files (never commit)
 AGENTS.md
 tmp/
-
 local-tests/
 metrics
 .venv/
@@ -14,19 +13,13 @@ metrics
 __pycache__/
 *.py[cod]
 
-# Local validation artifacts and private runtime state
+# Local validation artifacts and generated dependencies
 /evidence/
-/ultra/source/console/data/
-/ultra/node_modules/
-
-# Generated dependencies and local test caches
 node_modules/
 .pytest_cache/
-
 /output/
 /docker/vllm-main-sm75/qwen4-35b-a3b-fp8-tp4-dflash2-main.json
 /docker/vllm-main-sm75/prebuilt-sm75/
-/docker/vllm-main-sm75/node24/
 /docker/vllm-main-sm75/harness-022-rc5/node_modules/
 !/docker/v0.1.7/metrics/
 /docker/v0.1.7/metrics/*
@@ -34,3 +27,21 @@ node_modules/
 !/docker/v0.1.7/metrics/*.mjs
 !/docker/v0.1.7/metrics/*.css
 !/docker/v0.1.7/metrics/*.py
+
+# VLLM-SM75-RT local builds, internal ledgers, pack caches, and stray dev artifacts
+rt/target/
+rt/build-aot/
+rt/build-humming/
+rt/*_LEDGER.md
+rt/V022_*_REPORT.md
+rt/V022_*_PLAN.md
+rt/ultra/web-ui/node_modules/
+rt/ultra/web-ui/dist/
+*.sm75pack
+*.sm75pack.lock
+*.bak
+*.orig
+NDH6SA~M
+Microsoft.PowerShell.Core/
+/appliance/
+/benchmarks/

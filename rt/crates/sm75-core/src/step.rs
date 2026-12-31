@@ -99,6 +99,10 @@ pub struct VisionBatch {
 
 /// Default Qwen4 EOS (`<|im_end|>`) padding token used for `ple_prev2_tokens` when `pos < 2`.
 pub const DEFAULT_PLE_PAD_TOKEN_ID: u32 = 248_046;
+/// Maximum cached prompt prefix tokens forwarded on first cached suffix chunk for `repetition_penalty`.
+pub const PENALTY_PREFIX_CAP: usize = 1024;
+/// Backward-compatible alias for Qwen4 penalty history cap.
+pub const QWEN4_PENALTY_CAP: usize = PENALTY_PREFIX_CAP;
 
 #[derive(Debug, Clone)]
 pub struct SequenceStep {
@@ -127,6 +131,9 @@ pub struct SequenceStep {
     pub vision_token_positions: Vec<u32>,
     /// Autoregressive decode 3D MRoPE offset (`max(pos_ids) + 1 - seq_len`, default `0`).
     pub mrope_position_delta: i32,
+    /// Cached prompt prefix tokens (up to `PENALTY_PREFIX_CAP`) forwarded on the first cached
+    /// suffix prefill chunk when `repetition_penalty != 1.0` so prefix hits preserve penalty history.
+    pub penalty_prefix: Vec<u32>,
 }
 
 impl Default for SequenceStep {
@@ -150,6 +157,7 @@ impl Default for SequenceStep {
             sampling: SamplingParams::default(),
             vision_token_positions: Vec::new(),
             mrope_position_delta: 0,
+            penalty_prefix: Vec::new(),
         }
     }
 }
@@ -210,6 +218,7 @@ pub enum Pool3OpKind {
         gdn_state_slot: i32,
         ple_state_slot: i32,
         ckpt_slot: i32,
+        token_offset: u32,
         block_hash: u64,
         from_host_payload: bool,
     },

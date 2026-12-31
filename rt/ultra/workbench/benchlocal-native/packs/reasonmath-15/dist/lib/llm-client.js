@@ -24,7 +24,6 @@ function isTimeoutError(error) {
         return false;
     }
     return (error.name === "TimeoutError" ||
-        error.name === "AbortError" ||
         /aborted due to timeout|timed out/i.test(error.message));
 }
 function isAbortError(error) {
@@ -73,9 +72,13 @@ async function callModel(model, messages, params) {
         body.min_p = params.min_p;
     }
     let response;
+    let timedOut = false;
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => {
-        controller.abort(new Error(`Request timed out after ${requestTimeoutMs / 1000}s.`));
+        timedOut = true;
+        const timeoutErr = new Error(`Request timed out after ${requestTimeoutMs / 1000}s.`);
+        timeoutErr.name = "TimeoutError";
+        controller.abort(timeoutErr);
     }, requestTimeoutMs);
     const abortFromParent = () => {
         controller.abort(params?.signal?.reason instanceof Error ? params.signal.reason : new Error("Request cancelled by user."));
@@ -99,11 +102,11 @@ async function callModel(model, messages, params) {
         payload = (await response.json());
     }
     catch (error) {
+        if (timedOut || isTimeoutError(error)) {
+            throw new Error(`Request timed out after ${requestTimeoutMs / 1000}s.`);
+        }
         if (params?.signal?.aborted || isAbortError(error)) {
             throw new Error("Request cancelled by user.");
-        }
-        if (isTimeoutError(error)) {
-            throw new Error(`Request timed out after ${requestTimeoutMs / 1000}s.`);
         }
         throw error;
     }

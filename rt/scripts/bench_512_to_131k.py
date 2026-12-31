@@ -1028,7 +1028,7 @@ def run_self_test() -> int:
 
     # 4. G2 comparison PASS and FAIL verdicts
     base_rep = {
-        "label": "beta11",
+        "label": "v0.2.2",
         "model": "qwen4",
         "concurrency": 1,
         "max_tokens": 128,
@@ -1116,7 +1116,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--url", default="http://127.0.0.1:8000", help="OpenAI-compatible server base URL.")
     p.add_argument("--api-key", default=None, help="Bearer token (falls back to $VLLM_API_KEY).")
     p.add_argument("--model", default=None, help="Model ID (auto-discovered from /v1/models if omitted).")
-    p.add_argument("--label", default="sm75-rt", help="Label stored in JSON report & tables (e.g. beta11, sm75-rt).")
+    p.add_argument("--label", default="sm75-rt", help="Label stored in JSON report & tables (e.g. v0.2.2, sm75-rt).")
     p.add_argument(
         "--lengths",
         default=",".join(str(x) for x in DEFAULT_LENGTHS),

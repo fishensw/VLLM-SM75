@@ -1,6 +1,6 @@
 {
   "name": "sm75-brand",
-  "version": "0.1.7-beta2",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
@@ -14,8 +14,7 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "dsh-watcher"
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   }

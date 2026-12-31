@@ -11,9 +11,10 @@ use crate::ffi::{
     CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS, CUBLAS_TENSOR_OP_MATH,
     CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR, CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR,
-    CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC, CUDA_ERROR_NOT_READY,
+    CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT, CUDA_DEV_ATTR_PCI_BUS_ID, CUDA_DEV_ATTR_PCI_DEVICE_ID,
+    CUDA_DEV_ATTR_PCI_DOMAIN_ID, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC, CUDA_ERROR_NOT_READY,
     CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED, CUDA_ERROR_SET_ON_ACTIVE_PROCESS, CUDA_EVENT_DEFAULT,
-    CUDA_EVENT_DISABLE_TIMING, CUDA_HOST_ALLOC_DEFAULT, CUDA_MEMCPY_DEVICE_TO_DEVICE,
+    CUDA_EVENT_DISABLE_TIMING, CUDA_HOST_ALLOC_PORTABLE, CUDA_MEMCPY_DEVICE_TO_DEVICE,
     CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_R_16F, CUDA_R_32F,
     CUDA_STREAM_NON_BLOCKING, CUDA_SUCCESS, NCCL_FLOAT16, NCCL_FLOAT32, NCCL_INT32, NCCL_SUCCESS,
     NCCL_SUM,
@@ -23,18 +24,42 @@ use libc::{c_char, c_int, c_uint, c_void};
 use parking_lot::Mutex;
 use sm75_core::{Result, Sm75Error};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 
 pub const DEFAULT_MOCK_T10_MEM_BYTES: usize = 16 * 1024 * 1024 * 1024;
 pub const HOST_BUFFER_ALIGNMENT: usize = 256;
+/// 4 KiB page alignment for `O_DIRECT`-compatible portable host slabs in `MockCpu` mode.
+pub const PORTABLE_HOST_ALIGNMENT: usize = 4096;
+
+/// Returns `true` when `code` is an unrecoverable / sticky CUDA device or context fault
+/// (e.g. `cudaErrorDevicesUnavailable=46`, `cudaErrorNoDevice=100`, `cudaErrorIllegalAddress=700`,
+/// `cudaErrorMisalignedAddress=716`, `cudaErrorLaunchFailure=719`,
+/// `cudaErrorCompatNotSupportedOnDevice=804`, `cudaErrorUnknown=999`) that poisons the CUDA
+/// context and cannot be cleared by `cudaGetLastError()`.
+#[inline]
+pub const fn is_fatal_sticky_cuda_error(code: i32) -> bool {
+    matches!(code, 46 | 100 | 700 | 716 | 719 | 804 | 999)
+}
+
+#[inline]
+fn format_fatal_gpu_error(device_id: i32, pci_bdf: &str, name: &str, code: i32) -> String {
+    format!(
+        "GPU #{device_id} (PCI {pci_bdf}, {name}) fatal CUDA error {code} \
+         (likely GPU Xid / PF FLR / fell off bus — check host dmesg)"
+    )
+}
 
 const DEFAULT_CUBLASLT_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUBLASLT_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CUBLASLT_CACHE_ENTRIES: usize = 1024;
-const CUBLASLT_HEURISTIC_CANDIDATES: usize = 8;
+const CUBLASLT_HEURISTIC_CANDIDATES: usize = 16;
+
+// Serialize eager `libcublasLt.so` cubin pre-warming across TP ranks during startup so
+// `cuLibraryLoadData()` never contends across threads or runs concurrently with any GPU collective.
+static CUBLASLT_WARMUP_LOCK: Mutex<()> = Mutex::new(());
 
 // Standard CUDA / cuBLAS INT8 Tensor Core ABI constants (`library_types.h`, `cublas_api.h`).
 const CUDA_R_8I: c_int = 3;
@@ -106,7 +131,12 @@ fn ptr_align_bucket(ptr: *const c_void) -> u32 {
     }
 }
 
-fn configured_cublaslt_workspace_bytes() -> usize {
+/// Resolve cuBLASLt workspace bytes honoring an optional typed override first, then
+/// `SM75_CUBLASLT_WORKSPACE_BYTES` environment variable, clamped to `MAX_CUBLASLT_WORKSPACE_BYTES`.
+pub fn configured_cublaslt_workspace_bytes_with_override(override_bytes: Option<usize>) -> usize {
+    if let Some(bytes) = override_bytes {
+        return bytes.min(MAX_CUBLASLT_WORKSPACE_BYTES);
+    }
     match std::env::var("SM75_CUBLASLT_WORKSPACE_BYTES") {
         Ok(raw) => match raw.trim().parse::<usize>() {
             Ok(bytes) => bytes.min(MAX_CUBLASLT_WORKSPACE_BYTES),
@@ -114,6 +144,10 @@ fn configured_cublaslt_workspace_bytes() -> usize {
         },
         Err(_) => DEFAULT_CUBLASLT_WORKSPACE_BYTES,
     }
+}
+
+fn configured_cublaslt_workspace_bytes() -> usize {
+    configured_cublaslt_workspace_bytes_with_override(None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,6 +164,80 @@ pub struct DeviceInfo {
     pub minor: i32,
     pub total_global_mem_bytes: usize,
     pub multi_processor_count: i32,
+}
+
+/// Complete, ABI-safe CUDA device hardware properties returned by
+/// [`CudaRuntime::query_device_props`] (retiring all VRAM->SM heuristics and hardcoded 56-SM counts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaDeviceProps {
+    pub device_id: i32,
+    pub name: String,
+    pub major: i32,
+    pub minor: i32,
+    pub total_global_mem_bytes: u64,
+    pub multi_processor_count: u32,
+    pub pci_domain_id: u32,
+    pub pci_bus_id: u32,
+    pub pci_device_id: u32,
+    pub pci_bdf: String,
+}
+
+/// Format an actionable NCCL initialization failure diagnostic message covering
+/// `ncclGetErrorString`, `/dev/shm` available MiB, `NCCL_P2P_LEVEL`, and `NCCL_SOCKET_IFNAME`.
+pub fn format_nccl_init_error_diagnostic(
+    rc: c_int,
+    err_str: &str,
+    device_ids: &[i32],
+    dev_shm_avail_bytes: Option<u64>,
+    nccl_p2p_level: Option<&str>,
+    nccl_socket_ifname: Option<&str>,
+) -> String {
+    let shm_desc = match dev_shm_avail_bytes {
+        Some(bytes) => format!("{} MiB", bytes / (1024 * 1024)),
+        None => "unknown".to_string(),
+    };
+    let p2p_lvl = nccl_p2p_level.unwrap_or("<unset>");
+    let ifname = nccl_socket_ifname.unwrap_or("<unset>");
+    let mut hints = Vec::new();
+    if rc == 1 {
+        hints.push(
+            "ncclUnhandledCudaError(status=1) indicates a prior fatal sticky CUDA error \
+             (e.g. cudaErrorLaunchFailure=719 / GPU Xid 62/45/79 / PF FLR); inspect host dmesg \
+             and per-GPU PCI BDF health before retrying"
+                .to_string(),
+        );
+    }
+    if rc == 2 {
+        hints.push(
+            "ncclSystemError(status=2) typically indicates /dev/shm exhaustion (pass --shm-size=4g), \
+             cross-NUMA NCCL_P2P_LEVEL=SYS hang (use PXB/PIX/LOC + NCCL_IGNORE_CPU_AFFINITY=0), \
+             or invalid NCCL_SOCKET_IFNAME / RLIMIT_MEMLOCK"
+                .to_string(),
+        );
+    }
+    if let Some(bytes) = dev_shm_avail_bytes {
+        if bytes < 512 * 1024 * 1024 {
+            hints.push(format!(
+                "/dev/shm available is only {} MiB (< 512 MiB); restart container with --shm-size=4g or set NCCL_BUFFSIZE=2097152",
+                bytes / (1024 * 1024)
+            ));
+        }
+    }
+    if p2p_lvl.eq_ignore_ascii_case("sys") && device_ids.len() >= 4 {
+        hints.push(
+            "NCCL_P2P_LEVEL=SYS can hang or fail on dual-socket/multi-NUMA hosts; switch to PXB, PIX, or LOC"
+                .to_string(),
+        );
+    }
+    let hint_suffix = if hints.is_empty() {
+        String::new()
+    } else {
+        format!("; hints: {}", hints.join(" | "))
+    };
+    format!(
+        "ncclCommInitAll(devices={device_ids:?}) failed with status {rc} ({err_str}) \
+         [dev_shm_avail={shm_desc}, NCCL_P2P_LEVEL={p2p_lvl}, NCCL_SOCKET_IFNAME={ifname}]{hint_suffix}"
+    )
 }
 
 /// 256-byte aligned zero-initialized host buffer used for `MockCpu` device/pinned backing.
@@ -237,9 +345,12 @@ pub struct CudaRuntime {
     cublas_lt: Option<CublasLtApi>,
     nccl: Option<NcclApi>,
     devices: Vec<DeviceInfo>,
-    mock_current_device: Mutex<i32>,
+    mock_current_device: Mutex<HashMap<std::thread::ThreadId, i32>>,
     mock_device_flags: Mutex<Vec<u32>>,
     mock_allocated_bytes: AtomicUsize,
+    mock_pinned_allocs: Mutex<HashMap<usize, AlignedHostAlloc>>,
+    mock_device_errors: Mutex<HashMap<i32, i32>>,
+    mock_last_error: Mutex<i32>,
 }
 
 impl std::fmt::Debug for CudaRuntime {
@@ -324,13 +435,58 @@ impl CudaRuntime {
                 })
                 .unwrap_or_else(|| format!("CUDA GPU #{dev}"));
 
+            let pci_bdf = cudart
+                .device_get_pci_bus_id
+                .and_then(|f| {
+                    let mut buf = [0u8; 64];
+                    let rc = unsafe { f(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, dev) };
+                    if rc == CUDA_SUCCESS {
+                        CStr::from_bytes_until_nul(&buf)
+                            .ok()
+                            .map(|s| s.to_string_lossy().trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        let _ = cudart.clear_last_error();
+                        None
+                    }
+                })
+                .unwrap_or_else(|| format!("0000:{dev:02x}:00.0"));
+
             let mut free_b: usize = 0;
             let mut total_b: usize = DEFAULT_MOCK_T10_MEM_BYTES;
-            if unsafe { (cudart.set_device)(dev) } == CUDA_SUCCESS {
+            let set_rc = unsafe { (cudart.set_device)(dev) };
+            if set_rc != CUDA_SUCCESS {
+                if is_fatal_sticky_cuda_error(set_rc) {
+                    return Err(Sm75Error::Cuda {
+                        code: set_rc,
+                        msg: format_fatal_gpu_error(dev, &pci_bdf, &name, set_rc),
+                    });
+                }
+                tracing::warn!(
+                    device_id = dev,
+                    pci_bdf = %pci_bdf,
+                    cuda_err = set_rc,
+                    "cudaSetDevice failed during CudaRuntime::new_real"
+                );
+            } else {
                 // Apply BlockingSync (0x04) BEFORE cudaMemGetInfo creates the primary CUDA context,
                 // guaranteeing Tesla T10 cards drop cleanly to P8 (~10 W) under nvidia-pstated!
                 let _ = unsafe { (cudart.set_device_flags)(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC) };
-                let _ = unsafe { (cudart.mem_get_info)(&mut free_b, &mut total_b) };
+                let mem_rc = unsafe { (cudart.mem_get_info)(&mut free_b, &mut total_b) };
+                if mem_rc != CUDA_SUCCESS {
+                    if is_fatal_sticky_cuda_error(mem_rc) {
+                        return Err(Sm75Error::Cuda {
+                            code: mem_rc,
+                            msg: format_fatal_gpu_error(dev, &pci_bdf, &name, mem_rc),
+                        });
+                    }
+                    tracing::warn!(
+                        device_id = dev,
+                        pci_bdf = %pci_bdf,
+                        cuda_err = mem_rc,
+                        "cudaMemGetInfo failed during CudaRuntime::new_real"
+                    );
+                }
             }
 
             devices.push(DeviceInfo {
@@ -359,23 +515,37 @@ impl CudaRuntime {
             cublas_lt,
             nccl,
             devices,
-            mock_current_device: Mutex::new(0),
+            mock_current_device: Mutex::new(HashMap::new()),
             mock_device_flags: Mutex::new(Vec::new()),
             mock_allocated_bytes: AtomicUsize::new(0),
+            mock_pinned_allocs: Mutex::new(HashMap::new()),
+            mock_device_errors: Mutex::new(HashMap::new()),
+            mock_last_error: Mutex::new(CUDA_SUCCESS),
         }))
     }
 
     /// Create a CPU-backed mock runtime simulating `num_devices` Tesla T10 (SM75) GPUs.
     pub fn new_mock(num_devices: usize, mem_per_gpu_bytes: usize) -> Arc<Self> {
+        Self::new_mock_with_sm_count(num_devices, mem_per_gpu_bytes, 56, "Mock NVIDIA Tesla T10")
+    }
+
+    /// Create a CPU-backed mock runtime simulating heterogeneous SM75 GPUs (e.g. 40-SM T4,
+    /// 56-SM T10, 68-SM RTX 2080 Ti, 72-SM Titan RTX) for unit tests.
+    pub fn new_mock_with_sm_count(
+        num_devices: usize,
+        mem_per_gpu_bytes: usize,
+        multi_processor_count: i32,
+        gpu_name: &str,
+    ) -> Arc<Self> {
         let count = num_devices.max(1);
         let devices = (0..count)
             .map(|i| DeviceInfo {
                 device_id: i as i32,
-                name: format!("Mock NVIDIA Tesla T10 #{i}"),
+                name: format!("{gpu_name} #{i}"),
                 major: crate::SM75_REQUIRED_ARCH.0,
                 minor: crate::SM75_REQUIRED_ARCH.1,
                 total_global_mem_bytes: mem_per_gpu_bytes,
-                multi_processor_count: 56,
+                multi_processor_count: multi_processor_count.max(1),
             })
             .collect();
         Arc::new(Self {
@@ -386,9 +556,12 @@ impl CudaRuntime {
             cublas_lt: None,
             nccl: None,
             devices,
-            mock_current_device: Mutex::new(0),
+            mock_current_device: Mutex::new(HashMap::new()),
             mock_device_flags: Mutex::new(vec![0u32; count]),
             mock_allocated_bytes: AtomicUsize::new(0),
+            mock_pinned_allocs: Mutex::new(HashMap::new()),
+            mock_device_errors: Mutex::new(HashMap::new()),
+            mock_last_error: Mutex::new(CUDA_SUCCESS),
         })
     }
 
@@ -432,6 +605,186 @@ impl CudaRuntime {
             })
     }
 
+    /// Query authoritative real CUDA device hardware properties (`multiProcessorCount`,
+    /// `totalGlobalMem`, PCI domain/bus/device, GPU name, compute capability) using ABI-safe
+    /// CUDA Runtime/Driver APIs across CUDA 11/12/13 (with `cudaGetDeviceProperties` name fallback).
+    pub fn query_device_props(&self, device_id: i32) -> Result<CudaDeviceProps> {
+        let cached = self.device_info(device_id)?;
+        let Some(rt) = self.cudart.as_ref() else {
+            let bus = (device_id.max(0) as u32) + 1;
+            return Ok(CudaDeviceProps {
+                device_id,
+                name: cached.name.clone(),
+                major: cached.major,
+                minor: cached.minor,
+                total_global_mem_bytes: cached.total_global_mem_bytes as u64,
+                multi_processor_count: cached.multi_processor_count.max(1) as u32,
+                pci_domain_id: 0,
+                pci_bus_id: bus,
+                pci_device_id: 0,
+                pci_bdf: format!("0000:{bus:02x}:00.0"),
+            });
+        };
+
+        let mut major: c_int = cached.major;
+        let mut minor: c_int = cached.minor;
+        let mut sm_count: c_int = cached.multi_processor_count;
+        let mut pci_domain: c_int = 0;
+        let mut pci_bus: c_int = 0;
+        let mut pci_dev: c_int = 0;
+
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut major, CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR, device_id)
+        };
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut minor, CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR, device_id)
+        };
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut sm_count, CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT, device_id)
+        };
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut pci_domain, CUDA_DEV_ATTR_PCI_DOMAIN_ID, device_id)
+        };
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut pci_bus, CUDA_DEV_ATTR_PCI_BUS_ID, device_id)
+        };
+        let _ = unsafe {
+            (rt.device_get_attribute)(&mut pci_dev, CUDA_DEV_ATTR_PCI_DEVICE_ID, device_id)
+        };
+        let _ = rt.clear_last_error();
+
+        let pci_domain_id = pci_domain.max(0) as u32;
+        let pci_bus_id = pci_bus.max(0) as u32;
+        let pci_device_id = pci_dev.max(0) as u32;
+
+        let pci_bdf = rt
+            .device_get_pci_bus_id
+            .and_then(|f| {
+                let mut buf = [0u8; 64];
+                let rc = unsafe { f(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, device_id) };
+                if rc == CUDA_SUCCESS {
+                    CStr::from_bytes_until_nul(&buf)
+                        .ok()
+                        .map(|s| s.to_string_lossy().trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    let _ = rt.clear_last_error();
+                    None
+                }
+            })
+            .unwrap_or_else(|| format!("{pci_domain_id:04x}:{pci_bus_id:02x}:{pci_device_id:02x}.0"));
+
+        // Prefer `cudaGetDeviceProperties` offset-0 `char name[256]` (oversized 4096B stack buffer
+        // is 100% ABI-safe across CUDA 11/12/13/14), falling back to `cuDeviceGetName` / cached name.
+        let mut name = cached.name.clone();
+        if let Some(get_props) = rt.get_device_properties {
+            let mut prop_buf = [0u8; 4096];
+            if unsafe { get_props(prop_buf.as_mut_ptr() as *mut c_void, device_id) } == CUDA_SUCCESS
+            {
+                if let Ok(cs) = CStr::from_bytes_until_nul(&prop_buf[..256]) {
+                    let s = cs.to_string_lossy().trim().to_string();
+                    if !s.is_empty() {
+                        name = s;
+                    }
+                }
+            } else {
+                let _ = rt.clear_last_error();
+            }
+        }
+
+        let total_global_mem_bytes = self
+            .driver
+            .as_ref()
+            .and_then(|d| d.cu_device_total_mem)
+            .and_then(|f| {
+                let mut bytes: usize = 0;
+                if unsafe { f(&mut bytes, device_id) } == 0 && bytes > 0 {
+                    Some(bytes as u64)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(cached.total_global_mem_bytes as u64);
+
+        Ok(CudaDeviceProps {
+            device_id,
+            name,
+            major,
+            minor,
+            total_global_mem_bytes,
+            multi_processor_count: sm_count.max(1) as u32,
+            pci_domain_id,
+            pci_bus_id,
+            pci_device_id,
+            pci_bdf,
+        })
+    }
+
+    /// Build a live authoritative `sm75_core::HostTopology` from `query_device_props`,
+    /// sysfs PCIe/NUMA topology, cgroup memory caps, and probed P2P connectivity.
+    pub fn probe_host_topology(
+        &self,
+        device_ids: &[i32],
+        p2p_matrix: Option<&crate::p2p::P2pTopologyMatrix>,
+    ) -> Result<sm75_core::HostTopology> {
+        let mut gpus = Vec::with_capacity(device_ids.len());
+        for &dev in device_ids {
+            let props = self.query_device_props(dev)?;
+            let numa_node = if self.is_mock() {
+                p2p_matrix
+                    .and_then(|m| {
+                        m.device_ids()
+                            .iter()
+                            .position(|&id| id == dev)
+                            .and_then(|idx| m.numa_nodes().get(idx).copied())
+                            .filter(|&n| n >= 0)
+                    })
+                    .or(Some(0))
+            } else {
+                sm75_core::read_pci_bdf_numa_node(&props.pci_bdf)
+            };
+            gpus.push(sm75_core::GpuDeviceTopology {
+                device_id: props.device_id,
+                name: props.name,
+                compute_major: props.major,
+                compute_minor: props.minor,
+                multi_processor_count: props.multi_processor_count,
+                total_vram_bytes: props.total_global_mem_bytes,
+                pci_bdf: Some(props.pci_bdf),
+                numa_node,
+                switch_parent: None,
+            });
+        }
+        let switch_full_mesh =
+            device_ids.len() > 1 && crate::p2p::has_pcie_switch_full_mesh(self, device_ids);
+        let has_pcie_switch_pairs = switch_full_mesh
+            || (device_ids.len() > 1 && crate::p2p::has_pcie_switch_pairs(self, device_ids));
+        let (all_pairs_p2p, intra_pair_p2p, pix_group_size, node_group_size, p2p_verified) =
+            if let Some(m) = p2p_matrix {
+                (
+                    m.all_pairs_connected(),
+                    m.intra_pix_ok() && m.pix_group_size() >= 2,
+                    m.pix_group_size(),
+                    m.node_group_size(),
+                    true,
+                )
+            } else {
+                let n = device_ids.len().max(1) as u32;
+                (false, false, 1, n, false)
+            };
+        Ok(sm75_core::HostTopology::from_probed(
+            gpus,
+            all_pairs_p2p,
+            intra_pair_p2p,
+            switch_full_mesh,
+            pix_group_size,
+            node_group_size,
+            p2p_verified,
+            self.has_nccl() || self.is_mock(),
+        )
+        .with_pcie_switch_pairs(has_pcie_switch_pairs))
+    }
+
     pub fn has_cublas(&self) -> bool {
         self.cublas.is_some()
     }
@@ -459,7 +812,9 @@ impl CudaRuntime {
         match self.cudart.as_ref() {
             Some(rt) => cuda_check(unsafe { (rt.set_device)(device_id) }, "cudaSetDevice"),
             None => {
-                *self.mock_current_device.lock() = device_id;
+                self.mock_current_device
+                    .lock()
+                    .insert(std::thread::current().id(), device_id);
                 Ok(())
             }
         }
@@ -472,7 +827,11 @@ impl CudaRuntime {
                 cuda_check(unsafe { (rt.get_device)(&mut dev) }, "cudaGetDevice")?;
                 Ok(dev)
             }
-            None => Ok(*self.mock_current_device.lock()),
+            None => Ok(*self
+                .mock_current_device
+                .lock()
+                .get(&std::thread::current().id())
+                .unwrap_or(&0)),
         }
     }
 
@@ -496,7 +855,11 @@ impl CudaRuntime {
                 }
             }
             None => {
-                let dev = *self.mock_current_device.lock() as usize;
+                let dev = *self
+                    .mock_current_device
+                    .lock()
+                    .get(&std::thread::current().id())
+                    .unwrap_or(&0) as usize;
                 let mut f = self.mock_device_flags.lock();
                 if let Some(slot) = f.get_mut(dev) {
                     *slot = flags;
@@ -608,6 +971,41 @@ impl CudaRuntime {
                 raw: std::ptr::null_mut(),
             }),
         }
+    }
+
+    /// Create a non-blocking low-priority CUDA copy stream (`cudaStreamCreateWithPriority` at
+    /// `leastPriority`) so background KV/P2P DMA yields SM/CE scheduling to foreground compute.
+    pub fn create_low_priority_stream(self: &Arc<Self>) -> Result<CudaStream> {
+        if let Some(rt) = self.cudart.as_ref() {
+            if let (Some(get_range), Some(create_prio)) = (
+                rt.device_get_stream_priority_range,
+                rt.stream_create_with_priority,
+            ) {
+                let mut least_prio: c_int = 0;
+                let mut greatest_prio: c_int = 0;
+                if unsafe { get_range(&mut least_prio, &mut greatest_prio) } == CUDA_SUCCESS {
+                    let mut stream: *mut c_void = std::ptr::null_mut();
+                    let rc =
+                        unsafe { create_prio(&mut stream, CUDA_STREAM_NON_BLOCKING, least_prio) };
+                    if rc == CUDA_SUCCESS && !stream.is_null() {
+                        return Ok(CudaStream {
+                            runtime: Arc::clone(self),
+                            raw: stream,
+                        });
+                    }
+                    let _ = rt.clear_last_error();
+                } else {
+                    let _ = rt.clear_last_error();
+                }
+            }
+        }
+        self.create_stream()
+    }
+
+    /// Alias for [`Self::create_low_priority_stream`].
+    #[inline]
+    pub fn create_copy_stream(self: &Arc<Self>) -> Result<CudaStream> {
+        self.create_low_priority_stream()
     }
 
     pub fn create_event(self: &Arc<Self>) -> Result<CudaEvent> {
@@ -740,6 +1138,42 @@ impl CudaRuntime {
     }
 
     /// # Safety
+    /// `dst_dev` (on `dst_device`) and `src_dev` (on `src_device`) must each point to at least
+    /// `bytes` valid device bytes, with peer access enabled when `dst_device != src_device`.
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst_dev: *mut c_void,
+        dst_device: i32,
+        src_dev: *const c_void,
+        src_device: i32,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst_device == src_device {
+            return self.memcpy_d2d_async(dst_dev, src_dev, bytes, stream);
+        }
+        match self.cudart.as_ref() {
+            Some(rt) => {
+                let f = rt.memcpy_peer_async.ok_or_else(|| Sm75Error::Cuda {
+                    code: -1,
+                    msg: "cudaMemcpyPeerAsync symbol unavailable in libcudart.so".to_string(),
+                })?;
+                cuda_check(
+                    f(dst_dev, dst_device, src_dev, src_device, bytes, stream.raw()),
+                    "cudaMemcpyPeerAsync",
+                )
+            }
+            None => {
+                std::ptr::copy_nonoverlapping(src_dev as *const u8, dst_dev as *mut u8, bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// # Safety
     /// `dst_dev` must point to at least `bytes` writable device bytes.
     pub unsafe fn memset_zero_async(
         &self,
@@ -834,8 +1268,202 @@ impl CudaRuntime {
     pub fn clear_last_error(&self) -> i32 {
         match self.cudart.as_ref() {
             Some(rt) => rt.clear_last_error(),
-            None => CUDA_SUCCESS,
+            None => {
+                let mut g = self.mock_last_error.lock();
+                let prev = *g;
+                if !is_fatal_sticky_cuda_error(prev) {
+                    *g = CUDA_SUCCESS;
+                }
+                prev
+            }
         }
+    }
+
+    /// Read the thread-local CUDA error slot WITHOUT clearing it (`cudaPeekAtLastError()`).
+    pub fn peek_last_error(&self) -> i32 {
+        match self.cudart.as_ref() {
+            Some(rt) => rt.peek_last_error(),
+            None => *self.mock_last_error.lock(),
+        }
+    }
+
+    /// Inject a simulated device/sticky CUDA error in `MockCpu` mode for unit tests.
+    pub fn inject_mock_device_error(&self, device_id: i32, code: i32) {
+        if self.backend == CudaBackend::MockCpu {
+            if code == CUDA_SUCCESS {
+                self.mock_device_errors.lock().remove(&device_id);
+                *self.mock_last_error.lock() = CUDA_SUCCESS;
+            } else {
+                self.mock_device_errors.lock().insert(device_id, code);
+                *self.mock_last_error.lock() = code;
+            }
+        }
+    }
+
+    /// Per-GPU pre-flight health probe run BEFORE P2P probing and `ncclCommInitAll`.
+    /// Verifies `cudaSetDevice`, `cudaMemGetInfo`, a tiny 8-byte `cudaMemsetAsync` +
+    /// `cudaDeviceSynchronize`, and sticky error state on each device in `device_ids`.
+    /// Fails fast with the exact GPU index, PCI BDF, device name, and CUDA error code.
+    pub fn preflight_gpu_health(&self, device_ids: &[i32]) -> Result<()> {
+        struct DeviceRestoreGuard<'a> {
+            runtime: &'a CudaRuntime,
+            orig_dev: Option<i32>,
+        }
+        impl Drop for DeviceRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(dev) = self.orig_dev {
+                    let _ = self.runtime.set_device(dev);
+                }
+            }
+        }
+
+        let _restore = DeviceRestoreGuard {
+            runtime: self,
+            orig_dev: self.current_device().ok(),
+        };
+
+        for &dev in device_ids {
+            let props = self.query_device_props(dev)?;
+            if self.backend == CudaBackend::MockCpu {
+                if let Some(&code) = self.mock_device_errors.lock().get(&dev) {
+                    if code != CUDA_SUCCESS {
+                        return Err(Sm75Error::Cuda {
+                            code,
+                            msg: format_fatal_gpu_error(dev, &props.pci_bdf, &props.name, code),
+                        });
+                    }
+                }
+                let sticky = self.peek_last_error();
+                if is_fatal_sticky_cuda_error(sticky) {
+                    return Err(Sm75Error::Cuda {
+                        code: sticky,
+                        msg: format_fatal_gpu_error(dev, &props.pci_bdf, &props.name, sticky),
+                    });
+                }
+                continue;
+            }
+
+            let Some(rt) = self.cudart.as_ref() else {
+                continue;
+            };
+            let check_rc = |rc: c_int, op: &str| -> Result<()> {
+                if rc == CUDA_SUCCESS {
+                    Ok(())
+                } else if is_fatal_sticky_cuda_error(rc) {
+                    Err(Sm75Error::Cuda {
+                        code: rc,
+                        msg: format_fatal_gpu_error(dev, &props.pci_bdf, &props.name, rc),
+                    })
+                } else {
+                    Err(Sm75Error::Cuda {
+                        code: rc,
+                        msg: format!(
+                            "GPU #{dev} (PCI {}, {}) preflight {op} failed with cudaError={rc}",
+                            props.pci_bdf, props.name
+                        ),
+                    })
+                }
+            };
+
+            check_rc(unsafe { (rt.set_device)(dev) }, "cudaSetDevice")?;
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            check_rc(
+                unsafe { (rt.mem_get_info)(&mut free_b, &mut total_b) },
+                "cudaMemGetInfo",
+            )?;
+
+            struct ProbeCleanup<'a> {
+                rt: &'a CudartApi,
+                ptr: *mut c_void,
+                stream: *mut c_void,
+            }
+            impl Drop for ProbeCleanup<'_> {
+                fn drop(&mut self) {
+                    if !self.stream.is_null() {
+                        let _ = unsafe { (self.rt.stream_destroy)(self.stream) };
+                    }
+                    if !self.ptr.is_null() {
+                        let _ = unsafe { (self.rt.free)(self.ptr) };
+                    }
+                }
+            }
+            let mut cleanup = ProbeCleanup {
+                rt,
+                ptr: std::ptr::null_mut(),
+                stream: std::ptr::null_mut(),
+            };
+            check_rc(unsafe { (rt.malloc)(&mut cleanup.ptr, 8) }, "cudaMalloc(8B)")?;
+            check_rc(
+                unsafe {
+                    (rt.stream_create_with_flags)(&mut cleanup.stream, CUDA_STREAM_NON_BLOCKING)
+                },
+                "cudaStreamCreateWithFlags",
+            )?;
+            check_rc(
+                unsafe { (rt.memset_async)(cleanup.ptr, 0, 8, cleanup.stream) },
+                "cudaMemsetAsync(8B)",
+            )?;
+            check_rc(unsafe { (rt.device_synchronize)() }, "cudaDeviceSynchronize")?;
+            drop(cleanup);
+            let sticky = rt.clear_last_error();
+            check_rc(sticky, "cudaGetLastError")?;
+        }
+        Ok(())
+    }
+
+    /// Allocate portable page-locked host memory (`cudaHostAlloc(..., CUDA_HOST_ALLOC_PORTABLE)`)
+    /// visible across ALL CUDA device contexts and DP islands (4 KiB aligned in `MockCpu` mode).
+    /// Returns a null pointer when `bytes == 0`.
+    pub fn alloc_pinned_portable(&self, bytes: usize) -> Result<*mut c_void> {
+        if bytes == 0 {
+            return Ok(std::ptr::null_mut());
+        }
+        match self.cudart.as_ref() {
+            Some(rt) => {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                cuda_check(
+                    unsafe { (rt.host_alloc)(&mut ptr, bytes, CUDA_HOST_ALLOC_PORTABLE) },
+                    "cudaHostAlloc(PORTABLE)",
+                )?;
+                Ok(ptr)
+            }
+            None => {
+                let buf = AlignedHostAlloc::new_zeroed(bytes, PORTABLE_HOST_ALIGNMENT)?;
+                let ptr = buf.as_ptr() as *mut c_void;
+                self.mock_pinned_allocs.lock().insert(ptr as usize, buf);
+                Ok(ptr)
+            }
+        }
+    }
+
+    /// Alias for [`Self::alloc_pinned_portable`].
+    #[inline]
+    pub fn host_alloc_portable(&self, bytes: usize) -> Result<*mut c_void> {
+        self.alloc_pinned_portable(bytes)
+    }
+
+    /// Release a host pointer previously allocated by [`Self::alloc_pinned_portable`].
+    ///
+    /// # Safety
+    /// `ptr` must be null or a live pointer returned by [`Self::alloc_pinned_portable`] on this
+    /// runtime with no remaining in-flight DMA references.
+    pub fn free_pinned_host(&self, ptr: *mut c_void) -> Result<()> {
+        if ptr.is_null() {
+            return Ok(());
+        }
+        match self.cudart.as_ref() {
+            Some(rt) => cuda_check(unsafe { (rt.free_host)(ptr) }, "cudaFreeHost"),
+            None => {
+                self.mock_pinned_allocs.lock().remove(&(ptr as usize));
+                Ok(())
+            }
+        }
+    }
+
+    /// Number of active `MockCpu` portable pinned allocations (0 on `RealCuda`; used by tests).
+    pub fn mock_pinned_allocation_count(&self) -> usize {
+        self.mock_pinned_allocs.lock().len()
     }
 
     pub(crate) fn host_alloc_raw(&self, bytes: usize) -> Result<*mut c_void> {
@@ -846,8 +1474,8 @@ impl CudaRuntime {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
             cuda_check(
-                unsafe { (rt.host_alloc)(&mut ptr, bytes, CUDA_HOST_ALLOC_DEFAULT) },
-                "cudaHostAlloc",
+                unsafe { (rt.host_alloc)(&mut ptr, bytes, CUDA_HOST_ALLOC_PORTABLE) },
+                "cudaHostAlloc(PORTABLE)",
             )?;
         }
         Ok(ptr)
@@ -862,6 +1490,15 @@ impl CudaRuntime {
     }
 
     pub fn create_cublas(self: &Arc<Self>) -> Result<CublasHandle> {
+        self.create_cublas_with_workspace(None)
+    }
+
+    /// Create a `CublasHandle` with an optional explicit cuBLASLt workspace size override in bytes
+    /// (falling back to `SM75_CUBLASLT_WORKSPACE_BYTES` and `DEFAULT_CUBLASLT_WORKSPACE_BYTES`).
+    pub fn create_cublas_with_workspace(
+        self: &Arc<Self>,
+        workspace_bytes_override: Option<usize>,
+    ) -> Result<CublasHandle> {
         match self.cublas.as_ref() {
             Some(api) => {
                 let mut handle: *mut c_void = std::ptr::null_mut();
@@ -880,7 +1517,9 @@ impl CudaRuntime {
                         let mut lt_handle: *mut c_void = std::ptr::null_mut();
                         let lt_rc = unsafe { (lt_api.create)(&mut lt_handle) };
                         if lt_rc == CUBLAS_STATUS_SUCCESS && !lt_handle.is_null() {
-                            let ws_bytes = configured_cublaslt_workspace_bytes();
+                            let ws_bytes = configured_cublaslt_workspace_bytes_with_override(
+                                workspace_bytes_override,
+                            );
                             let workspace = if ws_bytes > 0 {
                                 match self.alloc_device(ws_bytes) {
                                     Ok(buf) => Some(buf),
@@ -897,6 +1536,8 @@ impl CudaRuntime {
                                 handle: lt_handle,
                                 workspace,
                                 cache: HashMap::new(),
+                                warmed_algos: HashSet::new(),
+                                strict_warmed_i8: false,
                             }))
                         } else {
                             warn_cublaslt_fallback_once("cublasLtCreate failed", 0, 0, 0);
@@ -935,10 +1576,43 @@ impl CudaRuntime {
                 let mut comms = vec![std::ptr::null_mut(); n];
                 let rc = unsafe { (api.comm_init_all)(comms.as_mut_ptr(), n as c_int, device_ids.as_ptr()) };
                 if rc != NCCL_SUCCESS {
-                    return Err(Sm75Error::Cuda {
-                        code: rc,
-                        msg: format!("ncclCommInitAll failed with status {rc}"),
-                    });
+                    let err_str = api.error_string(rc);
+                    let dev_shm_avail = sm75_core::probe_dev_shm_available_bytes();
+                    let nccl_p2p_level = std::env::var("NCCL_P2P_LEVEL").ok();
+                    let nccl_socket_ifname = std::env::var("NCCL_SOCKET_IFNAME").ok();
+                    let mut diag = format_nccl_init_error_diagnostic(
+                        rc,
+                        &err_str,
+                        device_ids,
+                        dev_shm_avail,
+                        nccl_p2p_level.as_deref(),
+                        nccl_socket_ifname.as_deref(),
+                    );
+                    if rc == 1 {
+                        let sticky = self.peek_last_error();
+                        let bdfs: Vec<String> = device_ids
+                            .iter()
+                            .map(|&d| {
+                                self.query_device_props(d)
+                                    .map(|p| format!("GPU#{d}={}", p.pci_bdf))
+                                    .unwrap_or_else(|_| format!("GPU#{d}=<unknown>"))
+                            })
+                            .collect();
+                        diag.push_str(&format!(
+                            " [cudaPeekAtLastError={sticky}, devices_bdf=[{}]]",
+                            bdfs.join(", ")
+                        ));
+                    }
+                    tracing::error!(
+                        rc,
+                        nccl_error = %err_str,
+                        device_ids = ?device_ids,
+                        dev_shm_avail_bytes = ?dev_shm_avail,
+                        nccl_p2p_level = ?nccl_p2p_level,
+                        nccl_socket_ifname = ?nccl_socket_ifname,
+                        "{diag}"
+                    );
+                    return Err(Sm75Error::Cuda { code: rc, msg: diag });
                 }
                 Ok(comms
                     .into_iter()
@@ -1384,6 +2058,28 @@ impl CublasLtGemmKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WarmedCublasLtAlgo {
+    is_i8_i32: bool,
+    align_a: u32,
+    align_b: u32,
+    align_c: u32,
+    algo_data: [u64; 8],
+}
+
+impl WarmedCublasLtAlgo {
+    #[inline]
+    fn from_key_and_algo(key: CublasLtGemmKey, algo: &CublasLtMatmulAlgo) -> Self {
+        Self {
+            is_i8_i32: key.is_i8_i32,
+            align_a: key.align_a,
+            align_b: key.align_b,
+            align_c: key.align_c,
+            algo_data: algo.data,
+        }
+    }
+}
+
 struct CachedCublasLtPlan {
     matmul_desc: *mut c_void,
     a_desc: *mut c_void,
@@ -1398,6 +2094,8 @@ struct CublasLtState {
     handle: *mut c_void,
     workspace: Option<DeviceBuffer>,
     cache: HashMap<CublasLtGemmKey, Option<CachedCublasLtPlan>>,
+    warmed_algos: HashSet<WarmedCublasLtAlgo>,
+    strict_warmed_i8: bool,
 }
 
 unsafe impl Send for CublasLtState {}
@@ -1621,9 +2319,27 @@ impl CublasLtState {
         }
 
         let n_algos = (returned_count.max(0) as usize).min(results.len());
-        let chosen = results[..n_algos].iter().find(|r| {
+        let is_valid = |r: &CublasLtMatmulHeuristicResult| {
             r.state == CUBLAS_STATUS_SUCCESS && (r.workspace_size as u64) <= max_ws_bytes
-        });
+        };
+        let is_warmed = |r: &CublasLtMatmulHeuristicResult| {
+            self.warmed_algos
+                .contains(&WarmedCublasLtAlgo::from_key_and_algo(key, &r.algo))
+        };
+        let chosen = if key.is_i8_i32 && self.strict_warmed_i8 {
+            // Multi-GPU safety invariant: NEVER select an un-warmed INT8 cubin mid-inference,
+            // because CUDA 12 `libcublasLt.so` bypasses `CUDA_MODULE_LOADING=EAGER` and invokes
+            // `cuLibraryLoadData()` lazily on first kernel launch, deadlocking against active
+            // peer GPU spin-wait collectives (`p2p_dma` / `p2p_allreduce` / `nccl`).
+            results[..n_algos].iter().find(|r| is_valid(r) && is_warmed(r))
+        } else if !self.warmed_algos.is_empty() {
+            results[..n_algos]
+                .iter()
+                .find(|r| is_valid(r) && is_warmed(r))
+                .or_else(|| results[..n_algos].iter().find(|r| is_valid(r)))
+        } else {
+            results[..n_algos].iter().find(|r| is_valid(r))
+        };
 
         match chosen {
             Some(best) => Some(CachedCublasLtPlan {
@@ -1639,6 +2355,188 @@ impl CublasLtState {
                 None
             }
         }
+    }
+
+    fn query_top_candidates(
+        &self,
+        lt_api: &CublasLtApi,
+        key: CublasLtGemmKey,
+    ) -> Option<(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        Vec<CublasLtMatmulHeuristicResult>,
+    )> {
+        let mut matmul_desc: *mut c_void = std::ptr::null_mut();
+        let mut a_desc: *mut c_void = std::ptr::null_mut();
+        let mut b_desc: *mut c_void = std::ptr::null_mut();
+        let mut c_desc: *mut c_void = std::ptr::null_mut();
+        let mut pref: *mut c_void = std::ptr::null_mut();
+        let cleanup = |md, ad, bd, cd, pr| {
+            Self::destroy_descriptors(lt_api, md, ad, bd, cd, pr);
+        };
+
+        let (compute_type, scale_type, ab_dtype, cd_dtype) = if key.is_i8_i32 {
+            (CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I)
+        } else {
+            (CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F, CUDA_R_16F)
+        };
+        if unsafe { (lt_api.matmul_desc_create)(&mut matmul_desc, compute_type, scale_type) }
+            != CUBLAS_STATUS_SUCCESS
+        {
+            cleanup(matmul_desc, a_desc, b_desc, c_desc, pref);
+            return None;
+        }
+        let trans_a: c_int = CUBLAS_OP_T;
+        let trans_b: c_int = CUBLAS_OP_N;
+        if unsafe {
+            (lt_api.matmul_desc_set_attribute)(
+                matmul_desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                (&trans_a as *const c_int) as *const c_void,
+                std::mem::size_of::<c_int>(),
+            )
+        } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_desc_set_attribute)(
+                    matmul_desc,
+                    CUBLASLT_MATMUL_DESC_TRANSB,
+                    (&trans_b as *const c_int) as *const c_void,
+                    std::mem::size_of::<c_int>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matrix_layout_create)(
+                    &mut a_desc,
+                    ab_dtype,
+                    key.k as u64,
+                    key.n as u64,
+                    key.lda,
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matrix_layout_create)(
+                    &mut b_desc,
+                    ab_dtype,
+                    key.k as u64,
+                    key.m as u64,
+                    key.ldb,
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matrix_layout_create)(
+                    &mut c_desc,
+                    cd_dtype,
+                    key.n as u64,
+                    key.m as u64,
+                    key.ldc,
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe { (lt_api.matmul_preference_create)(&mut pref) } != CUBLAS_STATUS_SUCCESS
+        {
+            cleanup(matmul_desc, a_desc, b_desc, c_desc, pref);
+            return None;
+        }
+
+        let max_ws_bytes = self.workspace.as_ref().map_or(0u64, |w| w.len() as u64);
+        let red_mask: u32 = if key.is_i8_i32 {
+            CUBLASLT_REDUCTION_SCHEME_MASK
+        } else {
+            CUBLASLT_SAFE_REDUCTION_SCHEME_MASK
+        };
+        let align_a: u32 = key.align_a;
+        let align_b: u32 = key.align_b;
+        let align_c: u32 = key.align_c;
+        if unsafe {
+            (lt_api.matmul_preference_set_attribute)(
+                pref,
+                CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                (&red_mask as *const u32) as *const c_void,
+                std::mem::size_of::<u32>(),
+            )
+        } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_preference_set_attribute)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                    (&max_ws_bytes as *const u64) as *const c_void,
+                    std::mem::size_of::<u64>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_preference_set_attribute)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                    (&align_a as *const u32) as *const c_void,
+                    std::mem::size_of::<u32>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_preference_set_attribute)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                    (&align_b as *const u32) as *const c_void,
+                    std::mem::size_of::<u32>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_preference_set_attribute)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                    (&align_c as *const u32) as *const c_void,
+                    std::mem::size_of::<u32>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+            || unsafe {
+                (lt_api.matmul_preference_set_attribute)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                    (&align_c as *const u32) as *const c_void,
+                    std::mem::size_of::<u32>(),
+                )
+            } != CUBLAS_STATUS_SUCCESS
+        {
+            cleanup(matmul_desc, a_desc, b_desc, c_desc, pref);
+            return None;
+        }
+
+        let mut results = [CublasLtMatmulHeuristicResult::default(); CUBLASLT_HEURISTIC_CANDIDATES];
+        let mut returned_count: c_int = 0;
+        let rc = unsafe {
+            (lt_api.matmul_algo_get_heuristic)(
+                self.handle,
+                matmul_desc,
+                a_desc,
+                b_desc,
+                c_desc,
+                c_desc,
+                pref,
+                CUBLASLT_HEURISTIC_CANDIDATES as c_int,
+                results.as_mut_ptr(),
+                &mut returned_count,
+            )
+        };
+        let _ = unsafe { (lt_api.matmul_preference_destroy)(pref) };
+        pref = std::ptr::null_mut();
+
+        if rc != CUBLAS_STATUS_SUCCESS || returned_count <= 0 {
+            cleanup(matmul_desc, a_desc, b_desc, c_desc, pref);
+            return None;
+        }
+        let n_algos = (returned_count.max(0) as usize).min(results.len());
+        let valid: Vec<CublasLtMatmulHeuristicResult> = results[..n_algos]
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.state == CUBLAS_STATUS_SUCCESS && (r.workspace_size as u64) <= max_ws_bytes
+            })
+            .collect();
+        if valid.is_empty() {
+            cleanup(matmul_desc, a_desc, b_desc, c_desc, pref);
+            return None;
+        }
+        Some((matmul_desc, a_desc, b_desc, c_desc, valid))
     }
 }
 
@@ -1880,16 +2778,308 @@ impl CublasHandle {
         Ok(())
     }
 
-    /// Row-major INT8 Tensor-Core GEMM `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T` using
-    /// cached `cublasLtMatmul` (`CUDA_R_8I`, `CUBLAS_COMPUTE_32I`, `CUDA_R_32I`), falling back
-    /// cleanly to `cublasGemmEx` (`CUBLAS_COMPUTE_32I`) when `libcublasLt.so` is absent or no
-    /// heuristic matches.
+    /// Eagerly trigger `libcublasLt.so` cubin loading (`cuLibraryLoadData`) for every distinct
+    /// SM75 FP16 and INT8 heuristic algorithm across representative `M` buckets and model `(N, K)`
+    /// shapes during startup (strictly BEFORE any multi-GPU spin-wait collective runs).
+    ///
+    /// Uses transient `StaticArena` scratch (`0 B` persistent VRAM) and executes each unique
+    /// `algo.data` at most once (~30–80 ms total). When `lock_i8_strict` is `true` (`TP > 1`),
+    /// subsequent runtime INT8 `build_plan` queries strictly pick only pre-warmed algorithms so
+    /// an inference step can never stall on `cuLibraryLoadData()` while a peer GPU spins in a
+    /// collective (`p2p_dma` / `p2p_allreduce` / `nccl`).
+    pub fn warmup_cublaslt_prefill_algos(
+        &self,
+        stream: &CudaStream,
+        arena: &mut crate::StaticArena,
+        fp16_nk: &[(i32, i32)],
+        i8_nk: &[(i32, i32)],
+        lock_i8_strict: bool,
+    ) -> Result<usize> {
+        const FP16_M_BUCKETS: &[i32] = &[1, 8, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+        const I8_M_BUCKETS: &[i32] = &[
+            32, 48, 64, 96, 128, 192, 256, 384, 512, 540, 768, 1024, 1536, 2048, 3072, 4096,
+            4160, 6144,
+        ];
+        #[inline]
+        fn align256(n: usize) -> usize {
+            (n + 255) & !255
+        }
+
+        if self.raw.is_null() {
+            return Ok(0);
+        }
+        let (Some(lt_api), Some(lt_mutex)) =
+            (self.runtime.cublas_lt.as_ref(), self.lt_state.as_ref())
+        else {
+            return Ok(0);
+        };
+        if fp16_nk.is_empty() && i8_nk.is_empty() {
+            return Ok(0);
+        }
+
+        let avail = arena.remaining_bytes().saturating_sub(4 * 1024 * 1024);
+        if avail < 64 * 1024 {
+            return Ok(0);
+        }
+
+        let mut max_needed = 0usize;
+        for &(n, k) in fp16_nk {
+            if n <= 0 || k <= 0 {
+                continue;
+            }
+            for &m in FP16_M_BUCKETS {
+                let need = align256((m as usize) * (k as usize) * 2)
+                    + align256((n as usize) * (k as usize) * 2)
+                    + align256((m as usize) * (n as usize) * 2);
+                if need <= avail {
+                    max_needed = max_needed.max(need);
+                }
+            }
+        }
+        for &(n, k) in i8_nk {
+            if n <= 0 || k <= 0 || (n % 4) != 0 || (k % 4) != 0 {
+                continue;
+            }
+            for &m in I8_M_BUCKETS {
+                let need = align256((m as usize) * (k as usize))
+                    + align256((n as usize) * (k as usize))
+                    + align256((m as usize) * (n as usize) * 4);
+                if need <= avail {
+                    max_needed = max_needed.max(need);
+                }
+            }
+        }
+        if max_needed == 0 {
+            return Ok(0);
+        }
+
+        let mark = arena.checkpoint();
+        let res = (|| -> Result<usize> {
+            let scratch = arena.alloc(max_needed)?;
+            unsafe {
+                self.runtime
+                    .memset_zero_async(scratch.as_mut_ptr(), max_needed, stream)?;
+            }
+            let base = scratch.as_mut_ptr() as usize;
+
+            let _warmup_guard = CUBLASLT_WARMUP_LOCK.lock();
+            let mut state = lt_mutex.lock();
+            state.strict_warmed_i8 = false;
+            CublasLtState::clear_cache_entries(&mut state.cache, lt_api);
+
+            let (ws_ptr, ws_bytes) = if let Some(ref ws) = state.workspace {
+                (ws.raw_mut_ptr(), ws.len())
+            } else {
+                (std::ptr::null_mut(), 0usize)
+            };
+
+            let mut loaded = 0usize;
+            let alpha_f32: f32 = 1.0;
+            let beta_f32: f32 = 0.0;
+            let alpha_i32: i32 = 1;
+            let beta_i32: i32 = 0;
+
+            for &(n, k) in fp16_nk {
+                if n <= 0 || k <= 0 {
+                    continue;
+                }
+                for &m in FP16_M_BUCKETS {
+                    let a_sz = align256((m as usize) * (k as usize) * 2);
+                    let b_sz = align256((n as usize) * (k as usize) * 2);
+                    let c_sz = align256((m as usize) * (n as usize) * 2);
+                    if a_sz + b_sz + c_sz > max_needed {
+                        continue;
+                    }
+                    let a_ptr = base as *const c_void;
+                    let b_ptr = (base + a_sz) as *const c_void;
+                    let c_ptr = (base + a_sz + b_sz) as *mut c_void;
+                    let key = CublasLtGemmKey::row_major_nt(
+                        m,
+                        n,
+                        k,
+                        alpha_f32,
+                        beta_f32,
+                        b_ptr,
+                        a_ptr,
+                        c_ptr as *const c_void,
+                    );
+                    if let Some((md, ad, bd, cd, cands)) = state.query_top_candidates(lt_api, key) {
+                        if let Some(best) = cands.first() {
+                            let wk = WarmedCublasLtAlgo::from_key_and_algo(key, &best.algo);
+                            if !state.warmed_algos.contains(&wk) {
+                                let (wp, wb) = if best.workspace_size == 0 {
+                                    (std::ptr::null_mut(), 0usize)
+                                } else {
+                                    (ws_ptr, ws_bytes)
+                                };
+                                let rc = unsafe {
+                                    (lt_api.matmul)(
+                                        state.handle,
+                                        md,
+                                        (&alpha_f32 as *const f32) as *const c_void,
+                                        b_ptr,
+                                        ad,
+                                        a_ptr,
+                                        bd,
+                                        (&beta_f32 as *const f32) as *const c_void,
+                                        c_ptr as *const c_void,
+                                        cd,
+                                        c_ptr,
+                                        cd,
+                                        &best.algo as *const CublasLtMatmulAlgo,
+                                        wp,
+                                        wb,
+                                        stream.raw(),
+                                    )
+                                };
+                                if rc == CUBLAS_STATUS_SUCCESS {
+                                    state.warmed_algos.insert(wk);
+                                    loaded += 1;
+                                }
+                            }
+                        }
+                        CublasLtState::destroy_descriptors(
+                            lt_api,
+                            md,
+                            ad,
+                            bd,
+                            cd,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
+            }
+
+            let mut warmed_any_i8 = false;
+            for &(n, k) in i8_nk {
+                if n <= 0 || k <= 0 || (n % 4) != 0 || (k % 4) != 0 {
+                    continue;
+                }
+                for &m in I8_M_BUCKETS {
+                    let a_sz = align256((m as usize) * (k as usize));
+                    let b_sz = align256((n as usize) * (k as usize));
+                    let c_sz = align256((m as usize) * (n as usize) * 4);
+                    if a_sz + b_sz + c_sz > max_needed {
+                        continue;
+                    }
+                    let a_ptr = base as *const c_void;
+                    let b_ptr = (base + a_sz) as *const c_void;
+                    let c_ptr = (base + a_sz + b_sz) as *mut c_void;
+                    let key = CublasLtGemmKey::row_major_nt_i8(
+                        m,
+                        n,
+                        k,
+                        b_ptr,
+                        a_ptr,
+                        c_ptr as *const c_void,
+                    );
+                    if let Some((md, ad, bd, cd, cands)) = state.query_top_candidates(lt_api, key) {
+                        for cand in cands.iter().take(2) {
+                            let wk = WarmedCublasLtAlgo::from_key_and_algo(key, &cand.algo);
+                            if !state.warmed_algos.contains(&wk) {
+                                let (wp, wb) = if cand.workspace_size == 0 {
+                                    (std::ptr::null_mut(), 0usize)
+                                } else {
+                                    (ws_ptr, ws_bytes)
+                                };
+                                let rc = unsafe {
+                                    (lt_api.matmul)(
+                                        state.handle,
+                                        md,
+                                        (&alpha_i32 as *const i32) as *const c_void,
+                                        b_ptr,
+                                        ad,
+                                        a_ptr,
+                                        bd,
+                                        (&beta_i32 as *const i32) as *const c_void,
+                                        c_ptr as *const c_void,
+                                        cd,
+                                        c_ptr,
+                                        cd,
+                                        &cand.algo as *const CublasLtMatmulAlgo,
+                                        wp,
+                                        wb,
+                                        stream.raw(),
+                                    )
+                                };
+                                if rc == CUBLAS_STATUS_SUCCESS {
+                                    state.warmed_algos.insert(wk);
+                                    warmed_any_i8 = true;
+                                    loaded += 1;
+                                }
+                            } else {
+                                warmed_any_i8 = true;
+                            }
+                        }
+                        CublasLtState::destroy_descriptors(
+                            lt_api,
+                            md,
+                            ad,
+                            bd,
+                            cd,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
+            }
+
+            stream.synchronize()?;
+            state.strict_warmed_i8 = lock_i8_strict && !i8_nk.is_empty() && warmed_any_i8;
+            Ok(loaded)
+        })();
+        arena.restore(mark);
+        res
+    }
+
+    /// Return `true` when `try_gemm_i8_row_major_nt` has a safe (pre-warmed under multi-GPU strict
+    /// mode) cuBLASLt INT8 plan for `(m, n, k)` and pointer alignments, performing ONLY host-side
+    /// heuristic lookup (zero kernel launches / zero `cuLibraryLoadData`).
+    pub fn can_run_i8_row_major_nt(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        d_a_i8: u64,
+        d_b_i8: u64,
+        d_c_i32: u64,
+    ) -> bool {
+        if m <= 0 || n <= 0 || k <= 0 || self.raw.is_null() {
+            return true;
+        }
+        let (Some(lt_api), Some(lt_mutex)) =
+            (self.runtime.cublas_lt.as_ref(), self.lt_state.as_ref())
+        else {
+            return true;
+        };
+        let a_ptr = d_a_i8 as usize as *const c_void;
+        let b_ptr = d_b_i8 as usize as *const c_void;
+        let c_ptr = d_c_i32 as usize as *const c_void;
+        let key = CublasLtGemmKey::row_major_nt_i8(m, n, k, b_ptr, a_ptr, c_ptr);
+        let mut state = lt_mutex.lock();
+        if !state.cache.contains_key(&key) {
+            if state.cache.len() >= MAX_CUBLASLT_CACHE_ENTRIES {
+                CublasLtState::clear_cache_entries(&mut state.cache, lt_api);
+            }
+            let built = state.build_plan(lt_api, key);
+            state.cache.insert(key, built);
+        }
+        state
+            .cache
+            .get(&key)
+            .is_some_and(Option::is_some)
+            || !state.strict_warmed_i8
+    }
+
+    /// Non-blocking multi-GPU-safe variant of [`Self::gemm_i8_row_major_nt`]: returns `Ok(false)`
+    /// without invoking `cublasGemmEx` when multi-GPU strict warmed-algo mode is active and no
+    /// pre-warmed `cublasLt` cubin matches `(m, n, k)`, allowing callers to fall back cleanly to
+    /// pre-loaded SM75 AOT Humming IMMA kernels without risking a `cuLibraryLoadData()` deadlock.
     ///
     /// # Safety
     /// `d_a_i8`, `d_b_i8`, and `d_c_i32` must be valid device addresses for row-major
     /// `A[M, K]` (`i8`), `B[N, K]` (`i8`), and `C[M, N]` (`i32`) on the active CUDA device.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_i8_row_major_nt(
+    pub unsafe fn try_gemm_i8_row_major_nt(
         &self,
         m: i32,
         n: i32,
@@ -1898,14 +3088,14 @@ impl CublasHandle {
         d_b_i8: u64,
         d_c_i32: u64,
         stream: &CudaStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if m < 0 || n < 0 || k < 0 {
             return Err(Sm75Error::InvalidConfig(format!(
                 "gemm_i8_row_major_nt negative dims: m={m}, n={n}, k={k}"
             )));
         }
         if m == 0 || n == 0 || k == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let a_ptr = d_a_i8 as usize as *const c_void;
         let b_ptr = d_b_i8 as usize as *const c_void;
@@ -1928,7 +3118,7 @@ impl CublasHandle {
                     }
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
 
         let alpha_i32: i32 = 1;
@@ -1981,7 +3171,10 @@ impl CublasHandle {
                         ),
                     });
                 }
-                return Ok(());
+                return Ok(true);
+            }
+            if state_ref.strict_warmed_i8 {
+                return Ok(false);
             }
         }
 
@@ -2021,7 +3214,38 @@ impl CublasHandle {
                 });
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Row-major INT8 Tensor-Core GEMM `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T` using
+    /// cached `cublasLtMatmul` (`CUDA_R_8I`, `CUBLAS_COMPUTE_32I`, `CUDA_R_32I`), falling back
+    /// cleanly to `cublasGemmEx` (`CUBLAS_COMPUTE_32I`) when `libcublasLt.so` is absent or no
+    /// heuristic matches.
+    ///
+    /// # Safety
+    /// `d_a_i8`, `d_b_i8`, and `d_c_i32` must be valid device addresses for row-major
+    /// `A[M, K]` (`i8`), `B[N, K]` (`i8`), and `C[M, N]` (`i32`) on the active CUDA device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_i8_row_major_nt(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        d_a_i8: u64,
+        d_b_i8: u64,
+        d_c_i32: u64,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if self.try_gemm_i8_row_major_nt(m, n, k, d_a_i8, d_b_i8, d_c_i32, stream)? {
+            Ok(())
+        } else {
+            Err(Sm75Error::Cuda {
+                code: -2,
+                msg: format!(
+                    "cublasLtMatmul(INT8, m={m}, n={n}, k={k}) skipped: no pre-warmed cubin under multi-GPU strict mode"
+                ),
+            })
+        }
     }
 }
 
@@ -2096,9 +3320,10 @@ impl NcclComm {
                 stream.raw(),
             );
             if rc != NCCL_SUCCESS {
+                let err_str = api.error_string(rc);
                 return Err(Sm75Error::Cuda {
                     code: rc,
-                    msg: format!("ncclAllReduce(FP16) failed with code {rc}"),
+                    msg: format!("ncclAllReduce(FP16) failed with status {rc} ({err_str})"),
                 });
             }
         } else if self.runtime.is_mock()
@@ -2139,9 +3364,10 @@ impl NcclComm {
                 stream.raw(),
             );
             if rc != NCCL_SUCCESS {
+                let err_str = api.error_string(rc);
                 return Err(Sm75Error::Cuda {
                     code: rc,
-                    msg: format!("ncclAllReduce(FP32) failed with code {rc}"),
+                    msg: format!("ncclAllReduce(FP32) failed with status {rc} ({err_str})"),
                 });
             }
         } else if self.runtime.is_mock()
@@ -2181,9 +3407,10 @@ impl NcclComm {
                 stream.raw(),
             );
             if rc != NCCL_SUCCESS {
+                let err_str = api.error_string(rc);
                 return Err(Sm75Error::Cuda {
                     code: rc,
-                    msg: format!("ncclAllGather(FP16) failed with code {rc}"),
+                    msg: format!("ncclAllGather(FP16) failed with status {rc} ({err_str})"),
                 });
             }
         } else if self.runtime.is_mock()
@@ -2222,9 +3449,10 @@ impl NcclComm {
                 stream.raw(),
             );
             if rc != NCCL_SUCCESS {
+                let err_str = api.error_string(rc);
                 return Err(Sm75Error::Cuda {
                     code: rc,
-                    msg: format!("ncclAllGather(INT32) failed with code {rc}"),
+                    msg: format!("ncclAllGather(INT32) failed with status {rc} ({err_str})"),
                 });
             }
         } else if self.runtime.is_mock()
@@ -2264,9 +3492,10 @@ impl NcclComm {
                 stream.raw(),
             );
             if rc != NCCL_SUCCESS {
+                let err_str = api.error_string(rc);
                 return Err(Sm75Error::Cuda {
                     code: rc,
-                    msg: format!("ncclReduceScatter(FP16) failed with code {rc}"),
+                    msg: format!("ncclReduceScatter(FP16) failed with status {rc} ({err_str})"),
                 });
             }
         } else if self.runtime.is_mock()
@@ -2430,5 +3659,152 @@ mod tests {
         // Row 0: [1*2 + (-2)*0 + 3*(-1) + (-4)*3 = -13, 1*(-1)+(-2)*4+3*2+(-4)*1 = -7, 1*3+(-2)*(-3)+3*1+(-4)*(-2) = 20]
         // Row 1: [5*2 + 6*0 + (-7)*(-1) + 8*3 = 41, 5*(-1)+6*4+(-7)*2+8*1 = 13, 5*3+6*(-3)+(-7)*1+8*(-2) = -26]
         assert_eq!(c_out, vec![-13, -7, 20, 41, 13, -26]);
+    }
+
+    #[test]
+    fn cublaslt_workspace_override_clamps_cleanly() {
+        assert_eq!(
+            configured_cublaslt_workspace_bytes_with_override(Some(0)),
+            0
+        );
+        assert_eq!(
+            configured_cublaslt_workspace_bytes_with_override(Some(16 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            configured_cublaslt_workspace_bytes_with_override(Some(512 * 1024 * 1024)),
+            MAX_CUBLASLT_WORKSPACE_BYTES
+        );
+        let rt = CudaRuntime::new_mock(1, DEFAULT_MOCK_T10_MEM_BYTES);
+        assert!(rt.create_cublas_with_workspace(Some(16 * 1024 * 1024)).is_ok());
+    }
+
+    #[test]
+    fn query_device_props_reports_real_sm_count_and_nccl_status2_diagnostics() {
+        let rt_t4 = CudaRuntime::new_mock_with_sm_count(
+            2,
+            16 * 1024 * 1024 * 1024,
+            40,
+            "Tesla T4",
+        );
+        let p0 = rt_t4.query_device_props(0).unwrap();
+        assert_eq!(p0.multi_processor_count, 40);
+        assert_eq!(p0.major, 7);
+        assert_eq!(p0.minor, 5);
+        assert_eq!(p0.total_global_mem_bytes, 16u64 << 30);
+        assert!(p0.name.contains("Tesla T4"));
+        assert_eq!(p0.pci_bdf, "0000:01:00.0");
+        assert!(rt_t4.query_device_props(5).is_err());
+
+        let diag = format_nccl_init_error_diagnostic(
+            2,
+            "unhandled system error",
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            Some(64 * 1024 * 1024),
+            Some("SYS"),
+            Some("lo"),
+        );
+        assert!(diag.contains("unhandled system error"));
+        assert!(diag.contains("--shm-size=4g"));
+        assert!(diag.contains("NCCL_P2P_LEVEL=SYS"));
+        assert!(diag.contains("64 MiB"));
+    }
+
+    #[test]
+    fn cublaslt_prefill_warmup_and_try_i8_gemm_contract() {
+        let rt = CudaRuntime::new_mock(2, DEFAULT_MOCK_T10_MEM_BYTES);
+        let stream = rt.create_stream().unwrap();
+        let cublas = rt.create_cublas().unwrap();
+        let mut arena = crate::StaticArena::new(&rt, 16 * 1024 * 1024).unwrap();
+        let loaded = cublas
+            .warmup_cublaslt_prefill_algos(
+                &stream,
+                &mut arena,
+                &[(2048, 1024)],
+                &[(2048, 1024)],
+                true,
+            )
+            .unwrap();
+        assert_eq!(loaded, 0);
+        assert_eq!(arena.used_bytes(), 0);
+        assert!(cublas.can_run_i8_row_major_nt(540, 2048, 1024, 256, 512, 768));
+
+        let mut a_dev = rt.alloc_device(8).unwrap();
+        let mut b_dev = rt.alloc_device(12).unwrap();
+        let c_dev = rt.alloc_device(24).unwrap();
+        a_dev
+            .copy_from_host(&[1u8, 254, 3, 252, 5, 6, 249, 8])
+            .unwrap();
+        b_dev
+            .copy_from_host(&[2u8, 0, 255, 3, 255, 4, 2, 1, 3, 253, 1, 254])
+            .unwrap();
+        let ran = unsafe {
+            cublas
+                .try_gemm_i8_row_major_nt(
+                    2,
+                    3,
+                    4,
+                    a_dev.device_addr(),
+                    b_dev.device_addr(),
+                    c_dev.device_addr(),
+                    &stream,
+                )
+                .unwrap()
+        };
+        assert!(ran);
+        let mut c_bytes = [0u8; 24];
+        c_dev.copy_to_host(&mut c_bytes).unwrap();
+        let c_out: Vec<i32> = c_bytes
+            .chunks_exact(4)
+            .map(|ch| i32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]))
+            .collect();
+        assert_eq!(c_out, vec![-13, -7, 20, 41, 13, -26]);
+    }
+
+    #[test]
+    fn portable_pinned_alloc_free_sticky_error_and_preflight_health() {
+        // 1. Sticky fatal CUDA error classification.
+        for code in [46, 100, 700, 716, 719, 804, 999] {
+            assert!(is_fatal_sticky_cuda_error(code));
+        }
+        for code in [0, 2, 36, 600, 704] {
+            assert!(!is_fatal_sticky_cuda_error(code));
+        }
+
+        // 2. Portable pinned alloc/free lifecycle (4 KiB aligned in mock mode).
+        let rt = CudaRuntime::new_mock(4, DEFAULT_MOCK_T10_MEM_BYTES);
+        assert!(rt.alloc_pinned_portable(0).unwrap().is_null());
+        let ptr = rt.alloc_pinned_portable(128 * 1024).unwrap();
+        assert!(!ptr.is_null());
+        assert_eq!((ptr as usize) % PORTABLE_HOST_ALIGNMENT, 0);
+        assert_eq!(rt.mock_pinned_allocation_count(), 1);
+        rt.free_pinned_host(ptr).unwrap();
+        assert_eq!(rt.mock_pinned_allocation_count(), 0);
+        rt.free_pinned_host(std::ptr::null_mut()).unwrap();
+
+        // 3. Pre-flight GPU health check passes when healthy and fails fast with PCI BDF on Xid/719.
+        rt.preflight_gpu_health(&[0, 1, 2, 3]).unwrap();
+        rt.inject_mock_device_error(0, 719);
+        let err = rt.preflight_gpu_health(&[0, 1, 2, 3]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("GPU #0"), "msg={msg}");
+        assert!(msg.contains("PCI 0000:01:00.0"), "msg={msg}");
+        assert!(msg.contains("719"), "msg={msg}");
+        assert!(msg.contains("Xid"), "msg={msg}");
+        rt.inject_mock_device_error(0, 0);
+        rt.preflight_gpu_health(&[0, 1, 2, 3]).unwrap();
+
+        // 4. NCCL rc == 1 diagnostic hint includes sticky CUDA / Xid guidance.
+        let diag1 = format_nccl_init_error_diagnostic(
+            1,
+            "unhandled cuda error",
+            &[0, 1, 2, 3],
+            Some(4096 * 1024 * 1024),
+            None,
+            None,
+        );
+        assert!(diag1.contains("ncclUnhandledCudaError"));
+        assert!(diag1.contains("719"));
+        assert!(diag1.contains("dmesg"));
     }
 }

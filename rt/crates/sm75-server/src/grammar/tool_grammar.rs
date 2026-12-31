@@ -141,9 +141,9 @@ pub fn build_tool_call_lark(schema: &Value, allow_parallel: bool) -> Result<Stri
     let schema_json = serde_json::to_string(schema)
         .map_err(|e| Sm75Error::InvalidConfig(format!("failed to serialize tool schema: {e}")))?;
     let start_rule = if allow_parallel {
-        "start: tool_call_block (ws tool_call_block)* ws\n"
+        "start: ws tool_call_block (ws tool_call_block)* ws\n"
     } else {
-        "start: tool_call_block ws\n"
+        "start: ws tool_call_block ws\n"
     };
     Ok(format!(
         "{start_rule}\
@@ -559,9 +559,9 @@ pub fn build_xml_tool_call_lark(tools: &[&ToolDefinition], allow_parallel: bool)
     }
 
     let start_rule = if allow_parallel {
-        "start: tool_call_block (ws tool_call_block)* ws"
+        "start: ws tool_call_block (ws tool_call_block)* ws"
     } else {
-        "start: tool_call_block ws"
+        "start: ws tool_call_block ws"
     };
     let fn_alt = if fn_names.len() == 1 {
         fn_names[0].clone()
@@ -742,7 +742,7 @@ mod tests {
                     schema["anyOf"][1]["properties"]["arguments"],
                     json!({ "type": "object" })
                 );
-                assert!(lark_grammar.contains("start: tool_call_block ws\n"));
+                assert!(lark_grammar.contains("start: ws tool_call_block ws\n"));
                 assert!(lark_grammar.contains("<function=get_weather>\\n"));
                 assert!(lark_grammar.contains("<parameter=city>\\n"));
                 assert!(lark_grammar.contains("fn_0_opt*"));
@@ -767,7 +767,7 @@ mod tests {
             } => {
                 assert!(parallel_tool_calls);
                 assert_eq!(schema["properties"]["name"]["const"], "get_weather");
-                assert!(lark_grammar.contains("start: tool_call_block (ws tool_call_block)* ws\n"));
+                assert!(lark_grammar.contains("start: ws tool_call_block (ws tool_call_block)* ws\n"));
                 assert!(lark_grammar.contains("<function=get_weather>\\n"));
                 assert!(!lark_grammar.contains("fn_1"));
             }
@@ -1012,6 +1012,10 @@ mod tests {
         // Valid strict zero-arg function
         assert!(accepts(
             "<tool_call>\n<function=ping_strict>\n</function>\n</tool_call>"
+        ));
+        // Valid leading whitespace/newlines after </think> before <tool_call>
+        assert!(accepts(
+            "\n\n<tool_call>\n<function=ping_strict>\n</function>\n</tool_call>"
         ));
         // Special token delimiters (<tool_call> and </tool_call>) also accepted directly
         let mut c_sp = compiler

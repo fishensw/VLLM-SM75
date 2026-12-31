@@ -1,117 +1,161 @@
-# VLLM-SM75-RT `v0.2.1` Container Delivery & Gate Guide
+# VLLM-SM75-RT `v0.2.2` Container Delivery & Multi-TP Guide
 
-This directory packages the standalone SM75 inference engine (`sm75-rt 0.2.1`) into two delivery images (`standard` and `ultra`) and documents the Tier 0–3 verification gates.
+This directory packages the standalone SM75 inference engine (`sm75-rt v0.2.2`) into two 100% public, reproducible delivery images (`standard` and `ultra`) and documents zero-hidden-env multi-TP deployment and verification gates.
 
 ---
 
 ## 1. Image Matrix
 
-| Image | Dockerfile | Verified Local Size | Default Engine | Python / PyTorch / vLLM | Purpose |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `vllm-sm75-rt:v0.2.1-standard` | [`Dockerfile.rt-standard`](./Dockerfile.rt-standard) | **1.26 GB** | `sm75-rt` | **ZERO** | Headless inference API (OpenAI + Anthropic) + native image/video (`ffmpeg 6.1.1`) + Tier-2 CPU KV offload + optional V5 `O_DIRECT` SSD prefix cache + `nvidia-pstated` + `doctor`/`plan`/`pcie-throughput` |
-| `vllm-sm75-rt:v0.2.1-ultra` | [`Dockerfile.rt-ultra`](./Dockerfile.rt-ultra) | **4.30 GB** | `sm75-rt` | **ZERO vLLM / PyTorch** | Full Ultra Web Workbench + DSH `0.2.2-rc.5` + BenchLocal 9/9 on-demand Go `host-broker` + live PCIe RX/TX + `nvidia-pstated` |
+| Image | Size | CUDA / Host Driver | Dockerfile | Default Engine / Entrypoint | Python / PyTorch / vLLM | Purpose |
+| :--- | :---: | :--- | :--- | :--- | :---: | :--- |
+| `vllm-sm75-rt:v0.2.2-standard` *(default)* | `1.19 GB` | CUDA `12.4` (Driver `>= 550`) | [`Dockerfile.rt-standard`](./Dockerfile.rt-standard) | `sm75-rt` | **ZERO** | Headless OpenAI + Anthropic inference API, AOT `sm_75` CUDA + Humming kernels (`-cudart shared`), native image/video (`ffmpeg`/`ffprobe`), unified 3-tier KV cache (L1 GPU / L2 pinned Host RAM / optional L3 V5 `O_DIRECT` SSD), `.sm75pack` v3 warm-start cache, `nvidia-pstated`, `doctor --preflight` / `plan` / `pcie-throughput`, `/opt/sm75/build-manifest.json` |
+| `vllm-sm75-rt:v0.2.2-ultra` *(default)* | `3.97 GB` | CUDA `12.4` (Driver `>= 550`) | [`Dockerfile.rt-ultra`](./Dockerfile.rt-ultra) | `sm75-console` | **ZERO vLLM / PyTorch** | Modern 8-page Ultra Web UI (`console-assets/`), embedded DSH `0.4.0-rc.2` isolated worker pool, BenchLocal Go `host-broker` (protocol v2), native SpeedTest v3.5.0, live PCIe RX/TX & P8 idle power |
+| `vllm-sm75-rt:v0.2.2-cu13-standard` | `1.22 GB` | CUDA `13.0` (Driver `>= 580`) | [`Dockerfile.rt-standard`](./Dockerfile.rt-standard) | `sm75-rt` | **ZERO** | Same as `v0.2.2-standard`, compiled with `nvidia/cuda:13.0.0-devel-ubuntu24.04` (`libcudart.so.13` / `libcublas*.so.13` / `+cuda13` NCCL) |
+| `vllm-sm75-rt:v0.2.2-cu13-ultra` | `4.01 GB` | CUDA `13.0` (Driver `>= 580`) | [`Dockerfile.rt-ultra`](./Dockerfile.rt-ultra) | `sm75-console` | **ZERO vLLM / PyTorch** | Same as `v0.2.2-ultra`, built directly on top of `vllm-sm75-rt:v0.2.2-cu13-standard` |
 
 ---
 
-## 2. Building Images
+## 2. Building Images (100% Public Fresh-Machine Source Build)
 
-All commands MUST be executed from the **repository root** (`.` build context):
+Requires Docker BuildKit. Execute from the **repository root** (`.` build context; root `/.dockerignore` is authoritative):
+
+### Option A: One-Command Buildx Bake ([`docker-bake.hcl`](./docker-bake.hcl))
 
 ```bash
-# 1. VLLM-SM75-RT Standard Image (v0.2.1, ~1.26 GB, ZERO Python/PyTorch/vLLM)
-docker build -f rt/docker/Dockerfile.rt-standard \
-  -t vllm-sm75-rt:v0.2.1-standard .
+# Default: CUDA 12.4 (Driver >= 550) -> builds standard + ultra automatically
+docker buildx bake -f rt/docker/docker-bake.hcl cu12
 
-# 2. VLLM-SM75-RT Ultra Workbench Image (v0.2.1, ~4.30 GB, extends rt-standard)
-docker build -f rt/docker/Dockerfile.rt-ultra \
-  --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.1-standard \
-  -t vllm-sm75-rt:v0.2.1-ultra .
+# CUDA 13.0 flavor (Driver >= 580) -> builds cu13-standard + cu13-ultra automatically
+docker buildx bake -f rt/docker/docker-bake.hcl cu13
+
+# Build both CUDA 12.4 and CUDA 13.0 flavors (all 4 images)
+docker buildx bake -f rt/docker/docker-bake.hcl all
 ```
 
-### Runtime Conventions
-
-- **Default KV Precision**: All runtime profiles default to **`--kv-cache-dtype fp8`**; **`nvfp4` KV** remains an optional user selection on Qwen4 and Muse-Glimmer.
-- **Default Prefix Cache Tiering**: Tier-2 **CPU KV offload (`--cpu-kv-offload-gib 16`) is enabled by default**; L3 V5 `O_DIRECT` **SSD prefix caching is disabled by default** and opt-in only when `--ssd-cache-dir /var/cache/sm75-ssd` is explicitly configured.
-- **Stock Clocks by Default**: Images never apply GPU overclocking or undervolting. Any frequency tuning is left strictly to the host administrator.
-- **Ports**: `1616` (Ultra Workbench Console, configurable via `SM75_CONSOLE_PORT`, e.g. `1615`), `8000` (OpenAI + Anthropic Inference API).
-- **Persistent State & Caches**:
-  - `/data` (`SM75_CONSOLE_ROOT=/data`): profiles, BenchLocal reports, speedtest SQLite history, and auth keys.
-  - `/var/cache/sm75-pack` (`SM75_PACK_CACHE_DIR`): `.sm75pack` v2 warm-start weight cache (5.8x faster startup).
-  - `/var/cache/sm75-ssd`: optional L3 V5 `O_DIRECT` NVMe/SSD persistent prefix cache (disabled by default; opt in via `--ssd-cache-dir /var/cache/sm75-ssd`).
-- **Secrets**: pass `VLLM_API_KEY` strictly via environment variable (`-e VLLM_API_KEY=...`), never CLI argv.
-- **P-State Idle Power**: `nvidia-pstated` (`v1.0.9`) + `/opt/vllm-sm75/pstate-supervisor.sh` are pre-installed. For `rt-standard` standalone with P8 supervision, pass `--entrypoint /opt/vllm-sm75/rt-pstate-entrypoint.sh`.
+### Option B: Plain 2-Step `docker build`
 
 ```bash
-# Example: Run VLLM-SM75-RT v0.2.1 Standard (Qwen4-35B-A3B NVFP4, 4x T10, default FP8 KV + CPU KV offload)
+# --- CUDA 12.4 (Default, Driver >= 550) ---
+docker build -f rt/docker/Dockerfile.rt-standard \
+  -t vllm-sm75-rt:v0.2.2-standard .
+
+docker build -f rt/docker/Dockerfile.rt-ultra \
+  --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.2-standard \
+  -t vllm-sm75-rt:v0.2.2-ultra .
+
+# --- CUDA 13.0 Flavor (Driver >= 580) ---
+docker build -f rt/docker/Dockerfile.rt-standard \
+  --build-arg AOT_BASE_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04 \
+  --build-arg VERSION_TAG=v0.2.2-cu13-standard \
+  -t vllm-sm75-rt:v0.2.2-cu13-standard .
+
+docker build -f rt/docker/Dockerfile.rt-ultra \
+  --build-arg BASE_STANDARD_IMAGE=vllm-sm75-rt:v0.2.2-cu13-standard \
+  --build-arg VERSION_TAG=v0.2.2-cu13-ultra \
+  -t vllm-sm75-rt:v0.2.2-cu13-ultra .
+```
+
+Optional mirror build args (`APT_MIRROR`, `PIP_INDEX_URL`, `PYTORCH_CPU_INDEX_URL`, `CARGO_REGISTRY_MIRROR`, `NPM_REGISTRY`, `NODE_BASE_URL`) accelerate public builds without altering SHA-256 verification or reproducibility.
+
+### Runtime Conventions & Defaults
+
+- **Zero Hidden `SM75_*` Tuning Env Vars**: `sm75-console` spawns `sm75-rt` strictly with explicit CLI arguments emitted by `sm75-core::tuning`. Only secrets (`VLLM_API_KEY`) and logging (`RUST_LOG`) use environment variables. Any non-default internal debug override logs a startup `WARN` and sets `active_debug_overrides` in `GET /v1/runtime/config` and `debug_overrides="1"` in `/metrics`.
+- **Default Precision & KV Invariants**:
+  - Primary KV cache defaults to `--kv-cache-dtype fp8`.
+  - Dense / LM-Head default to **strictly lossless `FP16`** quality mode (`--precision-mode int8_speed` is opt-in).
+  - Speculative decoding (`DFlash2` / `MTP`) is **optional and mutually exclusive**.
+  - Unified Tier-2 pinned host KV cache uses `--kv-offloading-size auto` (`0 B` locked at startup, lazy pinned allocation bounded by host RAM / `DP`).
+  - L3 V5 `O_DIRECT` SSD prefix cache is **OFF by default** and opt-in via `--ssd-cache-dir /var/cache/sm75-ssd`.
+- **Stock Clocks by Default**: Containers never overclock or undervolt GPUs. (Reference benchmarks were measured on **X299 PCIe 3.0×8 · 4×Tesla T10 16 GiB**.)
+- **Ports**: `1616` (Ultra Console, configurable via `SM75_CONSOLE_PORT`), `8000` (OpenAI + Anthropic inference API).
+- **Persistent Volumes**:
+  - `/data` (`SM75_CONSOLE_ROOT=/data`): SQLite multi-tenant DB, profiles, BenchLocal reports, SpeedTest/SQL histories, API keys.
+  - `/var/cache/sm75-pack`: `.sm75pack` v3 content-addressed warm-start weight cache (MTP sidecar decoupled).
+  - `/var/cache/sm75-ssd`: optional persistent L3 V5 `O_DIRECT` SSD prefix cache.
+
+---
+
+## 3. Out-of-the-Box & Multi-TP Recipes
+
+### Host Preflight Check (9 Checks)
+
+```bash
+docker run --rm --gpus all --ipc=host --shm-size=4g \
+  vllm-sm75-rt:v0.2.2-standard doctor --preflight
+```
+
+### 4×T10 (`16 GiB`) Peak Default — Zero Extra Tuning Flags
+
+```bash
 docker run --rm --gpus all --ipc=host --shm-size=16g \
   -p 8000:8000 \
   -v /models:/models:ro \
   -v /var/cache/sm75-pack:/var/cache/sm75-pack \
   -e VLLM_API_KEY="your-secret-key" \
-  vllm-sm75-rt:v0.2.1-standard \
+  vllm-sm75-rt:v0.2.2-standard \
     --model /models/Qwen4-35B-A3B-NVFP4 \
-    --arch qwen4 --quant nvfp4 --kv-cache-dtype fp8 \
-    --cpu-kv-offload-gib 16 \
-    --spec-method dflash2 --draft-model /models/Qwen4-DFlash2 --num-spec-tokens 7 \
-    --tp 4 --ep 4 --dcp 2 --max-model-len -1
-# Optional: mount -v /srv/sm75-ssd:/var/cache/sm75-ssd and add
-#   --ssd-cache-dir /var/cache/sm75-ssd --ssd-cache-max-gb 256
-# to enable persistent L3 V5 O_DIRECT SSD prefix caching across restarts.
+    --arch qwen4 --quant nvfp4 \
+    --spec-method dflash2 --draft-model /models/Qwen4-DFlash2 --num-speculative-tokens 7
+```
+
+### Multi-TP / DP / VRAM Presets (`--preset`)
+
+| Preset | Topology | Key Auto-Scaled Behaviors |
+| :--- | :--- | :--- |
+| `--preset auto` | Auto (`floor_pow2(gpus)`) | On `4×T10` hits peak defaults (`TP=4, EP=4, DCP=2, 12K prefill, 800 MiB WS`) |
+| `--preset 2xt10` | `2×T10` (`TP=2`) | `EP=2, DCP=1`, `prefill_chunk=5120`, balanced KV budget |
+| `--preset 4xt10-peak` | `4×T10` (`TP=4`) | Explicit `4×T10` peak profile |
+| `--preset 4xt10-dp2tp2` | `4×T10` (`DP=2×TP=2`) | Dual low-latency replica islands |
+| `--preset 8xt10-tp8` | `8×T10` (`TP=8`) | `EP=4, DCP=4`, auto-enables `Skinny MoE NVFP4` |
+| `--preset 8xt10-dp2tp4` | `8×T10` (`DP=2×TP=4`) | Dual peak islands with queue-imbalance DP router |
+| `--preset 11g` | `11 GiB` (`RTX 2080 Ti`) | Safe `2048/5120` chunking & workspace, Dual-FP16 off |
+| `--preset 24g` | `24 GiB` (`Titan RTX / RTX 6000`) | Auto-enables Dual-FP16 cache & `Skinny MoE NVFP4` |
+
+```bash
+# Example: 8xT10 dual-island DP=2 x TP=4
+docker run --rm --gpus all --ipc=host --shm-size=32g \
+  -p 8000:8000 -v /models:/models:ro \
+  -e VLLM_API_KEY="your-secret-key" \
+  vllm-sm75-rt:v0.2.2-standard \
+    --model /models/Qwen4-35B-A3B-NVFP4 \
+    --arch qwen4 --quant nvfp4 --preset 8xt10-dp2tp4
+
+# Example: Run exported WebUI JSON config directly
+docker run --rm --gpus all --ipc=host --shm-size=16g \
+  -p 8000:8000 -v /models:/models:ro -v ./sm75-config.json:/etc/sm75/config.json:ro \
+  -e VLLM_API_KEY="your-secret-key" \
+  vllm-sm75-rt:v0.2.2-standard --config-json /etc/sm75/config.json
 ```
 
 ---
 
-## 3. Tier 0–3 Verification Gate Playbook
+## 4. Introspection Reference (`--print-effective-config` & `/v1/runtime/config`)
 
-### Tier 0 — Static, Binary & Config Gate (`rt/tests/tier0_gate.py`)
+- **CLI offline introspection**:
+  ```bash
+  docker run --rm vllm-sm75-rt:v0.2.2-standard \
+    --print-effective-config --preset 8xt10-dp2tp4 --arch qwen4 --quant nvfp4
+  ```
+  Prints detected/synthetic hardware, requested vs effective parameter values, resolution provenance (`cli|config_json|preset|env|hw_auto|default`), KV capacity estimate, and pure `reproducible_cli` commands.
+- **Live HTTP introspection**:
+  - `GET /v1/runtime/config`: live redacted `EffectiveRuntimeConfig`, `config_fingerprint`, and `active_debug_overrides`.
+  - `GET /health`: includes `effective_config` and `config_fingerprint`.
+  - `GET /metrics`: exposes `sm75_runtime_config_info{...,debug_overrides="0|1"}`, startup stage durations, prefill stage breakdowns, unified 3-tier KV counters, and full 54-group Prometheus v3 metrics.
+
+---
+
+## 5. Verification Gates (`v0.2.2`)
 
 ```bash
-# Offline self-test (no GPU or nvcc required)
+# Tier 0 static, ELF, zero-spill, -cudart shared & hygiene gate
+python3 -B rt/tests/tier0_gate.py --hygiene-only --strict --rt-root rt
+
+# Tier 0 self-test (offline parser & contract validator tests)
 python3 -B rt/tests/tier0_gate.py --self-test
 
-# Full binary + profile --check-config + source hygiene audit
-python3 -B rt/tests/tier0_gate.py \
-  --aot-so /usr/local/lib/libvllm_sm75_aot.so \
-  --humming-so /usr/local/lib/libhumming_sm75_aot.so \
-  --sm75-rt-bin /usr/local/bin/sm75-rt \
-  --strict \
-  --json-report /tmp/tier0_report.json
+# Tier 0 Standard-image contract check (also executed inside Dockerfile.rt-standard tier0-verify)
+python3 -B rt/tests/tier0_gate.py --contracts-v022-only --rt-root rt
+
+# Inspect build reproducibility manifest inside the built image
+docker run --rm --entrypoint cat vllm-sm75-rt:v0.2.2-standard /opt/sm75/build-manifest.json
 ```
-
-Pass criteria:
-1. `cuobjdump --list-elf` strictly equals `["sm_75"]` on both `.so` libraries.
-2. `cuobjdump --dump-resource-usage` verifies `LOCAL == 0 B` and `STACK == 0 B` on every hand-written kernel in `libvllm_sm75_aot.so` (833/833 kernels) and `LOCAL == 0 B, STACK <= 96 B` on Humming kernels.
-3. `ldd` on both `.so` libraries and `sm75-rt` has ZERO `libtorch`, `libc10`, `libpython`, or `libaten`.
-4. All `--check-config` profiles pass JSON validation, Watch Your Norms coupling, auto-max `-1` KV sizing, and Ultra stderr capacity regexes.
-5. Zero CRLF (`\r\n`) and zero `__pycache__` inside `rt/`.
-
-### Tier 1–3 — Prefill, Multimodal, V5 SSD & 8-GPU Validation
-
-```bash
-# Lossless Prefill & Decode gate benchmark
-python3 -B rt/scripts/bench_qwen4_prefill_10k.py --self-test
-
-# Native V5 O_DIRECT SSD Prefix Cache verifier (32K -> 1M + needle recall)
-python3 -B rt/scripts/bench_v5_ssd_prefix_cache.py --self-test
-
-# Native video + configurable multi-image + P8-safe PCIe verifier
-python3 -B rt/scripts/verify_multimodal_video_and_pcie.py --self-test
-
-# 8-GPU topology offline/live verification script
-bash rt/scripts/verify_8gpu_sm75_rt.sh --image vllm-sm75-rt:v0.2.1-standard --models /srv/models/modelscope
-```
-
----
-
-## 4. Rollout & BenchLocal Host-Broker Note
-
-1. **Pre-Flight Hardware Audit**:
-   - `docker run --rm --gpus all vllm-sm75-rt:v0.2.1-standard doctor --json`
-   - `docker run --rm --gpus all vllm-sm75-rt:v0.2.1-standard pcie-throughput --json`
-   - `docker run --rm -v /models:/models:ro vllm-sm75-rt:v0.2.1-standard plan --model /models/Qwen4-35B-A3B-NVFP4 --json`
-2. **Upgrading Ultra with BenchLocal On-Demand Execution**:
-   - After upgrading the Ultra container name or image ID, re-bind the host `host-broker` instance config to the new container name and Image ID so `SO_PEERCRED` verification succeeds for all 9/9 BenchLocal suites.
-
-## 5. Acknowledgements
-
-- Special thanks to [`ztxz16/fastllm#797`](https://github.com/ztxz16/fastllm/pull/797) for the SM75 Prefill optimization insights (merged Prefill GEMM/MoE, chunked prefill sizing, and QSA/GDN latency improvements) that inspired our 100% lossless SM75 Prefill acceleration in `v0.2.1`.

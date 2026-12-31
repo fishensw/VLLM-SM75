@@ -4,7 +4,7 @@ exports.runScenarioForModel = runScenarioForModel;
 exports.runBenchmark = runBenchmark;
 const benchmark_1 = require("../lib/benchmark");
 const llm_client_1 = require("../lib/llm-client");
-const PROVIDER_ERROR_RETRY_PATTERN = /provider returned error/i;
+const PROVIDER_ERROR_RETRY_PATTERN = /provider returned error|timed out|timeout|aborted due to timeout|503|502|504|429|capacity_unavailable|econnreset|epipe|socket hang up|fetch failed/i;
 const MAX_PROVIDER_ERROR_ATTEMPTS = 3;
 function resolveScenarios(requestedScenarioIds) {
     if (!requestedScenarioIds || requestedScenarioIds.length === 0) {

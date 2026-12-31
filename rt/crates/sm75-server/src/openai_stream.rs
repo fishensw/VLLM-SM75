@@ -8,16 +8,148 @@ use crate::protocol::{
     ChatTokenLogprob, CompletionChoice, CompletionChunk, PromptTokensDetails, UsageInfo,
 };
 use crate::routes::{
-    build_chat_token_logprobs, find_stop_cut, is_stripped_control_token, merge_parsed_delta,
+    build_chat_token_logprobs, is_stripped_control_token, merge_parsed_delta,
     parsed_delta_to_chat_delta, RequestTelemetryObserver,
 };
-use axum::response::sse::Event;
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use sm75_core::TokenDelta;
+use sm75_tokenizer::parser::ToolCallParserOptions;
 use sm75_tokenizer::{ParserKind, Sm75Tokenizer, StreamOutputParser, ToolDefinition};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Convert an Axum `Sse` stream into an HTTP `Response` with `x-accel-buffering: no`
+/// so reverse proxies (nginx/envoy/gateway) flush SSE chunks immediately without buffering.
+pub(crate) fn sse_response_with_headers<S>(sse: Sse<S>) -> Response
+where
+    S: futures::Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static,
+{
+    let mut resp = sse.into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
+}
+
+/// Streaming proper-prefix holdback buffer for `stop` / `stop_sequences`.
+///
+/// Guarantees multi-token stop sequences (e.g. ```` ``` ````, `\nHuman:`, `</answer>`) NEVER
+/// leak partial prefix bytes to SSE clients before matching, while flushing any buffered
+/// non-matching prefix cleanly on natural end-of-stream.
+#[derive(Debug, Clone)]
+pub struct StopSequenceHoldback {
+    stop_sequences: Vec<String>,
+    max_prefix_bytes: usize,
+    pending: String,
+    matched: Option<String>,
+}
+
+impl StopSequenceHoldback {
+    pub fn new(stop_sequences: Vec<String>) -> Self {
+        let filtered: Vec<String> = stop_sequences
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let max_prefix_bytes = filtered
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            stop_sequences: filtered,
+            max_prefix_bytes,
+            pending: String::new(),
+            matched: None,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        !self.stop_sequences.is_empty()
+    }
+
+    #[inline]
+    pub fn matched_sequence(&self) -> Option<&str> {
+        self.matched.as_deref()
+    }
+
+    /// Feed a text chunk and return `(safe_prefix_to_emit, matched_stop_sequence)`.
+    pub fn push(&mut self, chunk: &str) -> (String, Option<String>) {
+        if self.matched.is_some() {
+            return (String::new(), None);
+        }
+        if self.stop_sequences.is_empty() {
+            return (chunk.to_string(), None);
+        }
+        if !chunk.is_empty() {
+            self.pending.push_str(chunk);
+        }
+        if self.pending.is_empty() {
+            return (String::new(), None);
+        }
+
+        let mut best: Option<(usize, &str)> = None;
+        for seq in &self.stop_sequences {
+            if let Some(pos) = self.pending.find(seq.as_str()) {
+                match best {
+                    Some((bp, _)) if pos >= bp => {}
+                    _ => best = Some((pos, seq.as_str())),
+                }
+            }
+        }
+        if let Some((pos, seq)) = best {
+            let matched_seq = seq.to_string();
+            let safe = self.pending[..pos].to_string();
+            self.pending.clear();
+            self.matched = Some(matched_seq.clone());
+            return (safe, Some(matched_seq));
+        }
+
+        let hold_from = self.find_holdback_offset();
+        if hold_from == 0 {
+            return (String::new(), None);
+        }
+        let safe = self.pending[..hold_from].to_string();
+        self.pending.drain(..hold_from);
+        (safe, None)
+    }
+
+    /// Flush all remaining held-back bytes at natural end-of-stream (returns empty if matched).
+    pub fn finish(&mut self) -> String {
+        if self.matched.is_some() {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+
+    fn find_holdback_offset(&self) -> usize {
+        if self.max_prefix_bytes == 0 || self.pending.is_empty() {
+            return self.pending.len();
+        }
+        let len = self.pending.len();
+        let mut start = len.saturating_sub(self.max_prefix_bytes);
+        while start < len && !self.pending.is_char_boundary(start) {
+            start += 1;
+        }
+        for (idx, _) in self.pending[start..].char_indices() {
+            let abs = start + idx;
+            let suffix = self.pending[abs..].as_bytes();
+            if self.stop_sequences.iter().any(|seq| {
+                let sb = seq.as_bytes();
+                !suffix.is_empty() && suffix.len() < sb.len() && sb.starts_with(suffix)
+            }) {
+                return abs;
+            }
+        }
+        len
+    }
+}
 
 /// Bounded SSE channel capacity providing backpressure for slow HTTP clients.
 pub(crate) const SSE_CHANNEL_CAPACITY: usize = 256;
@@ -159,6 +291,9 @@ impl StreamOutcomeTracker {
 
 /// Resolve the final OpenAI chat `finish_reason` for a normally finished stream.
 pub fn resolve_chat_final_reason(has_tool_calls: bool, finish_reason: String) -> String {
+    if finish_reason.eq_ignore_ascii_case("length") {
+        return finish_reason;
+    }
     if has_tool_calls {
         "tool_calls".to_string()
     } else {
@@ -238,12 +373,14 @@ pub(crate) struct ChatSseStreamCtx {
     pub created: u64,
     pub include_usage: bool,
     pub want_logprobs: bool,
+    pub enable_thinking: bool,
     pub prompt_opened_think: bool,
     pub initial_muse_content: bool,
     pub stop_strings: Vec<String>,
     pub tools: Vec<ToolDefinition>,
     pub has_tools: bool,
     pub parser_kind: ParserKind,
+    pub toolcall_options: ToolCallParserOptions,
     pub tokenizer: Arc<Sm75Tokenizer>,
     pub executor: Arc<dyn RequestExecutor>,
     pub deadline: Option<tokio::time::Instant>,
@@ -257,19 +394,26 @@ pub(crate) async fn drive_chat_completion_sse(
 ) {
     let sp = ctx.tokenizer.special_tokens();
     let mut inc = ctx.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(ctx.parser_kind, ctx.tools)
-        .with_tool_parsing(ctx.has_tools)
-        .with_initial_thinking(ctx.prompt_opened_think)
-        .with_call_id_prefix(ctx.call_prefix);
+    let mut parser = StreamOutputParser::new_with_options(
+        ctx.parser_kind,
+        ctx.tools,
+        ctx.toolcall_options,
+    )
+    .with_special_tokens(sp)
+    .with_thinking_parsing(ctx.enable_thinking || ctx.prompt_opened_think)
+    .with_tool_parsing(ctx.has_tools)
+    .with_initial_thinking(ctx.prompt_opened_think)
+    .with_call_id_prefix(ctx.call_prefix);
     if ctx.initial_muse_content {
         parser = parser.with_initial_muse_content(true);
     }
     let mut sent_role = false;
+    let mut emitted_tool_calls = false;
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
     let mut cached_tokens = 0u32;
     let mut outcome = StreamOutcomeTracker::new();
-    let mut acc_content = String::new();
+    let mut stop_holdback = StopSequenceHoldback::new(ctx.stop_strings);
     let mut stopped_by_str = false;
     let mut pending_logprobs: Vec<ChatTokenLogprob> = Vec::new();
     let mut timed_out = false;
@@ -303,14 +447,14 @@ pub(crate) async fn drive_chat_completion_sse(
             ));
         }
 
-        let mut text_chunk = String::new();
+        let mut parsed = sm75_tokenizer::ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
 
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             // Do not flush parser or fabricate content if engine terminated abnormally.
@@ -319,28 +463,42 @@ pub(crate) async fn drive_chat_completion_sse(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                let extra = parser.feed(&tail_str);
+                let extra = parser.push_text(&tail_str);
                 merge_parsed_delta(&mut parsed, extra);
             }
             let flushed = parser.finish();
             merge_parsed_delta(&mut parsed, flushed);
         }
 
-        if !ctx.stop_strings.is_empty() {
-            if let Some(c) = parsed.content.as_mut() {
-                let prev_len = acc_content.len();
-                acc_content.push_str(c);
-                if let Some(cut) = find_stop_cut(&acc_content, &ctx.stop_strings) {
-                    let keep = cut.saturating_sub(prev_len);
-                    c.truncate(keep);
+        if stop_holdback.is_active() {
+            if let Some(raw_content) = parsed.content.take() {
+                let (safe, matched) = stop_holdback.push(&raw_content);
+                if !safe.is_empty() {
+                    parsed.content = Some(safe);
+                }
+                if matched.is_some() {
                     stopped_by_str = true;
                     outcome.record_stop_string();
                     ctx.executor.cancel(&ctx.completion_id);
+                    // Suppress any candidate tool call emitted on the same frame after a stop sequence.
+                    parsed.tool_calls.clear();
+                }
+            }
+            if !stopped_by_str && (td.finished || !parsed.tool_calls.is_empty()) {
+                let tail = stop_holdback.finish();
+                if !tail.is_empty() {
+                    parsed
+                        .content
+                        .get_or_insert_with(String::new)
+                        .push_str(&tail);
                 }
             }
         }
 
         if !parsed.is_empty() {
+            if !parsed.tool_calls.is_empty() {
+                emitted_tool_calls = true;
+            }
             let role = if !sent_role {
                 sent_role = true;
                 Some("assistant".to_string())
@@ -404,7 +562,7 @@ pub(crate) async fn drive_chat_completion_sse(
         }
     };
 
-    let final_reason = resolve_chat_final_reason(parser.has_tool_calls(), finish_reason);
+    let final_reason = resolve_chat_final_reason(emitted_tool_calls, finish_reason);
     let final_logprobs = if ctx.want_logprobs && !pending_logprobs.is_empty() {
         Some(ChatLogprobs {
             content: pending_logprobs,
@@ -487,7 +645,7 @@ pub(crate) async fn drive_text_completion_sse(
     mut telemetry: RequestTelemetryObserver,
 ) {
     let mut inc = ctx.tokenizer.streaming_decoder(true);
-    let mut acc_text = String::new();
+    let mut stop_holdback = StopSequenceHoldback::new(ctx.stop_strings);
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
     let mut cached_tokens = 0u32;
@@ -526,14 +684,15 @@ pub(crate) async fn drive_text_completion_sse(
         }
 
         let mut stopped = false;
-        if !ctx.stop_strings.is_empty() && !piece.is_empty() {
-            let prev_len = acc_text.len();
-            acc_text.push_str(&piece);
-            if let Some(cut) = find_stop_cut(&acc_text, &ctx.stop_strings) {
-                piece.truncate(cut.saturating_sub(prev_len));
+        if stop_holdback.is_active() {
+            let (safe, matched) = stop_holdback.push(&piece);
+            piece = safe;
+            if matched.is_some() {
                 stopped = true;
                 outcome.record_stop_string();
                 ctx.executor.cancel(&ctx.completion_id);
+            } else if td.finished {
+                piece.push_str(&stop_holdback.finish());
             }
         }
 
@@ -686,12 +845,14 @@ mod tests {
             created: 1,
             include_usage: true,
             want_logprobs: false,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(tok),
             executor: exec,
             deadline: None,
@@ -923,12 +1084,14 @@ mod tests {
             created: 1,
             include_usage: true,
             want_logprobs: false,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec_chat.clone(),
             deadline: None,
@@ -1010,12 +1173,14 @@ mod tests {
             created: 1,
             include_usage: true,
             want_logprobs: false,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec_to,
             deadline: Some(tokio::time::Instant::now() + Duration::from_millis(20)),
@@ -1052,6 +1217,7 @@ mod tests {
             created: 1,
             include_usage: true,
             want_logprobs: false,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_strings: Vec::new(),
@@ -1065,6 +1231,7 @@ mod tests {
             )],
             has_tools: true,
             parser_kind: ParserKind::MuseGlimmer,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec,
             deadline: None,
@@ -1179,12 +1346,14 @@ mod tests {
             created: 1,
             include_usage: false,
             want_logprobs: false,
+            enable_thinking: false,
             prompt_opened_think: false,
             initial_muse_content: true,
             stop_strings: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::MuseGlimmer,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec,
             deadline: None,
@@ -1209,5 +1378,31 @@ mod tests {
         let dumped = drain_events(sse_rx).await;
         assert!(dumped.contains("to=Alice<|message|>hello"), "content misparsed as header: {dumped}");
         assert!(!dumped.contains("reasoning_content"), "unexpected reasoning: {dumped}");
+    }
+
+    #[test]
+    fn stop_sequence_holdback_never_leaks_multi_token_prefix_and_flushes_on_eos() {
+        let mut hb = StopSequenceHoldback::new(vec![
+            "\nHuman:".to_string(),
+            "```".to_string(),
+            "</answer>".to_string(),
+        ]);
+        let (s1, m1) = hb.push("Hello\n");
+        assert_eq!(s1, "Hello");
+        assert!(m1.is_none());
+        let (s2, m2) = hb.push("Human");
+        assert_eq!(s2, "");
+        assert!(m2.is_none());
+        let (s3, m3) = hb.push(": trailing");
+        assert_eq!(s3, "");
+        assert_eq!(m3.as_deref(), Some("\nHuman:"));
+        assert_eq!(hb.finish(), "");
+
+        // Natural EOS flushes partial prefix cleanly.
+        let mut hb2 = StopSequenceHoldback::new(vec!["\nHuman:".to_string()]);
+        let (a1, ma1) = hb2.push("Done\nHu");
+        assert_eq!(a1, "Done");
+        assert!(ma1.is_none());
+        assert_eq!(hb2.finish(), "\nHu");
     }
 }

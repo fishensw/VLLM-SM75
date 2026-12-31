@@ -260,11 +260,6 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
         !matches!(self.config().spec_mode, SpecMode::Off)
     }
 
-    /// Runtime speculative decoding toggle invoked by Ultra's `POST /monitor/spec_decode`.
-    fn set_spec_enabled(&self, _enabled: bool) -> bool {
-        self.spec_enabled()
-    }
-
     /// Optional hook allowing runtime adapters (`sm75-rt`) to decode up to `max_images`
     /// sources via `sm75_vision::{decode_image_sources, compute_images_mm_block_hashes}`
     /// (and `sm75_vision::preprocess_muse_image` for `ModelArch::MuseGlimmer15_30B`).
@@ -405,6 +400,12 @@ pub trait RequestExecutor: EngineHandle + Send + Sync {
     fn ssd_kv_telemetry(&self) -> Option<SsdKvTelemetrySnapshot> {
         None
     }
+
+    /// Optional post-probe live GPU runtime facts/overrides reported by `Sm75Engine`
+    /// (`GET /v1/runtime/config` & `/health` introspection, Contract C-703).
+    fn live_runtime_overrides(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// RAII guard that calls `executor.cancel(&request_id)` on drop unless `.disarm()`ed
@@ -451,17 +452,30 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Estimate realistic 4-pool Turing (16 GiB / GPU) KV capacity stats for `--check-config`
-/// and standalone mock execution without requiring a live CUDA driver.
+/// Estimate realistic 4-pool Turing KV capacity stats for `--check-config` and standalone mock
+/// execution without requiring a live CUDA driver. Prefers `effective_tuning.estimated_kv_bytes_per_rank`
+/// or live probed per-GPU VRAM when available, falling back to `16 GiB` Tesla T10/T4 class VRAM.
 pub fn estimate_kv_stats(cfg: &Sm75Config) -> KvPoolStats {
+    let probed_vram = sm75_engine::worker::last_live_runtime_facts()
+        .filter(|f| {
+            f.arch.as_deref() == Some(sm75_engine::worker::model_arch_label(cfg.arch))
+                && f.tp == Some(cfg.topology.tp.max(1))
+        })
+        .and_then(|f| f.per_gpu_vram_bytes)
+        .filter(|&b| b >= 1024 * 1024 * 1024);
+    let gpu_total_bytes = probed_vram.unwrap_or(16 * 1024 * 1024 * 1024);
+    estimate_kv_stats_with_vram(cfg, gpu_total_bytes)
+}
+
+/// Estimate realistic 4-pool Turing KV capacity stats for an explicit per-GPU VRAM capacity.
+pub fn estimate_kv_stats_with_vram(cfg: &Sm75Config, gpu_total_bytes: u64) -> KvPoolStats {
     let g = cfg.geometry();
     let tp = cfg.topology.tp.max(1) as u64;
     let dcp = cfg.topology.dcp.max(1) as u64;
     let physical_page_size: u64 = 16;
     let logical_page_size: u64 = physical_page_size.saturating_mul(dcp);
 
-    // Approximate per-GPU weight footprint (16 GiB Turing T10/T4 class GPU).
-    let gpu_total_bytes: u64 = 16 * 1024 * 1024 * 1024;
+    let gpu_total_bytes = gpu_total_bytes.max(1024 * 1024 * 1024);
     let total_weight_gib: f64 = match (cfg.arch, cfg.quant) {
         (ModelArch::Qwen4Moe35BA3B, QuantScheme::Nvfp4Mixed) => 22.5,
         (ModelArch::Qwen4Moe35BA3B, QuantScheme::Fp8) => 36.0,
@@ -473,10 +487,17 @@ pub fn estimate_kv_stats(cfg: &Sm75Config) -> KvPoolStats {
         ((total_weight_gib * 1024.0 * 1024.0 * 1024.0) / tp as f64) as u64;
     let usable_per_rank = (gpu_total_bytes as f64 * cfg.gpu_memory_utilization as f64) as u64;
     let runtime_overhead: u64 = 1_100 * 1024 * 1024; // CUDA context + GDN recurrent states + activations
-    let gpu_kv_bytes_per_rank = usable_per_rank
-        .saturating_sub(weights_per_rank)
-        .saturating_sub(runtime_overhead)
-        .max(512 * 1024 * 1024);
+    let gpu_kv_bytes_per_rank = cfg
+        .effective_tuning
+        .as_ref()
+        .map(|e| e.estimated_kv_bytes_per_rank)
+        .filter(|&b| b >= 512 * 1024 * 1024)
+        .unwrap_or_else(|| {
+            usable_per_rank
+                .saturating_sub(weights_per_rank)
+                .saturating_sub(runtime_overhead)
+                .max(512 * 1024 * 1024)
+        });
 
     // Effective KV bytes per token per rank across attention layers (K + V).
     let kv_heads_per_rank = (g.num_key_value_heads as u64).div_ceil(tp).max(1);
@@ -613,14 +634,6 @@ impl RequestExecutor for EchoMockExecutor {
 
     fn spec_enabled(&self) -> bool {
         self.spec_enabled.load(Ordering::Relaxed)
-    }
-
-    fn set_spec_enabled(&self, enabled: bool) -> bool {
-        if matches!(self.config.spec_mode, SpecMode::Off) {
-            return false;
-        }
-        self.spec_enabled.store(enabled, Ordering::Relaxed);
-        enabled
     }
 
     fn has_audio_tower(&self) -> bool {

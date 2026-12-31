@@ -530,11 +530,48 @@ function installProjection(ctx) {
 		}
 	});
 	ctx.inject(["sessions"], (c) => {
-		try {
-			for (const session of c.sessions.list?.() ?? []) try {
-				c.sessionProjections.snapshot(session);
-			} catch {}
-		} catch {}
+		let disposed = false;
+		let startTimer = null;
+		let tickHandle = null;
+		const cancel = () => {
+			disposed = true;
+			if (startTimer !== null) {
+				clearTimeout(startTimer);
+				startTimer = null;
+			}
+			if (tickHandle !== null) {
+				clearImmediate(tickHandle);
+				tickHandle = null;
+			}
+		};
+		if (typeof c.on === "function") c.on("dispose", cancel);
+		else if (typeof ctx.on === "function") ctx.on("dispose", cancel);
+		startTimer = setTimeout(() => {
+			startTimer = null;
+			if (disposed) return;
+			let sessions;
+			try {
+				sessions = Array.from(c.sessions.list?.() ?? []);
+			} catch {
+				return;
+			}
+			let idx = 0;
+			const step = () => {
+				tickHandle = null;
+				if (disposed || idx >= sessions.length) return;
+				const session = sessions[idx++];
+				try {
+					c.sessionProjections.snapshot(session);
+				} catch {}
+				if (!disposed && idx < sessions.length) {
+					tickHandle = setImmediate(step);
+				}
+			};
+			if (sessions.length > 0) {
+				tickHandle = setImmediate(step);
+			}
+		}, 1500);
+		startTimer.unref?.();
 	});
 }
 //#endregion

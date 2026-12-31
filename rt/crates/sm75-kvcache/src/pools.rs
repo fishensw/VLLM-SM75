@@ -32,13 +32,14 @@ struct PoolGpuBacking {
     runtime: Arc<CudaRuntime>,
     transfer_stream: CudaStream,
     pool1a_swa_ring: Option<DeviceBuffer>,
+    pool1a_swa_ckpt: Option<DeviceBuffer>,
     pool1_main: DeviceBuffer,
     pool2_indexer: Option<DeviceBuffer>,
     pool3_gdn: Option<DeviceBuffer>,
     pool4_aux: Option<DeviceBuffer>,
 }
 
-/// Manages allocation and raw GPU backing for all 4 decoupled typed KV pools (+ optional Pool 1A SWA ring).
+/// Manages allocation and raw GPU backing for all 4 decoupled typed KV pools (+ optional Pool 1A SWA ring & SWA checkpoints).
 pub struct DecoupledKvAllocator {
     plan: KvCapacityPlan,
     free_kv_blocks: VecDeque<BlockId>,
@@ -48,6 +49,7 @@ pub struct DecoupledKvAllocator {
     free_swa_ring_slots: VecDeque<i32>,
     swa_ring_pos: Vec<u64>,
     swa_ring_in_use: Vec<bool>,
+    free_swa_ckpt_slots: VecDeque<u32>,
     free_gdn_seq_slots: VecDeque<i32>,
     free_gdn_ckpt_slots: VecDeque<i32>,
     free_ple_slots: VecDeque<i32>,
@@ -61,6 +63,7 @@ impl std::fmt::Debug for DecoupledKvAllocator {
             .field("total_kv_blocks", &self.plan.pool1_blocks)
             .field("used_kv_blocks", &self.used_kv_blocks)
             .field("free_swa_ring_slots", &self.free_swa_ring_slots.len())
+            .field("free_swa_ckpt_slots", &self.free_swa_ckpt_slots.len())
             .field("free_gdn_seq_slots", &self.free_gdn_seq_slots.len())
             .field("free_gdn_ckpt_slots", &self.free_gdn_ckpt_slots.len())
             .field("has_gpu_backing", &self.backing.is_some())
@@ -76,6 +79,7 @@ impl DecoupledKvAllocator {
         let swa_slots = plan.pool1a_swa_seq_slots as usize;
         let free_kv_blocks: VecDeque<i32> = (0..total_blocks as i32).collect();
         let free_swa_ring_slots: VecDeque<i32> = (0..swa_slots as i32).collect();
+        let free_swa_ckpt_slots: VecDeque<u32> = (0..plan.pool1a_swa_ckpt_slots).collect();
         let free_gdn_seq_slots: VecDeque<i32> = (0..plan.pool3_seq_slots as i32).collect();
         let free_gdn_ckpt_slots: VecDeque<i32> = (0..plan.pool3_ckpt_slots as i32).collect();
         let free_ple_slots: VecDeque<i32> = (0..plan.pool4_ple_slots as i32).collect();
@@ -89,6 +93,7 @@ impl DecoupledKvAllocator {
             free_swa_ring_slots,
             swa_ring_pos: vec![0u64; swa_slots],
             swa_ring_in_use: vec![false; swa_slots],
+            free_swa_ckpt_slots,
             free_gdn_seq_slots,
             free_gdn_ckpt_slots,
             free_ple_slots,
@@ -105,6 +110,11 @@ impl DecoupledKvAllocator {
         let transfer_stream = runtime.create_stream()?;
         let pool1a_swa_ring = if plan.pool1a_swa_bytes_per_rank > 0 {
             Some(runtime.alloc_device(plan.pool1a_swa_bytes_per_rank as usize)?)
+        } else {
+            None
+        };
+        let pool1a_swa_ckpt = if plan.pool1a_swa_ckpt_bytes_per_rank > 0 {
+            Some(runtime.alloc_device(plan.pool1a_swa_ckpt_bytes_per_rank as usize)?)
         } else {
             None
         };
@@ -130,6 +140,7 @@ impl DecoupledKvAllocator {
             runtime: Arc::clone(runtime),
             transfer_stream,
             pool1a_swa_ring,
+            pool1a_swa_ckpt,
             pool1_main,
             pool2_indexer,
             pool3_gdn,
@@ -571,6 +582,156 @@ impl DecoupledKvAllocator {
             unsafe { (buf.raw_mut_ptr() as *mut u8).add(off) as *mut c_void },
             slot_bytes,
         ))
+    }
+
+    /* ---- Pool 1A SWA-2048 L1 GPU Checkpoint Slots (Muse Prefix Cache) ---- */
+
+    pub fn alloc_swa_ckpt_slot(&mut self) -> Option<u32> {
+        self.free_swa_ckpt_slots.pop_front()
+    }
+
+    pub fn free_swa_ckpt_slot(&mut self, slot: u32) {
+        if slot < self.plan.pool1a_swa_ckpt_slots && !self.free_swa_ckpt_slots.contains(&slot) {
+            self.free_swa_ckpt_slots.push_back(slot);
+        }
+    }
+
+    pub fn free_swa_ckpt_slot_count(&self) -> usize {
+        self.free_swa_ckpt_slots.len()
+    }
+
+    pub fn total_swa_ckpt_slots(&self) -> usize {
+        self.plan.pool1a_swa_ckpt_slots as usize
+    }
+
+    pub fn used_swa_ckpt_slots(&self) -> usize {
+        (self.plan.pool1a_swa_ckpt_slots as usize).saturating_sub(self.free_swa_ckpt_slots.len())
+    }
+
+    /// Raw GPU base pointer & byte size for Pool 1A SWA checkpoint `ckpt_slot` (`0..pool1a_swa_ckpt_slots`).
+    pub fn swa_ckpt_slot_device_ptr(&self, ckpt_slot: u32) -> Option<(*mut c_void, usize)> {
+        if ckpt_slot >= self.plan.pool1a_swa_ckpt_slots {
+            return None;
+        }
+        let backing = self.backing.as_ref()?;
+        let buf = backing.pool1a_swa_ckpt.as_ref()?;
+        let slot_bytes = self.plan.layout.swa_ring_slot_bytes_per_rank as usize;
+        if slot_bytes == 0 {
+            return None;
+        }
+        let off = (ckpt_slot as usize) * slot_bytes;
+        if off + slot_bytes > buf.len() {
+            return None;
+        }
+        // SAFETY: Bounds checked against `buf.len()`.
+        Some((
+            unsafe { (buf.raw_mut_ptr() as *mut u8).add(off) as *mut c_void },
+            slot_bytes,
+        ))
+    }
+
+    /// D2D copy from live Pool 1A SWA ring `swa_ring_slot` into GPU `ckpt_slot`.
+    pub fn copy_swa_ring_to_ckpt_slot(
+        &mut self,
+        swa_ring_slot: i32,
+        ckpt_slot: u32,
+    ) -> Result<usize> {
+        let Some((src_ptr, src_bytes)) = self.swa_ring_slot_device_ptr(swa_ring_slot) else {
+            return Ok(0);
+        };
+        let Some((dst_ptr, dst_bytes)) = self.swa_ckpt_slot_device_ptr(ckpt_slot) else {
+            return Ok(0);
+        };
+        let copy_len = src_bytes.min(dst_bytes);
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(0);
+        };
+        // SAFETY: Both pointers and `copy_len` were bounds-checked above.
+        unsafe {
+            backing.runtime.memcpy_d2d_async(
+                dst_ptr,
+                src_ptr as *const c_void,
+                copy_len,
+                &backing.transfer_stream,
+            )?;
+        }
+        backing.transfer_stream.synchronize()?;
+        Ok(copy_len)
+    }
+
+    /// D2D copy from GPU Pool 1A SWA `ckpt_slot` into live `swa_ring_slot`.
+    pub fn copy_ckpt_slot_to_swa_ring(
+        &mut self,
+        ckpt_slot: u32,
+        swa_ring_slot: i32,
+    ) -> Result<usize> {
+        let Some((src_ptr, src_bytes)) = self.swa_ckpt_slot_device_ptr(ckpt_slot) else {
+            return Ok(0);
+        };
+        let Some((dst_ptr, dst_bytes)) = self.swa_ring_slot_device_ptr(swa_ring_slot) else {
+            return Ok(0);
+        };
+        let copy_len = src_bytes.min(dst_bytes);
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(0);
+        };
+        // SAFETY: Both pointers and `copy_len` were bounds-checked above.
+        unsafe {
+            backing.runtime.memcpy_d2d_async(
+                dst_ptr,
+                src_ptr as *const c_void,
+                copy_len,
+                &backing.transfer_stream,
+            )?;
+        }
+        backing.transfer_stream.synchronize()?;
+        Ok(copy_len)
+    }
+
+    pub fn read_swa_ckpt_slot_payload(&self, ckpt_slot: u32, dst: &mut [u8]) -> Result<usize> {
+        let Some((ptr, slot_bytes)) = self.swa_ckpt_slot_device_ptr(ckpt_slot) else {
+            return Ok(0);
+        };
+        let copy_len = dst.len().min(slot_bytes);
+        if copy_len == 0 {
+            return Ok(0);
+        }
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(0);
+        };
+        // SAFETY: `ptr` and `copy_len <= slot_bytes` are bounds-checked above.
+        unsafe {
+            backing.runtime.memcpy_d2h_async(
+                &mut dst[..copy_len],
+                ptr as *const c_void,
+                &backing.transfer_stream,
+            )?;
+        }
+        backing.transfer_stream.synchronize()?;
+        Ok(copy_len)
+    }
+
+    pub fn write_swa_ckpt_slot_bytes(&mut self, ckpt_slot: u32, src: &[u8]) -> Result<usize> {
+        let Some((ptr, slot_bytes)) = self.swa_ckpt_slot_device_ptr(ckpt_slot) else {
+            return Ok(0);
+        };
+        let copy_len = src.len().min(slot_bytes);
+        if copy_len == 0 {
+            return Ok(0);
+        }
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(0);
+        };
+        // SAFETY: `ptr` and `copy_len <= slot_bytes` are bounds-checked above.
+        unsafe {
+            backing.runtime.memcpy_h2d_async(
+                ptr,
+                &src[..copy_len],
+                &backing.transfer_stream,
+            )?;
+        }
+        backing.transfer_stream.synchronize()?;
+        Ok(copy_len)
     }
 
     /* ---- Pool 3: GDN Recurrent State & Mid-Prefill Checkpoints ---- */
@@ -1807,6 +1968,288 @@ impl Pool3CheckpointStore {
         }
         let first_required = block_hashes.len().saturating_sub(window_blocks);
         self.dflash_window_lookup_from(block_hashes, 0, first_required)
+    }
+}
+
+/* ========================================================================= */
+/* Pool 1A SWA-2048 Checkpoint Pool (Muse Native L1 GPU + L2 Host Prefix)    */
+/* ========================================================================= */
+
+/// Exact 100% lossless SWA ring wraparound validity condition for Muse Pool 1A:
+/// after writing positions `[0 .. written_end)` into a physical ring of capacity
+/// `swa_ring_cap` (`2064`), positions `[written_end.saturating_sub(swa_ring_cap) .. written_end)`
+/// remain intact at `pos % swa_ring_cap`. Resuming attention at `snap_offset <= written_end`
+/// reads historical positions `[snap_offset.saturating_sub(sliding_window - 1) .. snap_offset)`.
+/// Therefore the SWA ring snapshot is 100% lossless for resuming at `snap_offset` iff:
+/// `snap_offset <= written_end` AND `written_end - swa_ring_cap <= snap_offset - (sliding_window - 1)`.
+#[inline]
+pub fn is_swa_ring_snapshot_exact_for_offset(
+    written_end: usize,
+    snap_offset: usize,
+    sliding_window: usize,
+    swa_ring_cap: usize,
+) -> bool {
+    if snap_offset == 0 || snap_offset > written_end || swa_ring_cap == 0 {
+        return false;
+    }
+    let window_left = sliding_window.saturating_sub(1);
+    let intact_from = written_end.saturating_sub(swa_ring_cap);
+    let needed_from = snap_offset.saturating_sub(window_left);
+    intact_from <= needed_from
+}
+
+/// Committed Pool 1A SWA-2048 checkpoint record bound to a Radix `BlockHash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwaCheckpointRecord {
+    pub block_hash: BlockHash,
+    /// GPU Pool 1A SWA checkpoint slot (`Some(0..pool1a_swa_ckpt_slots)` when L1 GPU resident).
+    pub swa_ckpt_slot: Option<u32>,
+    /// L2 Host RAM slab slot handle when spilled to pinned Host RAM.
+    pub l2_host_slot: Option<usize>,
+    /// Exact logical token offset (`(block_index + 1) * logical_page_size`) where this snapshot is lossless.
+    pub token_offset: u32,
+    /// Logical block index (`token_offset / logical_page_size - 1`).
+    pub block_index: usize,
+    /// SWA ring logical cursor (`swa_ring_pos`) captured in this snapshot.
+    pub swa_ring_pos: u64,
+    pub gpu_resident: bool,
+    pub cpu_offloaded: bool,
+    /// Optional in-memory host payload snapshot (for MockCpu / in-process GPU-backed verification).
+    pub host_payload: Option<Vec<u8>>,
+}
+
+/// Pool 1A SWA-2048 checkpoint operation emitted into `ExecutionPlan` for Muse GPU runners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwaCheckpointOp {
+    /// D2D copy live 39-layer `SwaRing(2064)` from `swa_ring_slot` into GPU `swa_ckpt_slot`.
+    Save {
+        seq_id: u64,
+        block_hash: BlockHash,
+        swa_ring_slot: i32,
+        swa_ckpt_slot: u32,
+        token_offset: u32,
+    },
+    /// Restore committed 39-layer `SwaRing(2064)` from `swa_ckpt_slot` (uploading H2D from L2 Host
+    /// RAM first when `from_host_payload == true`) into live `swa_ring_slot` via D2D copy.
+    Restore {
+        seq_id: u64,
+        block_hash: BlockHash,
+        swa_ring_slot: i32,
+        swa_ckpt_slot: u32,
+        token_offset: u32,
+        from_host_payload: bool,
+    },
+    /// Evict GPU `swa_ckpt_slot` previously bound to `block_hash` (spilling D2H to L2 Host RAM
+    /// when host spill is enabled).
+    Evict {
+        block_hash: BlockHash,
+        swa_ckpt_slot: u32,
+    },
+}
+
+/// Pool 1A SWA-2048 Checkpoint Pool tracking L1 GPU slots and L2 Host spill handles keyed by
+/// exact `BlockHash` + `token_offset` for 100% lossless Muse-Glimmer prefix caching.
+#[derive(Debug, Default)]
+pub struct SwaCheckpointPool {
+    blocks: AHashMap<BlockHash, SwaCheckpointRecord>,
+    /// Tracks blocks whose SWA checkpoint was verified D2H-spilled into an external GPU runner's
+    /// bounded L2 Host slab (`MuseSwaCheckpointBank`).
+    external_host_payloads: AHashMap<BlockHash, bool>,
+    /// Monotonic commit/touch sequence for deterministic LRU slot recycling.
+    commit_order: AHashMap<BlockHash, u64>,
+    commit_clock: u64,
+}
+
+impl SwaCheckpointPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn gpu_resident_count(&self) -> usize {
+        self.blocks.values().filter(|b| b.gpu_resident).count()
+    }
+
+    pub fn cpu_offloaded_count(&self) -> usize {
+        self.blocks.values().filter(|b| b.cpu_offloaded).count()
+    }
+
+    pub fn get(&self, block_hash: BlockHash) -> Option<&SwaCheckpointRecord> {
+        self.blocks.get(&block_hash)
+    }
+
+    pub fn contains_block(&self, block_hash: BlockHash) -> bool {
+        self.blocks.contains_key(&block_hash)
+    }
+
+    pub fn save_checkpoint(
+        &mut self,
+        block_hash: BlockHash,
+        swa_ckpt_slot: u32,
+        token_offset: u32,
+        block_index: usize,
+        swa_ring_pos: u64,
+        host_payload: Option<Vec<u8>>,
+    ) -> SwaCheckpointRecord {
+        self.commit_clock += 1;
+        self.commit_order.insert(block_hash, self.commit_clock);
+        let prev_l2 = self.blocks.get(&block_hash).and_then(|b| b.l2_host_slot);
+        let prev_cpu = self.blocks.get(&block_hash).is_some_and(|b| b.cpu_offloaded);
+        let rec = SwaCheckpointRecord {
+            block_hash,
+            swa_ckpt_slot: Some(swa_ckpt_slot),
+            l2_host_slot: prev_l2,
+            token_offset,
+            block_index,
+            swa_ring_pos,
+            gpu_resident: true,
+            cpu_offloaded: prev_cpu,
+            host_payload,
+        };
+        self.blocks.insert(block_hash, rec.clone());
+        rec
+    }
+
+    pub fn touch(&mut self, block_hash: BlockHash) {
+        if self.blocks.contains_key(&block_hash) {
+            self.commit_clock += 1;
+            self.commit_order.insert(block_hash, self.commit_clock);
+        }
+    }
+
+    pub fn set_l2_host_slot(&mut self, block_hash: BlockHash, l2_host_slot: Option<usize>) {
+        if let Some(rec) = self.blocks.get_mut(&block_hash) {
+            rec.l2_host_slot = l2_host_slot;
+        }
+    }
+
+    pub fn mark_external_host_payload(&mut self, hash: BlockHash, present: bool) -> bool {
+        if !self.blocks.contains_key(&hash) {
+            self.external_host_payloads.remove(&hash);
+            return false;
+        }
+        if present {
+            self.external_host_payloads.insert(hash, true);
+            if let Some(rec) = self.blocks.get_mut(&hash) {
+                rec.cpu_offloaded = true;
+            }
+        } else {
+            self.external_host_payloads.remove(&hash);
+        }
+        true
+    }
+
+    /// True iff `block_hash` has a verified host-side SWA snapshot (either externally committed
+    /// D2H spill or non-empty in-memory `host_payload`).
+    pub fn has_host_payload(&self, block_hash: BlockHash) -> bool {
+        let Some(rec) = self.blocks.get(&block_hash) else {
+            return false;
+        };
+        if self
+            .external_host_payloads
+            .get(&block_hash)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        rec.host_payload.as_ref().is_some_and(|v| !v.is_empty())
+    }
+
+    /// True iff `block_hash` can supply an exact lossless SWA snapshot at `expected_token_offset`
+    /// from either L1 GPU or verified L2 Host RAM.
+    pub fn is_restorable_at_offset(&self, block_hash: BlockHash, expected_token_offset: u32) -> bool {
+        let Some(rec) = self.blocks.get(&block_hash) else {
+            return false;
+        };
+        if rec.token_offset != expected_token_offset {
+            return false;
+        }
+        (rec.gpu_resident && rec.swa_ckpt_slot.is_some()) || self.has_host_payload(block_hash)
+    }
+
+    /// True iff `block_hash` can supply an exact lossless SWA snapshot from L1 GPU or L2 Host RAM.
+    pub fn is_restorable_from_cpu(&self, block_hash: BlockHash) -> bool {
+        let Some(rec) = self.blocks.get(&block_hash) else {
+            return false;
+        };
+        (rec.gpu_resident && rec.swa_ckpt_slot.is_some()) || self.has_host_payload(block_hash)
+    }
+
+    pub fn gpu_resident_block_hashes_excluding(&self, protected_slots: &[u32]) -> Vec<BlockHash> {
+        self.blocks
+            .iter()
+            .filter_map(|(&h, b)| {
+                (b.gpu_resident
+                    && b.swa_ckpt_slot
+                        .is_some_and(|s| !protected_slots.contains(&s)))
+                .then_some(h)
+            })
+            .collect()
+    }
+
+    pub fn oldest_gpu_resident_checkpoint_excluding(
+        &self,
+        protected_slots: &[u32],
+    ) -> Option<(BlockHash, u32)> {
+        self.blocks
+            .iter()
+            .filter_map(|(&h, b)| {
+                let slot = b.swa_ckpt_slot.filter(|s| b.gpu_resident && !protected_slots.contains(s))?;
+                let order = self.commit_order.get(&h).copied().unwrap_or(0);
+                Some(((order, b.token_offset, h), slot))
+            })
+            .min_by_key(|&(k, _)| k)
+            .map(|(k, slot)| (k.2, slot))
+    }
+
+    pub fn detach_gpu_slot(
+        &mut self,
+        block_hash: BlockHash,
+        preserve_cpu_offload: bool,
+    ) -> Option<u32> {
+        if !preserve_cpu_offload {
+            return self
+                .remove_block(block_hash)
+                .and_then(|b| b.swa_ckpt_slot);
+        }
+        let rec = self.blocks.get_mut(&block_hash)?;
+        let prev = rec.swa_ckpt_slot.take();
+        rec.gpu_resident = false;
+        rec.cpu_offloaded = true;
+        prev
+    }
+
+    pub fn reattach_gpu_slot(&mut self, block_hash: BlockHash, swa_ckpt_slot: u32) -> bool {
+        let Some(rec) = self.blocks.get_mut(&block_hash) else {
+            return false;
+        };
+        rec.swa_ckpt_slot = Some(swa_ckpt_slot);
+        rec.gpu_resident = true;
+        self.commit_clock += 1;
+        self.commit_order.insert(block_hash, self.commit_clock);
+        true
+    }
+
+    pub fn clear_cpu_offloaded(&mut self, block_hash: BlockHash) -> bool {
+        self.external_host_payloads.remove(&block_hash);
+        if let Some(rec) = self.blocks.get_mut(&block_hash) {
+            rec.l2_host_slot = None;
+            if rec.gpu_resident {
+                rec.cpu_offloaded = false;
+                return false;
+            }
+        }
+        self.remove_block(block_hash).is_some()
+    }
+
+    pub fn remove_block(&mut self, block_hash: BlockHash) -> Option<SwaCheckpointRecord> {
+        self.external_host_payloads.remove(&block_hash);
+        self.commit_order.remove(&block_hash);
+        self.blocks.remove(&block_hash)
     }
 }
 

@@ -680,14 +680,12 @@ void spec_sel_reduce_edges_and_select_kernel(
         const int32_t parity = s_parity;
         const int64_t slot_f32 = s_slot_f32;
         for (int32_t idx = tid; idx < total_edges; idx += kBlock256) {
-            float sum = edges_f32[idx];
+            float sum = 0.0f;
             for (int32_t peer = 0; peer < world_size; ++peer) {
-                if (peer == rank) {
-                    continue;
-                }
-                const int64_t src_off =
-                    static_cast<int64_t>(parity * world_size + peer) * slot_f32 + idx;
-                sum += ldcg_f32(local_f32 + src_off);
+                const float v = (peer == rank)
+                    ? edges_f32[idx]
+                    : ldcg_f32(local_f32 + static_cast<int64_t>(parity * world_size + peer) * slot_f32 + idx);
+                sum += v;
             }
             edges_f32[idx] = sum;
         }

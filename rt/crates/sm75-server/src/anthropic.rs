@@ -5,7 +5,7 @@
 
 use crate::anthropic_stream::{
     drive_anthropic_messages_sse, find_stop_cut_with_match, map_anthropic_stop_reason,
-    AnthropicSseStreamCtx,
+    AnthropicSseStreamCtx, DEFAULT_ANTHROPIC_PING_INTERVAL,
 };
 use crate::executor::{
     handle_submit_error, CancelOnDrop, ExecutionErrorDisposition, ExecutionRequest,
@@ -15,36 +15,278 @@ use crate::grammar::{
     resolve_request_constraints_for_parser, PreparedRequestConstraints, ToolChoiceSpec,
 };
 use crate::openai_stream::{
-    recv_delta_with_deadline, StreamOutcomeTracker, StreamTermination, SSE_CHANNEL_CAPACITY,
+    recv_delta_with_deadline, sse_response_with_headers, StreamOutcomeTracker, StreamTermination,
+    SSE_CHANNEL_CAPACITY,
 };
 use crate::protocol::try_resolve_effective_max_tokens;
 use crate::routes::{
     decode_collected_media, encode_chat_prompt, is_stripped_control_token, merge_parsed_delta,
     prompt_tail_is_muse_content, prompt_tail_opened_think, resolved_max_model_len,
-    resolved_request_deadline, CollectedMediaItem, DecodedMediaBundle, RequestTelemetryObserver,
-    ServerState, DEFAULT_IMAGE_TOKENS_FALLBACK,
+    resolved_request_deadline_for_config, toolcall_parser_options_for_config, CollectedMediaItem,
+    DecodedMediaBundle, RequestTelemetryObserver, ServerState, DEFAULT_IMAGE_TOKENS_FALLBACK,
 };
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
+use axum::http::header::HeaderName;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sm75_core::step::MediaInput;
 use sm75_core::{DecodedImage, Result, SamplingParams, Sm75Error};
+use sm75_tokenizer::special::{TOK_MUSE_EOM, TOK_MUSE_MESSAGE, TOK_MUSE_START};
 use sm75_tokenizer::{
     ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart, StreamOutputParser,
-    ToolDefinition, ToolFunctionSpec, MAX_IMAGES_PER_PROMPT,
+    ToolDefinition, ToolFunctionSpec, MAX_IMAGES_PER_PROMPT, TOK_THINK_END, TOK_THINK_START,
 };
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+/// Versioned 8-byte binary prefix for SM75 thinking block HMAC-SHA256 signatures.
+pub const THINKING_SIGNATURE_HEADER: [u8; 8] = *b"SM75\x01\0\0\0";
+
+/// Env var overriding the thinking-signature HMAC secret key.
+pub const ENV_THINKING_SIGNATURE_SECRET: &str = "SM75_THINKING_SIGNATURE_SECRET";
+
+/// Env var enabling strict signature rejection (`invalid_request_error`) on incoming thinking blocks.
+pub const ENV_STRICT_THINKING_SIGNATURE: &str = "SM75_STRICT_THINKING_SIGNATURE";
+
 fn default_empty_object() -> Value {
     json!({})
+}
+
+fn new_anthropic_request_id() -> String {
+    let short = Uuid::new_v4().simple().to_string();
+    format!("req_{}", &short[..24])
+}
+
+fn attach_request_id(mut resp: Response, request_id: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("request-id"), val);
+    }
+    resp
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 over two concatenated slices (`part1 || part2`).
+fn hmac_sha256_parts(key: &[u8], part1: &[u8], part2: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(part1);
+    inner.update(part2);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+/// Standard RFC 4648 Base64 encoder (zero external crate dependency).
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Standard RFC 4648 Base64 decoder (zero external crate dependency).
+fn base64_decode_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Derive a 32-byte HMAC-SHA256 signing key for Anthropic `thinking.signature` blocks.
+///
+/// Priority:
+/// 1. `SM75_THINKING_SIGNATURE_SECRET` env var (when set & non-empty)
+/// 2. Configured server `api_key` (when set & non-empty)
+/// 3. OS CSPRNG (`/dev/urandom` + UUIDv4 CSPRNG) mixed with process-unique entropy
+pub fn derive_thinking_signature_key(api_key: Option<&str>) -> [u8; 32] {
+    if let Ok(secret) = std::env::var(ENV_THINKING_SIGNATURE_SECRET) {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            let mut h = Sha256::new();
+            h.update(b"sm75-thinking-sig-v1:env:");
+            h.update(trimmed.as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&h.finalize());
+            return out;
+        }
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut h = Sha256::new();
+        h.update(b"sm75-thinking-sig-v1:apikey:");
+        h.update(key.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        return out;
+    }
+
+    static KEY_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut h = Sha256::new();
+    h.update(b"sm75-thinking-sig-v1:ephemeral:");
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            h.update(buf);
+        }
+    }
+    h.update(Uuid::new_v4().as_bytes());
+    h.update(Uuid::new_v4().as_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(nanos.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let seq = KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+    h.update(seq.to_le_bytes());
+    let stack_addr = (&seq as *const u64) as usize;
+    h.update(stack_addr.to_le_bytes());
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
+/// Sign `thinking` UTF-8 text into a 56-char standard Base64 Anthropic thinking signature:
+/// `Base64(b"SM75\x01\0\0\0" || HMAC-SHA256(key, header || thinking_utf8))`.
+pub fn sign_thinking_block(key: &[u8; 32], thinking: &str) -> String {
+    let mac = hmac_sha256_parts(key, &THINKING_SIGNATURE_HEADER, thinking.as_bytes());
+    let mut raw = [0u8; 40];
+    raw[..8].copy_from_slice(&THINKING_SIGNATURE_HEADER);
+    raw[8..].copy_from_slice(&mac);
+    base64_encode_standard(&raw)
+}
+
+/// Constant-time verification of a `thinking` block's cryptographic signature.
+pub fn verify_thinking_signature(key: &[u8; 32], thinking: &str, signature: &str) -> bool {
+    let Some(raw) = base64_decode_standard(signature.trim()) else {
+        return false;
+    };
+    if raw.len() != 40 || raw[..8] != THINKING_SIGNATURE_HEADER {
+        return false;
+    }
+    let expected = hmac_sha256_parts(key, &THINKING_SIGNATURE_HEADER, thinking.as_bytes());
+    constant_time_eq_bytes(&raw[8..40], &expected)
+}
+
+fn strict_thinking_signature_enabled() -> bool {
+    match std::env::var(ENV_STRICT_THINKING_SIGNATURE)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => true,
+        _ => false,
+    }
 }
 
 /// Anthropic-compatible error body (`{"type": "...", "message": "..."}`).
@@ -73,22 +315,35 @@ impl AnthropicErrorResponse {
     }
 }
 
-fn anthropic_error_response(
+pub(crate) fn anthropic_error_response(
     status: StatusCode,
     err_type: &str,
     message: impl Into<String>,
 ) -> Response {
-    (status, Json(AnthropicErrorResponse::new(err_type, message))).into_response()
+    let req_id = new_anthropic_request_id();
+    anthropic_error_response_with_id(status, err_type, message, &req_id)
+}
+
+fn anthropic_error_response_with_id(
+    status: StatusCode,
+    err_type: &str,
+    message: impl Into<String>,
+    request_id: &str,
+) -> Response {
+    let resp = (status, Json(AnthropicErrorResponse::new(err_type, message))).into_response();
+    attach_request_id(resp, request_id)
 }
 
 fn anthropic_capacity_unavailable_response(
     message: impl Into<String>,
     retry_after_secs: u64,
+    request_id: &str,
 ) -> Response {
-    let mut resp = anthropic_error_response(
+    let mut resp = anthropic_error_response_with_id(
         StatusCode::SERVICE_UNAVAILABLE,
-        "capacity_unavailable",
+        "overloaded_error",
         message,
+        request_id,
     );
     if let Ok(val) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
         resp.headers_mut().insert(header::RETRY_AFTER, val);
@@ -226,9 +481,9 @@ pub enum AnthropicContentBlock {
         input_audio: Option<Value>,
     },
     Thinking {
+        #[serde(default)]
         thinking: String,
         #[serde(default)]
-        #[allow(dead_code)]
         signature: Option<String>,
     },
     RedactedThinking {
@@ -359,6 +614,43 @@ impl AnthropicThinkingConfig {
     }
 }
 
+/// Anthropic `output_config` effort configuration (`low` | `medium` | `high` | `max`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AnthropicOutputConfig {
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl AnthropicOutputConfig {
+    fn resolve_reasoning_effort(&self) -> Result<Option<String>> {
+        let Some(raw) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "low" => Ok(Some("low".to_string())),
+            "medium" => Ok(Some("medium".to_string())),
+            "high" => Ok(Some("high".to_string())),
+            "max" | "xhigh" => Ok(Some("xhigh".to_string())),
+            "off" | "none" => Ok(Some("none".to_string())),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "unsupported Anthropic output_config.effort '{other}'; expected low, medium, high, or max"
+            ))),
+        }
+    }
+}
+
+fn map_thinking_budget_to_effort(budget_tokens: u32) -> &'static str {
+    if budget_tokens <= 2048 {
+        "low"
+    } else if budget_tokens <= 8192 {
+        "medium"
+    } else if budget_tokens <= 24_576 {
+        "high"
+    } else {
+        "xhigh"
+    }
+}
+
 /// Optional Anthropic request metadata.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnthropicMetadata {
@@ -394,6 +686,8 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub thinking: Option<AnthropicThinkingConfig>,
     #[serde(default)]
+    pub output_config: Option<AnthropicOutputConfig>,
+    #[serde(default)]
     #[allow(dead_code)]
     pub metadata: Option<AnthropicMetadata>,
 }
@@ -424,8 +718,7 @@ pub struct AnthropicUsage {
 pub enum AnthropicContentBlockOut {
     Thinking {
         thinking: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
+        signature: String,
     },
     Text {
         text: String,
@@ -463,7 +756,9 @@ pub struct AnthropicPromptInput {
     pub parallel_tool_calls: Option<bool>,
     pub enable_thinking: bool,
     pub thinking_budget: Option<u32>,
+    pub reasoning_effort: Option<String>,
     pub prompt_opened_think: bool,
+    pub initial_muse_content: bool,
     pub has_tools: bool,
     pub first_tool_name: Option<String>,
     pub prepared_constraints: PreparedRequestConstraints,
@@ -587,6 +882,8 @@ fn build_chat_messages_from_anthropic(
     image_token_counts: &[usize],
     video_frame_token_counts: &[Vec<(f32, usize)>],
     default_image_tokens: usize,
+    thinking_sig_key: &[u8; 32],
+    strict_thinking_sig: bool,
 ) -> Result<Vec<ChatMessage>> {
     let mut out = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = &req.system {
@@ -739,8 +1036,43 @@ fn build_chat_messages_from_anthropic(
                                     num_audio_tokens: 1,
                                 });
                             }
-                            AnthropicContentBlock::Thinking { thinking, .. } => {
-                                if !thinking.is_empty() {
+                            AnthropicContentBlock::Thinking { thinking, signature } => {
+                                if !thinking.trim().is_empty() {
+                                    match signature
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(sig) => {
+                                            if !verify_thinking_signature(
+                                                thinking_sig_key,
+                                                thinking,
+                                                sig,
+                                            ) {
+                                                if strict_thinking_sig {
+                                                    return Err(Sm75Error::InvalidConfig(
+                                                        "invalid thinking block signature"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                                tracing::debug!(
+                                                    sig_len = sig.len(),
+                                                    "accepting cloud-migrated/foreign thinking signature (SM75_STRICT_THINKING_SIGNATURE=0)"
+                                                );
+                                            }
+                                        }
+                                        None => {
+                                            if strict_thinking_sig {
+                                                return Err(Sm75Error::InvalidConfig(
+                                                    "missing required signature on thinking block"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            tracing::debug!(
+                                                "accepting unsigned thinking block (SM75_STRICT_THINKING_SIGNATURE=0)"
+                                            );
+                                        }
+                                    }
                                     reasoning_parts.push(thinking.as_str());
                                 }
                             }
@@ -805,17 +1137,31 @@ pub async fn prepare_anthropic_prompt(
         video_frame_token_counts,
     } = decode_collected_media(state, collected_media, audio_count, None, None).await?;
 
-    let messages = build_chat_messages_from_anthropic(
+    let mut messages = build_chat_messages_from_anthropic(
         req,
         &image_token_counts,
         &video_frame_token_counts,
         DEFAULT_IMAGE_TOKENS_FALLBACK,
+        &state.thinking_sig_key,
+        strict_thinking_signature_enabled(),
     )?;
 
     let (enable_thinking, thinking_budget) = match &req.thinking {
         Some(cfg) => cfg.resolve()?,
         None => (false, None),
     };
+    let explicit_effort = match &req.output_config {
+        Some(oc) => oc.resolve_reasoning_effort()?,
+        None => None,
+    };
+    let reasoning_effort = explicit_effort.or_else(|| {
+        if enable_thinking {
+            thinking_budget.map(|b| map_thinking_budget_to_effort(b).to_string())
+        } else {
+            None
+        }
+    });
+
     let tools = convert_anthropic_tools(req.tools.as_deref())?;
     let (tool_choice, parallel_tool_calls) = match &req.tool_choice {
         Some(tc) => tc.to_tool_choice_spec()?,
@@ -828,19 +1174,135 @@ pub async fn prepare_anthropic_prompt(
         _ => tools.first().map(|t| t.function.name.clone()),
     };
 
+    // Assistant prefill: pop trailing text-only `role: "assistant"` turn (without tool_calls)
+    // and append directly onto the open assistant generation prompt so we never double-wrap
+    // assistant tags or drop multimodal content parts.
+    let assistant_prefill = if messages.last().is_some_and(|m| {
+        m.role == "assistant"
+            && m.tool_calls.is_empty()
+            && m.content.iter().all(|p| matches!(p, ContentPart::Text(_)))
+    }) {
+        messages.pop()
+    } else {
+        None
+    };
+
+    let assistant_prefill_has_reasoning = assistant_prefill
+        .as_ref()
+        .and_then(|p| p.reasoning_content.as_deref())
+        .is_some_and(|r| !r.is_empty());
+
     let enc_opts = ChatEncodingOptions {
-        enable_thinking,
+        enable_thinking: enable_thinking || assistant_prefill_has_reasoning,
         preserve_thinking: true,
         thinking_token_budget: thinking_budget,
-        reasoning_effort: None,
+        reasoning_effort: reasoning_effort.clone(),
         add_generation_prompt: true,
         prefill_think_open: false,
         tools: tools.clone(),
         max_images_per_prompt: max_images,
         default_image_tokens: DEFAULT_IMAGE_TOKENS_FALLBACK,
     };
-    let encoded = encode_chat_prompt(state, cfg.arch, messages, enc_opts).await?;
-    let prompt_opened_think = prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer);
+    let mut encoded = encode_chat_prompt(state, cfg.arch, messages, enc_opts).await?;
+    let mut initial_muse_content =
+        prompt_tail_is_muse_content(cfg.arch, &encoded.token_ids, &state.tokenizer);
+    let mut muse_opened_think = false;
+
+    if let Some(prefill) = assistant_prefill {
+        let sp = state.tokenizer.special_tokens();
+        let prefill_reasoning = prefill.reasoning_content.as_deref().unwrap_or("");
+        let prefill_text = prefill.plain_text();
+        if cfg.arch == sm75_core::ModelArch::MuseGlimmer15_30B {
+            let push_muse_tok = |ids: &mut Vec<u32>, opt_id: Option<u32>, fallback_str: &str| {
+                if let Some(id) = opt_id.or_else(|| sp.id_of(fallback_str)) {
+                    ids.push(id);
+                } else {
+                    ids.extend(state.tokenizer.encode_ordinary(fallback_str));
+                }
+            };
+            if !prefill_reasoning.is_empty() && prefill_text.is_empty() {
+                encoded
+                    .token_ids
+                    .extend(state.tokenizer.encode_ordinary(" to=self"));
+                push_muse_tok(&mut encoded.token_ids, sp.msg_sep, TOK_MUSE_MESSAGE);
+                encoded
+                    .token_ids
+                    .extend(state.tokenizer.encode_ordinary(prefill_reasoning));
+                muse_opened_think = true;
+            } else {
+                if !prefill_reasoning.is_empty() {
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(" to=self"));
+                    push_muse_tok(&mut encoded.token_ids, sp.msg_sep, TOK_MUSE_MESSAGE);
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(prefill_reasoning));
+                    push_muse_tok(&mut encoded.token_ids, sp.eom, TOK_MUSE_EOM);
+                    push_muse_tok(&mut encoded.token_ids, sp.msg_start, TOK_MUSE_START);
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary("assistant"));
+                    initial_muse_content = false;
+                }
+                if !initial_muse_content {
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(" to=user"));
+                    push_muse_tok(&mut encoded.token_ids, sp.msg_sep, TOK_MUSE_MESSAGE);
+                }
+                if !prefill_text.is_empty() {
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(&prefill_text));
+                }
+                initial_muse_content = true;
+            }
+        } else {
+            let tail_opened_think =
+                prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer);
+            let push_think_start = |ids: &mut Vec<u32>| {
+                if sp.str_of(sp.think_start) == Some(TOK_THINK_START) {
+                    ids.push(sp.think_start);
+                } else {
+                    ids.extend(state.tokenizer.encode_ordinary(TOK_THINK_START));
+                }
+            };
+            let push_think_end = |ids: &mut Vec<u32>| {
+                if sp.str_of(sp.think_end) == Some(TOK_THINK_END) {
+                    ids.push(sp.think_end);
+                } else {
+                    ids.extend(state.tokenizer.encode_ordinary(TOK_THINK_END));
+                }
+            };
+            if !prefill_reasoning.is_empty() {
+                if !tail_opened_think {
+                    push_think_start(&mut encoded.token_ids);
+                }
+                encoded
+                    .token_ids
+                    .extend(state.tokenizer.encode_ordinary(prefill_reasoning));
+                if !prefill_text.is_empty() {
+                    push_think_end(&mut encoded.token_ids);
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(&prefill_text));
+                }
+            } else {
+                if tail_opened_think {
+                    push_think_end(&mut encoded.token_ids);
+                }
+                if !prefill_text.is_empty() {
+                    encoded
+                        .token_ids
+                        .extend(state.tokenizer.encode_ordinary(&prefill_text));
+                }
+            }
+        }
+    }
+
+    let prompt_opened_think =
+        muse_opened_think || prompt_tail_opened_think(&encoded.token_ids, &state.tokenizer);
 
     let prepared_constraints = resolve_request_constraints_for_parser(
         None,
@@ -863,7 +1325,9 @@ pub async fn prepare_anthropic_prompt(
         parallel_tool_calls,
         enable_thinking,
         thinking_budget,
+        reasoning_effort,
         prompt_opened_think,
+        initial_muse_content,
         has_tools,
         first_tool_name,
         prepared_constraints,
@@ -871,25 +1335,69 @@ pub async fn prepare_anthropic_prompt(
 }
 
 fn map_prepare_error(err: Sm75Error) -> Response {
+    let req_id = new_anthropic_request_id();
+    map_prepare_error_with_id(err, &req_id)
+}
+
+fn map_prepare_error_with_id(err: Sm75Error, request_id: &str) -> Response {
     match err {
         Sm75Error::CapacityUnavailable(msg) => {
             tracing::warn!(
                 error = %msg,
                 retry_after_secs = DEFAULT_CAPACITY_RETRY_AFTER_SECS,
-                "cache-tier capacity unavailable on /v1/messages; returning HTTP 503"
+                "cache-tier capacity unavailable on /v1/messages; returning HTTP 503 overloaded_error"
             );
-            anthropic_capacity_unavailable_response(msg, DEFAULT_CAPACITY_RETRY_AFTER_SECS)
+            anthropic_capacity_unavailable_response(
+                msg,
+                DEFAULT_CAPACITY_RETRY_AFTER_SECS,
+                request_id,
+            )
         }
-        Sm75Error::Internal(msg) => anthropic_error_response(
+        Sm75Error::Internal(msg) => anthropic_error_response_with_id(
             StatusCode::INTERNAL_SERVER_ERROR,
             "api_error",
             msg,
+            request_id,
         ),
-        other => anthropic_error_response(
+        other => anthropic_error_response_with_id(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             other.to_string(),
+            request_id,
         ),
+    }
+}
+
+fn map_json_rejection_to_anthropic(rej: JsonRejection) -> Response {
+    let (status, err_type) = if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")
+    } else {
+        (StatusCode::BAD_REQUEST, "invalid_request_error")
+    };
+    anthropic_error_response(status, err_type, rej.body_text())
+}
+
+/// Router entry wrapper for `POST /v1/messages/count_tokens` translating Axum JSON
+/// deserialization rejections into Anthropic JSON error envelopes.
+pub(crate) async fn anthropic_count_tokens_route(
+    state: State<Arc<ServerState>>,
+    payload: std::result::Result<Json<AnthropicCountTokensRequest>, JsonRejection>,
+) -> Response {
+    match payload {
+        Ok(json_req) => anthropic_count_tokens_handler(state, json_req).await,
+        Err(rej) => map_json_rejection_to_anthropic(rej),
+    }
+}
+
+/// Router entry wrapper for `POST /v1/messages` translating Axum JSON
+/// deserialization rejections into Anthropic JSON error envelopes.
+pub(crate) async fn anthropic_messages_route(
+    state: State<Arc<ServerState>>,
+    payload: std::result::Result<Json<AnthropicMessagesRequest>, JsonRejection>,
+) -> Response {
+    match payload {
+        Ok(json_req) => anthropic_messages_handler(state, json_req).await,
+        Err(rej) => map_json_rejection_to_anthropic(rej),
     }
 }
 
@@ -898,17 +1406,19 @@ pub async fn anthropic_count_tokens_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<AnthropicCountTokensRequest>,
 ) -> Response {
+    let request_id = new_anthropic_request_id();
     let input = match prepare_anthropic_prompt(&state, &req).await {
         Ok(i) => i,
-        Err(e) => return map_prepare_error(e),
+        Err(e) => return map_prepare_error_with_id(e, &request_id),
     };
-    (
+    let resp = (
         StatusCode::OK,
         Json(AnthropicCountTokensResponse {
             input_tokens: input.prompt_token_ids.len() as u32,
         }),
     )
-        .into_response()
+        .into_response();
+    attach_request_id(resp, &request_id)
 }
 
 /// `POST /v1/messages` — non-streaming and SSE streaming Anthropic Messages endpoint.
@@ -916,18 +1426,24 @@ pub async fn anthropic_messages_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
+    let short_id = Uuid::new_v4().simple().to_string();
+    let request_id = format!("req_{}", &short_id[..24]);
+    let message_id = format!("msg_{}", &short_id[..24]);
+    let call_prefix = format!("toolu_{}", &short_id[..12]);
+
     let input = match prepare_anthropic_prompt(&state, &req).await {
         Ok(i) => i,
-        Err(e) => return map_prepare_error(e),
+        Err(e) => return map_prepare_error_with_id(e, &request_id),
     };
     let compiled_grammar = if input.prepared_constraints.is_active() {
         let compiled = match state.compile_grammar_constraint(&input.prepared_constraints) {
             Ok(c) => c,
             Err(e) => {
-                return anthropic_error_response(
+                return anthropic_error_response_with_id(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     e.to_string(),
+                    &request_id,
                 );
             }
         };
@@ -959,10 +1475,11 @@ pub async fn anthropic_messages_handler(
     ) {
         Ok(m) => m,
         Err(msg) => {
-            return anthropic_error_response(
+            return anthropic_error_response_with_id(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 msg,
+                &request_id,
             );
         }
     };
@@ -981,18 +1498,14 @@ pub async fn anthropic_messages_handler(
         top_logprobs: 0,
     };
 
-    let short_id = Uuid::new_v4().simple().to_string();
-    let message_id = format!("msg_{}", &short_id[..24]);
-    let call_prefix = format!("toolu_{}", &short_id[..12]);
     let model_name = req
         .model
         .clone()
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| cfg.served_model_name.clone());
     let stream_mode = req.stream.unwrap_or(false);
-
-    let initial_muse_content =
-        prompt_tail_is_muse_content(cfg.arch, &input.prompt_token_ids, &state.tokenizer);
+    let initial_muse_content = input.initial_muse_content;
+    let tc_opts = toolcall_parser_options_for_config(cfg);
 
     let exec_req = ExecutionRequest {
         request_id: message_id.clone(),
@@ -1017,19 +1530,27 @@ pub async fn anthropic_messages_handler(
             ExecutionErrorDisposition::RetryableCapacity {
                 message,
                 retry_after_secs,
-            } => return anthropic_capacity_unavailable_response(message, retry_after_secs),
+            } => {
+                return anthropic_capacity_unavailable_response(
+                    message,
+                    retry_after_secs,
+                    &request_id,
+                )
+            }
             ExecutionErrorDisposition::InvalidRequest(msg) => {
-                return anthropic_error_response(
+                return anthropic_error_response_with_id(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     msg,
+                    &request_id,
                 );
             }
             ExecutionErrorDisposition::Internal(msg) => {
-                return anthropic_error_response(
+                return anthropic_error_response_with_id(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",
                     msg,
+                    &request_id,
                 );
             }
         },
@@ -1040,7 +1561,7 @@ pub async fn anthropic_messages_handler(
         prompt_tokens_est as u64,
     );
 
-    let deadline = resolved_request_deadline();
+    let deadline = resolved_request_deadline_for_config(cfg);
     if stream_mode {
         let (sse_tx, sse_rx) =
             mpsc::channel::<std::result::Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
@@ -1049,12 +1570,16 @@ pub async fn anthropic_messages_handler(
             call_prefix,
             model_name,
             prompt_tokens_est,
+            enable_thinking: input.enable_thinking,
             prompt_opened_think: input.prompt_opened_think,
             initial_muse_content,
             stop_sequences,
             tools: input.tools,
             has_tools: input.has_tools,
             parser_kind: state.parser_kind,
+            toolcall_options: tc_opts,
+            thinking_sig_key: state.thinking_sig_key,
+            ping_interval: DEFAULT_ANTHROPIC_PING_INTERVAL,
             tokenizer: Arc::clone(&state.tokenizer),
             executor: Arc::clone(&state.executor),
             deadline,
@@ -1064,16 +1589,17 @@ pub async fn anthropic_messages_handler(
         let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        let resp = sse_response_with_headers(Sse::new(stream).keep_alive(KeepAlive::default()));
+        return attach_request_id(resp, &request_id);
     }
 
     // Non-streaming JSON response (RAII guard cancels GPU compute if client disconnects)
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&state.executor), message_id.clone());
     let sp = state.tokenizer.special_tokens();
     let mut inc = state.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(state.parser_kind, input.tools)
+    let mut parser = StreamOutputParser::new_with_options(state.parser_kind, input.tools, tc_opts)
+        .with_special_tokens(sp)
+        .with_thinking_parsing(input.enable_thinking || input.prompt_opened_think)
         .with_tool_parsing(input.has_tools)
         .with_initial_thinking(input.prompt_opened_think)
         .with_call_id_prefix(call_prefix);
@@ -1097,10 +1623,11 @@ pub async fn anthropic_messages_handler(
             Err(()) => {
                 cancel_guard.cancel_now();
                 telemetry.abort();
-                return anthropic_error_response(
+                return anthropic_error_response_with_id(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "timeout_error",
+                    "api_error",
                     "request exceeded configured SM75_REQUEST_TIMEOUT_SECS timeout",
+                    &request_id,
                 );
             }
         };
@@ -1111,13 +1638,13 @@ pub async fn anthropic_messages_handler(
         completion_tokens = td.completion_tokens;
         cached_tokens = td.cached_tokens;
 
-        let mut text_chunk = String::new();
+        let mut parsed = sm75_tokenizer::ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             if !matches!(outcome.finalize(), StreamTermination::Finished { .. }) {
@@ -1125,7 +1652,7 @@ pub async fn anthropic_messages_handler(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                merge_parsed_delta(&mut parsed, parser.feed(&tail_str));
+                merge_parsed_delta(&mut parsed, parser.push_text(&tail_str));
             }
             merge_parsed_delta(&mut parsed, parser.finish());
         }
@@ -1136,6 +1663,18 @@ pub async fn anthropic_messages_handler(
         if let Some(c) = parsed.content {
             text.push_str(&c);
         }
+
+        if !stop_sequences.is_empty() {
+            if let Some((cut, seq)) = find_stop_cut_with_match(&text, &stop_sequences) {
+                text.truncate(cut);
+                matched_stop_seq = Some(seq);
+                outcome.record_stop_string();
+                cancel_guard.cancel_now();
+                // Do NOT emit candidate tool_calls after a matched stop_sequence on the same frame.
+                break;
+            }
+        }
+
         for tc in parsed.tool_calls {
             let input_val: Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
@@ -1146,15 +1685,6 @@ pub async fn anthropic_messages_handler(
             });
         }
 
-        if !stop_sequences.is_empty() {
-            if let Some((cut, seq)) = find_stop_cut_with_match(&text, &stop_sequences) {
-                text.truncate(cut);
-                matched_stop_seq = Some(seq);
-                outcome.record_stop_string();
-                cancel_guard.cancel_now();
-                break;
-            }
-        }
         if td.finished {
             break;
         }
@@ -1165,19 +1695,21 @@ pub async fn anthropic_messages_handler(
         StreamTermination::Error { message, .. } => {
             cancel_guard.cancel_now();
             telemetry.abort();
-            return anthropic_error_response(
+            return anthropic_error_response_with_id(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 message,
+                &request_id,
             );
         }
         StreamTermination::Cancelled { message } => {
             cancel_guard.cancel_now();
             telemetry.abort();
-            return anthropic_error_response(
+            return anthropic_error_response_with_id(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "request_cancelled",
+                "api_error",
                 message,
+                &request_id,
             );
         }
     };
@@ -1185,10 +1717,11 @@ pub async fn anthropic_messages_handler(
     telemetry.finish();
 
     let mut content = Vec::new();
-    if !thinking.is_empty() {
+    if !thinking.trim().is_empty() {
+        let signature = sign_thinking_block(&state.thinking_sig_key, &thinking);
         content.push(AnthropicContentBlockOut::Thinking {
             thinking,
-            signature: None,
+            signature,
         });
     }
     if !text.is_empty() {
@@ -1208,6 +1741,9 @@ pub async fn anthropic_messages_handler(
         map_anthropic_stop_reason(has_tool_use, &finish_reason)
     };
 
+    let effective_cached = cached_tokens.min(prompt_tokens);
+    let uncached_input_tokens = prompt_tokens.saturating_sub(effective_cached);
+
     let resp = AnthropicMessagesResponse {
         id: message_id,
         r#type: "message".to_string(),
@@ -1217,13 +1753,13 @@ pub async fn anthropic_messages_handler(
         stop_reason: Some(stop_reason.to_string()),
         stop_sequence: matched_stop_seq,
         usage: AnthropicUsage {
-            input_tokens: prompt_tokens,
+            input_tokens: uncached_input_tokens,
             output_tokens: completion_tokens,
-            cache_read_input_tokens: (cached_tokens > 0).then_some(cached_tokens),
+            cache_read_input_tokens: (effective_cached > 0).then_some(effective_cached),
             cache_creation_input_tokens: None,
         },
     };
-    (StatusCode::OK, Json(resp)).into_response()
+    attach_request_id((StatusCode::OK, Json(resp)).into_response(), &request_id)
 }
 
 #[cfg(test)]
@@ -1547,5 +2083,140 @@ mod tests {
             body.contains("vision-only; no audio_tower weights loaded"),
             "unexpected audio 400 body: {body}"
         );
+    }
+
+    #[test]
+    fn rfc2104_hmac_sha256_and_thinking_signature_roundtrip() {
+        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        let mac = hmac_sha256_parts(b"Jefe", b"what do ya want ", b"for nothing?");
+        assert_eq!(
+            hex::encode(mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let key = [0x11u8; 32];
+        let sig = sign_thinking_block(&key, "Let me plan step by step.");
+        assert_eq!(sig.len(), 56, "40-byte signed payload must base64-encode to 56 chars");
+        assert!(verify_thinking_signature(&key, "Let me plan step by step.", &sig));
+        assert!(!verify_thinking_signature(&key, "Tampered reasoning.", &sig));
+        assert!(!verify_thinking_signature(&[0x22u8; 32], "Let me plan step by step.", &sig));
+        assert!(!verify_thinking_signature(&key, "Let me plan step by step.", "not-valid-b64!"));
+
+        // RFC 4648 §3.5 canonical zero-padding bits check.
+        assert_eq!(base64_decode_standard("AA=="), Some(vec![0u8]));
+        assert_eq!(base64_decode_standard("AB=="), None);
+        assert_eq!(base64_decode_standard("AAA="), Some(vec![0u8, 0u8]));
+        assert_eq!(base64_decode_standard("AAB="), None);
+    }
+
+    #[tokio::test]
+    async fn anthropic_output_config_budget_effort_prefill_and_nonstream_signature() {
+        let mut cfg = Sm75Config::default();
+        cfg.served_model_name = "Qwen4".to_string();
+        cfg.api_key = None;
+        cfg.normalize_and_validate().unwrap();
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let exec = Arc::new(
+            EchoMockExecutor::new(cfg, Arc::clone(&tok))
+                .with_scripted_output("Step 1 reasoning.</think>Final answer."),
+        );
+        let key = [0x5Au8; 32];
+        let state = Arc::new(ServerState::new(exec, Arc::clone(&tok)).with_thinking_sig_key(key));
+
+        // 1. output_config.effort = "max" maps to "xhigh"; budget_tokens maps when effort omitted.
+        let req_effort: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "output_config": {"effort": "max"},
+            "messages": [{"role": "user", "content": "Solve this."}]
+        }))
+        .unwrap();
+        let prep_e = prepare_anthropic_prompt(&state, &req_effort).await.unwrap();
+        assert_eq!(prep_e.reasoning_effort.as_deref(), Some("xhigh"));
+
+        let req_budget: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{"role": "user", "content": "Solve this."}]
+        }))
+        .unwrap();
+        let prep_b = prepare_anthropic_prompt(&state, &req_budget).await.unwrap();
+        assert_eq!(prep_b.reasoning_effort.as_deref(), Some("medium"));
+
+        // 2. Assistant prefill does not double-wrap assistant tags.
+        let req_prefill: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "content": "Return JSON"},
+                {"role": "assistant", "content": "{\"ok\":"}
+            ]
+        }))
+        .unwrap();
+        let prep_p = prepare_anthropic_prompt(&state, &req_prefill).await.unwrap();
+        let decoded_prefill = tok.decode(&prep_p.prompt_token_ids, false);
+        assert!(decoded_prefill.ends_with("{\"ok\":"));
+        assert_eq!(decoded_prefill.matches("<|im_start|>assistant\n").count(), 1);
+        assert!(!prep_p.prompt_opened_think);
+
+        // 3. Multimodal trailing assistant turn is NOT popped as text-only prefill (preserves vision tokens).
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let req_mm_asst: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "content": "Show me"},
+                {"role": "assistant", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                    {"type": "text", "text": "Here is the image."}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let prep_mm = prepare_anthropic_prompt(&state, &req_mm_asst).await.unwrap();
+        assert_eq!(prep_mm.images.len(), 1);
+        assert_eq!(prep_mm.vision_token_positions.len(), DEFAULT_IMAGE_TOKENS_FALLBACK);
+
+        // 4. Muse-Glimmer thinking-only prefill opens thinking cleanly even when request thinking is omitted.
+        let mut muse_cfg = Sm75Config {
+            arch: sm75_core::ModelArch::MuseGlimmer15_30B,
+            topology: sm75_core::ParallelTopology::auto_for_gpus(
+                4,
+                sm75_core::ModelArch::MuseGlimmer15_30B,
+                false,
+            ),
+            served_model_name: "MuseGlimmer".to_string(),
+            api_key: None,
+            ..Default::default()
+        };
+        muse_cfg.normalize_and_validate().unwrap();
+        let muse_exec = Arc::new(EchoMockExecutor::new(muse_cfg, Arc::clone(&tok)));
+        let muse_state = Arc::new(ServerState::new(muse_exec, Arc::clone(&tok)));
+        let req_muse_think: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "content": "Think carefully"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step one"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let prep_mt = prepare_anthropic_prompt(&muse_state, &req_muse_think)
+            .await
+            .unwrap();
+        assert!(prep_mt.prompt_opened_think);
+        let decoded_mt = tok.decode(&prep_mt.prompt_token_ids, false);
+        assert!(decoded_mt.contains("to=self"));
+        assert!(decoded_mt.ends_with("Step one"));
+        assert!(!decoded_mt.contains("to=user"));
+
+        // 5. Non-streaming response emits signed Thinking block + request-id header.
+        let resp = anthropic_messages_handler(State(Arc::clone(&state)), Json(req_budget)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("request-id").is_some());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let msg: AnthropicMessagesResponse = serde_json::from_slice(&bytes).unwrap();
+        match &msg.content[0] {
+            AnthropicContentBlockOut::Thinking { thinking, signature } => {
+                assert_eq!(thinking, "Step 1 reasoning.");
+                assert_eq!(signature.len(), 56);
+                assert!(verify_thinking_signature(&key, thinking, signature));
+            }
+            other => panic!("expected signed Thinking block, got {other:?}"),
+        }
     }
 }

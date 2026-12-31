@@ -123,6 +123,326 @@ enum MuseState {
     ToolBody { recipient: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkdownCodeState {
+    at_line_start: bool,
+    leading_spaces: usize,
+    fence: Option<(u8, usize)>,
+    pending_bt_fence_info: Option<usize>,
+    inline_backticks: Option<usize>,
+    prev_was_newline: bool,
+}
+
+impl Default for MarkdownCodeState {
+    fn default() -> Self {
+        Self {
+            at_line_start: true,
+            leading_spaces: 0,
+            fence: None,
+            pending_bt_fence_info: None,
+            inline_backticks: None,
+            prev_was_newline: false,
+        }
+    }
+}
+
+impl MarkdownCodeState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn in_code(&self) -> bool {
+        self.fence.is_some()
+            || self.pending_bt_fence_info.is_some()
+            || self.inline_backticks.is_some()
+    }
+
+    /// Compute the safe byte prefix of `s` that can be scanned without splitting a trailing
+    /// backtick/tilde run or a potential closing code-fence line at EOF of the current chunk.
+    fn safe_scan_limit(&self, s: &str) -> usize {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return 0;
+        }
+        // 1. Hold back trailing potential closing-fence line when inside a fence or when
+        //    the current pending buffer itself opens a fence. Check the last line.
+        let last_line_start = bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        let last_line = &bytes[last_line_start..];
+        if !last_line.is_empty() {
+            let mut k = 0;
+            while k < last_line.len() && k < 3 && last_line[k] == b' ' {
+                k += 1;
+            }
+            if k < last_line.len() && (last_line[k] == b'`' || last_line[k] == b'~') {
+                let fc = last_line[k];
+                let mut m = k;
+                while m < last_line.len() && last_line[m] == fc {
+                    m += 1;
+                }
+                let rest = &last_line[m..];
+                if rest.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r') {
+                    // Could be opening/closing fence split across chunks; hold back from line start
+                    // (capped so pathological lines of spaces+backticks cannot buffer unboundedly).
+                    if last_line.len() <= 64 {
+                        return last_line_start;
+                    }
+                }
+            }
+        }
+        // 2. Hold back any short trailing run of backticks so multi-backtick runs (` `` `, ```` ``` ````)
+        //    are always counted at their maximal length across arbitrary chunk splits.
+        if bytes[len - 1] == b'`' {
+            let mut run_start = len - 1;
+            while run_start > 0 && bytes[run_start - 1] == b'`' {
+                run_start -= 1;
+            }
+            if len - run_start <= 16 {
+                // Include a preceding unpaired `\` in normal text so `\`` is never split
+                // across chunks in token-ID mode.
+                if !self.in_code() && run_start > 0 && bytes[run_start - 1] == b'\\' {
+                    let mut bs_start = run_start - 1;
+                    while bs_start > 0 && bytes[bs_start - 1] == b'\\' {
+                        bs_start -= 1;
+                    }
+                    if (run_start - bs_start) % 2 == 1 {
+                        return run_start - 1;
+                    }
+                }
+                return run_start;
+            }
+        }
+        // 3. Hold back a trailing unpaired `\` in normal prose so backslash-escaped delimiters
+        //    (`\` + `` ` `` / `~` / `\`) split across chunks are scanned atomically.
+        if !self.in_code() && bytes[len - 1] == b'\\' {
+            let mut bs_start = len - 1;
+            while bs_start > 0 && bytes[bs_start - 1] == b'\\' {
+                bs_start -= 1;
+            }
+            if (len - bs_start) % 2 == 1 {
+                return len - 1;
+            }
+        }
+        len
+    }
+
+    /// Advance state across one logical unit starting at `s[pos..]`, returning the new byte offset.
+    /// `is_final` indicates no more bytes will follow `s` (used when flushing before EOF or special token).
+    fn advance_step(&mut self, s: &str, pos: usize, is_final: bool) -> usize {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if pos >= len {
+            return len;
+        }
+        let b = bytes[pos];
+
+        if let Some((fc, flen)) = self.fence {
+            if self.at_line_start {
+                if b == b' ' && self.leading_spaces < 3 {
+                    self.leading_spaces += 1;
+                    return pos + 1;
+                }
+                if b == fc {
+                    let mut end = pos;
+                    while end < len && bytes[end] == fc {
+                        end += 1;
+                    }
+                    let run_len = end - pos;
+                    if run_len >= flen {
+                        let mut tail = end;
+                        while tail < len && (bytes[tail] == b' ' || bytes[tail] == b'\t' || bytes[tail] == b'\r') {
+                            tail += 1;
+                        }
+                        if tail < len && bytes[tail] == b'\n' {
+                            self.fence = None;
+                            self.at_line_start = true;
+                            self.leading_spaces = 0;
+                            self.prev_was_newline = true;
+                            return tail + 1;
+                        }
+                        if tail == len && is_final {
+                            self.fence = None;
+                            self.at_line_start = true;
+                            self.leading_spaces = 0;
+                            self.prev_was_newline = false;
+                            return tail;
+                        }
+                    }
+                    self.at_line_start = false;
+                    return end;
+                }
+                if b == b'\n' {
+                    self.at_line_start = true;
+                    self.leading_spaces = 0;
+                    return pos + 1;
+                }
+                if b == b'\r' {
+                    return pos + 1;
+                }
+                self.at_line_start = false;
+                let ch_len = s[pos..].chars().next().map_or(1, char::len_utf8);
+                return pos + ch_len;
+            }
+            if b == b'\n' {
+                self.at_line_start = true;
+                self.leading_spaces = 0;
+                return pos + 1;
+            }
+            let ch_len = s[pos..].chars().next().map_or(1, char::len_utf8);
+            return pos + ch_len;
+        }
+
+        if let Some(open_len) = self.pending_bt_fence_info {
+            if b == b'\n' {
+                self.pending_bt_fence_info = None;
+                self.fence = Some((b'`', open_len));
+                self.at_line_start = true;
+                self.leading_spaces = 0;
+                self.prev_was_newline = true;
+                return pos + 1;
+            }
+            if b == b'`' {
+                let mut end = pos;
+                while end < len && bytes[end] == b'`' {
+                    end += 1;
+                }
+                let run_len = end - pos;
+                self.pending_bt_fence_info = None;
+                if run_len != open_len {
+                    self.inline_backticks = Some(open_len);
+                }
+                self.at_line_start = false;
+                self.prev_was_newline = false;
+                return end;
+            }
+            self.at_line_start = false;
+            self.prev_was_newline = false;
+            let ch_len = s[pos..].chars().next().map_or(1, char::len_utf8);
+            return pos + ch_len;
+        }
+
+        if let Some(open_len) = self.inline_backticks {
+            if b == b'`' {
+                let mut end = pos;
+                while end < len && bytes[end] == b'`' {
+                    end += 1;
+                }
+                let run_len = end - pos;
+                if self.at_line_start && run_len >= 3 {
+                    // CommonMark §4.5: fenced code block interrupts paragraph & unclosed inline span.
+                    self.inline_backticks = None;
+                    self.pending_bt_fence_info = Some(run_len);
+                } else if run_len == open_len {
+                    self.inline_backticks = None;
+                }
+                self.at_line_start = false;
+                self.prev_was_newline = false;
+                return end;
+            }
+            if self.at_line_start && b == b'~' {
+                let mut end = pos;
+                while end < len && bytes[end] == b'~' {
+                    end += 1;
+                }
+                let run_len = end - pos;
+                if run_len >= 3 {
+                    // CommonMark §4.5: tilde fence interrupts paragraph & unclosed inline span.
+                    self.inline_backticks = None;
+                    self.fence = Some((b'~', run_len));
+                }
+                self.at_line_start = false;
+                self.prev_was_newline = false;
+                return end;
+            }
+            if b == b'\n' {
+                if self.prev_was_newline {
+                    self.inline_backticks = None;
+                }
+                self.at_line_start = true;
+                self.leading_spaces = 0;
+                self.prev_was_newline = true;
+                return pos + 1;
+            }
+            if b == b'\r' {
+                return pos + 1;
+            }
+            if b == b' ' && self.at_line_start && self.leading_spaces < 3 {
+                self.leading_spaces += 1;
+                return pos + 1;
+            }
+            self.at_line_start = false;
+            if b != b' ' && b != b'\t' {
+                self.prev_was_newline = false;
+            }
+            let ch_len = s[pos..].chars().next().map_or(1, char::len_utf8);
+            return pos + ch_len;
+        }
+
+        // Normal (unprotected) text
+        if b == b'\n' {
+            self.at_line_start = true;
+            self.leading_spaces = 0;
+            self.prev_was_newline = true;
+            return pos + 1;
+        }
+        if b == b'\r' {
+            return pos + 1;
+        }
+        if self.at_line_start && b == b' ' && self.leading_spaces < 3 {
+            self.leading_spaces += 1;
+            return pos + 1;
+        }
+        if b == b'\\' && pos + 1 < len && matches!(bytes[pos + 1], b'`' | b'~' | b'\\') {
+            self.at_line_start = false;
+            self.prev_was_newline = false;
+            return pos + 2;
+        }
+        if b == b'`' {
+            let mut end = pos;
+            while end < len && bytes[end] == b'`' {
+                end += 1;
+            }
+            let run_len = end - pos;
+            if self.at_line_start && run_len >= 3 {
+                self.pending_bt_fence_info = Some(run_len);
+            } else {
+                self.inline_backticks = Some(run_len);
+            }
+            self.at_line_start = false;
+            self.prev_was_newline = false;
+            return end;
+        }
+        if self.at_line_start && b == b'~' {
+            let mut end = pos;
+            while end < len && bytes[end] == b'~' {
+                end += 1;
+            }
+            let run_len = end - pos;
+            if run_len >= 3 {
+                self.fence = Some((b'~', run_len));
+            }
+            self.at_line_start = false;
+            self.prev_was_newline = false;
+            return end;
+        }
+        self.at_line_start = false;
+        self.prev_was_newline = false;
+        let ch_len = s[pos..].chars().next().map_or(1, char::len_utf8);
+        pos + ch_len
+    }
+
+    fn advance_all(&mut self, s: &str, is_final: bool) {
+        let mut pos = 0;
+        while pos < s.len() {
+            pos = self.advance_step(s, pos, is_final);
+        }
+    }
+}
+
 /// Zero-regex streaming state-machine parser for `<think>...</think>`,
 /// `<tool_call>...</tool_call>` (Qwen4 JSON / Qwen3-Coder XML), and Muse-Glimmer
 /// ATEM recipient-framed streams (`to=self`, `to=commentary`, `to=<func>`, `to=user`).
@@ -135,12 +455,19 @@ pub struct StreamOutputParser {
     kind: ParserKind,
     tools: Vec<ToolDefinition>,
     tool_parsing_enabled: bool,
+    thinking_parsing_enabled: bool,
     forward_unknown_tools: bool,
     toolcall_compat_mode: bool,
+    think_start_id: Option<u32>,
+    think_end_id: Option<u32>,
+    tool_call_start_id: Option<u32>,
+    tool_call_end_id: Option<u32>,
+    used_token_mode: bool,
     state: ParserState,
     muse_state: MuseState,
     allow_leading_think_end_strip: bool,
     trim_leading_after_think: bool,
+    md_code: MarkdownCodeState,
     pending: String,
     tool_buf: String,
     next_tool_index: usize,
@@ -148,18 +475,67 @@ pub struct StreamOutputParser {
     emitted_tool_calls: bool,
 }
 
+/// Typed tool-call parser options overriding `SM75_TOOLCALL_FORWARD_UNKNOWN` and
+/// `SM75_TOOLCALL_COMPAT_MODE` without mutating process environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallParserOptions {
+    pub forward_unknown_tools: bool,
+    pub toolcall_compat_mode: bool,
+}
+
+impl Default for ToolCallParserOptions {
+    fn default() -> Self {
+        Self {
+            forward_unknown_tools: true,
+            toolcall_compat_mode: true,
+        }
+    }
+}
+
+impl ToolCallParserOptions {
+    pub const fn new(forward_unknown_tools: bool, toolcall_compat_mode: bool) -> Self {
+        Self {
+            forward_unknown_tools,
+            toolcall_compat_mode,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            forward_unknown_tools: env_toolcall_forward_unknown(),
+            toolcall_compat_mode: env_toolcall_compat_mode(),
+        }
+    }
+}
+
 impl StreamOutputParser {
     pub fn new(kind: ParserKind, tools: Vec<ToolDefinition>) -> Self {
+        Self::new_with_options(kind, tools, ToolCallParserOptions::from_env())
+    }
+
+    /// Construct a parser with explicit typed tool-call compatibility options (bypassing env lookups).
+    pub fn new_with_options(
+        kind: ParserKind,
+        tools: Vec<ToolDefinition>,
+        options: ToolCallParserOptions,
+    ) -> Self {
         Self {
             kind,
             tools,
             tool_parsing_enabled: true,
-            forward_unknown_tools: env_toolcall_forward_unknown(),
-            toolcall_compat_mode: env_toolcall_compat_mode(),
+            thinking_parsing_enabled: true,
+            forward_unknown_tools: options.forward_unknown_tools,
+            toolcall_compat_mode: options.toolcall_compat_mode,
+            think_start_id: None,
+            think_end_id: None,
+            tool_call_start_id: None,
+            tool_call_end_id: None,
+            used_token_mode: false,
             state: ParserState::Normal,
             muse_state: MuseState::Header,
             allow_leading_think_end_strip: true,
             trim_leading_after_think: false,
+            md_code: MarkdownCodeState::default(),
             pending: String::new(),
             tool_buf: String::new(),
             next_tool_index: 0,
@@ -168,10 +544,66 @@ impl StreamOutputParser {
         }
     }
 
+    /// Apply typed tool-call options in a single builder step.
+    pub fn with_toolcall_options(mut self, options: ToolCallParserOptions) -> Self {
+        self.forward_unknown_tools = options.forward_unknown_tools;
+        self.toolcall_compat_mode = options.toolcall_compat_mode;
+        self
+    }
+
     /// Enable or disable `<tool_call>...</tool_call>` interception.
     /// When disabled, `<tool_call>` tags in normal output are emitted verbatim as content.
     pub fn with_tool_parsing(mut self, enabled: bool) -> Self {
         self.tool_parsing_enabled = enabled;
+        self
+    }
+
+    /// Enable or disable `<think>...</think>` interception.
+    /// When disabled, literal `<think>` tags in output are emitted verbatim as content.
+    pub fn with_thinking_parsing(mut self, enabled: bool) -> Self {
+        self.thinking_parsing_enabled = enabled;
+        if !enabled {
+            if self.state == ParserState::Thinking {
+                self.state = ParserState::Normal;
+            }
+            self.allow_leading_think_end_strip = false;
+        }
+        self
+    }
+
+    /// Configure explicit special token IDs for token-ID-aware boundary detection from
+    /// a tokenizer's `SpecialTokens` registry (only binds IDs whose `str_of` matches).
+    pub fn with_special_tokens(mut self, sp: &crate::special::SpecialTokens) -> Self {
+        if sp.is_muse_glimmer() {
+            self.think_start_id = None;
+            self.think_end_id = None;
+            self.tool_call_start_id = None;
+            self.tool_call_end_id = None;
+            return self;
+        }
+        self.think_start_id =
+            (sp.str_of(sp.think_start) == Some(TOK_THINK_START)).then_some(sp.think_start);
+        self.think_end_id =
+            (sp.str_of(sp.think_end) == Some(TOK_THINK_END)).then_some(sp.think_end);
+        self.tool_call_start_id = (sp.str_of(sp.tool_call_start) == Some(TOK_TOOL_CALL_START))
+            .then_some(sp.tool_call_start);
+        self.tool_call_end_id =
+            (sp.str_of(sp.tool_call_end) == Some(TOK_TOOL_CALL_END)).then_some(sp.tool_call_end);
+        self
+    }
+
+    /// Explicitly configure special token IDs for `<think>`, `</think>`, `<tool_call>`, `</tool_call>`.
+    pub fn with_special_token_ids(
+        mut self,
+        think_start_id: Option<u32>,
+        think_end_id: Option<u32>,
+        tool_call_start_id: Option<u32>,
+        tool_call_end_id: Option<u32>,
+    ) -> Self {
+        self.think_start_id = think_start_id;
+        self.think_end_id = think_end_id;
+        self.tool_call_start_id = tool_call_start_id;
+        self.tool_call_end_id = tool_call_end_id;
         self
     }
 
@@ -200,13 +632,16 @@ impl StreamOutputParser {
     /// Start parser already inside `<think>` (when prompt prefilled `<think>\n`).
     pub fn with_initial_thinking(mut self, in_thinking: bool) -> Self {
         if in_thinking {
+            self.thinking_parsing_enabled = true;
             self.state = ParserState::Thinking;
             self.muse_state = MuseState::Reasoning;
             self.allow_leading_think_end_strip = false;
+            self.md_code.reset();
         } else {
             self.state = ParserState::Normal;
             self.muse_state = MuseState::Header;
-            self.allow_leading_think_end_strip = true;
+            self.allow_leading_think_end_strip = self.thinking_parsing_enabled;
+            self.md_code.reset();
         }
         self
     }
@@ -236,21 +671,216 @@ impl StreamOutputParser {
         self.emitted_tool_calls
     }
 
-    /// Feed an incremental UTF-8 text chunk and receive immediately safe deltas.
-    pub fn feed(&mut self, chunk: &str) -> ParsedDelta {
+    /// Feed an incremental UTF-8 text chunk (text-only fallback with full Markdown fence &
+    /// inline-backtick protection).
+    pub fn push_text(&mut self, text: &str) -> ParsedDelta {
         let mut out = ParsedDelta::default();
-        if chunk.is_empty() {
+        if text.is_empty() {
             return out;
         }
-        self.pending.push_str(chunk);
-        self.drain(&mut out);
+        self.pending.push_str(text);
+        self.drain(&mut out, false);
         out
+    }
+
+    /// Feed an incremental UTF-8 text chunk and receive immediately safe deltas.
+    pub fn feed(&mut self, chunk: &str) -> ParsedDelta {
+        self.push_text(chunk)
+    }
+
+    /// Token-ID-aware incremental entry point.
+    ///
+    /// When special token IDs (`think_start_id`, `think_end_id`, `tool_call_start_id`,
+    /// `tool_call_end_id`) are configured, ONLY genuine special token IDs outside Markdown
+    /// fenced code blocks and inline backtick spans transition into/out of thinking or
+    /// tool-call states for those bound tags; ordinary BPE tokens decoding to `<think>` or
+    /// `<tool_call>` stay literal content. Unbound tags fall back to text scanning with full
+    /// Markdown code protection.
+    pub fn push_token(&mut self, token_id: u32, text: &str) -> ParsedDelta {
+        self.used_token_mode = true;
+        let mut out = ParsedDelta::default();
+        if self.kind == ParserKind::MuseGlimmer {
+            if !text.is_empty() {
+                self.pending.push_str(text);
+                self.drain_muse(&mut out);
+            }
+            return out;
+        }
+
+        let matched_special: Option<&'static str> = if Some(token_id) == self.think_start_id {
+            Some(TOK_THINK_START)
+        } else if Some(token_id) == self.think_end_id {
+            Some(TOK_THINK_END)
+        } else if Some(token_id) == self.tool_call_start_id {
+            Some(TOK_TOOL_CALL_START)
+        } else if Some(token_id) == self.tool_call_end_id {
+            Some(TOK_TOOL_CALL_END)
+        } else {
+            None
+        };
+
+        if let Some(sp_tag) = matched_special {
+            // If IncrementalTokenDecoder flushed any preceding non-special bytes before `sp_tag`,
+            // process those ordinary bytes first.
+            if let Some(prefix) = text.strip_suffix(sp_tag) {
+                if !prefix.is_empty() {
+                    self.pending.push_str(prefix);
+                    self.drain(&mut out, true);
+                }
+            } else if !text.is_empty() && text != sp_tag {
+                self.pending.push_str(text);
+                self.drain(&mut out, true);
+            }
+            // Commit any held-back ordinary bytes (e.g. a trailing `` ` `` from the previous token)
+            // before inspecting `self.md_code.in_code()` for this special token.
+            self.flush_pending_before_special_token(&mut out, sp_tag);
+            self.handle_special_token(sp_tag, &mut out);
+            return out;
+        }
+
+        if !text.is_empty() {
+            self.pending.push_str(text);
+            self.drain(&mut out, true);
+        }
+        out
+    }
+
+    fn flush_pending_before_special_token(&mut self, out: &mut ParsedDelta, incoming_tag: &str) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // If we are about to see a leading orphan `</think>` after whitespace, let the special
+        // token handler strip the leading whitespace cleanly.
+        if incoming_tag == TOK_THINK_END
+            && self.state == ParserState::Normal
+            && self.allow_leading_think_end_strip
+            && self
+                .pending
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return;
+        }
+        let leftover = std::mem::take(&mut self.pending);
+        match self.state {
+            ParserState::Normal => {
+                let mut slice = leftover.as_str();
+                if self.trim_leading_after_think {
+                    slice = slice.trim_start_matches(|c| c == '\r' || c == '\n');
+                    if !slice.is_empty() {
+                        self.trim_leading_after_think = false;
+                    }
+                }
+                if !slice.is_empty() {
+                    self.md_code.advance_all(slice, true);
+                    self.allow_leading_think_end_strip = false;
+                    out.push_content(slice);
+                }
+            }
+            ParserState::Thinking => {
+                self.md_code.advance_all(&leftover, true);
+                out.push_reasoning(&leftover);
+            }
+            ParserState::InToolCall => {
+                self.tool_buf.push_str(&leftover);
+            }
+        }
+    }
+
+    fn handle_special_token(&mut self, sp_tag: &'static str, out: &mut ParsedDelta) {
+        match sp_tag {
+            TOK_THINK_START => {
+                if self.state == ParserState::Normal
+                    && self.thinking_parsing_enabled
+                    && !self.md_code.in_code()
+                {
+                    self.state = ParserState::Thinking;
+                    self.allow_leading_think_end_strip = false;
+                    self.trim_leading_after_think = false;
+                    self.md_code.reset();
+                } else {
+                    self.emit_literal_in_current_state(sp_tag, out);
+                }
+            }
+            TOK_THINK_END => {
+                if self.state == ParserState::Thinking {
+                    self.state = ParserState::Normal;
+                    self.allow_leading_think_end_strip = false;
+                    self.trim_leading_after_think = true;
+                    self.md_code.reset();
+                } else if self.state == ParserState::Normal
+                    && self.allow_leading_think_end_strip
+                    && self
+                        .pending
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    self.pending.clear();
+                    self.allow_leading_think_end_strip = false;
+                    self.trim_leading_after_think = true;
+                } else {
+                    self.emit_literal_in_current_state(sp_tag, out);
+                }
+            }
+            TOK_TOOL_CALL_START => {
+                if self.state == ParserState::Normal
+                    && self.tool_parsing_enabled
+                    && !self.md_code.in_code()
+                {
+                    self.tool_buf.clear();
+                    self.state = ParserState::InToolCall;
+                    self.allow_leading_think_end_strip = false;
+                    self.trim_leading_after_think = false;
+                } else {
+                    self.emit_literal_in_current_state(sp_tag, out);
+                }
+            }
+            TOK_TOOL_CALL_END => {
+                if self.state == ParserState::InToolCall {
+                    let body = std::mem::take(&mut self.tool_buf);
+                    if let Some(tc) = self.parse_tool_call_body(&body) {
+                        self.emitted_tool_calls = true;
+                        out.tool_calls.push(tc);
+                    } else {
+                        out.push_content(TOK_TOOL_CALL_START);
+                        out.push_content(&body);
+                        out.push_content(TOK_TOOL_CALL_END);
+                    }
+                    self.state = ParserState::Normal;
+                    self.allow_leading_think_end_strip = false;
+                } else {
+                    self.emit_literal_in_current_state(sp_tag, out);
+                }
+            }
+            _ => self.emit_literal_in_current_state(sp_tag, out),
+        }
+    }
+
+    fn emit_literal_in_current_state(&mut self, text: &str, out: &mut ParsedDelta) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            ParserState::Normal => {
+                self.allow_leading_think_end_strip = false;
+                self.trim_leading_after_think = false;
+                self.md_code.advance_all(text, false);
+                out.push_content(text);
+            }
+            ParserState::Thinking => {
+                self.md_code.advance_all(text, false);
+                out.push_reasoning(text);
+            }
+            ParserState::InToolCall => {
+                self.tool_buf.push_str(text);
+            }
+        }
     }
 
     /// Flush all buffered state at end-of-stream.
     pub fn finish(&mut self) -> ParsedDelta {
         let mut out = ParsedDelta::default();
-        self.drain(&mut out);
+        self.drain(&mut out, self.used_token_mode);
 
         let leftover = std::mem::take(&mut self.pending);
         if self.kind == ParserKind::MuseGlimmer {
@@ -274,37 +904,44 @@ impl StreamOutputParser {
                 MuseState::ToolBody { recipient } => {
                     self.tool_buf.push_str(&leftover);
                     let body = std::mem::take(&mut self.tool_buf);
-                    if !body.is_empty() {
-                        self.flush_muse_tool_body(&recipient, &body, &mut out);
-                    }
+                    self.flush_muse_tool_body(&recipient, &body, &mut out);
                 }
             }
             return out;
         }
         match self.state {
-            ParserState::Normal => out.push_content(&leftover),
-            ParserState::Thinking => out.push_reasoning(&leftover),
+            ParserState::Normal => {
+                if !leftover.is_empty() {
+                    self.md_code.advance_all(&leftover, true);
+                    out.push_content(&leftover);
+                }
+            }
+            ParserState::Thinking => {
+                if !leftover.is_empty() {
+                    self.md_code.advance_all(&leftover, true);
+                    out.push_reasoning(&leftover);
+                }
+            }
             ParserState::InToolCall => {
                 self.tool_buf.push_str(&leftover);
                 let body = std::mem::take(&mut self.tool_buf);
-                if !body.trim().is_empty() {
-                    if let Some(tc) = self.parse_tool_call_body(&body) {
-                        self.emitted_tool_calls = true;
-                        out.tool_calls.push(tc);
-                    } else {
-                        out.push_content(TOK_TOOL_CALL_START);
-                        out.push_content(&body);
-                    }
+                if let Some(tc) = self.parse_tool_call_body(&body) {
+                    self.emitted_tool_calls = true;
+                    out.tool_calls.push(tc);
+                } else {
+                    out.push_content(TOK_TOOL_CALL_START);
+                    out.push_content(&body);
                 }
             }
         }
         self.state = ParserState::Normal;
         self.allow_leading_think_end_strip = false;
         self.trim_leading_after_think = false;
+        self.md_code.reset();
         out
     }
 
-    fn drain(&mut self, out: &mut ParsedDelta) {
+    fn drain(&mut self, out: &mut ParsedDelta, token_mode: bool) {
         if self.kind == ParserKind::MuseGlimmer {
             self.drain_muse(out);
             return;
@@ -327,7 +964,9 @@ impl StreamOutputParser {
                         }
                         self.trim_leading_after_think = false;
                     }
-                    if self.allow_leading_think_end_strip {
+                    if self.allow_leading_think_end_strip
+                        && !(token_mode && self.think_end_id.is_some())
+                    {
                         let ws_len = self
                             .pending
                             .bytes()
@@ -347,53 +986,124 @@ impl StreamOutputParser {
                             break;
                         }
                         self.allow_leading_think_end_strip = false;
-                    }
-                    let tags: &[&str] = if self.tool_parsing_enabled {
-                        &[TOK_THINK_START, TOK_TOOL_CALL_START]
-                    } else {
-                        &[TOK_THINK_START]
-                    };
-                    if let Some((pos, tag)) = find_earliest_tag(&self.pending, tags) {
-                        if pos > 0 {
-                            out.push_content(&self.pending[..pos]);
+                    } else if self.allow_leading_think_end_strip {
+                        // In token-ID mode with bound `think_end_id`, wait while only leading
+                        // whitespace has arrived; once any non-whitespace ordinary text arrives,
+                        // disable leading strip.
+                        let all_ws = self
+                            .pending
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+                        if all_ws {
+                            break;
                         }
-                        self.pending.drain(..pos + tag.len());
                         self.allow_leading_think_end_strip = false;
-                        self.state = if tag == TOK_THINK_START {
-                            ParserState::Thinking
-                        } else {
-                            self.tool_buf.clear();
-                            ParserState::InToolCall
-                        };
-                        continue;
                     }
-                    let hold_from = find_strict_proper_prefix_suffix(&self.pending, tags);
-                    if hold_from > 0 {
-                        out.push_content(&self.pending[..hold_from]);
-                        self.pending.drain(..hold_from);
+
+                    let mut tags_buf: [&str; 2] = ["", ""];
+                    let mut tag_cnt = 0usize;
+                    if self.thinking_parsing_enabled
+                        && !(token_mode && self.think_start_id.is_some())
+                    {
+                        tags_buf[tag_cnt] = TOK_THINK_START;
+                        tag_cnt += 1;
                     }
-                    break;
+                    if self.tool_parsing_enabled
+                        && !(token_mode && self.tool_call_start_id.is_some())
+                    {
+                        tags_buf[tag_cnt] = TOK_TOOL_CALL_START;
+                        tag_cnt += 1;
+                    }
+                    let tags = &tags_buf[..tag_cnt];
+                    let safe_limit = self.md_code.safe_scan_limit(&self.pending);
+
+                    if tags.is_empty() {
+                        if safe_limit > 0 {
+                            let emit = &self.pending[..safe_limit];
+                            self.md_code.advance_all(emit, false);
+                            out.push_content(emit);
+                            self.pending.drain(..safe_limit);
+                        }
+                        break;
+                    }
+
+                    match scan_unprotected_tags(&self.pending, safe_limit, &self.md_code, tags) {
+                        TagScanResult::Found {
+                            pos,
+                            tag,
+                            state_at_pos,
+                        } => {
+                            if pos > 0 {
+                                out.push_content(&self.pending[..pos]);
+                            }
+                            self.pending.drain(..pos + tag.len());
+                            self.allow_leading_think_end_strip = false;
+                            if tag == TOK_THINK_START {
+                                self.state = ParserState::Thinking;
+                                self.md_code.reset();
+                            } else {
+                                self.tool_buf.clear();
+                                self.state = ParserState::InToolCall;
+                                self.md_code = state_at_pos;
+                            }
+                            continue;
+                        }
+                        TagScanResult::HoldPrefix {
+                            emit_len,
+                            state_at_emit,
+                        } => {
+                            if emit_len > 0 {
+                                out.push_content(&self.pending[..emit_len]);
+                                self.pending.drain(..emit_len);
+                                self.md_code = state_at_emit;
+                            }
+                            break;
+                        }
+                    }
                 }
                 ParserState::Thinking => {
-                    let tags = [TOK_THINK_END];
-                    if let Some((pos, tag)) = find_earliest_tag(&self.pending, &tags) {
-                        if pos > 0 {
-                            out.push_reasoning(&self.pending[..pos]);
+                    let safe_limit = self.md_code.safe_scan_limit(&self.pending);
+                    if token_mode && self.think_end_id.is_some() {
+                        if safe_limit > 0 {
+                            let emit = &self.pending[..safe_limit];
+                            self.md_code.advance_all(emit, false);
+                            out.push_reasoning(emit);
+                            self.pending.drain(..safe_limit);
                         }
-                        self.pending.drain(..pos + tag.len());
-                        self.state = ParserState::Normal;
-                        self.allow_leading_think_end_strip = false;
-                        self.trim_leading_after_think = true;
-                        continue;
+                        break;
                     }
-                    let hold_from = find_strict_proper_prefix_suffix(&self.pending, &tags);
-                    if hold_from > 0 {
-                        out.push_reasoning(&self.pending[..hold_from]);
-                        self.pending.drain(..hold_from);
+                    let tags = [TOK_THINK_END];
+                    match scan_unprotected_tags(&self.pending, safe_limit, &self.md_code, &tags) {
+                        TagScanResult::Found { pos, tag, .. } => {
+                            if pos > 0 {
+                                out.push_reasoning(&self.pending[..pos]);
+                            }
+                            self.pending.drain(..pos + tag.len());
+                            self.state = ParserState::Normal;
+                            self.allow_leading_think_end_strip = false;
+                            self.trim_leading_after_think = true;
+                            self.md_code.reset();
+                            continue;
+                        }
+                        TagScanResult::HoldPrefix {
+                            emit_len,
+                            state_at_emit,
+                        } => {
+                            if emit_len > 0 {
+                                out.push_reasoning(&self.pending[..emit_len]);
+                                self.pending.drain(..emit_len);
+                                self.md_code = state_at_emit;
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
                 ParserState::InToolCall => {
+                    if token_mode && self.tool_call_end_id.is_some() {
+                        let chunk = std::mem::take(&mut self.pending);
+                        self.tool_buf.push_str(&chunk);
+                        break;
+                    }
                     let tags = [TOK_TOOL_CALL_END];
                     if let Some((pos, tag)) = find_earliest_tag(&self.pending, &tags) {
                         if pos > 0 {
@@ -494,14 +1204,7 @@ impl StreamOutputParser {
                             continue;
                         }
                     }
-                    let may_be_header = !prefix.contains(['\r', '\n'])
-                        && (MUSE_ASSISTANT_START.starts_with(prefix)
-                            || prefix.starts_with(MUSE_ASSISTANT_START)
-                            || "to=".starts_with(prefix)
-                            || prefix.starts_with("to=")
-                            || TOK_MUSE_MESSAGE.starts_with(prefix)
-                            || MUSE_END_TAGS.iter().any(|t| t.starts_with(prefix)));
-                    if may_be_header {
+                    if is_valid_muse_header_prefix(prefix) {
                         break;
                     }
                     self.muse_state = MuseState::Content;
@@ -566,12 +1269,39 @@ impl StreamOutputParser {
     }
 
     fn flush_muse_tool_body(&mut self, recipient: &str, raw_body: &str, out: &mut ParsedDelta) {
-        let parsed = parse_atem_calls(
+        let mut parsed = parse_atem_calls(
             recipient,
             raw_body,
             &self.tools,
             self.forward_unknown_tools,
         );
+        if parsed.is_empty() && raw_body.trim().is_empty() {
+            let trimmed_recip = recipient.trim();
+            if !trimmed_recip.is_empty() && trimmed_recip != "tool" {
+                let mut resolved_name = trimmed_recip.to_string();
+                let mut schema_opt = find_muse_tool_schema(&self.tools, &resolved_name);
+                if schema_opt.is_none() {
+                    let bytes = resolved_name.as_bytes();
+                    if bytes.len() % 2 == 1 {
+                        let mid = bytes.len() / 2;
+                        if bytes[mid] == b'.' && resolved_name[..mid] == resolved_name[mid + 1..] {
+                            let folded = resolved_name[..mid].to_string();
+                            if let Some(folded_schema) = find_muse_tool_schema(&self.tools, &folded)
+                            {
+                                resolved_name = folded;
+                                schema_opt = Some(folded_schema);
+                            }
+                        }
+                    }
+                }
+                let allowed = !has_declared_muse_tools(&self.tools)
+                    || self.forward_unknown_tools
+                    || schema_opt.is_some();
+                if allowed {
+                    parsed.push((resolved_name, Value::Object(Map::new())));
+                }
+            }
+        }
         if parsed.is_empty() {
             out.push_content(raw_body);
             return;
@@ -707,7 +1437,7 @@ impl StreamOutputParser {
         }
 
         let after_header = &after_prefix[name_end + 1..];
-        let body = match after_header.find(FN_END) {
+        let body = match after_header.rfind(FN_END) {
             Some(end_pos) => &after_header[..end_pos],
             None => after_header,
         };
@@ -726,10 +1456,12 @@ impl StreamOutputParser {
             };
             let param_key = after_p[..key_end].trim().to_string();
             let after_key = &after_p[key_end + 1..];
-            let (raw_val, next_cursor) = match after_key.find(PARAM_END) {
-                Some(v_end) => (&after_key[..v_end], &after_key[v_end + PARAM_END.len()..]),
-                None => (after_key, ""),
-            };
+            let (raw_val, next_cursor) =
+                match find_xml_param_end_boundary(after_key, PARAM_PREFIX, PARAM_END, schema_props)
+                {
+                    Some(v_end) => (&after_key[..v_end], &after_key[v_end + PARAM_END.len()..]),
+                    None => (after_key, ""),
+                };
             let unwrapped = strip_single_edge_newlines(raw_val);
             let prop_schema = schema_props.and_then(|p| p.get(&param_key));
             let coerced = coerce_xml_param_value(unwrapped, prop_schema);
@@ -739,6 +1471,176 @@ impl StreamOutputParser {
 
         Some((fn_name, Value::Object(args)))
     }
+}
+
+enum TagScanResult<'a> {
+    Found {
+        pos: usize,
+        tag: &'a str,
+        state_at_pos: MarkdownCodeState,
+    },
+    HoldPrefix {
+        emit_len: usize,
+        state_at_emit: MarkdownCodeState,
+    },
+}
+
+fn scan_unprotected_tags<'a>(
+    pending: &str,
+    safe_limit: usize,
+    initial_code: &MarkdownCodeState,
+    tags: &[&'a str],
+) -> TagScanResult<'a> {
+    let mut probe = initial_code.clone();
+    let max_prefix = tags
+        .iter()
+        .map(|t| t.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let len = pending.len();
+    let prefix_window_start = len.saturating_sub(max_prefix);
+
+    let mut pos = 0usize;
+    while pos < safe_limit {
+        if !probe.in_code() && pending.as_bytes()[pos] == b'<' {
+            let rem = &pending[pos..];
+            for &tag in tags {
+                if rem.starts_with(tag) {
+                    return TagScanResult::Found {
+                        pos,
+                        tag,
+                        state_at_pos: probe,
+                    };
+                }
+            }
+            if pos >= prefix_window_start
+                && tags
+                    .iter()
+                    .any(|t| is_strict_proper_prefix(rem.as_bytes(), t.as_bytes()))
+            {
+                return TagScanResult::HoldPrefix {
+                    emit_len: pos,
+                    state_at_emit: probe,
+                };
+            }
+        }
+        let next = probe.advance_step(pending, pos, false);
+        if next > safe_limit {
+            break;
+        }
+        pos = next;
+    }
+    TagScanResult::HoldPrefix {
+        emit_len: pos,
+        state_at_emit: probe,
+    }
+}
+
+const MAX_MUSE_HEADER_PREFIX_BYTES: usize = 128;
+const MAX_MUSE_RECIPIENT_BYTES: usize = 96;
+
+fn is_valid_muse_recipient_prefix(s: &str) -> bool {
+    if s.len() > MAX_MUSE_RECIPIENT_BYTES {
+        return false;
+    }
+    let (recip, tail) = match s.find('<') {
+        Some(i) => (&s[..i], &s[i..]),
+        None => (s, ""),
+    };
+    if !recip
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        return false;
+    }
+    tail.is_empty() || TOK_MUSE_MESSAGE.starts_with(tail)
+}
+
+fn is_valid_muse_header_prefix(prefix: &str) -> bool {
+    if prefix.len() > MAX_MUSE_HEADER_PREFIX_BYTES || prefix.contains(['\r', '\n']) {
+        return false;
+    }
+    if MUSE_ASSISTANT_START.starts_with(prefix)
+        || TOK_MUSE_MESSAGE.starts_with(prefix)
+        || "to=".starts_with(prefix)
+        || MUSE_END_TAGS.iter().any(|t| t.starts_with(prefix))
+    {
+        return true;
+    }
+    if let Some(after_start) = prefix.strip_prefix(MUSE_ASSISTANT_START) {
+        let rest = after_start.trim_start_matches(' ');
+        if rest.is_empty() || "to=".starts_with(rest) || TOK_MUSE_MESSAGE.starts_with(rest) {
+            return true;
+        }
+        if let Some(after_to) = rest.strip_prefix("to=") {
+            return is_valid_muse_recipient_prefix(after_to);
+        }
+        return false;
+    }
+    if let Some(after_to) = prefix.strip_prefix("to=") {
+        return is_valid_muse_recipient_prefix(after_to);
+    }
+    false
+}
+
+fn parse_valid_xml_param_name<'a>(s: &'a str, param_prefix: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(param_prefix)?;
+    let end = rest.find('>')?;
+    let name = rest[..end].trim();
+    if name.is_empty() || name.len() > 128 {
+        return None;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Boundary-aware scan for the real closing `</parameter>` delimiter so parameter bodies
+/// containing literal `</parameter>` strings (e.g. code/docs) are not truncated prematurely.
+fn find_xml_param_end_boundary(
+    after_key: &str,
+    param_prefix: &str,
+    param_end: &str,
+    schema_props: Option<&Map<String, Value>>,
+) -> Option<usize> {
+    let mut first_valid_any: Option<usize> = None;
+    let mut last_eof_valid: Option<usize> = None;
+    let mut unknown_fallback: Option<usize> = None;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = after_key[search_from..].find(param_end) {
+        let pos = search_from + rel;
+        let after_end = &after_key[pos + param_end.len()..];
+        let trimmed_after = after_end.trim_start();
+        if trimmed_after.is_empty() {
+            last_eof_valid = Some(pos);
+        } else if after_end.starts_with('\n')
+            || after_end.starts_with("\r\n")
+            || after_end.starts_with('<')
+        {
+            if let Some(next_name) = parse_valid_xml_param_name(trimmed_after, param_prefix) {
+                if let Some(props) = schema_props.filter(|p| !p.is_empty()) {
+                    if props.contains_key(next_name) {
+                        return Some(pos);
+                    } else if unknown_fallback.is_none() {
+                        unknown_fallback = Some(pos);
+                    }
+                } else if first_valid_any.is_none() {
+                    first_valid_any = Some(pos);
+                }
+            }
+        }
+        search_from = pos + param_end.len();
+    }
+
+    first_valid_any
+        .or(last_eof_valid)
+        .or(unknown_fallback)
+        .or_else(|| after_key.rfind(param_end))
 }
 
 /// Strip at most one leading `\r?\n` and at most one trailing `\r?\n` from XML parameter bodies.
@@ -1697,5 +2599,258 @@ mod tests {
         let (mc_txt, _, mc_strict) = collect_stream(&mut pm_strict, &[muse_unknown]);
         assert!(mc_strict.is_empty());
         assert!(mc_txt.contains("<atem:invoke name=\"mystery_tool\">"));
+    }
+
+    #[test]
+    fn layer_a_thinking_toggle_markdown_protection_token_id_and_xml_boundaries() {
+        use crate::special::SpecialTokens;
+
+        // 1. with_thinking_parsing(false) preserves literal <think> tags as content.
+        let mut p_off = StreamOutputParser::new(ParserKind::Qwen4, Vec::new())
+            .with_thinking_parsing(false)
+            .with_tool_parsing(false);
+        let (c_off, r_off, _) = collect_stream(&mut p_off, &["Literal <think>abc</think> end."]);
+        assert_eq!(c_off, "Literal <think>abc</think> end.");
+        assert!(r_off.is_empty());
+
+        // 2. Inline backticks and fenced code blocks protect <think>, </think>, <tool_call> even 1-char-at-a-time.
+        let sample = concat!(
+            "Explain `<think>` and ``<tool_call>`` in prose.\n",
+            "```xml\n<tool_call>\n<function=fake></function>\n</tool_call>\n```\n",
+            "~~~txt\n<think>not reasoning</think>\n~~~\n",
+            "<think>Checking `</think>` inside reasoning.</think>\n",
+            "Final answer."
+        );
+        let mut p_md = StreamOutputParser::new(ParserKind::Qwen4, Vec::new());
+        let chars: Vec<String> = sample.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let (c_md, r_md, t_md) = collect_stream(&mut p_md, &refs);
+        assert!(t_md.is_empty(), "fenced/backticked tool_call must not trigger");
+        assert_eq!(r_md, "Checking `</think>` inside reasoning.");
+        assert!(c_md.contains("Explain `<think>` and ``<tool_call>`` in prose."));
+        assert!(c_md.contains("<function=fake></function>"));
+        assert!(c_md.contains("<think>not reasoning</think>"));
+        assert!(c_md.ends_with("Final answer."));
+
+        // 3. Token-ID-aware push_token: ordinary BPE tokens decoding to <think> never hijack.
+        let sp = SpecialTokens::qwen4_default();
+        let mut p_tok = StreamOutputParser::new(ParserKind::Qwen4, Vec::new())
+            .with_special_tokens(&sp);
+        let d_ord = p_tok.push_token(42, "<think>ordinary</think>");
+        assert_eq!(d_ord.content.as_deref(), Some("<think>ordinary</think>"));
+        assert!(d_ord.reasoning_content.is_none());
+        // Genuine special tokens transition cleanly.
+        assert!(p_tok.push_token(sp.think_start, TOK_THINK_START).is_empty());
+        let d_r = p_tok.push_token(43, "real thought");
+        assert_eq!(d_r.reasoning_content.as_deref(), Some("real thought"));
+        assert!(p_tok.push_token(sp.think_end, TOK_THINK_END).is_empty());
+        let d_c = p_tok.push_token(44, "\nhello");
+        assert_eq!(d_c.content.as_deref(), Some("hello"));
+        assert!(p_tok.finish().is_empty());
+
+        // 4. parse_xml_tool_call preserves literal </function> and </parameter> inside arguments.
+        let tools = vec![ToolDefinition::function(
+            "write_file",
+            "Write file",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "path": {"type": "string"}
+                }
+            }),
+        )];
+        let xml_nested = concat!(
+            "<tool_call>\n<function=write_file>\n",
+            "<parameter=code>\nconst A = \"</parameter>\";\nconst B = \"</function>\";\n</parameter>\n",
+            "<parameter=path>\nparser.rs\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let mut p_xml = StreamOutputParser::new(ParserKind::Qwen4, tools);
+        let (c_xml, _, calls_xml) = collect_stream(&mut p_xml, &[xml_nested]);
+        assert!(c_xml.is_empty());
+        assert_eq!(calls_xml.len(), 1);
+        let args_xml: Value = serde_json::from_str(&calls_xml[0].arguments).unwrap();
+        assert_eq!(
+            args_xml["code"],
+            "const A = \"</parameter>\";\nconst B = \"</function>\";"
+        );
+        assert_eq!(args_xml["path"], "parser.rs");
+
+        // 5. finish() does not drop empty-body / zero-arg tool calls.
+        let zero_tools = vec![ToolDefinition::function(
+            "get_time",
+            "Current time",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )];
+        let mut p_muse_zero = StreamOutputParser::new(ParserKind::MuseGlimmer, zero_tools);
+        let (_, _, zero_calls) =
+            collect_stream(&mut p_muse_zero, &["<|start|>assistant to=get_time<|message|>"]);
+        assert_eq!(zero_calls.len(), 1);
+        assert_eq!(zero_calls[0].name.as_deref(), Some("get_time"));
+        assert_eq!(zero_calls[0].arguments, "{}");
+
+        // 6. Narrow Muse Header "to=" lookahead flushes ordinary prose immediately without stalling.
+        let mut p_muse_stall = StreamOutputParser::new(ParserKind::MuseGlimmer, Vec::new());
+        let d_stall = p_muse_stall.feed("to=alice@example.com please check");
+        assert_eq!(
+            d_stall.content.as_deref(),
+            Some("to=alice@example.com please check")
+        );
+    }
+
+    #[test]
+    fn genuine_think_end_closes_thinking_inside_unclosed_code_and_emits_content_and_tool_call() {
+        use crate::special::SpecialTokens;
+
+        let sp = SpecialTokens::qwen4_default();
+        let tools = vec![ToolDefinition::function(
+            "get_weather",
+            "Weather",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}}
+            }),
+        )];
+
+        // Case 1: unclosed triple-backtick code fence inside <think> closed by genuine think_end_id.
+        let mut p_fence = StreamOutputParser::new(ParserKind::Qwen4, tools.clone())
+            .with_special_tokens(&sp);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        let mut acc = |d: ParsedDelta| {
+            if let Some(c) = d.content {
+                content.push_str(&c);
+            }
+            if let Some(r) = d.reasoning_content {
+                reasoning.push_str(&r);
+            }
+            calls.extend(d.tool_calls);
+        };
+        acc(p_fence.push_token(sp.think_start, TOK_THINK_START));
+        acc(p_fence.push_token(101, "Drafting snippet:\n```rust\nfn main() {"));
+        acc(p_fence.push_token(sp.think_end, TOK_THINK_END));
+        acc(p_fence.push_token(102, "\nChecking weather now."));
+        acc(p_fence.push_token(sp.tool_call_start, TOK_TOOL_CALL_START));
+        acc(p_fence.push_token(
+            103,
+            "\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n",
+        ));
+        acc(p_fence.push_token(sp.tool_call_end, TOK_TOOL_CALL_END));
+        acc(p_fence.finish());
+
+        assert_eq!(reasoning, "Drafting snippet:\n```rust\nfn main() {");
+        assert_eq!(content, "Checking weather now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["city"],
+            "Tokyo"
+        );
+
+        // Case 2: unclosed inline backtick inside <think> closed by genuine think_end_id.
+        let mut p_inline = StreamOutputParser::new(ParserKind::Qwen4, tools)
+            .with_special_tokens(&sp);
+        content.clear();
+        reasoning.clear();
+        calls.clear();
+        let mut acc2 = |d: ParsedDelta| {
+            if let Some(c) = d.content {
+                content.push_str(&c);
+            }
+            if let Some(r) = d.reasoning_content {
+                reasoning.push_str(&r);
+            }
+            calls.extend(d.tool_calls);
+        };
+        acc2(p_inline.push_token(sp.think_start, TOK_THINK_START));
+        acc2(p_inline.push_token(201, "Unclosed `backtick inside thought"));
+        acc2(p_inline.push_token(sp.think_end, TOK_THINK_END));
+        acc2(p_inline.push_token(202, "\nAnswer text."));
+        acc2(p_inline.push_token(sp.tool_call_start, TOK_TOOL_CALL_START));
+        acc2(p_inline.push_token(
+            203,
+            "\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n",
+        ));
+        acc2(p_inline.push_token(sp.tool_call_end, TOK_TOOL_CALL_END));
+        acc2(p_inline.finish());
+
+        assert_eq!(reasoning, "Unclosed `backtick inside thought");
+        assert_eq!(content, "Answer text.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["city"],
+            "Osaka"
+        );
+    }
+
+    #[test]
+    fn markdown_escaped_delimiters_paragraph_interrupting_fences_and_xml_undeclared_param() {
+        let tools = vec![ToolDefinition::function(
+            "write_file",
+            "Write file",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "path": {"type": "string"}
+                }
+            }),
+        )];
+
+        // 1. Escaped backtick `\` + `` ` `` in prose does not open inline code (1-char streaming).
+        let escaped_sample = concat!(
+            "Literal \\` tick before ",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n",
+            "<parameter=code>\nhi\n</parameter>\n</function>\n</tool_call>"
+        );
+        let chars: Vec<String> = escaped_sample.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let mut p_esc = StreamOutputParser::new(ParserKind::Qwen4, tools.clone());
+        let (c_esc, _, calls_esc) = collect_stream(&mut p_esc, &refs);
+        assert_eq!(c_esc, "Literal \\` tick before ");
+        assert_eq!(calls_esc.len(), 1);
+        assert_eq!(calls_esc[0].name.as_deref(), Some("write_file"));
+
+        // 2. Unclosed inline backtick interrupted on next line by fenced code block (``` and ~~~).
+        let fence_interrupt_sample = concat!(
+            "Unclosed `span here\n",
+            "```py\n<tool_call>ignored</tool_call>\n```\n",
+            "Another unclosed `span\n",
+            "~~~txt\n<think>ignored</think>\n~~~\n",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nb.py\n</parameter>\n",
+            "<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>"
+        );
+        let chars2: Vec<String> = fence_interrupt_sample.chars().map(|c| c.to_string()).collect();
+        let refs2: Vec<&str> = chars2.iter().map(String::as_str).collect();
+        let mut p_fi = StreamOutputParser::new(ParserKind::Qwen4, tools.clone());
+        let (c_fi, r_fi, calls_fi) = collect_stream(&mut p_fi, &refs2);
+        assert!(r_fi.is_empty());
+        assert!(c_fi.contains("<tool_call>ignored</tool_call>"));
+        assert!(c_fi.contains("<think>ignored</think>"));
+        assert_eq!(calls_fi.len(), 1);
+        let args_fi: Value = serde_json::from_str(&calls_fi[0].arguments).unwrap();
+        assert_eq!(args_fi["path"], "b.py");
+        assert_eq!(args_fi["code"], "print(1)");
+
+        // 3. Embedded undeclared <parameter=foo> inside schema-declared parameter does not truncate.
+        let xml_undeclared = concat!(
+            "<tool_call>\n<function=write_file>\n",
+            "<parameter=path>\ndoc.xml\n</parameter>\n",
+            "<parameter=code>\n<parameter=foo>1</parameter>\n<parameter=bar>2</parameter>\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let mut p_xml = StreamOutputParser::new(ParserKind::Qwen4, tools);
+        let (c_xml, _, calls_xml) = collect_stream(&mut p_xml, &[xml_undeclared]);
+        assert!(c_xml.is_empty());
+        assert_eq!(calls_xml.len(), 1);
+        let args_xml: Value = serde_json::from_str(&calls_xml[0].arguments).unwrap();
+        assert_eq!(args_xml["path"], "doc.xml");
+        assert_eq!(
+            args_xml["code"],
+            "<parameter=foo>1</parameter>\n<parameter=bar>2</parameter>"
+        );
     }
 }

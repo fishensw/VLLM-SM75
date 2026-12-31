@@ -874,6 +874,71 @@ pub const fn sm75_moe_nvfp4_prefill_2cta_workspace_bytes(
         + align_up_256(total_tasks * inter_size * 2)
 }
 
+/* ========================================================================= */
+/* 16. v0.2.2-beta9: QSA Reverse-Latest-32K Workspace Sizing                 */
+/* ========================================================================= */
+
+/// Top-K selected compressed blocks for `sm75_qsa_indexer_rev32k_topk512_fp16`.
+pub const SM75_QSA_REV32K_TOPK: usize = 512;
+/// Reverse-latest-32K initial window in compressed blocks (32,768 tokens / 4).
+pub const SM75_QSA_REV32K_W_INIT: usize = 8192;
+/// Per-row overflow candidate buffer capacity (`CandPair` = 8 B each).
+pub const SM75_QSA_REV32K_CAND_MAX: usize = 2048;
+
+/// Exact device workspace bytes required by `sm75_qsa_indexer_rev32k_topk512_fp16`
+/// (matches `compute_workspace_layout` in `qsa_indexer_rev32k_sm75.cu` byte-for-byte,
+/// always 256B-aligned or `0` when `max_row_chunk == 0 || max_vis_blocks <= 512`).
+#[inline]
+pub const fn qsa_indexer_rev32k_workspace_bytes(
+    max_row_chunk: usize,
+    max_vis_blocks: usize,
+) -> usize {
+    if max_row_chunk == 0 || max_vis_blocks <= SM75_QSA_REV32K_TOPK {
+        return 0;
+    }
+    let w_cap = if max_vis_blocks < SM75_QSA_REV32K_W_INIT {
+        max_vis_blocks
+    } else {
+        SM75_QSA_REV32K_W_INIT
+    };
+    let init_stride = (w_cap + 7) & !7;
+    let init_bytes = align_up_256(max_row_chunk * init_stride * 4);
+    if max_vis_blocks <= SM75_QSA_REV32K_W_INIT {
+        return init_bytes;
+    }
+    let cand_bytes = align_up_256(max_row_chunk * SM75_QSA_REV32K_CAND_MAX * 8);
+    let scratch_bytes = if init_bytes > cand_bytes {
+        init_bytes
+    } else {
+        cand_bytes
+    };
+    scratch_bytes
+        + align_up_256(max_row_chunk * SM75_QSA_REV32K_TOPK * 8)
+        + 3 * align_up_256(max_row_chunk * 4)
+        + 256
+}
+
+/* ========================================================================= */
+/* 18. v0.2.2-beta11: PR #797 Full INT8 Turbo Sizing Constants               */
+/* ========================================================================= */
+
+/// Packed dual-section INT8-g128 payload bytes per 128 elements (`128 B int8 + 4 B f32 scale`).
+pub const SM75_INT8_AR_GROUP_BYTES: usize = 132;
+/// Page-Local SoA Pool-2 compressed K bytes per 128-dim block (`128 B int8 + 4 B f32 scale`).
+pub const SM75_QSA_POOL2_INT8_SOA_BLOCK_BYTES: usize = 132;
+
+/// Packed dual-section `[int8_t q[n] | float scale[n/128]]` byte size (`n` must be a multiple of 128).
+#[inline]
+pub const fn sm75_ar_packed_int8_g128_bytes(num_elems: usize) -> usize {
+    (num_elems / 128) * SM75_INT8_AR_GROUP_BYTES
+}
+
+/// Page-Local SoA Pool-2 byte size per physical page (`comp_page_size` must be a multiple of 4).
+#[inline]
+pub const fn sm75_qsa_pool2_int8_soa_page_bytes(comp_page_size: usize) -> usize {
+    comp_page_size * SM75_QSA_POOL2_INT8_SOA_BLOCK_BYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,5 +1040,50 @@ mod tests {
         assert_eq!(ws_2cta % 256, 0);
         assert!(ws_2cta <= ws);
         assert!(ws_2cta > 4096 * 8 * 128 * 2);
+    }
+
+    #[test]
+    fn v022_beta9_qsa_indexer_rev32k_workspace_bytes() {
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(0, 4096), 0);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(16, 0), 0);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(16, 512), 0);
+
+        // Short window (512 < max_vis_blocks <= 8192): init_stride rounded up to multiple of 8
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1, 513), 2304);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1, 513) % 256, 0);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1, 8192), 32768);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1, 8192) % 256, 0);
+
+        // Long window (> 8192): O(1) in context length, exact 256B-aligned layout
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1, 8193), 37888);
+        assert_eq!(qsa_indexer_rev32k_workspace_bytes(1024, 8193), 37_761_280);
+        assert_eq!(
+            qsa_indexer_rev32k_workspace_bytes(1024, 65_536),
+            qsa_indexer_rev32k_workspace_bytes(1024, 8193)
+        );
+        assert_eq!(
+            qsa_indexer_rev32k_workspace_bytes(1024, 262_144),
+            qsa_indexer_rev32k_workspace_bytes(1024, 8193)
+        );
+        for rows in [1usize, 17, 33, 255, 1024] {
+            for vis in [513usize, 1024, 8192, 8193, 65_536] {
+                assert_eq!(qsa_indexer_rev32k_workspace_bytes(rows, vis) % 256, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn v022_beta11_int8_turbo_sizing_constants() {
+        assert_eq!(SM75_AOT_ABI_VERSION, 1);
+        assert_eq!(SM75_INT8_AR_GROUP_BYTES, 132);
+        assert_eq!(SM75_QSA_POOL2_INT8_SOA_BLOCK_BYTES, 132);
+        assert_eq!(sm75_ar_packed_int8_g128_bytes(128), 132);
+        assert_eq!(sm75_ar_packed_int8_g128_bytes(1_048_576), 1_081_344);
+        assert_eq!(sm75_qsa_pool2_int8_soa_page_bytes(4), 528);
+        assert_eq!(sm75_qsa_pool2_int8_soa_page_bytes(8), 1056);
+        assert_eq!(sm75_qsa_pool2_int8_soa_page_bytes(16), 2112);
+        for ps in [4usize, 8, 16] {
+            assert_eq!(sm75_qsa_pool2_int8_soa_page_bytes(ps) % 16, 0);
+        }
     }
 }

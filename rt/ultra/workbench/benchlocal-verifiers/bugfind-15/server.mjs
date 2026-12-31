@@ -1,6 +1,6 @@
 import http from "node:http";
 
-import { runCanonicalVariants, verifyAnswer } from "./core.mjs";
+import { cancelScenario, runCanonicalVariants, verifyAnswer } from "./core.mjs";
 
 const PORT = Number.parseInt(process.env.PORT ?? "4010", 10);
 
@@ -44,6 +44,16 @@ const server = http.createServer(async (request, response) => {
         service: "bugfind15-verifier",
         port: PORT
       });
+      return;
+    }
+
+    if (request.method === "POST" && request.url === "/cancel") {
+      const payload = await readJson(request);
+      const scenarioId = typeof payload.scenarioId === "string" && payload.scenarioId.trim()
+        ? payload.scenarioId.trim()
+        : null;
+      const result = cancelScenario(scenarioId);
+      sendJson(response, 200, result);
       return;
     }
 

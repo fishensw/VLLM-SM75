@@ -13,19 +13,28 @@ pub mod real_weights;
 pub mod recipe;
 pub mod safetensors;
 pub mod sha256;
+pub mod streaming_budget;
 
 pub use cache::{
-    available_disk_bytes, check_disk_space, collect_source_shards, file_mtime_secs,
-    AtomicPackTarget, DraftModelFingerprint, PackCacheKey, PackFileLock, ShardFingerprint,
-    TempFileGuard, PACK_DISK_HEADROOM_BYTES,
+    acquire_pack_gc_lock, available_disk_bytes, check_disk_space, cleanup_orphan_pack_locks,
+    cleanup_stale_pack_temps, collect_source_shards, count_orphan_pack_locks,
+    delete_pack_group_atomic, enforce_pack_cache_quota, file_mtime_secs,
+    inspect_pack_cache_directory, is_pure_fp16_quant, parse_pack_group_fingerprint,
+    touch_pack_lru, AtomicPackTarget, DraftModelFingerprint, OrphanLockSweepStats,
+    PackCacheDirInspection, PackCacheKey, PackDirGroupInfo, PackDirTempInfo, PackFileLock,
+    PackQuotaPruneReport, ShardFingerprint, StaleTempCleanupReport, TempFileGuard,
+    PACK_CACHE_KEY_DOMAIN_V3, PACK_CACHE_KEY_DOMAIN_V3_EXT, PACK_DISK_HEADROOM_BYTES,
+    PACK_GC_LOCK_FILENAME, PACK_WEIGHT_LAYOUT_VERSION,
 };
 pub use engram::PinnedEngramTable;
 pub use model_pack::{
-    compute_model_pack_key, pack_cache_disabled_from_env, pack_cache_disabled_value,
-    pack_cache_miss_status, probe_model_pack_summary, resolve_pack_cache_dir,
-    resolve_pack_cache_dir_with, ModelPackBuilder, ModelPackCommitInfo, ModelPackHydrator,
-    ModelPackKey, ModelPackSpec, ModelPackSummary, Nvfp4PackedRecord, DEFAULT_PACK_CACHE_SUBDIR,
-    ENV_SM75_PACK_CACHE, ENV_SM75_PACK_CACHE_DIR,
+    compute_model_pack_key, pack_async_commit_from_env, pack_cache_disabled_from_env,
+    pack_cache_disabled_value, pack_cache_miss_status, probe_model_pack_summary,
+    resolve_pack_cache_dir, resolve_pack_cache_dir_with, wait_pending_pack_commits,
+    AsyncPackWriter, ModelPackBuilder, ModelPackCommitInfo, ModelPackHydrator, ModelPackKey,
+    ModelPackSpec, ModelPackSummary, Nvfp4PackedRecord, PackCacheMode, DEFAULT_PACK_CACHE_SUBDIR,
+    DUAL_FP16_PACK_PREFIX, ENV_SM75_PACK_ASYNC_COMMIT, ENV_SM75_PACK_CACHE,
+    ENV_SM75_PACK_CACHE_DIR, SPEC_PACK_PREFIX,
 };
 pub use pack::{
     PackEntryMeta, PackTensorInput, Sm75PackEntry, Sm75PackHeader, Sm75PackManifest,
@@ -35,10 +44,11 @@ pub use pack::{
     SM75PACK_SECTION_ALIGN, SM75PACK_WRITE_BUF_BYTES,
 };
 pub use plan::{
-    cgroup_should_drop_pagecache, default_pread_threads, is_pagecache_drop_recommended,
-    pread_parallel, read_cgroup_memory_snapshot, should_keep_pagecache_from_env,
-    CgroupMemorySnapshot, LoadedGpuTensor, StreamLoadStats, StreamingWeightLoader,
-    TensorPlacement, WeightLoadItem, WeightLoadPlan, WeightPlanSummary,
+    cgroup_should_drop_pagecache, default_pack_pinned_ring, default_pread_threads,
+    is_pagecache_drop_recommended, pread_parallel, read_cgroup_memory_snapshot,
+    should_keep_pagecache_from_env, CgroupMemorySnapshot, LoadedGpuTensor, StreamLoadStats,
+    StreamingWeightLoader, TensorPlacement, WeightLoadItem, WeightLoadPlan, WeightPlanSummary,
+    DEFAULT_PACK_RING_SLOTS, DEFAULT_PACK_RING_SLOT_BYTES,
 };
 pub use quant_int8::{
     audit_int8_conversion, concat_int8_expert_banks_along_n, concat_int8_flat_along_n,
@@ -64,6 +74,12 @@ pub use safetensors::{
     encode_safetensors_bytes, SafeDType, SafetensorsRepo, SafetensorsShard, TensorMeta, TensorView,
 };
 pub use sha256::{sha256_hex, Sha256};
+pub use streaming_budget::{
+    host_malloc_trim, parse_prefetch_budget_gb_value, prefetch_budget_gb_to_bytes,
+    BoundedLayerRawPrefetch, LayerPrefetchHandle, Lease, OwnedLease, PrefetchTensorRequest,
+    PrefetchedLayerRaw, PrefetchedTensor, StreamingLoadBudget, DEFAULT_LOAD_PREFETCH_BUDGET_BYTES,
+    ENV_SM75_LOAD_PREFETCH_BUDGET_GB,
+};
 
 #[cfg(test)]
 mod tests {
@@ -548,7 +564,12 @@ mod tests {
         neg_zero.int8_sqnr_min_db = -0.0;
         assert_eq!(pos_zero.digest_sha256(), neg_zero.digest_sha256());
 
-        // Every single knob mutation MUST invalidate the fingerprint.
+        // V3: `dcp` is a KV-only axis and MUST NOT invalidate weight `.sm75pack` keys.
+        let mut dcp_changed = base.clone();
+        dcp_changed.dcp = 1;
+        assert_eq!(dcp_changed.digest_sha256(), base.digest_sha256());
+
+        // Every single weight-layout / quant / shard mutation MUST invalidate the fingerprint.
         let mut variants = Vec::new();
         macro_rules! push_var {
             ($mutate:expr) => {{
@@ -561,7 +582,6 @@ mod tests {
         push_var!(|k: &mut PackCacheKey| k.model_arch = "qwen38_dense27b".to_string());
         push_var!(|k: &mut PackCacheKey| k.tp = 2);
         push_var!(|k: &mut PackCacheKey| k.ep = 1);
-        push_var!(|k: &mut PackCacheKey| k.dcp = 1);
         push_var!(|k: &mut PackCacheKey| k.format_version = 3);
         push_var!(|k: &mut PackCacheKey| k.humming_abi_version = 3);
         push_var!(|k: &mut PackCacheKey| k.dense_quant = "fp16".to_string());

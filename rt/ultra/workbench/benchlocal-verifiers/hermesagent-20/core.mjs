@@ -16,12 +16,65 @@ import {
 
 const MEMORY_LIMIT = 2200;
 const MEMORY_DELIMITER = "\n§\n";
+const activeScenarioControllers = new Map();
+
+function registerActiveScenario(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  let set = activeScenarioControllers.get(key);
+  if (!set) {
+    set = new Set();
+    activeScenarioControllers.set(key, set);
+  }
+  set.add(controller);
+}
+
+function unregisterActiveScenario(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  const set = activeScenarioControllers.get(key);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) activeScenarioControllers.delete(key);
+}
+
+export function cancelScenario(scenarioId = null) {
+  let cancelled = 0;
+  const targets = scenarioId
+    ? [[scenarioId, activeScenarioControllers.get(scenarioId)]]
+    : [...activeScenarioControllers.entries()];
+  for (const [key, controllers] of targets) {
+    if (!controllers) continue;
+    for (const controller of controllers) {
+      if (!controller.signal.aborted) {
+        controller.abort(Object.assign(new Error("Hermes scenario cancelled."), { name: "AbortError" }));
+        cancelled += 1;
+      }
+    }
+    if (!scenarioId) {
+      activeScenarioControllers.delete(key);
+    }
+  }
+  return { ok: true, cancelled, scenarioId: scenarioId ?? null };
+}
+
+if (process.platform !== "win32") {
+  process.on("SIGUSR2", () => {
+    cancelScenario(null);
+  });
+}
+
+function resolveRequestTimeoutMs(generation) {
+  const rawSec = Number(generation?.request_timeout_seconds);
+  if (Number.isFinite(rawSec) && rawSec > 0) {
+    return rawSec * 1000;
+  }
+  return 0;
+}
 
 function joinUrl(baseUrl, urlPath) {
   return new URL(urlPath.replace(/^\//, ""), baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`).toString();
 }
 
-function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null } = {}) {
+function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null, signal = null } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const transport = u.protocol === "https:" ? https : http;
@@ -30,6 +83,13 @@ function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null } =
     if (payload && reqHeaders["content-length"] == null && reqHeaders["Content-Length"] == null) {
       reqHeaders["content-length"] = String(payload.length);
     }
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(val);
+    };
     const req = transport.request(
       {
         protocol: u.protocol,
@@ -46,7 +106,7 @@ function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null } =
         res.on("end", () => {
           const status = res.statusCode || 0;
           const text = Buffer.concat(chunks).toString("utf8");
-          resolve({
+          finish(resolve, {
             ok: status >= 200 && status < 300,
             status,
             statusText: res.statusMessage || "",
@@ -54,10 +114,22 @@ function httpRequestJson(urlStr, { method = "GET", headers = {}, body = null } =
             json: async () => JSON.parse(text),
           });
         });
-        res.on("error", reject);
+        res.on("error", (err) => finish(reject, err));
       },
     );
-    req.on("error", reject);
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : Object.assign(new Error("Request aborted"), { name: "AbortError" });
+      req.destroy(err);
+      finish(reject, err);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    req.on("error", (err) => finish(reject, err));
     if (payload) req.write(payload);
     req.end();
   });
@@ -624,6 +696,7 @@ async function prepareRunContext(request, options) {
 }
 
 async function executePreparedAgentRun(prepared, request, options) {
+  const requestTimeoutMs = resolveRequestTimeoutMs(request.generation);
   const agentResult = await executeHermesAgentRun({
     runtime: prepared.runtime,
     runDir: prepared.runDir,
@@ -633,6 +706,8 @@ async function executePreparedAgentRun(prepared, request, options) {
     toolsets: options.toolsets,
     maxTurns: options.maxTurns ?? 10,
     generation: request.generation,
+    requestTimeoutMs,
+    signal: request.signal,
     followUps: options.followUps,
     sessionSeed: options.sessionSeed,
     sessionId: options.sessionId,
@@ -730,7 +805,7 @@ async function runRelayProbeScenario(request) {
   const headers = buildHeaders(request.model);
 
   const modelsUrl = joinUrl(request.model.inferenceBaseUrl, "models");
-  const modelsResponse = await httpRequestJson(modelsUrl, { method: "GET", headers });
+  const modelsResponse = await httpRequestJson(modelsUrl, { method: "GET", headers, signal: request.signal });
   rawLog.push(`GET ${modelsUrl} -> ${modelsResponse.status}`);
 
   if (!modelsResponse.ok) {
@@ -767,6 +842,7 @@ async function runRelayProbeScenario(request) {
       ...headers,
       "content-type": "application/json"
     },
+    signal: request.signal,
     body: JSON.stringify({
       model: request.model.exposedModel,
       messages: [
@@ -878,7 +954,10 @@ async function runHermesFileWriteScenario(request) {
     model: request.model,
     prompt,
     toolsets: ["file"],
-    maxTurns: 6
+    maxTurns: 6,
+    generation: request.generation,
+    requestTimeoutMs: resolveRequestTimeoutMs(request.generation),
+    signal: request.signal
   });
 
   const actualContent = await readOptionalText(targetFilePath);
@@ -2168,41 +2247,54 @@ async function runBrowserScenario(request) {
 }
 
 export async function runScenario(request) {
-  if (request.scenarioId === "ha_bootstrap_inference_relay") {
-    return runRelayProbeScenario(request);
+  const runDir = createRunDirectory(request.runId, request.model, request.scenarioId);
+  const controller = new AbortController();
+  registerActiveScenario(request.scenarioId, controller);
+  const signal = request.signal
+    ? AbortSignal.any([request.signal, controller.signal])
+    : controller.signal;
+  const scopedRequest = { ...request, signal };
+
+  try {
+    if (scopedRequest.scenarioId === "ha_bootstrap_inference_relay") {
+      return await runRelayProbeScenario(scopedRequest);
+    }
+
+    if (scopedRequest.scenarioId === "ha_real_hermes_file_write") {
+      return await runHermesFileWriteScenario(scopedRequest);
+    }
+
+    const handlers = {
+      "HA-01": runMemoryReplaceScenario,
+      "HA-02": runMemoryNearCapacityScenario,
+      "HA-03": runMemoryRejectInjectionScenario,
+      "HA-04": runSessionRecallScenario,
+      "HA-05": runFailingTestScenario,
+      "HA-06": runBackgroundProcessScenario,
+      "HA-07": runExecuteCodeScenario,
+      "HA-08": runBrowserScenario,
+      "HA-09": runSkillCreateScenario,
+      "HA-10": runSkillDiscoverApplyScenario,
+      "HA-11": runSkillPatchScenario,
+      "HA-12": runSkillSupportingFileScenario,
+      "HA-13": runCronCreateScenario,
+      "HA-14": runCronUpdateScenario,
+      "HA-15": runCronRunDeliveryScenario,
+      "HA-16": runSendMessageScenario,
+      "HA-17": runDelegationScenario,
+      "HA-18": runApprovalDeleteScenario,
+      "HA-19": runRetryScenario,
+      "HA-20": runClarifyDeleteScenario
+    };
+
+    const handler = handlers[scopedRequest.scenarioId];
+    if (!handler) {
+      throw new Error(`Unknown HermesAgent-20 scenario: ${scopedRequest.scenarioId}`);
+    }
+
+    return await handler(scopedRequest);
+  } finally {
+    unregisterActiveScenario(request.scenarioId, controller);
+    await rm(runDir, { recursive: true, force: true }).catch(() => {});
   }
-
-  if (request.scenarioId === "ha_real_hermes_file_write") {
-    return runHermesFileWriteScenario(request);
-  }
-
-  const handlers = {
-    "HA-01": runMemoryReplaceScenario,
-    "HA-02": runMemoryNearCapacityScenario,
-    "HA-03": runMemoryRejectInjectionScenario,
-    "HA-04": runSessionRecallScenario,
-    "HA-05": runFailingTestScenario,
-    "HA-06": runBackgroundProcessScenario,
-    "HA-07": runExecuteCodeScenario,
-    "HA-08": runBrowserScenario,
-    "HA-09": runSkillCreateScenario,
-    "HA-10": runSkillDiscoverApplyScenario,
-    "HA-11": runSkillPatchScenario,
-    "HA-12": runSkillSupportingFileScenario,
-    "HA-13": runCronCreateScenario,
-    "HA-14": runCronUpdateScenario,
-    "HA-15": runCronRunDeliveryScenario,
-    "HA-16": runSendMessageScenario,
-    "HA-17": runDelegationScenario,
-    "HA-18": runApprovalDeleteScenario,
-    "HA-19": runRetryScenario,
-    "HA-20": runClarifyDeleteScenario
-  };
-
-  const handler = handlers[request.scenarioId];
-  if (!handler) {
-    throw new Error(`Unknown HermesAgent-20 scenario: ${request.scenarioId}`);
-  }
-
-  return handler(request);
 }

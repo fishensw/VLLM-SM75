@@ -1,53 +1,126 @@
 //! Model graph orchestration (`Qwen4ExpModel`, `Qwen35Model`, `MuseGlimmerModel`) and full
 //! speculative decoding suite (`MtpDrafter`, `DFlash2Drafter`, `DSparkDrafter`) for VLLM-SM75-RT.
 
+pub mod common;
 pub mod context;
-pub mod muse_glimmer;
-pub mod qwen35;
-pub mod qwen4;
-pub mod qwen4_full;
+pub mod models;
 pub mod real_verify;
 pub mod spec;
-pub mod spec_dflash2;
-pub mod spec_gpu;
-pub mod spec_mtp;
 
+// 100% backward-compatible module facade aliases preserving all legacy import paths
+// (`context.rs`, `real_verify.rs`, `sm75-engine`, `sm75-rt`, and integration tests).
+pub use models::muse as muse_glimmer;
+pub use models::qwen38 as qwen35;
+pub use models::qwen4 as qwen4;
+pub use models::qwen4 as qwen4_full;
+pub use spec as spec_gpu;
+pub use spec as spec_mtp;
+
+/// Backward-compatible facade module preserving legacy `sm75_models::spec_dflash2::*` paths.
+pub mod spec_dflash2 {
+    pub use crate::common::gemm::*;
+    pub use crate::common::weights::*;
+    pub use crate::models::muse::adaptive_spec::*;
+    pub use crate::spec::dflash2::*;
+}
+
+pub use common::weights::DeferredSyncDrop;
 pub use context::{
     KvPoolAddrs, LayerExecRecord, ModelExecutionContext, P2pScratchBuffers, StepExecTrace,
     TpSyncState, DEFAULT_MOCK_ARENA_BYTES, DEFAULT_REAL_ARENA_BYTES, P2P_MAX_DECODE_TOKENS,
 };
-pub use muse_glimmer::{
+pub use models::muse::{
     compute_muse_tp_shard_layout, MuseGlimmerGpuRunner, MuseGlimmerModel, MuseGlimmerPackMeta,
     MuseRuntimeMeta, MuseTpShardLayout, MUSE_DFLASH2_TARGET_LAYERS,
 };
-pub use qwen35::{Qwen35Model, Qwen38FullGpuRunner, QWEN38_AUX_TARGET_LAYERS};
-pub use qwen4::{Qwen4ExpModel, QWEN4_DFLASH2_TARGET_LAYERS, QWEN4_PLE_LAYERS};
-pub use qwen4_full::{
-    is_real_safetensors_dir, Qwen4FullGpuRunner, RealPleDiskTable, QWEN4_EOS_TOKEN_ID,
+pub use models::qwen38::{Qwen35Model, Qwen38FullGpuRunner, QWEN38_AUX_TARGET_LAYERS};
+pub use models::qwen4::{
+    is_real_safetensors_dir, Qwen4ExpModel, Qwen4FullGpuRunner, Qwen4Model, RealPleDiskTable,
+    QWEN4_DFLASH2_TARGET_LAYERS, QWEN4_EOS_TOKEN_ID, QWEN4_PLE_LAYERS,
 };
 pub use real_verify::{
     try_load_aot_library, verify_real_weights_dir, KernelCheckEntry, NumericCheckStats,
     RealWeightVerifyReport,
 };
 pub use sm75_aot_sys::Sm75AotLibrary;
-pub use sm75_loader::{CheckpointKind, DetectedCheckpoint, RealCheckpointInspector};
+pub use sm75_loader::{
+    host_malloc_trim, wait_pending_pack_commits, CheckpointKind, DetectedCheckpoint,
+    RealCheckpointInspector,
+};
 pub use spec::{
     lossless_rejection_sample_step, sample_residual_distribution, DFlash2Drafter, DSparkDrafter,
-    MtpDrafter, RecurrentRollbackTracker, DFLASH2_QWEN38_MASK_TOKEN_ID,
-    DFLASH2_QWEN38_TARGET_LAYERS, DFLASH2_QWEN4_MASK_TOKEN_ID, DFLASH2_QWEN4_TARGET_LAYERS,
-    DSPARK_DEFAULT_CONFIDENCE_ALPHA, DSPARK_DEFAULT_MARKOV_RANK, DSPARK_TARGET_LAYERS,
+    MtpDrafter, Qwen4SpecDrafterGpu, RecurrentRollbackTracker, SpecRuntimeRefs,
+    DFLASH2_QWEN38_MASK_TOKEN_ID, DFLASH2_QWEN38_TARGET_LAYERS, DFLASH2_QWEN4_MASK_TOKEN_ID,
+    DFLASH2_QWEN4_TARGET_LAYERS, DSPARK_DEFAULT_CONFIDENCE_ALPHA, DSPARK_DEFAULT_MARKOV_RANK,
+    DSPARK_TARGET_LAYERS,
 };
-pub use spec_gpu::{Qwen4SpecDrafterGpu, SpecRuntimeRefs};
 
 use sm75_core::{
     ModelArch, ModelForward, QuantScheme, Result, Sm75Config, SpecDrafter, SpecMode,
 };
 use sm75_cuda::CudaRuntime;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const SUPPORTED_ARCH_COUNT: usize = 3;
 pub const SUPPORTED_REAL_MODEL_COUNT: usize = 5;
+
+/// Per-model structured load stage timings propagated through [`LoadedRealModel`] (Contract C-501).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelLoadTiming {
+    /// Load source identifier (`"pack_v2"` or `"safetensors"`).
+    pub load_source: String,
+    /// Pack hydration or Safetensors I/O duration in milliseconds.
+    pub pack_or_io_ms: f64,
+    /// Host-to-device upload, quantization, and NVFP4 repack duration in milliseconds.
+    pub h2d_quant_ms: f64,
+    /// KV cache + recurrent pool allocation duration in milliseconds.
+    pub kv_alloc_ms: f64,
+}
+
+#[derive(Debug, Default)]
+struct StartupModelTimingStore {
+    ple_ram_ms: f64,
+    rank0_timing: Option<ModelLoadTiming>,
+}
+
+static STARTUP_MODEL_TIMINGS: OnceLock<Mutex<StartupModelTimingStore>> = OnceLock::new();
+
+fn startup_model_timing_store() -> &'static Mutex<StartupModelTimingStore> {
+    STARTUP_MODEL_TIMINGS.get_or_init(|| Mutex::new(StartupModelTimingStore::default()))
+}
+
+/// Reset process-level startup load timing accumulator before a fresh engine start.
+pub fn reset_startup_model_timings() {
+    if let Ok(mut guard) = startup_model_timing_store().lock() {
+        guard.ple_ram_ms = 0.0;
+        guard.rank0_timing = None;
+    }
+}
+
+/// Record Layer-1 PLE/Engram RAM load duration (milliseconds).
+pub fn record_ple_ram_ms(ms: f64) {
+    if ms.is_finite() && ms >= 0.0 {
+        if let Ok(mut guard) = startup_model_timing_store().lock() {
+            guard.ple_ram_ms = guard.ple_ram_ms.max(ms);
+        }
+    }
+}
+
+/// Record rank-0 model runner load stage timings for startup telemetry consolidation.
+pub fn record_rank0_model_load_timing(timing: &ModelLoadTiming) {
+    if let Ok(mut guard) = startup_model_timing_store().lock() {
+        guard.rank0_timing = Some(timing.clone());
+    }
+}
+
+/// Read the most recent `(ple_ram_ms, Option<ModelLoadTiming>)` recorded during startup.
+pub fn last_startup_model_timings() -> (f64, Option<ModelLoadTiming>) {
+    startup_model_timing_store()
+        .lock()
+        .map(|g| (g.ple_ram_ms, g.rank0_timing.clone()))
+        .unwrap_or((0.0, None))
+}
 
 /// Apply autoregressive 3D MRoPE decode offset (`mrope_position_delta`) to a linear token
 /// position for RoPE kernels ONLY.
@@ -60,12 +133,62 @@ pub fn rope_pos_with_delta(pos: i32, mrope_position_delta: i32) -> i32 {
     ((pos as i64) + (mrope_position_delta as i64)).clamp(0, i32::MAX as i64) as i32
 }
 
-/// Loaded real-weight GPU model runner paired with its allocated VRAM ledger.
+/// Test-visible facade forwarding PR #22's `models::qwen38::config::q38_dense_table_start`
+/// helper for integration tests without altering `models/qwen38/config.rs` visibility.
+#[doc(hidden)]
+#[inline]
+pub fn q38_dense_table_start(slots: &[i32]) -> Option<usize> {
+    crate::models::qwen38::config::q38_dense_table_start(slots)
+}
+
+/// Loaded real-weight GPU model runner paired with its allocated VRAM ledger and load timings.
 pub struct LoadedRealModel {
     pub model: Box<dyn ModelForward>,
     pub allocated_kv_blocks: u64,
+    pub allocated_swa_ckpt_slots: Option<usize>,
     pub weights_vram_bytes: u64,
     pub kv_vram_bytes: u64,
+    pub load_source: String,
+    pub pack_or_io_ms: f64,
+    pub h2d_quant_ms: f64,
+    pub kv_alloc_ms: f64,
+}
+
+impl LoadedRealModel {
+    #[inline]
+    pub fn allocated_swa_ckpt_slots(&self) -> Option<usize> {
+        self.allocated_swa_ckpt_slots
+    }
+
+    #[inline]
+    pub fn load_source(&self) -> &str {
+        &self.load_source
+    }
+
+    #[inline]
+    pub fn pack_or_io_ms(&self) -> f64 {
+        self.pack_or_io_ms
+    }
+
+    #[inline]
+    pub fn h2d_quant_ms(&self) -> f64 {
+        self.h2d_quant_ms
+    }
+
+    #[inline]
+    pub fn kv_alloc_ms(&self) -> f64 {
+        self.kv_alloc_ms
+    }
+
+    #[inline]
+    pub fn load_timing(&self) -> ModelLoadTiming {
+        ModelLoadTiming {
+            load_source: self.load_source.clone(),
+            pack_or_io_ms: self.pack_or_io_ms,
+            h2d_quant_ms: self.h2d_quant_ms,
+            kv_alloc_ms: self.kv_alloc_ms,
+        }
+    }
 }
 
 impl std::fmt::Debug for LoadedRealModel {
@@ -73,8 +196,13 @@ impl std::fmt::Debug for LoadedRealModel {
         f.debug_struct("LoadedRealModel")
             .field("arch", &self.model.geometry().arch)
             .field("allocated_kv_blocks", &self.allocated_kv_blocks)
+            .field("allocated_swa_ckpt_slots", &self.allocated_swa_ckpt_slots)
             .field("weights_vram_bytes", &self.weights_vram_bytes)
             .field("kv_vram_bytes", &self.kv_vram_bytes)
+            .field("load_source", &self.load_source)
+            .field("pack_or_io_ms", &self.pack_or_io_ms)
+            .field("h2d_quant_ms", &self.h2d_quant_ms)
+            .field("kv_alloc_ms", &self.kv_alloc_ms)
             .finish()
     }
 }
@@ -153,11 +281,17 @@ pub fn build_real_model(ctx: ModelExecutionContext) -> Result<LoadedRealModel> {
             let allocated_kv_blocks = runner.allocated_kv_blocks();
             let weights_vram_bytes = runner.weights_vram_bytes();
             let kv_vram_bytes = runner.kv_vram_bytes();
+            let timing = runner.load_timing().clone();
             Ok(LoadedRealModel {
                 model: Box::new(runner),
                 allocated_kv_blocks,
+                allocated_swa_ckpt_slots: None,
                 weights_vram_bytes,
                 kv_vram_bytes,
+                load_source: timing.load_source,
+                pack_or_io_ms: timing.pack_or_io_ms,
+                h2d_quant_ms: timing.h2d_quant_ms,
+                kv_alloc_ms: timing.kv_alloc_ms,
             })
         }
         ModelArch::Qwen38Dense27B => {
@@ -165,23 +299,36 @@ pub fn build_real_model(ctx: ModelExecutionContext) -> Result<LoadedRealModel> {
             let allocated_kv_blocks = runner.allocated_kv_blocks();
             let weights_vram_bytes = runner.weights_vram_bytes();
             let kv_vram_bytes = runner.kv_vram_bytes();
+            let timing = runner.load_timing().clone();
             Ok(LoadedRealModel {
                 model: Box::new(runner),
                 allocated_kv_blocks,
+                allocated_swa_ckpt_slots: None,
                 weights_vram_bytes,
                 kv_vram_bytes,
+                load_source: timing.load_source,
+                pack_or_io_ms: timing.pack_or_io_ms,
+                h2d_quant_ms: timing.h2d_quant_ms,
+                kv_alloc_ms: timing.kv_alloc_ms,
             })
         }
         ModelArch::MuseGlimmer15_30B => {
             let runner = MuseGlimmerGpuRunner::load_from_checkpoint(ctx)?;
             let allocated_kv_blocks = runner.allocated_kv_blocks();
+            let allocated_swa_ckpt_slots = Some(runner.allocated_swa_ckpt_slots() as usize);
             let weights_vram_bytes = runner.weights_vram_bytes();
             let kv_vram_bytes = runner.kv_vram_bytes();
+            let timing = runner.load_timing().clone();
             Ok(LoadedRealModel {
                 model: Box::new(runner),
                 allocated_kv_blocks,
+                allocated_swa_ckpt_slots,
                 weights_vram_bytes,
                 kv_vram_bytes,
+                load_source: timing.load_source,
+                pack_or_io_ms: timing.pack_or_io_ms,
+                h2d_quant_ms: timing.h2d_quant_ms,
+                kv_alloc_ms: timing.kv_alloc_ms,
             })
         }
     }

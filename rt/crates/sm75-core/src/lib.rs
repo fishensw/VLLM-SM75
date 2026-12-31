@@ -1,26 +1,48 @@
+#![recursion_limit = "256"]
+
 pub mod config;
 pub mod error;
+pub mod hw;
 pub mod kv;
 pub mod metrics;
 pub mod step;
 pub mod traits;
+pub mod tuning;
 
 pub use config::{
-    parse_lm_head_certify_env, parse_vision_env, DenseQuantMode, KvCacheDType, LayerAttnKind,
-    LmHeadQuantMode, ModelArch, ModelGeometry, ParallelTopology, QuantScheme, Sm75Config,
-    SpecMode, VisionGeometry, DEFAULT_INT8_SQNR_MIN_DB, DEFAULT_LM_HEAD_CERTIFY_QPN4,
-    DEFAULT_PREFILL_STALL_BUDGET_MS, DEFAULT_PURE_PHASE_INTERLEAVE, DEFAULT_VISION_ENABLED,
-    MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP,
+    parse_lm_head_certify_env, parse_vision_env, resolve_auto_kv_offload_gib,
+    resolve_pack_cache_quota_bytes, DenseQuantMode, DpKvP2pMode, KvCacheDType, KvOffloadMode,
+    LayerAttnKind, LmHeadQuantMode, ModelArch, ModelGeometry, PackCacheQuotaMode,
+    ParallelTopology, QuantScheme, Sm75Config, SpecMode, VisionGeometry,
+    AUTO_KV_COLLECTIVES_RESERVE_BYTES, AUTO_KV_OS_RESERVE_BYTES,
+    DEFAULT_AUTO_PACK_CACHE_MAX_BYTES, DEFAULT_INT8_SQNR_MIN_DB, DEFAULT_LM_HEAD_CERTIFY_QPN4,
+    DEFAULT_MUSE_RADIX_SLOTS, DEFAULT_PREFILL_STALL_BUDGET_MS, DEFAULT_PURE_PHASE_INTERLEAVE,
+    DEFAULT_VISION_ENABLED, MAX_MUSE_RADIX_SLOTS, MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP,
 };
 pub use error::{Result, Sm75Error};
+pub use hw::{
+    detect_host_ram_gib, estimate_runtime_vram_overhead_bytes, max_dcp_for_tp_raw,
+    probe_dev_shm_available_bytes, probe_dev_shm_bytes, read_pci_bdf_numa_node, CgroupMemoryInfo,
+    GpuDeviceTopology, HostLimitsInfo, HostTopology, NcclEnvRecommendation, TopologyRecommendation,
+};
 pub use kv::{KvPoolKind, KvPoolStats};
-pub use metrics::{EngineMetrics, L2StateMetrics, PackCacheStatus, SpecAccounting, SpecDecodeSnapshot};
+pub use metrics::{
+    EngineMetrics, L2StateMetrics, PackCacheStatus, SpecAccounting, SpecDecodeSnapshot,
+    TieredKvMetricsSnapshot,
+};
 pub use step::{
     DecodedImage, DraftProposal, GrammarMaskHook, KvBlockDmaOp, KvDmaDirection, Pool3OpKind,
     RequestId, SamplingParams, SeqId, SeqSpecMeta, SequenceStep, StepPlan, TokenDelta,
-    TokenLogprobEntry, VerifyResult, VisionBatch, DEFAULT_PLE_PAD_TOKEN_ID,
+    TokenLogprobEntry, VerifyResult, VisionBatch, DEFAULT_PLE_PAD_TOKEN_ID, PENALTY_PREFIX_CAP,
+    QWEN4_PENALTY_CAP,
 };
 pub use traits::{EngineHandle, ForwardOutput, ModelForward, SpecDrafter, VisionEncoder};
+pub use tuning::{
+    AutoBool, AutoU32, AutoUsize, CliEmitMode, DebugEnvOverride, DebugOverrides,
+    DualFp16ResolvedMode, EffectiveRuntimeConfig, HardwareTopologyProfile, NamedPreset,
+    P2pDmaModePolicy, PackCacheMode, ParamSource, PleRamMode, PrefillArRouteMode, ResolvedParam,
+    RtTuningConfig, VisionMode, SCHEMA_HASH,
+};
 
 #[cfg(test)]
 mod tests {

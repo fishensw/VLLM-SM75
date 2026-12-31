@@ -8,7 +8,9 @@ pub mod scheduler;
 
 pub use dp_router::{
     parse_max_queued_token_imbalance_env, parse_max_queued_token_imbalance_env_value,
-    DpIslandRouter, IslandState, RouteDecision, DEFAULT_MAX_QUEUED_TOKEN_IMBALANCE,
+    CostModelParams, DpIslandRouter, DpRouteDecision, DpRouterSnapshot, IslandState,
+    IslandTelemetrySnapshot, P2pLinkClass, PeerHint, RouteDecision, RouteReason,
+    DEFAULT_MAX_QUEUED_TOKEN_IMBALANCE,
 };
 pub use policy::{
     AdmissionWatermark, PhaseSchedulerPolicy, PrefillCoalesceConfig, PrefillCoalesceDecision,
@@ -19,8 +21,9 @@ pub use policy::{
     SJF_FAST_LANE_TOKENS,
 };
 pub use scheduler::{
-    compute_mtp_offset_block_hashes, ContinuousBatchScheduler, ExecutionPlan, IncomingRequest,
-    ScheduleOutput, SeqStepOutcome, MAX_BATCH_SEQS,
+    compute_mtp_offset_block_hashes, CompletedKvLoad, ContinuousBatchScheduler, ExecutionPlan,
+    IncomingRequest, KvLoadTicketId, KvLoadTier, RequestKvLoadState, ScheduleOutput,
+    SeqStepOutcome, MAX_BATCH_SEQS,
 };
 
 #[cfg(test)]

@@ -404,8 +404,15 @@ impl BlobRef {
     }
 }
 
+/// Default self-describing Pool-2 QSA Indexer dtype tag for legacy & FP16 manifests.
+pub const DEFAULT_QWEN4_POOL2_DTYPE: &str = "fp16";
+
+fn default_qwen4_pool2_dtype() -> String {
+    DEFAULT_QWEN4_POOL2_DTYPE.to_string()
+}
+
 /// Qwen4 4-pool checkpoint payload descriptor.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Qwen4PayloadManifest {
     /// Pool 1: QSA K/V pages.
     #[serde(default)]
@@ -422,6 +429,22 @@ pub struct Qwen4PayloadManifest {
     /// Pool 4: PLE dilated conv1d state snapshots.
     #[serde(default)]
     pub pool4_ple_conv: Vec<BlobRef>,
+    /// Self-describing Pool-2 format tag (`"fp16"` for legacy/FP16, `"int8_soa132"` for INT8 SoA).
+    #[serde(default = "default_qwen4_pool2_dtype")]
+    pub pool2_dtype: String,
+}
+
+impl Default for Qwen4PayloadManifest {
+    fn default() -> Self {
+        Self {
+            pool1_qsa_kv: Vec::new(),
+            pool2_indexer_k: Vec::new(),
+            pool3_gdn_ssm: Vec::new(),
+            pool3_gdn_conv: Vec::new(),
+            pool4_ple_conv: Vec::new(),
+            pool2_dtype: default_qwen4_pool2_dtype(),
+        }
+    }
 }
 
 impl Qwen4PayloadManifest {
@@ -520,12 +543,79 @@ impl MuseGlimmerPayloadManifest {
     }
 }
 
-/// Model-typed checkpoint payload descriptor covering both Qwen4 and Muse-Glimmer.
+/// Architecture-agnostic unified V5 SSD payload manifest (Qwen4, Qwen3.8, Muse-Glimmer, and
+/// optional DFlash2 draft ring) while keeping `K_FORMAT_VERSION == 1` 100% backward compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridTierPayloadManifest {
+    #[serde(default)]
+    pub arch_tag: String,
+    #[serde(default)]
+    pub pool1_kv: Vec<BlobRef>,
+    #[serde(default)]
+    pub pool2_indexer_k: Vec<BlobRef>,
+    #[serde(default = "default_qwen4_pool2_dtype")]
+    pub pool2_dtype: String,
+    #[serde(default)]
+    pub state_primary: Vec<BlobRef>,
+    #[serde(default)]
+    pub state_secondary: Vec<BlobRef>,
+    #[serde(default)]
+    pub state_aux: Vec<BlobRef>,
+    #[serde(default)]
+    pub draft_ring: Vec<BlobRef>,
+    #[serde(default)]
+    pub swa_ring_pos: u64,
+    #[serde(default)]
+    pub replica_group_id: u32,
+    #[serde(default = "default_true_bool")]
+    pub replica_is_leader: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+impl Default for HybridTierPayloadManifest {
+    fn default() -> Self {
+        Self {
+            arch_tag: String::new(),
+            pool1_kv: Vec::new(),
+            pool2_indexer_k: Vec::new(),
+            pool2_dtype: default_qwen4_pool2_dtype(),
+            state_primary: Vec::new(),
+            state_secondary: Vec::new(),
+            state_aux: Vec::new(),
+            draft_ring: Vec::new(),
+            swa_ring_pos: 0,
+            replica_group_id: 0,
+            replica_is_leader: true,
+        }
+    }
+}
+
+impl HybridTierPayloadManifest {
+    pub fn collect_refs(&self, out: &mut Vec<BlobRef>) {
+        out.extend(self.pool1_kv.iter().cloned());
+        out.extend(self.pool2_indexer_k.iter().cloned());
+        out.extend(self.state_primary.iter().cloned());
+        out.extend(self.state_secondary.iter().cloned());
+        out.extend(self.state_aux.iter().cloned());
+        out.extend(self.draft_ring.iter().cloned());
+    }
+
+    #[inline]
+    pub fn should_write_to_ssd(&self) -> bool {
+        self.replica_is_leader
+    }
+}
+
+/// Model-typed checkpoint payload descriptor covering Qwen4, Muse-Glimmer, and unified Hybrid tiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "arch", rename_all = "snake_case")]
 pub enum ModelPayloadManifest {
     Qwen4(Qwen4PayloadManifest),
     MuseGlimmer(MuseGlimmerPayloadManifest),
+    Hybrid(HybridTierPayloadManifest),
 }
 
 impl ModelPayloadManifest {
@@ -533,12 +623,17 @@ impl ModelPayloadManifest {
         match self {
             Self::Qwen4(q) => q.collect_refs(out),
             Self::MuseGlimmer(m) => m.collect_refs(out),
+            Self::Hybrid(h) => h.collect_refs(out),
         }
     }
 
-    /// Returns `true` when this payload represents a non-leader Muse replica rank.
+    /// Returns `true` when this payload represents a non-leader replica rank.
     pub fn should_skip_non_leader(&self) -> bool {
-        matches!(self, Self::MuseGlimmer(m) if !m.should_write_to_ssd())
+        match self {
+            Self::MuseGlimmer(m) => !m.should_write_to_ssd(),
+            Self::Hybrid(h) => !h.should_write_to_ssd(),
+            Self::Qwen4(_) => false,
+        }
     }
 }
 
@@ -2860,12 +2955,27 @@ impl V5DiskPrefixStore {
 
     /// Synchronously commit a checkpoint durably to disk using V5 crash-safe ordering:
     /// data chunk + `fdatasync` -> ping-pong header + `fdatasync` -> parent dir `fsync` (if fresh).
-    /// Non-leader Muse-Glimmer ranks return `skipped_non_leader = true` without touching SSD.
+    /// Non-leader replica ranks return `skipped_non_leader = true` without touching SSD.
     pub fn commit_sync(
         &self,
         writer_id: u64,
         manifest: DiskCheckpointManifest,
         staged: &[(String, Vec<u8>)],
+    ) -> Result<CommitOutcome> {
+        let slices: Vec<(String, &[u8])> = staged
+            .iter()
+            .map(|(d, b)| (d.clone(), b.as_slice()))
+            .collect();
+        self.commit_sync_slices(writer_id, manifest, &slices)
+    }
+
+    /// Zero-copy slice variant of [`commit_sync`] reading directly from caller-pinned `ClassB`
+    /// `L2StagingLease` slices with ZERO `.to_vec()` heap copies while preserving `K_FORMAT_VERSION == 1`.
+    pub fn commit_sync_slices(
+        &self,
+        writer_id: u64,
+        manifest: DiskCheckpointManifest,
+        staged: &[(String, &[u8])],
     ) -> Result<CommitOutcome> {
         if manifest.should_skip_non_leader() {
             self.state.lock().counters.skipped_non_leader += 1;
@@ -2900,7 +3010,7 @@ impl V5DiskPrefixStore {
 
         let mut staged_map: AHashMap<&str, &[u8]> = AHashMap::with_capacity(staged.len());
         for (digest, bytes) in staged {
-            staged_map.insert(digest.as_str(), bytes.as_slice());
+            staged_map.insert(digest.as_str(), *bytes);
         }
 
         // `m` = first KV bundle carrying any staged ref; every bundle in `m..` must be fully staged.
@@ -4469,6 +4579,7 @@ mod tests {
                 pool3_gdn_ssm: vec![r2.clone()],
                 pool3_gdn_conv: Vec::new(),
                 pool4_ple_conv: Vec::new(),
+                ..Default::default()
             })),
             created_ns: 0,
         };

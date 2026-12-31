@@ -1,9 +1,12 @@
 //! OpenAI `/v1/responses` SSE event streaming state machine.
 //!
 //! Emits the full Responses API SSE lifecycle (`response.created`, `response.in_progress`,
-//! `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`,
-//! `response.output_text.done`, `response.function_call_arguments.delta`,
-//! `response.function_call_arguments.done`, `response.output_item.done`, `response.completed`)
+//! `response.output_item.added`, `response.reasoning_summary_part.added`,
+//! `response.reasoning_summary_text.delta`, `response.reasoning_summary_text.done`,
+//! `response.reasoning_summary_part.done`, `response.content_part.added`,
+//! `response.output_text.delta`, `response.output_text.done`,
+//! `response.function_call_arguments.delta`, `response.function_call_arguments.done`,
+//! `response.output_item.done`, `response.completed`)
 //! with monotonically increasing `sequence_number`.
 //!
 //! Strictly follows W1-H2 honest EOF/abort semantics: premature EOF, engine errors, or
@@ -22,6 +25,7 @@ use axum::response::sse::Event;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sm75_core::TokenDelta;
+use sm75_tokenizer::parser::ToolCallParserOptions;
 use sm75_tokenizer::{ChatMessage, ChatToolCall, ParserKind, Sm75Tokenizer, StreamOutputParser, ToolDefinition};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -71,10 +75,12 @@ pub(crate) struct ResponsesSseStreamCtx {
     pub store_enabled: bool,
     pub history_turns: Vec<ChatMessage>,
     pub prompt_tokens_est: u32,
+    pub enable_thinking: bool,
     pub prompt_opened_think: bool,
     pub initial_muse_content: bool,
     pub tools: Vec<ToolDefinition>,
     pub parser_kind: ParserKind,
+    pub toolcall_options: ToolCallParserOptions,
     pub tokenizer: Arc<Sm75Tokenizer>,
     pub executor: Arc<dyn RequestExecutor>,
     pub responses_store: Arc<ResponsesStore>,
@@ -165,13 +171,42 @@ async fn close_open_reasoning(
     let Some(rs) = open.take() else {
         return true;
     };
+    let summary_part = json!({
+        "type": "summary_text",
+        "text": rs.text,
+    });
+    if !emitter
+        .emit(
+            "response.reasoning_summary_text.done",
+            json!({
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "text": rs.text,
+            }),
+        )
+        .await
+    {
+        return false;
+    }
+    if !emitter
+        .emit(
+            "response.reasoning_summary_part.done",
+            json!({
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "part": summary_part.clone(),
+            }),
+        )
+        .await
+    {
+        return false;
+    }
     let done_item = json!({
         "id": rs.item_id,
         "type": "reasoning",
-        "summary": [{
-            "type": "summary_text",
-            "text": rs.text,
-        }],
+        "summary": [summary_part],
     });
     if !emitter
         .emit(
@@ -231,10 +266,16 @@ pub(crate) async fn drive_responses_sse(
 ) {
     let sp = ctx.tokenizer.special_tokens();
     let mut inc = ctx.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(ctx.parser_kind, ctx.tools.clone())
-        .with_tool_parsing(!ctx.tools.is_empty())
-        .with_initial_thinking(ctx.prompt_opened_think)
-        .with_call_id_prefix(ctx.call_prefix.clone());
+    let mut parser = StreamOutputParser::new_with_options(
+        ctx.parser_kind,
+        ctx.tools.clone(),
+        ctx.toolcall_options,
+    )
+    .with_special_tokens(sp)
+    .with_thinking_parsing(ctx.enable_thinking || ctx.prompt_opened_think)
+    .with_tool_parsing(!ctx.tools.is_empty())
+    .with_initial_thinking(ctx.prompt_opened_think)
+    .with_call_id_prefix(ctx.call_prefix.clone());
     if ctx.initial_muse_content {
         parser = parser.with_initial_muse_content(true);
     }
@@ -298,14 +339,14 @@ pub(crate) async fn drive_responses_sse(
         completion_tokens = td.completion_tokens;
         cached_tokens = td.cached_tokens;
 
-        let mut text_chunk = String::new();
+        let mut parsed = sm75_tokenizer::ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
 
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             // Never flush buffered content or synthesize response.completed after abnormal termination.
@@ -314,7 +355,7 @@ pub(crate) async fn drive_responses_sse(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                merge_parsed_delta(&mut parsed, parser.feed(&tail_str));
+                merge_parsed_delta(&mut parsed, parser.push_text(&tail_str));
             }
             merge_parsed_delta(&mut parsed, parser.finish());
         }
@@ -350,6 +391,25 @@ pub(crate) async fn drive_responses_sse(
                     ctx.executor.cancel(&ctx.response_id);
                     return;
                 }
+                if !emitter
+                    .emit(
+                        "response.reasoning_summary_part.added",
+                        json!({
+                            "item_id": item_id,
+                            "output_index": out_idx,
+                            "summary_index": 0,
+                            "part": {
+                                "type": "summary_text",
+                                "text": "",
+                            },
+                        }),
+                    )
+                    .await
+                {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.response_id);
+                    return;
+                }
                 open_reasoning = Some(OpenReasoningItem {
                     item_id,
                     output_index: out_idx,
@@ -359,6 +419,22 @@ pub(crate) async fn drive_responses_sse(
             acc_reasoning.push_str(&reasoning);
             if let Some(rs) = open_reasoning.as_mut() {
                 rs.text.push_str(&reasoning);
+                if !emitter
+                    .emit(
+                        "response.reasoning_summary_text.delta",
+                        json!({
+                            "item_id": rs.item_id,
+                            "output_index": rs.output_index,
+                            "summary_index": 0,
+                            "delta": reasoning,
+                        }),
+                    )
+                    .await
+                {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.response_id);
+                    return;
+                }
             }
         }
 
@@ -662,10 +738,12 @@ mod tests {
             store_enabled,
             history_turns: vec![ChatMessage::user("hi")],
             prompt_tokens_est: 12,
+            enable_thinking: prompt_opened_think,
             prompt_opened_think,
             initial_muse_content: false,
             tools: Vec::new(),
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(tok),
             executor: exec,
             responses_store: store,
@@ -713,6 +791,10 @@ mod tests {
             "response.created",
             "response.in_progress",
             "response.output_item.added",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_summary_part.done",
             "response.content_part.added",
             "response.output_text.delta",
             "response.output_text.done",
@@ -937,10 +1019,12 @@ mod tests {
             store_enabled: true,
             history_turns: vec![ChatMessage::user("hi")],
             prompt_tokens_est: 1024,
+            enable_thinking: false,
             prompt_opened_think: false,
             initial_muse_content: false,
             tools: Vec::new(),
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec,
             responses_store: Arc::clone(&store),
@@ -994,6 +1078,7 @@ mod tests {
             store_enabled: true,
             history_turns: vec![ChatMessage::user("check file")],
             prompt_tokens_est: 10,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             tools: vec![sm75_tokenizer::ToolDefinition::function(
@@ -1002,6 +1087,7 @@ mod tests {
                 json!({"type": "object", "properties": {"path": {"type": "string"}}}),
             )],
             parser_kind: ParserKind::MuseGlimmer,
+            toolcall_options: ToolCallParserOptions::default(),
             tokenizer: Arc::clone(&tok),
             executor: exec,
             responses_store: Arc::clone(&store),
@@ -1052,5 +1138,62 @@ mod tests {
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[1].reasoning_content.as_deref(), Some("Plan read."));
         assert_eq!(hist[1].tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn responses_sse_streams_reasoning_summary_events_in_order() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let store = Arc::new(ResponsesStore::new());
+        let ctx = make_ctx(&tok, Arc::clone(&store), true, true);
+        let telemetry =
+            RequestTelemetryObserver::with_submitted_at(ctx.executor.metrics(), Instant::now(), 12);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+
+        for (chunk, finished, reason, comp) in [
+            ("step one ", false, None, 9),
+            ("step two</think>Final answer.", true, Some("stop".to_string()), 30),
+        ] {
+            tx.send(TokenDelta {
+                seq_id: 7,
+                request_id: "resp_test".to_string(),
+                token_ids: tok.encode(chunk, true),
+                finished,
+                finish_reason: reason,
+                prompt_tokens: 12,
+                completion_tokens: comp,
+                cached_tokens: 0,
+                token_logprobs: Vec::new(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        drive_responses_sse(ctx, rx, sse_tx, telemetry).await;
+        let dumped = drain_events(sse_rx).await;
+
+        let pos_part_added = dumped
+            .find("response.reasoning_summary_part.added")
+            .expect("missing response.reasoning_summary_part.added");
+        let pos_delta_1 = dumped
+            .find("response.reasoning_summary_text.delta")
+            .expect("missing response.reasoning_summary_text.delta");
+        let pos_text_done = dumped
+            .find("response.reasoning_summary_text.done")
+            .expect("missing response.reasoning_summary_text.done");
+        let pos_part_done = dumped
+            .find("response.reasoning_summary_part.done")
+            .expect("missing response.reasoning_summary_part.done");
+        let pos_msg_delta = dumped
+            .find("response.output_text.delta")
+            .expect("missing response.output_text.delta");
+        assert!(pos_part_added < pos_delta_1);
+        assert!(pos_delta_1 < pos_text_done);
+        assert!(pos_text_done < pos_part_done);
+        assert!(pos_part_done < pos_msg_delta);
+        assert!(dumped.contains("step one "));
+        assert!(dumped.contains("step two"));
+        assert!(dumped.contains("step one step two"));
+        assert!(dumped.contains("Final answer."));
     }
 }

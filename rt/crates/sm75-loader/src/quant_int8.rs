@@ -142,27 +142,46 @@ pub fn humming_bs_perm(row: usize) -> usize {
     (row & !63) | ((row & 7) << 3) | ((row >> 3) & 7)
 }
 
+/// Compile-time 256-entry IEEE / OCP FP8 E4M3FN -> FP32 IEEE-754 bit-pattern LUT
+/// (1 KiB L1-resident table: 1-cycle branchless decode, 100% bit-exact including `-0.0`,
+/// all subnormals, and `NaN` for `0x7F`/`0xFF`).
+const fn build_fp8_e4m3fn_bits_lut() -> [u32; 256] {
+    let mut lut = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let bits = i as u8;
+        let sign_bit = ((bits as u32) & 0x80) << 24;
+        let exp = (bits >> 3) & 0x0F;
+        let mant = bits & 0x07;
+        lut[i] = if exp == 0x0F && mant == 0x07 {
+            0x7FC0_0000u32
+        } else if exp == 0 {
+            match mant {
+                0 => sign_bit,
+                1 => sign_bit | (118u32 << 23),
+                2 => sign_bit | (119u32 << 23),
+                3 => sign_bit | (119u32 << 23) | 0x0040_0000,
+                4 => sign_bit | (120u32 << 23),
+                5 => sign_bit | (120u32 << 23) | 0x0020_0000,
+                6 => sign_bit | (120u32 << 23) | 0x0040_0000,
+                _ => sign_bit | (120u32 << 23) | 0x0060_0000,
+            }
+        } else {
+            let f32_exp = (exp as u32) + 120;
+            let f32_mant = (mant as u32) << 20;
+            sign_bit | (f32_exp << 23) | f32_mant
+        };
+        i += 1;
+    }
+    lut
+}
+
+const FP8_E4M3FN_BITS_LUT: [u32; 256] = build_fp8_e4m3fn_bits_lut();
+
 /// Exact IEEE / OCP FP8 E4M3FN -> FP32 decoding (finite max `448.0`, `0x7F`/`0xFF` -> `NaN`).
-#[inline]
+#[inline(always)]
 pub fn fp8_e4m3fn_to_f32(bits: u8) -> f32 {
-    let sign_bit = ((bits as u32) & 0x80) << 24;
-    let exp = (bits >> 3) & 0x0F;
-    let mant = bits & 0x07;
-    if exp == 0x0F && mant == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign_bit);
-        }
-        // Subnormal: (-1)^sign * mant * 2^-9 (1/512 is exact in IEEE-754 f32).
-        let mag = (mant as f32) * (1.0f32 / 512.0f32);
-        return if sign_bit != 0 { -mag } else { mag };
-    }
-    // Normal: bias shift 127 - 7 = 120.
-    let f32_exp = (exp as u32) + 120;
-    let f32_mant = (mant as u32) << 20;
-    f32::from_bits(sign_bit | (f32_exp << 23) | f32_mant)
+    f32::from_bits(FP8_E4M3FN_BITS_LUT[bits as usize])
 }
 
 /// Returns `true` if `name` refers to an `lm_head` tensor (governed by `--lm-head-quant`).
@@ -1258,10 +1277,222 @@ pub fn quantize_raw_with_sqnr_gate(
     Ok((outcome, audit))
 }
 
+#[inline]
+fn finalize_group_stats(stats: GroupStats, sqnr_min_db: f32) -> (f32, f32, bool) {
+    if stats.has_non_finite || !stats.signal_sum.is_finite() || !stats.noise_sum.is_finite() {
+        (f32::NEG_INFINITY, f32::INFINITY, false)
+    } else if stats.signal_sum == 0.0 || stats.noise_sum == 0.0 {
+        (f32::INFINITY, stats.max_abs_err, f32::INFINITY >= sqnr_min_db)
+    } else {
+        let sqnr = (10.0 * (stats.signal_sum / stats.noise_sum).log10()) as f32;
+        (sqnr, stats.max_abs_err, sqnr >= sqnr_min_db)
+    }
+}
+
+/// Zero-alloc serial FP8 E4M3FN -> Humming flat INT8 Group128 quantizer writing directly
+/// into caller-provided `q_dst` (`[K/16, N, 16]`) and `s_dst` (`[K/128, N]`) slices.
+/// Eliminates nested Rayon overhead, temporary `Vec` allocs, and redundant `copy_from_slice`
+/// when called inside an outer expert-level parallel loop.
+#[allow(clippy::too_many_arguments)]
+fn quantize_fp8_tensor_serial_into(
+    src_fp8_e4m3: &[u8],
+    scale_bytes: &[u8],
+    scale_dtype: SafeDType,
+    scale_shape: &[usize],
+    n: usize,
+    k: usize,
+    default_block: (usize, usize),
+    use_bs_humming: bool,
+    sqnr_min_db: f32,
+    label: &str,
+    q_dst: &mut [i8],
+    s_dst: &mut [f32],
+) -> Result<(f32, f32, bool)> {
+    validate_nk(n, k, src_fp8_e4m3.len(), label)?;
+    let scale_elem_bytes = match scale_dtype {
+        SafeDType::F32 => 4usize,
+        SafeDType::BF16 | SafeDType::F16 => 2usize,
+        SafeDType::F8E4M3 => 1usize,
+        other => {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "{label}: unsupported scale dtype {other:?} (expected F32/BF16/F16/F8E4M3)"
+            )));
+        }
+    };
+    if scale_bytes.len() % scale_elem_bytes != 0 {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "{label}: scale byte length {} not divisible by {scale_elem_bytes}",
+            scale_bytes.len()
+        )));
+    }
+    let scale_len = scale_bytes.len() / scale_elem_bytes;
+    let (block_n, block_k) =
+        resolve_fp8_scale_block_dims(n, k, scale_shape, scale_len, default_block, label)?;
+    if block_n == 0 || block_k == 0 {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "{label}: invalid block size [block_n={block_n}, block_k={block_k}]"
+        )));
+    }
+    let scale_n = n.div_ceil(block_n);
+    let scale_k = k.div_ceil(block_k);
+    let expected_scales = scale_n.checked_mul(scale_k).ok_or_else(|| {
+        Sm75Error::InvalidConfig(format!("{label}: scale grid overflows usize"))
+    })?;
+    if scale_len != expected_scales {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "{label}: w_scale_inv length mismatch: expected {expected_scales} ([{scale_n}, {scale_k}]), got {scale_len}"
+        )));
+    }
+
+    // Decode scales onto the stack for standard <= 256-block experts (64 scales for Qwen4-FP8 -> 0 heap allocs!).
+    const STACK_SCALE_CAP: usize = 256;
+    let mut stack_scales = [0.0f32; STACK_SCALE_CAP];
+    let mut heap_scales = Vec::new();
+    let scales: &[f32] = if scale_len <= STACK_SCALE_CAP {
+        let dst = &mut stack_scales[..scale_len];
+        match scale_dtype {
+            SafeDType::F32 => {
+                for (d, c) in dst.iter_mut().zip(scale_bytes.chunks_exact(4)) {
+                    *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            SafeDType::BF16 => {
+                for (d, c) in dst.iter_mut().zip(scale_bytes.chunks_exact(2)) {
+                    *d = bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+            SafeDType::F16 => {
+                for (d, c) in dst.iter_mut().zip(scale_bytes.chunks_exact(2)) {
+                    *d = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+            SafeDType::F8E4M3 => {
+                for (d, &b) in dst.iter_mut().zip(scale_bytes.iter()) {
+                    *d = fp8_e4m3fn_to_f32(b);
+                }
+            }
+            _ => unreachable!(),
+        }
+        &stack_scales[..scale_len]
+    } else {
+        heap_scales = decode_scale_bytes_to_f32(scale_bytes, scale_dtype, label)?;
+        heap_scales.as_slice()
+    };
+
+    let num_groups = k / INT8_GROUP_SIZE;
+    let group_q_stride = PACKS_PER_GROUP * n * INT8_PACK_K;
+    debug_assert_eq!(q_dst.len(), num_groups * group_q_stride);
+    debug_assert_eq!(s_dst.len(), num_groups * n);
+
+    let mut acc = GroupStats::ZERO;
+    let mut vals = [0.0f32; INT8_GROUP_SIZE];
+
+    for g in 0..num_groups {
+        let q_grp = &mut q_dst[g * group_q_stride..(g + 1) * group_q_stride];
+        let s_grp = &mut s_dst[g * n..(g + 1) * n];
+        let k_start = g * INT8_GROUP_SIZE;
+
+        for row in 0..n {
+            let base = row * k + k_start;
+            let src_slice = &src_fp8_e4m3[base..base + INT8_GROUP_SIZE];
+            let scale_row = (row / block_n) * scale_k;
+
+            // Single-pass FP8 LUT decode + amax + finiteness check (avoids a second scan over `vals`).
+            let mut amax = 0.0f32;
+            let mut row_non_finite = false;
+            if block_k == INT8_GROUP_SIZE {
+                let s_inv = scales[scale_row + g];
+                if !s_inv.is_finite() {
+                    row_non_finite = true;
+                } else {
+                    for (dst, &bits) in vals.iter_mut().zip(src_slice.iter()) {
+                        let w = fp8_e4m3fn_to_f32(bits) * s_inv;
+                        *dst = w;
+                        if !w.is_finite() {
+                            row_non_finite = true;
+                            break;
+                        }
+                        let aw = w.abs();
+                        if aw > amax {
+                            amax = aw;
+                        }
+                    }
+                }
+            } else {
+                for (idx, (dst, &bits)) in vals.iter_mut().zip(src_slice.iter()).enumerate() {
+                    let sk = (k_start + idx) / block_k;
+                    let w = fp8_e4m3fn_to_f32(bits) * scales[scale_row + sk];
+                    *dst = w;
+                    if !w.is_finite() {
+                        row_non_finite = true;
+                        break;
+                    }
+                    let aw = w.abs();
+                    if aw > amax {
+                        amax = aw;
+                    }
+                }
+            }
+
+            let scale_dst = if use_bs_humming {
+                humming_bs_perm(row)
+            } else {
+                row
+            };
+
+            if row_non_finite {
+                acc.has_non_finite = true;
+                s_grp[scale_dst] = 1.0f32;
+                for kc_local in 0..PACKS_PER_GROUP {
+                    let dst_off = (kc_local * n + row) * INT8_PACK_K;
+                    q_grp[dst_off..dst_off + INT8_PACK_K].fill(0i8);
+                }
+                continue;
+            }
+
+            let scale = amax / 127.0f32;
+            if scale > 0.0f32 {
+                s_grp[scale_dst] = scale;
+                for kc_local in 0..PACKS_PER_GROUP {
+                    let src_off = kc_local * INT8_PACK_K;
+                    let dst_off = (kc_local * n + row) * INT8_PACK_K;
+                    let q_pack = &mut q_grp[dst_off..dst_off + INT8_PACK_K];
+                    let v_pack = &vals[src_off..src_off + INT8_PACK_K];
+                    for lane in 0..INT8_PACK_K {
+                        let w = v_pack[lane];
+                        let q = (w / scale).round_ties_even().clamp(-127.0f32, 127.0f32) as i8;
+                        q_pack[lane] = q;
+
+                        let deq = (q as f32) * scale;
+                        let err = w - deq;
+                        let w64 = w as f64;
+                        let e64 = err as f64;
+                        acc.signal_sum += w64 * w64;
+                        acc.noise_sum += e64 * e64;
+                        let abs_err = err.abs();
+                        if abs_err > acc.max_abs_err {
+                            acc.max_abs_err = abs_err;
+                        }
+                    }
+                }
+            } else {
+                s_grp[scale_dst] = 1.0f32;
+                for kc_local in 0..PACKS_PER_GROUP {
+                    let dst_off = (kc_local * n + row) * INT8_PACK_K;
+                    q_grp[dst_off..dst_off + INT8_PACK_K].fill(0i8);
+                }
+            }
+        }
+    }
+
+    Ok(finalize_group_stats(acc, sqnr_min_db))
+}
+
 /// Parallel batch conversion of FP8 block-scaled routed MoE experts (`Qwen4-35B-A3B-FP8`)
 /// directly into contiguous Humming flat INT8 `[E, K/16, N, 16]` + `bs_humming` `[E, K/128, N]`.
-/// Evaluates `SQNR >= sqnr_min_db` independently for EVERY expert and emits structured
-/// `tracing::warn!` logs for any expert falling below threshold.
+/// Uses a single outer Rayon parallel fan-out across experts (zero nested Rayon contention,
+/// zero per-expert temporary `Vec` allocs or `copy_from_slice`) while evaluating exact
+/// `SQNR >= sqnr_min_db` independently for EVERY expert.
 #[allow(clippy::too_many_arguments)]
 pub fn quantize_fp8_expert_bank_to_int8_g128_flat(
     experts: &[Fp8ExpertSource<'_>],
@@ -1291,15 +1522,25 @@ pub fn quantize_fp8_expert_bank_to_int8_g128_flat(
     })?;
     let use_bs_humming = bs_humming_layout && (n % INT8_BS_TILE_N == 0);
 
-    let mut qweight_flat = vec![0i8; num_experts * per_exp_q];
-    let mut w_scale = vec![0.0f32; num_experts * per_exp_s];
+    let total_q_len = num_experts.checked_mul(per_exp_q).ok_or_else(|| {
+        Sm75Error::InvalidConfig(
+            "quantize_fp8_expert_bank: total qweight size overflow".to_string(),
+        )
+    })?;
+    let total_s_len = num_experts.checked_mul(per_exp_s).ok_or_else(|| {
+        Sm75Error::InvalidConfig(
+            "quantize_fp8_expert_bank: total scale size overflow".to_string(),
+        )
+    })?;
+    let mut qweight_flat = vec![0i8; total_q_len];
+    let mut w_scale = vec![0.0f32; total_s_len];
 
     let results: Vec<Result<(usize, f32, f32, bool)>> = qweight_flat
         .par_chunks_mut(per_exp_q)
         .zip(w_scale.par_chunks_mut(per_exp_s))
         .zip(experts.par_iter())
         .map(|((q_dst, s_dst), exp)| {
-            let qw = quantize_fp8_tensor_to_int8_g128_flat(
+            let (sqnr_db, max_abs_err, passed_sqnr) = quantize_fp8_tensor_serial_into(
                 exp.weight_fp8,
                 exp.scale_inv_bytes,
                 exp.scale_dtype,
@@ -1310,11 +1551,40 @@ pub fn quantize_fp8_expert_bank_to_int8_g128_flat(
                 use_bs_humming,
                 sqnr_min_db,
                 exp.name,
+                q_dst,
+                s_dst,
             )?;
-            q_dst.copy_from_slice(&qw.qweight_flat);
-            s_dst.copy_from_slice(&qw.w_scale);
-            let _ = audit_int8_conversion(exp.name, SafeDType::F8E4M3, &qw, sqnr_min_db);
-            Ok((exp.expert_id, qw.sqnr_db, qw.max_abs_err, qw.passed_sqnr))
+            if passed_sqnr {
+                tracing::debug!(
+                    tensor = exp.name,
+                    dtype = SafeDType::F8E4M3.as_tag(),
+                    n,
+                    k,
+                    sqnr_db,
+                    max_abs_err,
+                    threshold_db = sqnr_min_db,
+                    bs_humming = use_bs_humming,
+                    "int8_g128 conversion accepted"
+                );
+            } else {
+                let reason = if sqnr_db == f32::NEG_INFINITY && !max_abs_err.is_finite() {
+                    Int8FallbackReason::NonFiniteWeight
+                } else {
+                    Int8FallbackReason::SqnrBelowThreshold
+                };
+                tracing::warn!(
+                    tensor = exp.name,
+                    dtype = SafeDType::F8E4M3.as_tag(),
+                    n,
+                    k,
+                    sqnr_db,
+                    max_abs_err,
+                    threshold_db = sqnr_min_db,
+                    reason = reason.as_str(),
+                    "int8_g128 SQNR gate failed; falling back to FP16/FP8"
+                );
+            }
+            Ok((exp.expert_id, sqnr_db, max_abs_err, passed_sqnr))
         })
         .collect();
 
@@ -1890,5 +2160,114 @@ mod tests {
         let q_f32 = quantize_f32_to_int8_g128_flat(&f32_col, full_n, 128, true, 35.0).unwrap();
         assert_eq!(q_cols.qweight_flat, q_f32.qweight_flat);
         assert_eq!(q_cols.w_scale, q_f32.w_scale);
+    }
+
+    #[test]
+    fn fp8_lut_matches_reference_all_256_codes_and_direct_expert_bank_is_bit_exact() {
+        for bits in 0u8..=255u8 {
+            let sign_bit = ((bits as u32) & 0x80) << 24;
+            let exp = (bits >> 3) & 0x0F;
+            let mant = bits & 0x07;
+            let expected = if exp == 0x0F && mant == 0x07 {
+                f32::NAN
+            } else if exp == 0 {
+                if mant == 0 {
+                    f32::from_bits(sign_bit)
+                } else {
+                    let mag = (mant as f32) * (1.0f32 / 512.0f32);
+                    if sign_bit != 0 { -mag } else { mag }
+                }
+            } else {
+                f32::from_bits(sign_bit | (((exp as u32) + 120) << 23) | ((mant as u32) << 20))
+            };
+            let got = fp8_e4m3fn_to_f32(bits);
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN for code 0x{bits:02X}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "bit mismatch for FP8 code 0x{bits:02X}"
+                );
+            }
+        }
+
+        let (n, k) = (128usize, 256usize);
+        let scales_ok = [0.02f32, 0.04f32];
+        let scale_bytes: Vec<u8> = scales_ok.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut e0 = vec![0u8; n * k];
+        let mut e1 = vec![0u8; n * k];
+        for i in 0..(n * k) {
+            e0[i] = f32_to_fp8_e4m3fn_nearest(((i as f32) * 0.031).sin() * 5.0);
+            e1[i] = f32_to_fp8_e4m3fn_nearest(((i as f32) * 0.057).cos() * 3.0);
+        }
+        // Inject a NaN into expert 1 to verify per-expert SQNR failure tracking matches bit-for-bit.
+        e1[17] = 0x7F;
+
+        let srcs = [
+            Fp8ExpertSource {
+                expert_id: 0,
+                name: "layers.0.mlp.experts.0.gate_proj.weight",
+                weight_fp8: &e0,
+                scale_inv_bytes: &scale_bytes,
+                scale_dtype: SafeDType::F32,
+                scale_shape: &[1, 2],
+            },
+            Fp8ExpertSource {
+                expert_id: 1,
+                name: "layers.0.mlp.experts.1.gate_proj.weight",
+                weight_fp8: &e1,
+                scale_inv_bytes: &scale_bytes,
+                scale_dtype: SafeDType::F32,
+                scale_shape: &[1, 2],
+            },
+        ];
+
+        let bank = quantize_fp8_expert_bank_to_int8_g128_flat(
+            &srcs,
+            n,
+            k,
+            (128, 128),
+            true,
+            35.0,
+        )
+        .unwrap();
+        let ref0 = quantize_fp8_tensor_to_int8_g128_flat(
+            &e0,
+            &scale_bytes,
+            SafeDType::F32,
+            &[1, 2],
+            n,
+            k,
+            (128, 128),
+            true,
+            35.0,
+            srcs[0].name,
+        )
+        .unwrap();
+        let ref1 = quantize_fp8_tensor_to_int8_g128_flat(
+            &e1,
+            &scale_bytes,
+            SafeDType::F32,
+            &[1, 2],
+            n,
+            k,
+            (128, 128),
+            true,
+            35.0,
+            srcs[1].name,
+        )
+        .unwrap();
+
+        let q_stride = n * k;
+        let s_stride = (k / INT8_GROUP_SIZE) * n;
+        assert_eq!(&bank.qweight_flat[..q_stride], ref0.qweight_flat.as_slice());
+        assert_eq!(&bank.qweight_flat[q_stride..], ref1.qweight_flat.as_slice());
+        assert_eq!(&bank.w_scale[..s_stride], ref0.w_scale.as_slice());
+        assert_eq!(&bank.w_scale[s_stride..], ref1.w_scale.as_slice());
+        assert_eq!(bank.per_expert_sqnr_db[0].to_bits(), ref0.sqnr_db.to_bits());
+        assert_eq!(bank.per_expert_sqnr_db[1].to_bits(), ref1.sqnr_db.to_bits());
+        assert_eq!(bank.failed_experts, vec![1]);
+        assert!(!bank.all_passed);
     }
 }

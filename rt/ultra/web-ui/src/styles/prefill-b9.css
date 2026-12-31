@@ -1,0 +1,671 @@
+/* VLLM-SM75-RT v0.2.2-beta9 Prefill Stage Breakdown & Lossless Fast-Path Stylesheet
+ * Accessible dark + light theme 9-stage palette, zero horizontal overflow,
+ * crisp 2-column stage breakdown legend, and 1-line progressive-disclosure micro-bar.
+ */
+
+:root,
+:root[data-theme='dark'] {
+  --pf-embed-ple: #60a5fa;
+  --pf-hc: #c084fc;
+  --pf-gdn: #2dd4bf;
+  --pf-qsa-indexer: #fbbf24;
+  --pf-qsa-attn: #fb923c;
+  --pf-full-swa-attn: #38bdf8;
+  --pf-moe-mlp: #34d399;
+  --pf-comm-ar: #f472b6;
+  --pf-lm-head: #818cf8;
+  --pf-other: #94a3b8;
+}
+
+:root[data-theme='light'] {
+  --pf-embed-ple: #2563eb;
+  --pf-hc: #9333ea;
+  --pf-gdn: #0d9488;
+  --pf-qsa-indexer: #b45309;
+  --pf-qsa-attn: #ea580c;
+  --pf-full-swa-attn: #0284c7;
+  --pf-moe-mlp: #059669;
+  --pf-comm-ar: #db2777;
+  --pf-lm-head: #4f46e5;
+  --pf-other: #64748b;
+}
+
+/* ============================================================================
+ * Main Prefill Stage Panel (DiagnosticsDrawer Tab 6 & Standalone)
+ * ============================================================================ */
+
+.prefill-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
+.prefill-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.prefill-toolbar-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.prefill-toolbar-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prefill-toolbar-sub {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.prefill-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Hero Summary Strip (4 Compact Metric Pills) */
+.prefill-hero-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.prefill-hero-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  min-width: 0;
+}
+
+.prefill-hero-pill.is-accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.prefill-hero-label {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prefill-hero-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-lg);
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prefill-hero-pill.is-accent .prefill-hero-val {
+  color: var(--accent-text);
+}
+
+.prefill-hero-unit {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.prefill-hero-pill.is-accent .prefill-hero-unit {
+  color: var(--accent-text);
+  opacity: 0.88;
+}
+
+/* Stacked Distribution Card */
+.prefill-dist-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.prefill-dist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.prefill-dist-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prefill-dist-meta {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+/* Horizontal Stacked Stage Distribution Bar */
+.prefill-bar-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.prefill-stage-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  height: 18px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 0 0 1px var(--border-hairline);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.prefill-stage-seg {
+  height: 100%;
+  min-width: 3px;
+  border: none;
+  padding: 0;
+  margin: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: opacity var(--t-fast), filter var(--t-fast);
+}
+
+.prefill-stage-bar.has-hover .prefill-stage-seg {
+  opacity: 0.38;
+}
+
+.prefill-stage-bar.has-hover .prefill-stage-seg.is-hovered {
+  opacity: 1;
+  filter: brightness(1.08);
+}
+
+.prefill-stage-seg:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Inline Hover Inspection Readout (zero overflow inside drawer) */
+.prefill-hover-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  font-size: var(--text-xs);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.prefill-hover-banner.is-active {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.prefill-hover-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.prefill-hover-desc {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prefill-hover-right {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+/* 2-Column Stage Legend & Breakdown List */
+.prefill-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.prefill-stage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  min-width: 0;
+  transition: border-color var(--t-fast), background var(--t-fast), opacity var(--t-fast);
+}
+
+.prefill-stage-row:hover,
+.prefill-stage-row.is-hovered {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.prefill-stage-row.is-zero {
+  opacity: 0.85;
+}
+
+.prefill-stage-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prefill-stage-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.prefill-stage-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.prefill-stage-name {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prefill-stage-peak-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.prefill-stage-metrics {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.prefill-stage-dur {
+  color: var(--text-secondary);
+}
+
+.prefill-stage-pct {
+  color: var(--text-primary);
+  font-weight: 650;
+  min-width: 44px;
+  text-align: right;
+}
+
+.prefill-row-micro-track {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.prefill-row-micro-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  transition: width 180ms var(--ease);
+}
+
+/* Muted Note & Toggle for Unused 0-Value Architecture Stages */
+.prefill-zero-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.prefill-zero-note {
+  min-width: 0;
+  flex: 1 1 240px;
+  line-height: 1.45;
+}
+
+.prefill-zero-toggle {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+  height: 24px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast);
+}
+
+.prefill-zero-toggle:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+/* Active Lossless Fast-Path Badges Card */
+.prefill-fastpath-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.prefill-fastpath-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prefill-fastpath-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prefill-fp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font-size: var(--text-xs);
+  line-height: 1;
+  white-space: nowrap;
+  transition: border-color var(--t-fast), background var(--t-fast);
+}
+
+.prefill-fp-badge.is-active {
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.prefill-fp-badge.is-inactive {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.prefill-fp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+/* Empty State Card */
+.prefill-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px 20px;
+  border-radius: var(--r-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+  line-height: 1.55;
+}
+
+.prefill-empty-icon {
+  color: var(--text-muted);
+}
+
+/* ============================================================================
+ * Compact 1-Line Progressive-Disclosure Micro-Bar (for B9-C2 MonitorView)
+ * ============================================================================ */
+
+.prefill-microbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: var(--text-xs);
+  box-sizing: border-box;
+  overflow: hidden;
+  transition: border-color var(--t-fast), background var(--t-fast);
+}
+
+[data-testid='monitor-view'] > .prefill-microbar {
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  border-radius: 0;
+  padding: 7px 18px;
+}
+
+.prefill-microbar.is-clickable {
+  cursor: pointer;
+}
+
+.prefill-microbar.is-clickable:hover {
+  background: var(--bg-elevated);
+}
+
+.prefill-microbar.is-clickable:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+}
+
+.prefill-microbar.is-clickable:hover .prefill-microbar-action {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.prefill-microbar-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.prefill-microbar-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prefill-microbar-kpi {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.prefill-microbar-track {
+  display: flex;
+  align-items: stretch;
+  gap: 1.5px;
+  flex: 1 1 120px;
+  min-width: 72px;
+  height: 8px;
+  padding: 1px;
+  border-radius: var(--r-pill);
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 0 0 1px var(--border-hairline);
+  overflow: hidden;
+}
+
+.prefill-microbar-seg {
+  height: 100%;
+  min-width: 2px;
+  border-radius: 2px;
+}
+
+.prefill-microbar-empty-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prefill-microbar-legends {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.prefill-microbar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.prefill-microbar-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-sm);
+  background: var(--bg-sidebar);
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color var(--t-fast), background var(--t-fast);
+}
+
+.prefill-microbar-action:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+@media (max-width: 820px) {
+  .prefill-hero-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .prefill-microbar-legends {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .prefill-stage-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 440px) {
+  .prefill-hero-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

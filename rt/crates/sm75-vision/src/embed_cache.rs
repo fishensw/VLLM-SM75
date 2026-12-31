@@ -519,13 +519,49 @@ impl VisionEmbedCache {
         ssd_cache_dir: Option<&Path>,
         max_disk_bytes: Option<usize>,
     ) -> Self {
-        let cache = Self::from_env();
+        Self::from_mb_with_ssd_dir(None, ssd_cache_dir, max_disk_bytes)
+    }
+
+    /// Create a cache sized from an explicit MiB override (falling back to
+    /// `SM75_IMAGE_EMBED_CACHE_MB` env when `cache_mb` is `None`), with optional
+    /// `<ssd_cache_dir>/v5/mm` cold disk backing.
+    pub fn from_mb_with_ssd_dir(
+        cache_mb: Option<usize>,
+        ssd_cache_dir: Option<&Path>,
+        max_disk_bytes: Option<usize>,
+    ) -> Self {
+        let max_bytes = match cache_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => parse_image_embed_cache_bytes_env(),
+        };
+        let cache = Self::new(max_bytes);
         match ssd_cache_dir {
             Some(dir) if cache.is_enabled() => {
                 cache.with_disk_dir(mm_disk_cache_dir(dir), max_disk_bytes)
             }
             _ => cache,
         }
+    }
+
+    /// Create a cache sized directly from `Sm75Config` (preferring
+    /// `config.effective_tuning.image_embed_cache_mb` before falling back to
+    /// `config.image_embed_cache_mb` or `SM75_IMAGE_EMBED_CACHE_MB`), with optional
+    /// `<ssd_cache_dir>/v5/mm` cold disk backing.
+    pub fn from_config_with_ssd_dir(
+        cfg: &sm75_core::Sm75Config,
+        ssd_cache_dir: Option<&Path>,
+        max_disk_bytes: Option<usize>,
+    ) -> Self {
+        let configured_mb = if let Some(eff) = cfg.effective_tuning.as_ref() {
+            Some(eff.image_embed_cache_mb)
+        } else if cfg.tuning.image_embed_cache_mb != DEFAULT_IMAGE_EMBED_CACHE_MB {
+            Some(cfg.tuning.image_embed_cache_mb)
+        } else if cfg.image_embed_cache_mb != DEFAULT_IMAGE_EMBED_CACHE_MB {
+            Some(cfg.image_embed_cache_mb)
+        } else {
+            None
+        };
+        Self::from_mb_with_ssd_dir(configured_mb, ssd_cache_dir, max_disk_bytes)
     }
 
     /// Attach an optional cold disk backing directory (e.g. `<ssd_cache_dir>/v5/mm`).

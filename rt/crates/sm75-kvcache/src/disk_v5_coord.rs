@@ -11,6 +11,7 @@
 //! - Lock-free `AtomicU64` `SsdKvMetrics` / `SsdKvMetricsSnapshot`.
 
 use crate::disk_v5::{sha256_hex, BlobRef, DiskCheckpointManifest, V5DiskPrefixStore};
+use crate::l2_pool::L2StagingLease;
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -130,10 +131,44 @@ pub enum Terminal {
 /* HashedChunk (produced solely by `HashPackPool`)                           */
 /* ========================================================================= */
 
+/// Backing storage for a content-addressed chunk: either legacy heap `Vec<u8>` or a zero-copy
+/// `ClassB` 4 KiB-aligned pinned [`L2StagingLease`] returned to `L2HostSlabPool` on Drop.
+pub enum ChunkPayload {
+    Heap(Vec<u8>),
+    Pinned(L2StagingLease),
+}
+
+impl ChunkPayload {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Pinned(l) => l.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Heap(v) => v,
+            Self::Pinned(l) => l.as_slice().to_vec(),
+        }
+    }
+}
+
 /// Content-addressed chunk whose SHA-256 digest was produced by `HashPackPool`.
 pub struct HashedChunk {
     digest: String,
-    payload: Vec<u8>,
+    payload: ChunkPayload,
     valid: bool,
 }
 
@@ -141,7 +176,15 @@ impl HashedChunk {
     fn new_hashed(digest: String, payload: Vec<u8>) -> Self {
         Self {
             digest,
-            payload,
+            payload: ChunkPayload::Heap(payload),
+            valid: true,
+        }
+    }
+
+    fn new_hashed_pinned(digest: String, payload: L2StagingLease) -> Self {
+        Self {
+            digest,
+            payload: ChunkPayload::Pinned(payload),
             valid: true,
         }
     }
@@ -158,16 +201,24 @@ impl HashedChunk {
         self.payload.len()
     }
 
-    /// Consume digest + payload exactly once.
+    /// Consume digest + owned heap payload exactly once (legacy compat).
     pub fn take(mut self) -> Option<(String, Vec<u8>)> {
         if !self.is_valid() {
             return None;
         }
         self.valid = false;
-        Some((
-            std::mem::take(&mut self.digest),
-            std::mem::take(&mut self.payload),
-        ))
+        let payload = std::mem::replace(&mut self.payload, ChunkPayload::Heap(Vec::new()));
+        Some((std::mem::take(&mut self.digest), payload.into_vec()))
+    }
+
+    /// Zero-copy consumption retaining `ChunkPayload::Pinned` all the way through `commit_sync_slices`.
+    pub(crate) fn take_payload(mut self) -> Option<(String, ChunkPayload)> {
+        if !self.is_valid() {
+            return None;
+        }
+        self.valid = false;
+        let payload = std::mem::replace(&mut self.payload, ChunkPayload::Heap(Vec::new()));
+        Some((std::mem::take(&mut self.digest), payload))
     }
 }
 
@@ -1501,6 +1552,166 @@ impl V5WriteCoordinator {
         Ok(())
     }
 
+    /// Zero-copy non-blocking V5 export over `ClassB` `4 KiB`-aligned pinned [`L2StagingLease`]s:
+    /// runs `rayon` SHA-256 **in-place** directly on pinned slices (`0 B` `.to_vec()` heap copy!),
+    /// commits via `commit_sync_slices`, and returns every lease to `L2HostSlabPool` on Drop!
+    pub fn submit_pinned_rank_payload<F>(
+        &self,
+        ticket: TicketId,
+        writer_id: u64,
+        payloads: Vec<L2StagingLease>,
+        build_manifest: F,
+        on_done: Option<Box<dyn FnOnce(Terminal) + Send>>,
+    ) -> Result<()>
+    where
+        F: FnOnce(&[BlobRef]) -> Result<DiskCheckpointManifest> + Send + 'static,
+    {
+        transition_ticket_state(&self.tickets, ticket, TicketState::Hashing)?;
+        if payloads.iter().any(|p| p.logical_len() == 0) {
+            complete_ticket_if_non_terminal(
+                &self.tickets,
+                &self.budget,
+                &self.dedup,
+                ticket,
+                Terminal::Failed,
+            );
+            return Err(Sm75Error::InvalidConfig(
+                "submit_pinned_rank_payload received empty chunk".to_string(),
+            ));
+        }
+        let batch_bytes: u64 = match payloads
+            .iter()
+            .try_fold(0u64, |acc, p| acc.checked_add(p.logical_len() as u64))
+        {
+            Some(total) => total,
+            None => {
+                complete_ticket_if_non_terminal(
+                    &self.tickets,
+                    &self.budget,
+                    &self.dedup,
+                    ticket,
+                    Terminal::Failed,
+                );
+                return Err(Sm75Error::InvalidConfig(
+                    "submit_pinned_rank_payload batch size overflow".to_string(),
+                ));
+            }
+        };
+
+        {
+            let mut ws = self.writer_state.lock();
+            if ws.stopping {
+                drop(ws);
+                complete_ticket_if_non_terminal(
+                    &self.tickets,
+                    &self.budget,
+                    &self.dedup,
+                    ticket,
+                    Terminal::Cancelled,
+                );
+                return Err(Sm75Error::CapacityUnavailable(
+                    "v5_writer_stopping".to_string(),
+                ));
+            }
+            ws.pending_hash = ws.pending_hash.saturating_add(1);
+        }
+
+        if let Err(err) = self.hash_pool.try_reserve_raw(batch_bytes) {
+            {
+                let mut ws = self.writer_state.lock();
+                ws.pending_hash = ws.pending_hash.saturating_sub(1);
+                self.writer_cv.notify_all();
+                self.idle_cv.notify_all();
+            }
+            complete_ticket_if_non_terminal(
+                &self.tickets,
+                &self.budget,
+                &self.dedup,
+                ticket,
+                Terminal::Cancelled,
+            );
+            return Err(err);
+        }
+
+        let hash_pool_c = Arc::clone(&self.hash_pool);
+        let budget_c = Arc::clone(&self.budget);
+        let dedup_c = Arc::clone(&self.dedup);
+        let tickets_c = Arc::clone(&self.tickets);
+        let ws_c = Arc::clone(&self.writer_state);
+        let wcv_c = Arc::clone(&self.writer_cv);
+        let icv_c = Arc::clone(&self.idle_cv);
+
+        self.hash_pool.pool.spawn(move || {
+            let mut guard = RawHashGuard {
+                active: true,
+                hash_reserved: true,
+                ticket,
+                batch_bytes,
+                hash_pool: hash_pool_c,
+                budget: budget_c,
+                dedup: dedup_c,
+                tickets: tickets_c,
+                writer_state: ws_c,
+                writer_cv: wcv_c,
+                idle_cv: icv_c,
+                on_done,
+                terminal: Terminal::Failed,
+                count_failure: true,
+            };
+
+            let chunks: Vec<HashedChunk> = if payloads.is_empty() {
+                Vec::new()
+            } else {
+                use rayon::prelude::*;
+                payloads
+                    .into_par_iter()
+                    .map(|lease| {
+                        let digest = sha256_hex(lease.as_slice());
+                        HashedChunk::new_hashed_pinned(digest, lease)
+                    })
+                    .collect()
+            };
+            let refs: Vec<BlobRef> = chunks
+                .iter()
+                .map(|c| BlobRef::new(c.digest().to_string(), c.bytes() as u64))
+                .collect();
+            let manifest = match build_manifest(&refs) {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(ticket = ?ticket, error = %err, "V5 pinned async manifest build failed");
+                    return;
+                }
+            };
+            if transition_ticket_state(&guard.tickets, ticket, TicketState::Prepared).is_err() {
+                guard.terminal = Terminal::Cancelled;
+                guard.count_failure = false;
+                return;
+            }
+
+            guard.release_hash_once();
+            let mut ws = guard.writer_state.lock();
+            if ws.drain_aborted {
+                drop(ws);
+                guard.terminal = Terminal::Cancelled;
+                guard.count_failure = false;
+                return;
+            }
+            ws.pending_hash = ws.pending_hash.saturating_sub(1);
+            ws.queue.push_back(WriteJob {
+                ticket,
+                writer_id,
+                manifest,
+                chunks,
+                on_done: guard.on_done.take(),
+            });
+            guard.active = false;
+            guard.writer_cv.notify_one();
+            guard.idle_cv.notify_all();
+        });
+
+        Ok(())
+    }
+
     /// Non-blocking enqueue of prepared `HashedChunk`s to the single background durable writer.
     pub fn enqueue_prepared(
         &self,
@@ -1834,11 +2045,11 @@ fn writer_loop(
             ws.queue.pop_front().unwrap()
         };
 
-        let mut staged: Vec<(String, Vec<u8>)> = Vec::with_capacity(job.chunks.len());
+        let mut staged_owned: Vec<(String, ChunkPayload)> = Vec::with_capacity(job.chunks.len());
         let mut valid_all = true;
         for chunk in job.chunks {
-            if let Some(pair) = chunk.take() {
-                staged.push(pair);
+            if let Some(pair) = chunk.take_payload() {
+                staged_owned.push(pair);
             } else {
                 valid_all = false;
                 break;
@@ -1848,7 +2059,11 @@ fn writer_loop(
         let terminal = if !valid_all {
             Terminal::Failed
         } else if let Some(ref s) = store {
-            match s.commit_sync(job.writer_id, job.manifest, &staged) {
+            let staged_slices: Vec<(String, &[u8])> = staged_owned
+                .iter()
+                .map(|(d, p)| (d.clone(), p.as_slice()))
+                .collect();
+            match s.commit_sync_slices(job.writer_id, job.manifest, &staged_slices) {
                 Ok(_out) => {
                     if let Some(rec) = tickets.lock().map.get_mut(&job.ticket) {
                         rec.state = TicketState::Durable;
@@ -1878,7 +2093,7 @@ fn writer_loop(
             Terminal::Committed
         };
 
-        drop(staged);
+        drop(staged_owned);
         complete_ticket_inner(&tickets, &budget, &dedup, job.ticket, terminal);
         if let Some(cb) = job.on_done {
             cb(terminal);

@@ -78,22 +78,6 @@ pub fn check_api_key_auth(headers: &HeaderMap, expected_key: Option<&str>) -> bo
     false
 }
 
-/// Verify `/monitor/spec_decode` auth: accepts EITHER `x-api-key-hash: <sha256(api_key)>`
-/// OR `Authorization: Bearer <api_key>` when `expected_key` is configured.
-pub fn check_spec_monitor_auth(headers: &HeaderMap, expected_key: Option<&str>) -> bool {
-    let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {
-        return true;
-    };
-    if let Some(hash_hdr) = headers.get("x-api-key-hash").and_then(|v| v.to_str().ok()) {
-        let provided = hash_hdr.trim().to_ascii_lowercase();
-        let expected_hash = sha256_hex(expected);
-        if constant_time_eq(provided.as_bytes(), expected_hash.as_bytes()) {
-            return true;
-        }
-    }
-    check_bearer_auth(headers, Some(expected))
-}
-
 pub fn unauthorized_response(msg: &str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -111,9 +95,15 @@ pub async fn bearer_auth_middleware(
 ) -> Response {
     let expected = state.executor.config().api_key.as_deref();
     if !check_api_key_auth(req.headers(), expected) {
-        return unauthorized_response(
-            "Invalid or missing API key (expected Authorization: Bearer or x-api-key)",
-        );
+        let msg = "Invalid or missing API key (expected Authorization: Bearer or x-api-key)";
+        if req.uri().path().starts_with("/v1/messages") {
+            return crate::anthropic::anthropic_error_response(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                msg,
+            );
+        }
+        return unauthorized_response(msg);
     }
     next.run(req).await
 }

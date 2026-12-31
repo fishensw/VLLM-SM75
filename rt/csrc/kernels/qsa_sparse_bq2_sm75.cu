@@ -12,6 +12,9 @@
 //                                       emitting FP16 local_o + FP32 float2{max_log2, sum}
 //                                       (SMEM = 18,760 B <= 21 KiB -> 3 CTAs/SM at 64 KiB carveout,
 //                                       <= 112 regs/thd, strictly 0 B LMEM + 0 B STACK).
+//   3. sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx : companion Head-Split [2, out_row_stride, q_h/2, 256]
+//                                       output + [2, out_row_stride, q_h/2, 2] LSE sharing the exact
+//                                       templated kernel body (zero duplication, 3 CTAs/SM @ Carveout=100).
 //
 // SM75 Hard Invariants:
 //   - Strictly sm_75 only, 0 B LMEM + 0 B STACK (no dynamic local arrays, no libdevice, no double)
@@ -19,6 +22,7 @@
 
 #include "sm75_aot.h"
 
+#include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stddef.h>
@@ -51,7 +55,7 @@ constexpr size_t kFlashBq2SmemBytes =
 static_assert(kFlashBq2SmemBytes == 18760 && kFlashBq2SmemBytes <= 21 * 1024,
               "sm75_qsa_flash_bq2_g8_bn32_ptx SMEM must stay <= 21 KiB (3 CTAs/SM)");
 
-uint8_t g_qsa_bq2_carveout_set[64] = {};
+std::atomic<uint8_t> g_qsa_bq2_carveout_set[64] = {};
 
 __host__ __forceinline__ bool is_aligned_8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
 __host__ __forceinline__ bool is_aligned_16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
@@ -313,10 +317,26 @@ void qsa_plan_bq2_union_blocks_kernel(
 }
 
 // =========================================================================
-// Kernel 2: sm75_qsa_flash_bq2_g8_bn32_ptx
+// Kernel 2: sm75_qsa_flash_bq2_g8_bn32_ptx / sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx
 // 128T (4 warps: BM=16 = Bq=2 x G=8, wn in 0..3), BN=32, D=256 (BK=128 2-phase).
 // SMEM = 18,760 B <= 21 KiB -> 3 CTAs/SM (12 warps/SM, 168 regs/thd ceiling), 0 B LMEM + 0 B STACK.
 // =========================================================================
+template <bool HEAD_SPLIT>
+__device__ __forceinline__ int64_t qsa_bq2_out_head_slot(
+    int32_t q_abs, int32_t gh, int32_t num_q_heads,
+    int32_t out_row_offset, int32_t out_row_stride) {
+    if constexpr (HEAD_SPLIT) {
+        const int32_t half_heads = num_q_heads >> 1;
+        const int32_t half_idx = (gh >= half_heads) ? 1 : 0;
+        const int32_t lh = gh - half_idx * half_heads;
+        const int64_t out_row = static_cast<int64_t>(q_abs - out_row_offset);
+        return (static_cast<int64_t>(half_idx) * out_row_stride + out_row) * half_heads + lh;
+    } else {
+        return static_cast<int64_t>(q_abs) * num_q_heads + gh;
+    }
+}
+
+template <bool HEAD_SPLIT>
 __global__ __launch_bounds__(kFlashBq2Threads, 3)
 void qsa_flash_bq2_g8_bn32_ptx_kernel(
     const __half* __restrict__ q_fp16, const uint8_t* __restrict__ k_cache_fp8,
@@ -326,7 +346,8 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
     const int32_t* __restrict__ plan_counts, __half* __restrict__ local_o_fp16,
     float* __restrict__ local_lse_f32_2, int32_t num_queries, int32_t num_q_heads,
     int32_t num_kv_heads, int32_t page_size, int32_t max_blocks_per_seq,
-    int32_t max_union_blocks, int32_t group_offset, float softmax_scale) {
+    int32_t max_union_blocks, int32_t group_offset, int32_t out_row_offset,
+    int32_t out_row_stride, float softmax_scale) {
     __shared__ __align__(32) union {
         __half shQ[16][256];      // 8,192 B (XOR-swizzled: col8 ^ (row & 7))
         float outStage[16][128];  // 8,192 B (epilogue staging only)
@@ -353,7 +374,8 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
         if (local_lse_f32_2 != nullptr && tid < 16) {
             const int q = tid >> 3, gh = first_head + (tid & 7);
             if (q < active_q && gh < num_q_heads) {
-                const int64_t l_off = (static_cast<int64_t>(q_start + q) * num_q_heads + gh) * 2;
+                const int64_t l_off =
+                    qsa_bq2_out_head_slot<HEAD_SPLIT>(q_start + q, gh, num_q_heads, out_row_offset, out_row_stride) * 2;
                 local_lse_f32_2[l_off + 0] = -1.0e38f;
                 local_lse_f32_2[l_off + 1] = 0.0f;
             }
@@ -364,7 +386,9 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
             const int q = r >> 3, gh = first_head + (r & 7);
             if (q < active_q && gh < num_q_heads) {
                 const int64_t o_off =
-                    (static_cast<int64_t>(q_start + q) * num_q_heads + gh) * kFlashBq2HeadDim + (c8 << 3);
+                    qsa_bq2_out_head_slot<HEAD_SPLIT>(q_start + q, gh, num_q_heads, out_row_offset, out_row_stride) *
+                        kFlashBq2HeadDim +
+                    (c8 << 3);
                 *reinterpret_cast<uint4*>(local_o_fp16 + o_off) = zero_u4;
             }
         }
@@ -467,12 +491,26 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
 
     uint2 k_lo0 = make_uint2(0u, 0u), k_lo1 = k_lo0, k_lo2 = k_lo0, k_lo3 = k_lo0;
     uint32_t km_lo = 0u;
-    load_half_kv(k_cache_fp8, 0, 0, k_lo0, k_lo1, k_lo2, k_lo3, km_lo);
+    if ((shTileOrMask[0] & 0x03u) != 0u) {
+        load_half_kv(k_cache_fp8, 0, 0, k_lo0, k_lo1, k_lo2, k_lo3, km_lo);
+    }
 
     for (int32_t b_base = 0; b_base < num_active_blocks; b_base += kFlashBq2BlocksPerTile) {
         const int32_t next_b_base = b_base + kFlashBq2BlocksPerTile;
+        const bool has_next = (next_b_base < num_active_blocks);
         const int next_meta = cur_meta ^ 1;
         const bool tile_active = ((shTileOrMask[cur_meta] & 0x03u) != 0u);
+        if (!tile_active) {
+            if (has_next) {
+                load_tile_meta(next_b_base, next_meta);
+                __syncthreads();
+                if ((shTileOrMask[next_meta] & 0x03u) != 0u) {
+                    load_half_kv(k_cache_fp8, next_meta, 0, k_lo0, k_lo1, k_lo2, k_lo3, km_lo);
+                }
+            }
+            cur_meta = next_meta;
+            continue;
+        }
 
         unpack_and_store_kv(k_lo0, k_lo1, k_lo2, k_lo3, km_lo);
         __syncthreads();
@@ -482,7 +520,7 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
         load_half_kv(k_cache_fp8, cur_meta, 128, k_hi0, k_hi1, k_hi2, k_hi3, km_hi);
 
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        if (tile_active) qk_phase_mma<0>(s0, s1, s2, s3, qOut.shQ, shKV, qr_base, kr_base, lane);
+        qk_phase_mma<0>(s0, s1, s2, s3, qOut.shQ, shKV, qr_base, kr_base, lane);
         __syncthreads();
 
         unpack_and_store_kv(k_hi0, k_hi1, k_hi2, k_hi3, km_hi);
@@ -491,9 +529,9 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
         uint2 v_lo0 = make_uint2(0u, 0u), v_lo1 = v_lo0, v_lo2 = v_lo0, v_lo3 = v_lo0;
         uint32_t vm_lo = 0u;
         load_half_kv(v_cache_fp8, cur_meta, 0, v_lo0, v_lo1, v_lo2, v_lo3, vm_lo);
-        if (next_b_base < num_active_blocks) load_tile_meta(next_b_base, next_meta);
+        if (has_next) load_tile_meta(next_b_base, next_meta);
 
-        if (tile_active) qk_phase_mma<16>(s0, s1, s2, s3, qOut.shQ, shKV, qr_base, kr_base, lane);
+        qk_phase_mma<16>(s0, s1, s2, s3, qOut.shQ, shKV, qr_base, kr_base, lane);
 
         const int col0 = wn * 8 + tid4 * 2;
         const uint8_t cm0 = shTokMask[cur_meta][col0], cm1 = shTokMask[cur_meta][col0 + 1];
@@ -548,10 +586,12 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
         ls1 += __shfl_xor_sync(0xffffffffu, ls1, 2);
         if (tid4 == 0) { shTmpSum[acc_r0][wn] = ls0; shTmpSum[acc_r1][wn] = ls1; }
 
+        if (!__all_sync(0xffffffffu, (alpha0 == 1.0f) && (alpha1 == 1.0f))) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            o_acc[j][0] *= alpha0; o_acc[j][1] *= alpha0;
-            o_acc[j][2] *= alpha1; o_acc[j][3] *= alpha1;
+            for (int j = 0; j < 8; ++j) {
+                o_acc[j][0] *= alpha0; o_acc[j][1] *= alpha0;
+                o_acc[j][2] *= alpha1; o_acc[j][3] *= alpha1;
+            }
         }
         __syncthreads();
 
@@ -562,30 +602,32 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
         uint32_t vm_hi = 0u;
         load_half_kv(v_cache_fp8, cur_meta, 128, v_hi0, v_hi1, v_hi2, v_hi3, vm_hi);
 
-        if (tile_active) pv_phase_mma<0>(o_acc, shP, shKV, p_row, wn, lane);
+        pv_phase_mma<0>(o_acc, shP, shKV, p_row, wn, lane);
         __syncthreads();
 
         unpack_and_store_kv(v_hi0, v_hi1, v_hi2, v_hi3, vm_hi);
         __syncthreads();
 
-        if (next_b_base < num_active_blocks) {
+        if (has_next && ((shTileOrMask[next_meta] & 0x03u) != 0u)) {
             load_half_kv(k_cache_fp8, next_meta, 0, k_lo0, k_lo1, k_lo2, k_lo3, km_lo);
         }
-        if (tile_active) pv_phase_mma<4>(o_acc, shP, shKV, p_row, wn, lane);
+        pv_phase_mma<4>(o_acc, shP, shKV, p_row, wn, lane);
         cur_meta = next_meta;
-        __syncthreads();
+        if (has_next) __syncthreads();
     }
 
     if (local_lse_f32_2 != nullptr && wn == 0 && tid4 == 0) {
         const int h = first_head + acc_r0;
         if (h < num_q_heads) {
             if (0 < active_q) {
-                const int64_t l_off = (static_cast<int64_t>(q_start + 0) * num_q_heads + h) * 2;
+                const int64_t l_off =
+                    qsa_bq2_out_head_slot<HEAD_SPLIT>(q_start + 0, h, num_q_heads, out_row_offset, out_row_stride) * 2;
                 local_lse_f32_2[l_off + 0] = row_max0;
                 local_lse_f32_2[l_off + 1] = row_sum0;
             }
             if (1 < active_q) {
-                const int64_t l_off = (static_cast<int64_t>(q_start + 1) * num_q_heads + h) * 2;
+                const int64_t l_off =
+                    qsa_bq2_out_head_slot<HEAD_SPLIT>(q_start + 1, h, num_q_heads, out_row_offset, out_row_stride) * 2;
                 local_lse_f32_2[l_off + 0] = row_max1;
                 local_lse_f32_2[l_off + 1] = row_sum1;
             }
@@ -623,12 +665,14 @@ void qsa_flash_bq2_g8_bn32_ptx_kernel(
                     half2_to_u32(__floats2half2_rn(src[2], src[3])),
                     half2_to_u32(__floats2half2_rn(src[4], src[5])),
                     half2_to_u32(__floats2half2_rn(src[6], src[7])));
-                const int64_t o_off = (static_cast<int64_t>(q_start + q) * num_q_heads + gh) *
-                                          kFlashBq2HeadDim + ph * 128 + c8 * 8;
+                const int64_t o_off =
+                    qsa_bq2_out_head_slot<HEAD_SPLIT>(q_start + q, gh, num_q_heads, out_row_offset, out_row_stride) *
+                        kFlashBq2HeadDim +
+                    ph * 128 + c8 * 8;
                 *reinterpret_cast<uint4*>(local_o_fp16 + o_off) = out_u4;
             }
         }
-        __syncthreads();
+        if (ph == 0) __syncthreads();
     }
 }
 
@@ -636,12 +680,76 @@ void ensure_qsa_bq2_carveout_once(cudaStream_t cu_stream) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return;
     const int slot = dev & 63;
-    if (g_qsa_bq2_carveout_set[slot] != 0) return;
+    if (g_qsa_bq2_carveout_set[slot].load(std::memory_order_acquire) != 0u) return;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cu_stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return;
-    (void)cudaFuncSetAttribute(qsa_flash_bq2_g8_bn32_ptx_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(qsa_flash_bq2_g8_bn32_ptx_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(qsa_flash_bq2_g8_bn32_ptx_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaGetLastError();
-    g_qsa_bq2_carveout_set[slot] = 1;
+    g_qsa_bq2_carveout_set[slot].store(1u, std::memory_order_release);
+}
+
+template <bool HEAD_SPLIT>
+Sm75Status launch_qsa_flash_bq2_impl(
+    const void* q_fp16, const void* k_cache_fp8, const void* v_cache_fp8,
+    const float* k_scales, const float* v_scales, const int32_t* block_table,
+    const int32_t* plan_blocks, const uint8_t* plan_masks8, const int32_t* plan_counts,
+    void* local_o_fp16, float* local_lse_f32_2, int32_t num_queries, int32_t num_q_heads,
+    int32_t page_size, int32_t max_blocks_per_seq, int32_t max_union_blocks,
+    int32_t group_offset, int32_t group_count, int32_t out_row_offset,
+    int32_t out_row_stride, float softmax_scale, Sm75Stream stream) {
+    if (num_queries < 0 || num_q_heads <= 0 || page_size <= 0 ||
+        max_blocks_per_seq <= 0 || max_union_blocks <= 0 || group_offset < 0) {
+        return SM75_ERR_INVALID_ARG;
+    }
+    if constexpr (HEAD_SPLIT) {
+        if ((num_q_heads & 1) != 0 || out_row_offset < 0) return SM75_ERR_INVALID_ARG;
+    }
+    if (num_queries == 0) return SM75_OK;
+    if (!q_fp16 || !k_cache_fp8 || !v_cache_fp8 || !block_table || !plan_blocks ||
+        !plan_masks8 || !plan_counts || !local_o_fp16) {
+        return SM75_ERR_INVALID_ARG;
+    }
+    if (!is_aligned_16(q_fp16) || !is_aligned_16(local_o_fp16) ||
+        !is_aligned_8(k_cache_fp8) || !is_aligned_8(v_cache_fp8)) {
+        return SM75_ERR_INVALID_ARG;
+    }
+
+    const int32_t total_groups = (num_queries + 1) / 2;
+    if (group_offset >= total_groups) return SM75_OK;
+    const int32_t rem_groups = total_groups - group_offset;
+    const int32_t eff_groups = (group_count <= 0 || group_count > rem_groups) ? rem_groups : group_count;
+    if (eff_groups <= 0) return SM75_OK;
+
+    int32_t eff_out_offset = 0;
+    int32_t eff_out_stride = num_queries;
+    if constexpr (HEAD_SPLIT) {
+        const int32_t first_row = group_offset * 2;
+        if (out_row_offset > first_row) return SM75_ERR_INVALID_ARG;
+        const int64_t end_row_64 = static_cast<int64_t>(group_offset + eff_groups) * 2LL;
+        const int32_t end_row = (end_row_64 < static_cast<int64_t>(num_queries))
+                                    ? static_cast<int32_t>(end_row_64)
+                                    : num_queries;
+        const int32_t min_stride = end_row - out_row_offset;
+        eff_out_offset = out_row_offset;
+        eff_out_stride = (out_row_stride > 0) ? out_row_stride : (num_queries - out_row_offset);
+        if (eff_out_stride < min_stride) return SM75_ERR_INVALID_ARG;
+    }
+
+    const int32_t num_kv_heads = (num_q_heads + 7) / 8;
+    const float eff_scale = (softmax_scale > 0.0f) ? softmax_scale : (1.0f / 16.0f);
+    const dim3 grid(static_cast<unsigned int>(eff_groups), static_cast<unsigned int>(num_kv_heads));
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    ensure_qsa_bq2_carveout_once(cu_stream);
+
+    qsa_flash_bq2_g8_bn32_ptx_kernel<HEAD_SPLIT><<<grid, kFlashBq2Threads, 0, cu_stream>>>(
+        static_cast<const __half*>(q_fp16), static_cast<const uint8_t*>(k_cache_fp8),
+        static_cast<const uint8_t*>(v_cache_fp8), k_scales, v_scales, block_table,
+        plan_blocks, plan_masks8, plan_counts, static_cast<__half*>(local_o_fp16),
+        local_lse_f32_2, num_queries, num_q_heads, num_kv_heads, page_size,
+        max_blocks_per_seq, max_union_blocks, group_offset, eff_out_offset,
+        eff_out_stride, eff_scale);
+    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
 }
 
 }  // namespace
@@ -672,37 +780,25 @@ extern "C" Sm75Status sm75_qsa_flash_bq2_g8_bn32_ptx(
     void* local_o_fp16, float* local_lse_f32_2, int32_t num_queries, int32_t num_q_heads,
     int32_t page_size, int32_t max_blocks_per_seq, int32_t max_union_blocks,
     int32_t group_offset, int32_t group_count, float softmax_scale, Sm75Stream stream) {
-    if (num_queries < 0 || num_q_heads <= 0 || page_size <= 0 ||
-        max_blocks_per_seq <= 0 || max_union_blocks <= 0 || group_offset < 0) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (num_queries == 0) return SM75_OK;
-    if (!q_fp16 || !k_cache_fp8 || !v_cache_fp8 || !block_table || !plan_blocks ||
-        !plan_masks8 || !plan_counts || !local_o_fp16) {
-        return SM75_ERR_INVALID_ARG;
-    }
-    if (!is_aligned_16(q_fp16) || !is_aligned_16(local_o_fp16) ||
-        !is_aligned_8(k_cache_fp8) || !is_aligned_8(v_cache_fp8)) {
-        return SM75_ERR_INVALID_ARG;
-    }
+    return launch_qsa_flash_bq2_impl<false>(
+        q_fp16, k_cache_fp8, v_cache_fp8, k_scales, v_scales, block_table,
+        plan_blocks, plan_masks8, plan_counts, local_o_fp16, local_lse_f32_2,
+        num_queries, num_q_heads, page_size, max_blocks_per_seq, max_union_blocks,
+        group_offset, group_count, 0, 0, softmax_scale, stream);
+}
 
-    const int32_t total_groups = (num_queries + 1) / 2;
-    if (group_offset >= total_groups) return SM75_OK;
-    const int32_t rem_groups = total_groups - group_offset;
-    const int32_t eff_groups = (group_count <= 0 || group_count > rem_groups) ? rem_groups : group_count;
-    if (eff_groups <= 0) return SM75_OK;
-
-    const int32_t num_kv_heads = (num_q_heads + 7) / 8;
-    const float eff_scale = (softmax_scale > 0.0f) ? softmax_scale : (1.0f / 16.0f);
-    const dim3 grid(static_cast<unsigned int>(eff_groups), static_cast<unsigned int>(num_kv_heads));
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    ensure_qsa_bq2_carveout_once(cu_stream);
-
-    qsa_flash_bq2_g8_bn32_ptx_kernel<<<grid, kFlashBq2Threads, 0, cu_stream>>>(
-        static_cast<const __half*>(q_fp16), static_cast<const uint8_t*>(k_cache_fp8),
-        static_cast<const uint8_t*>(v_cache_fp8), k_scales, v_scales, block_table,
-        plan_blocks, plan_masks8, plan_counts, static_cast<__half*>(local_o_fp16),
-        local_lse_f32_2, num_queries, num_q_heads, num_kv_heads, page_size,
-        max_blocks_per_seq, max_union_blocks, group_offset, eff_scale);
-    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
+extern "C" Sm75Status sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx(
+    const void* q_fp16, const void* k_cache_fp8, const void* v_cache_fp8,
+    const float* k_scales, const float* v_scales, const int32_t* block_table,
+    const int32_t* plan_blocks, const uint8_t* plan_masks8, const int32_t* plan_counts,
+    void* local_o_headsplit_fp16, float* local_lse_headsplit_f32_2, int32_t num_queries,
+    int32_t num_q_heads, int32_t page_size, int32_t max_blocks_per_seq,
+    int32_t max_union_blocks, int32_t group_offset, int32_t group_count,
+    int32_t out_row_offset, int32_t out_row_stride, float softmax_scale, Sm75Stream stream) {
+    return launch_qsa_flash_bq2_impl<true>(
+        q_fp16, k_cache_fp8, v_cache_fp8, k_scales, v_scales, block_table,
+        plan_blocks, plan_masks8, plan_counts, local_o_headsplit_fp16,
+        local_lse_headsplit_f32_2, num_queries, num_q_heads, page_size,
+        max_blocks_per_seq, max_union_blocks, group_offset, group_count,
+        out_row_offset, out_row_stride, softmax_scale, stream);
 }

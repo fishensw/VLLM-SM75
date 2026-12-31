@@ -34,15 +34,20 @@ import (
 const maxFrame = 24 << 20
 const labelOwner = "io.sm75.benchlocal.owner"
 const workerPath = "/opt/sm75-workbench/benchlocal-verifiers/ondemand-gateway.mjs"
-const defaultPureRTExecutorImage = "vllm-sm75-rt:v0.2.1-ultra"
+const defaultPureRTExecutorImage = "vllm-sm75-rt:v0.2.2-ultra"
 const runtimeModePureRT = "sm75-rt"
+const brokerProtocolVersion = 2
+const brokerVersion = "v0.2.2"
+const wireWriteTimeout = 60 * time.Second
+const idleCleanupGrace = 30 * time.Second
+const maxActiveJobDuration = 24 * time.Hour
 const defaultPstateStatePath = "/tmp/pstate-state.json"
 const defaultPstatePidPath = "/tmp/pstate-supervisor.pid"
 const pstateStaleThreshold = 60 * time.Second
 const maxPstateFileBytes = 16 << 10
 
 var roles = map[string]bool{"bugfind-15": true, "cli-40": true, "hermesagent-20": true}
-var routes = map[string]bool{"/verify-answer": true, "/verify-canonical": true, "/verify-oneshot": true, "/verify-multiround": true, "/run-scenario": true}
+var routes = map[string]bool{"/verify-answer": true, "/verify-canonical": true, "/verify-oneshot": true, "/verify-multiround": true, "/run-scenario": true, "/cancel": true}
 var uuidRE = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 var imageRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var idRE = regexp.MustCompile(`^[a-zA-Z0-9:_-]{1,96}$`)
@@ -233,7 +238,7 @@ func validateControl(f Frame) bool {
 		return keys(f, "type", "id")
 	case "start":
 		return keys(f, "type", "id", "runId", "role") && uuidRE.MatchString(str(f, "runId")) && roles[str(f, "role")]
-	case "stop":
+	case "stop", "cancel-run":
 		return keys(f, "type", "id", "runId") && uuidRE.MatchString(str(f, "runId"))
 	case "call":
 		return keys(f, "type", "id", "runId", "route", "body") && uuidRE.MatchString(str(f, "runId")) && routes[str(f, "route")] && len(f["body"]) > 0 && len(f["body"]) <= 2<<20 && f["body"][0] == '{'
@@ -259,7 +264,7 @@ func (w *Wire) send(v any) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_ = w.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_ = w.SetWriteDeadline(time.Now().Add(wireWriteTimeout))
 	_, e = w.Write(append(b, '\n'))
 	if e != nil {
 		w.close()
@@ -425,6 +430,7 @@ type Job struct {
 	ready                                  chan struct{}
 	readyOnce                              sync.Once
 	pending                                string
+	cancelCalls                            map[string]*Wire
 	models                                 map[string]bool
 	cancel                                 context.CancelFunc
 	started                                time.Time
@@ -435,10 +441,12 @@ type Broker struct {
 	d                    *Docker
 	owner, name, seccomp string
 	pstateProbe          func() PstateStatus
+	authFunc             func(net.Conn) error
 	mu, ops, statusMu    sync.Mutex
 	active               *Job
 	control              *Wire
 	lastPing             time.Time
+	lastOp               time.Time
 	closing              bool
 	probeOK              bool
 	imageEngine          string
@@ -454,6 +462,7 @@ func newBroker(c Config, d *Docker) *Broker {
 		d:           d,
 		owner:       owner,
 		name:        "sm75-bench-task-" + owner[:24],
+		lastOp:      time.Now(),
 		imageEngine: runtimeModePureRT,
 		pureRTImage: true,
 		pstate:      PstateStatus{Mode: "unknown"},
@@ -486,6 +495,8 @@ func (b *Broker) writeStatus() {
 	pstate := b.refreshPstate()
 	b.mu.Lock()
 	value := map[string]any{
+		"protocolVersion":      brokerProtocolVersion,
+		"brokerVersion":        brokerVersion,
 		"controller":           b.cfg.Controller,
 		"image":                b.cfg.Image,
 		"executorImage":        b.cfg.executorImage(),
@@ -640,6 +651,10 @@ func (b *Broker) cleanJobDirs() error {
 	return nil
 }
 func (b *Broker) stop(owner *Wire, run string, notify bool) error {
+	if owner != nil {
+		b.touchLastPing(owner)
+		defer b.touchLastPing(owner)
+	}
 	b.mu.Lock()
 	j := b.active
 	if j != nil && (owner != nil && j.owner != owner || run != "" && j.RunID != run) {
@@ -690,17 +705,33 @@ func (b *Broker) stopLocked(owner *Wire, run string, notify bool) error {
 		}
 		pending := j.pending
 		j.pending = ""
+		cancelCallers := j.cancelCalls
+		j.cancelCalls = nil
+		b.lastOp = time.Now()
 		b.mu.Unlock()
 		if notify && pending != "" {
 			response(j.owner, pending, nil, errors.New("execution cancelled"))
 		}
+		if notify {
+			for cid, cw := range cancelCallers {
+				response(cw, cid, nil, errors.New("execution cancelled"))
+			}
+		}
+	} else {
+		b.touchLastOp()
 	}
 	b.writeStatus()
 	return nil
 }
 func (b *Broker) start(owner *Wire, run, role string) (any, error) {
+	b.touchLastPing(owner)
+	b.touchLastOp()
 	b.ops.Lock()
-	defer b.ops.Unlock()
+	defer func() {
+		b.touchLastPing(owner)
+		b.touchLastOp()
+		b.ops.Unlock()
+	}()
 	select {
 	case <-owner.done:
 		return nil, errors.New("controller disconnected")
@@ -722,7 +753,7 @@ func (b *Broker) start(owner *Wire, run, role string) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	token := make([]byte, 32)
 	_, _ = rand.Read(token)
-	j := &Job{ID: randomID(), RunID: run, Role: role, Token: hex.EncodeToString(token), owner: owner, ready: make(chan struct{}), models: map[string]bool{}, cancel: cancel, started: time.Now()}
+	j := &Job{ID: randomID(), RunID: run, Role: role, Token: hex.EncodeToString(token), owner: owner, ready: make(chan struct{}), cancelCalls: map[string]*Wire{}, models: map[string]bool{}, cancel: cancel, started: time.Now()}
 	j.Dir = filepath.Join(b.cfg.Root, "jobs", j.ID)
 	if e := os.Mkdir(j.Dir, 0700); e != nil {
 		cancel()
@@ -825,13 +856,19 @@ func (b *Broker) acceptWorker(j *Job) {
 		}
 		switch typ {
 		case "result":
-			if j.pending != id {
+			if j.pending == id {
+				j.pending = ""
+				owner := j.owner
 				b.mu.Unlock()
-				return errors.New("unexpected result")
+				return owner.send(map[string]any{"type": "reply", "id": id, "value": json.RawMessage(f["value"]), "error": str(f, "error")})
 			}
-			j.pending = ""
+			if cancelCaller, ok := j.cancelCalls[id]; ok {
+				delete(j.cancelCalls, id)
+				b.mu.Unlock()
+				return cancelCaller.send(map[string]any{"type": "reply", "id": id, "value": json.RawMessage(f["value"]), "error": str(f, "error")})
+			}
 			b.mu.Unlock()
-			return j.owner.send(map[string]any{"type": "reply", "id": id, "value": json.RawMessage(f["value"]), "error": str(f, "error")})
+			return errors.New("unexpected result")
 		case "model-open":
 			if len(j.models) >= 8 || j.models[id] || !keys(f, "type", "id", "method", "path", "headers", "data") {
 				b.mu.Unlock()
@@ -897,8 +934,156 @@ func (b *Broker) model(owner *Wire, f Frame) error {
 	}
 	return nil
 }
+func (b *Broker) touchLastPing(w *Wire) {
+	b.mu.Lock()
+	if b.control == w || b.control == nil {
+		b.lastPing = time.Now()
+	}
+	b.mu.Unlock()
+}
+
+func (b *Broker) touchLastOp() {
+	b.mu.Lock()
+	b.lastOp = time.Now()
+	b.mu.Unlock()
+}
+
+func (b *Broker) helloPayload(pstate PstateStatus) map[string]any {
+	b.mu.Lock()
+	engine, pureRT := b.imageEngine, b.pureRTImage
+	connected := b.control != nil
+	j := b.active
+	var activeRunID, activeRole string
+	active := j != nil
+	if j != nil {
+		activeRunID = j.RunID
+		activeRole = j.Role
+	}
+	b.mu.Unlock()
+	payload := map[string]any{
+		"mode":                 "ondemand",
+		"protocolVersion":      brokerProtocolVersion,
+		"brokerVersion":        brokerVersion,
+		"controller":           b.cfg.Controller,
+		"boundContainer": map[string]any{
+			"controller":    b.cfg.Controller,
+			"image":         b.cfg.Image,
+			"executorImage": b.cfg.executorImage(),
+			"taskContainer": b.name,
+		},
+		"image":                b.cfg.Image,
+		"executorImage":        b.cfg.executorImage(),
+		"defaultExecutorImage": defaultExecutorImageRef(),
+		"runtime":              engine,
+		"pureRTImage":          pureRT,
+		"connected":            connected,
+		"active":               active,
+		"pstate":               pstate,
+	}
+	if active {
+		payload["runId"] = activeRunID
+		payload["role"] = activeRole
+	}
+	return payload
+}
+
+func (b *Broker) replyPing(w *Wire, id string) {
+	pstate := b.refreshPstate()
+	response(w, id, b.helloPayload(pstate), nil)
+}
+
+func (b *Broker) replyPstateStatus(w *Wire, id string) {
+	response(w, id, b.refreshPstate(), nil)
+}
+
+func (b *Broker) replyHello(w *Wire, id string, readOnlyProbe bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var e error
+	if b.d != nil {
+		e = b.checkImage(ctx)
+	}
+	b.mu.Lock()
+	if !readOnlyProbe && b.active != nil && b.active.stopping {
+		e = errors.New("previous task cleanup is pending")
+	}
+	if !readOnlyProbe || b.control == nil {
+		b.probeOK = e == nil
+	}
+	b.mu.Unlock()
+	pstate := b.refreshPstate()
+	response(w, id, b.helloPayload(pstate), e)
+	if !readOnlyProbe {
+		b.writeStatus()
+	}
+}
+
+func (b *Broker) forwardCancelCall(w *Wire, id, runID string, body json.RawMessage, allowNonOwner bool) {
+	b.mu.Lock()
+	j := b.active
+	if j == nil || j.stopping || j.RunID != runID || j.worker == nil || (!allowNonOwner && j.owner != w) {
+		b.mu.Unlock()
+		response(w, id, nil, errors.New("executor is not ready"))
+		return
+	}
+	if j.cancelCalls == nil {
+		j.cancelCalls = map[string]*Wire{}
+	}
+	if len(j.cancelCalls) >= 8 {
+		b.mu.Unlock()
+		response(w, id, nil, errors.New("too many concurrent cancel requests"))
+		return
+	}
+	j.cancelCalls[id] = w
+	worker := j.worker
+	b.lastOp = time.Now()
+	b.mu.Unlock()
+	if e := worker.send(map[string]any{"type": "call", "id": id, "route": "/cancel", "body": body}); e != nil {
+		b.mu.Lock()
+		delete(j.cancelCalls, id)
+		b.mu.Unlock()
+		response(w, id, nil, e)
+	}
+}
+
+func (b *Broker) handleCancelRunOrStop(w *Wire, id, runID string, matchByRunIDOnly bool) {
+	if !uuidRE.MatchString(runID) {
+		response(w, id, nil, errors.New("invalid run"))
+		return
+	}
+	b.touchLastOp()
+	if matchByRunIDOnly {
+		b.mu.Lock()
+		j := b.active
+		if j == nil {
+			b.mu.Unlock()
+			response(w, id, map[string]any{"stopped": true, "alreadyStopped": true, "runId": runID}, nil)
+			return
+		}
+		if j.RunID != runID {
+			b.mu.Unlock()
+			response(w, id, nil, errors.New("task ownership mismatch"))
+			return
+		}
+		j.cancel()
+		b.mu.Unlock()
+		e := b.stop(nil, runID, true)
+		if e != nil {
+			log.Printf("BenchLocal executor cancel-run cleanup failed: %v", e)
+		}
+		response(w, id, map[string]any{"stopped": e == nil, "cancelled": e == nil, "runId": runID}, e)
+		return
+	}
+	e := b.stop(w, runID, true)
+	if e != nil {
+		log.Printf("BenchLocal executor cleanup failed: %v", e)
+	}
+	response(w, id, map[string]bool{"stopped": e == nil}, e)
+}
+
 func (b *Broker) command(w *Wire, f Frame) error {
 	typ, id := str(f, "type"), str(f, "id")
+	b.touchLastPing(w)
 	if strings.HasPrefix(typ, "model-") {
 		if typ != "model-head" && typ != "model-data" && typ != "model-end" && typ != "model-error" {
 			return errors.New("invalid response type")
@@ -908,45 +1093,22 @@ func (b *Broker) command(w *Wire, f Frame) error {
 	if !idRE.MatchString(id) {
 		return errors.New("invalid request id")
 	}
-	b.mu.Lock()
-	b.lastPing = time.Now()
-	b.mu.Unlock()
 	switch typ {
-	case "hello", "ping":
+	case "hello":
 		if !keys(f, "type", "id") {
 			return errors.New("unknown request field")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		var e error
-		if typ == "hello" {
-			e = b.checkImage(ctx)
-			b.mu.Lock()
-			if b.active != nil && b.active.stopping {
-				e = errors.New("previous task cleanup is pending")
-			}
-			b.probeOK = e == nil
-			b.mu.Unlock()
+		b.replyHello(w, id, false)
+	case "ping":
+		if !keys(f, "type", "id") {
+			return errors.New("unknown request field")
 		}
-		pstate := b.refreshPstate()
-		b.mu.Lock()
-		engine, pureRT := b.imageEngine, b.pureRTImage
-		b.mu.Unlock()
-		response(w, id, map[string]any{
-			"mode":                 "ondemand",
-			"image":                b.cfg.Image,
-			"executorImage":        b.cfg.executorImage(),
-			"defaultExecutorImage": defaultExecutorImageRef(),
-			"runtime":              engine,
-			"pureRTImage":          pureRT,
-			"pstate":               pstate,
-		}, e)
-		b.writeStatus()
+		b.replyPing(w, id)
 	case "pstate-status":
 		if !keys(f, "type", "id") {
 			return errors.New("unknown request field")
 		}
-		response(w, id, b.refreshPstate(), nil)
+		b.replyPstateStatus(w, id)
 	case "start":
 		if !keys(f, "type", "id", "runId", "role") || !uuidRE.MatchString(str(f, "runId")) || !roles[str(f, "role")] {
 			response(w, id, nil, errors.New("invalid run or role"))
@@ -959,14 +1121,20 @@ func (b *Broker) command(w *Wire, f Frame) error {
 			response(w, id, nil, errors.New("invalid run"))
 			return nil
 		}
-		e := b.stop(w, str(f, "runId"), true)
-		if e != nil {
-			log.Printf("BenchLocal executor cleanup failed: %v", e)
+		b.handleCancelRunOrStop(w, id, str(f, "runId"), false)
+	case "cancel-run":
+		if !keys(f, "type", "id", "runId") || !uuidRE.MatchString(str(f, "runId")) {
+			response(w, id, nil, errors.New("invalid run"))
+			return nil
 		}
-		response(w, id, map[string]bool{"stopped": e == nil}, e)
+		b.handleCancelRunOrStop(w, id, str(f, "runId"), true)
 	case "call":
 		if !keys(f, "type", "id", "runId", "route", "body") || len(f["body"]) > 2<<20 || !routes[str(f, "route")] {
 			response(w, id, nil, errors.New("invalid execution request"))
+			return nil
+		}
+		if str(f, "route") == "/cancel" {
+			b.forwardCancelCall(w, id, str(f, "runId"), json.RawMessage(f["body"]), false)
 			return nil
 		}
 		b.mu.Lock()
@@ -978,6 +1146,7 @@ func (b *Broker) command(w *Wire, f Frame) error {
 		}
 		j.pending = id
 		worker := j.worker
+		b.lastOp = time.Now()
 		b.mu.Unlock()
 		if e := worker.send(map[string]any{"type": "call", "id": id, "route": str(f, "route"), "body": json.RawMessage(f["body"])}); e != nil {
 			response(w, id, nil, e)
@@ -989,7 +1158,11 @@ func (b *Broker) command(w *Wire, f Frame) error {
 	return nil
 }
 func (b *Broker) handle(c net.Conn) {
-	if e := b.authenticate(c); e != nil {
+	authFn := b.authFunc
+	if authFn == nil {
+		authFn = b.authenticate
+	}
+	if e := authFn(c); e != nil {
 		log.Printf("BenchLocal controller peer rejected (%s): %v", b.cfg.Controller, e)
 		_ = c.SetWriteDeadline(time.Now().Add(1 * time.Second))
 		if raw, merr := json.Marshal(map[string]any{
@@ -998,48 +1171,89 @@ func (b *Broker) handle(c net.Conn) {
 		}); merr == nil {
 			_, _ = c.Write(append(raw, '\n'))
 		}
+		// Half-close write side and briefly drain up to 4 KiB of pipelined client bytes
+		// (e.g. a queued "hello\n") before Close() so Linux AF_UNIX delivers the fatal
+		// JSON frame cleanly instead of resetting the peer socket with ECONNRESET.
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		_ = c.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		var drain [512]byte
+		for i := 0; i < 8; i++ {
+			if _, rerr := c.Read(drain[:]); rerr != nil {
+				break
+			}
+		}
 		_ = c.Close()
 		return
 	}
 	w := wire(c)
 	b.mu.Lock()
-	if b.control != nil || b.closing {
+	if b.closing {
 		b.mu.Unlock()
 		w.close()
 		return
 	}
-	b.control = w
-	b.lastPing = time.Now()
+	isControl := false
+	if b.control == nil {
+		b.control = w
+		b.lastPing = time.Now()
+		isControl = true
+	}
 	b.mu.Unlock()
-	commands := make(chan Frame, 16)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for f := range commands {
-			select {
-			case <-w.done:
-				return
-			default:
-			}
-			if b.command(w, f) != nil {
-				w.close()
-				return
-			}
+
+	var commands chan Frame
+	var done chan struct{}
+	startWorker := func() {
+		if commands != nil {
+			return
 		}
-	}()
+		commands = make(chan Frame, 16)
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			for f := range commands {
+				select {
+				case <-w.done:
+					return
+				default:
+				}
+				if b.command(w, f) != nil {
+					w.close()
+					return
+				}
+			}
+		}()
+	}
+	if isControl {
+		startWorker()
+	}
+
 	defer func() {
 		w.close()
-		close(commands)
-		_ = b.stop(w, "", true)
-		<-done
+		if commands != nil {
+			close(commands)
+		}
 		b.mu.Lock()
-		if b.control == w {
+		wasControl := b.control == w
+		if wasControl {
 			b.control = nil
 		}
+		ownsActive := b.active != nil && b.active.owner == w
 		b.mu.Unlock()
-		b.writeStatus()
+		if ownsActive {
+			_ = b.stop(w, "", true)
+		}
+		if done != nil {
+			<-done
+		}
+		if wasControl || ownsActive {
+			b.writeStatus()
+		}
 	}()
+
 	_ = w.read(func(f Frame) error {
+		b.touchLastPing(w)
 		if !validateControl(f) {
 			id := str(f, "id")
 			if !idRE.MatchString(id) {
@@ -1048,15 +1262,88 @@ func (b *Broker) handle(c net.Conn) {
 			response(w, id, nil, errors.New("invalid or oversized operation"))
 			return nil
 		}
-		if strings.HasPrefix(str(f, "type"), "model-") {
+		typ, id := str(f, "type"), str(f, "id")
+
+		switch typ {
+		case "ping":
+			b.replyPing(w, id)
+			return nil
+		case "pstate-status":
+			b.replyPstateStatus(w, id)
+			return nil
+		case "hello":
+			if !isControl {
+				b.mu.Lock()
+				if b.control == nil && !b.closing {
+					b.control = w
+					b.lastPing = time.Now()
+					isControl = true
+				}
+				b.mu.Unlock()
+				if isControl {
+					startWorker()
+				}
+			}
+			b.replyHello(w, id, !isControl)
+			return nil
+		case "cancel-run":
+			runID := str(f, "runId")
+			b.touchLastOp()
+			b.mu.Lock()
+			if j := b.active; j != nil && j.RunID == runID {
+				j.cancel()
+			}
+			b.mu.Unlock()
+			go b.handleCancelRunOrStop(w, id, runID, true)
+			return nil
+		}
+
+		if !isControl && typ == "stop" {
+			runID := str(f, "runId")
+			b.touchLastOp()
+			b.mu.Lock()
+			if j := b.active; j != nil && j.RunID == runID {
+				j.cancel()
+			}
+			b.mu.Unlock()
+			go b.handleCancelRunOrStop(w, id, runID, true)
+			return nil
+		}
+
+		if typ == "call" && str(f, "route") == "/cancel" {
+			b.forwardCancelCall(w, id, str(f, "runId"), json.RawMessage(f["body"]), !isControl)
+			return nil
+		}
+
+		if !isControl {
+			b.mu.Lock()
+			if b.control == nil && !b.closing {
+				b.control = w
+				b.lastPing = time.Now()
+				isControl = true
+			}
+			b.mu.Unlock()
+			if isControl {
+				startWorker()
+			} else {
+				response(w, id, nil, errors.New("primary control session already active"))
+				return nil
+			}
+		}
+
+		if strings.HasPrefix(typ, "model-") {
 			return b.command(w, f)
 		}
-		if str(f, "type") == "stop" {
+		if typ == "stop" {
+			b.touchLastOp()
 			b.mu.Lock()
 			if j := b.active; j != nil && j.owner == w && j.RunID == str(f, "runId") {
 				j.cancel()
 			}
 			b.mu.Unlock()
+		}
+		if typ == "start" || typ == "call" {
+			b.touchLastOp()
 		}
 		select {
 		case commands <- f:
@@ -1076,7 +1363,7 @@ func (b *Broker) watch(ctx context.Context) {
 		case <-ticker.C:
 			b.writeStatus()
 			b.mu.Lock()
-			w, j, last := b.control, b.active, b.lastPing
+			w, j, last, lastOp := b.control, b.active, b.lastPing, b.lastOp
 			b.mu.Unlock()
 			if w != nil && time.Since(last) > 45*time.Second {
 				w.close()
@@ -1085,21 +1372,23 @@ func (b *Broker) watch(ctx context.Context) {
 				b.mu.Lock()
 				stopping := j.stopping
 				b.mu.Unlock()
-				if stopping || time.Since(j.started) > 6*time.Hour {
+				if stopping || time.Since(j.started) > maxActiveJobDuration {
 					_ = b.stop(j.owner, j.RunID, true)
 				}
 			}
-			if j == nil {
-				b.ops.Lock()
-				b.mu.Lock()
-				idle := b.active == nil
-				b.mu.Unlock()
-				if idle {
-					if b.removeOwned() == nil {
-						_ = b.cleanJobDirs()
+			if j == nil && time.Since(lastOp) > idleCleanupGrace {
+				if b.ops.TryLock() {
+					b.mu.Lock()
+					idle := b.active == nil && time.Since(b.lastOp) > idleCleanupGrace
+					b.mu.Unlock()
+					if idle {
+						if b.removeOwned() == nil {
+							_ = b.cleanJobDirs()
+						}
+						b.touchLastOp()
 					}
+					b.ops.Unlock()
 				}
-				b.ops.Unlock()
 			}
 		}
 	}

@@ -1,4 +1,8 @@
+# Repo-root Docker build context is used by VLLM-SM75-RT (rt/docker/Dockerfile.rt-*).
+# Python v0.1.7/v0.1.8 builds stage their own isolated temp contexts via docker/v0.1.{7,8}/build.py.
 /.git
+/docker/
+/docs/
 /evidence
 /local-tests
 /.env
@@ -8,15 +12,15 @@
 /artifacts/vllm-rocm-install/
 /bake-config-build-*.json
 /wheel-export/
-dist
-vllm/*.so
-vllm/vllm-rs
+/dist/
+!rt/ultra/workbench/benchlocal-native/**/dist
+!rt/ultra/workbench/benchlocal-native/**/dist/**
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
-
 .mypy_cache
 
 # Distribution / packaging
@@ -25,12 +29,11 @@ __pycache__/
 cmake-build-*/
 CMakeUserPresets.json
 develop-eggs/
-/dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -40,12 +43,26 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
-rust/target/
+
+# VLLM-SM75-RT local build artifacts, caches, and internal ledgers
+rt/target/
+rt/build-aot/
+rt/build-humming/
+rt/ultra/web-ui/node_modules/
+rt/ultra/web-ui/dist/
+rt/*_LEDGER.md
+rt/V022_*_REPORT.md
+rt/V022_*_PLAN.md
+*.sm75pack
+*.sm75pack.lock
 
 # Local dependencies, caches and environment files are never build inputs.
 **/node_modules
+**/node_modules/
 **/.env
 **/.env.*
 /.pytest_cache
 /.ruff_cache
 /tmp
+tmp/
+output/

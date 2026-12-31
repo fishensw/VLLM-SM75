@@ -18,10 +18,105 @@ async function writeFiles(baseDir, files) {
   }
 }
 
-export function runCommand(command, cwd, timeoutMs = 10000) {
+const activeChildrenByScenario = new Map();
+const activeControllersByScenario = new Map();
+
+function registerScenarioController(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  let set = activeControllersByScenario.get(key);
+  if (!set) {
+    set = new Set();
+    activeControllersByScenario.set(key, set);
+  }
+  set.add(controller);
+}
+
+function unregisterScenarioController(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  const set = activeControllersByScenario.get(key);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) activeControllersByScenario.delete(key);
+}
+
+function killChildTree(child, signal = "SIGKILL") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return false;
+  }
+  try {
+    if (process.platform !== "win32" && child.pid) {
+      process.kill(-child.pid, signal);
+      return true;
+    }
+  } catch {}
+  try {
+    child.kill(signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function cancelScenario(scenarioId = null) {
+  let killed = 0;
+  let aborted = 0;
+  const ctrlTargets = scenarioId
+    ? [[scenarioId, activeControllersByScenario.get(scenarioId)]]
+    : [...activeControllersByScenario.entries()];
+  for (const [key, controllers] of ctrlTargets) {
+    if (!controllers) continue;
+    for (const controller of controllers) {
+      if (!controller.signal.aborted) {
+        controller.abort(Object.assign(new Error("Verification cancelled."), { name: "AbortError" }));
+        aborted += 1;
+      }
+    }
+    if (!scenarioId) {
+      activeControllersByScenario.delete(key);
+    }
+  }
+  const targets = scenarioId
+    ? [[scenarioId, activeChildrenByScenario.get(scenarioId)]]
+    : [...activeChildrenByScenario.entries()];
+  for (const [key, entries] of targets) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      entry.cancelled = true;
+      if (killChildTree(entry.child, "SIGKILL")) {
+        killed += 1;
+      }
+    }
+    if (!scenarioId) {
+      activeChildrenByScenario.delete(key);
+    }
+  }
+  return { ok: true, killed, aborted, scenarioId: scenarioId ?? null };
+}
+
+if (process.platform !== "win32") {
+  process.on("SIGUSR2", () => {
+    cancelScenario(null);
+  });
+}
+
+export function runCommand(command, cwd, timeoutMs = 10000, options = {}) {
+  const scenarioKey = typeof options?.scenarioId === "string" && options.scenarioId ? options.scenarioId : "__global__";
+  const signal = options?.signal;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: -1,
+        signal: "SIGKILL",
+        cancelled: true,
+        stdout: "",
+        stderr: "Verification cancelled."
+      });
+      return;
+    }
+
     const child = spawn(command[0], command.slice(1), {
       cwd,
+      detached: process.platform !== "win32",
       env: {
         ...process.env,
         HOME: "/tmp/home",
@@ -32,13 +127,43 @@ export function runCommand(command, cwd, timeoutMs = 10000) {
       }
     });
 
+    const entry = { child, cancelled: false };
+    let bucket = activeChildrenByScenario.get(scenarioKey);
+    if (!bucket) {
+      bucket = new Set();
+      activeChildrenByScenario.set(scenarioKey, bucket);
+    }
+    bucket.add(entry);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      const set = activeChildrenByScenario.get(scenarioKey);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) {
+          activeChildrenByScenario.delete(scenarioKey);
+        }
+      }
+    };
+
     let stdout = "";
     let stderr = "";
     let timedOut = false;
 
+    const onAbort = () => {
+      entry.cancelled = true;
+      killChildTree(child, "SIGKILL");
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killChildTree(child, "SIGKILL");
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => {
@@ -50,17 +175,28 @@ export function runCommand(command, cwd, timeoutMs = 10000) {
     });
 
     child.on("error", (error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
 
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
+    child.on("close", (code, sig) => {
+      cleanup();
+
+      if (entry.cancelled) {
+        resolve({
+          exitCode: -1,
+          signal: sig ?? "SIGKILL",
+          cancelled: true,
+          stdout,
+          stderr: `${stderr}\nVerification cancelled.`
+        });
+        return;
+      }
 
       if (timedOut) {
         resolve({
           exitCode: -1,
-          signal: signal ?? "SIGKILL",
+          signal: sig ?? "SIGKILL",
           stdout,
           stderr: `${stderr}\nTimed out after ${timeoutMs}ms.`
         });
@@ -69,7 +205,7 @@ export function runCommand(command, cwd, timeoutMs = 10000) {
 
       resolve({
         exitCode: code ?? 0,
-        signal: signal ?? null,
+        signal: sig ?? null,
         stdout,
         stderr
       });
@@ -77,7 +213,7 @@ export function runCommand(command, cwd, timeoutMs = 10000) {
   });
 }
 
-async function executeCandidate(tempRoot, scenario, variantName, candidate) {
+async function executeCandidate(tempRoot, scenario, variantName, candidate, options = {}) {
   const workDir = path.join(tempRoot, `${scenario.id}-${variantName}-${candidate.label.replace(/[^a-z0-9_-]+/gi, "_")}`);
   await ensureDir(workDir);
   await writeFiles(workDir, candidate.files);
@@ -86,7 +222,46 @@ async function executeCandidate(tempRoot, scenario, variantName, candidate) {
   const checkResults = [];
 
   for (const check of checks) {
-    const result = await runCommand(check.command, workDir, check.timeoutMs);
+    if (options?.signal?.aborted) {
+      checkResults.push({
+        name: check.name,
+        status: "failed",
+        command: check.command.join(" "),
+        exitCode: -1,
+        stdout: "",
+        stderr: "Verification cancelled.",
+        error: "Verification cancelled."
+      });
+      return {
+        label: candidate.label,
+        status: "failed",
+        cancelled: true,
+        checks: checkResults,
+        source: candidate.source ?? "generated"
+      };
+    }
+    const result = await runCommand(check.command, workDir, check.timeoutMs, {
+      scenarioId: scenario.id,
+      signal: options?.signal
+    });
+    if (result.cancelled) {
+      checkResults.push({
+        name: check.name,
+        status: "failed",
+        command: check.command.join(" "),
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        error: "Verification cancelled."
+      });
+      return {
+        label: candidate.label,
+        status: "failed",
+        cancelled: true,
+        checks: checkResults,
+        source: candidate.source ?? "generated"
+      };
+    }
 
     try {
       await check.validate(result);
@@ -189,7 +364,7 @@ export async function runCanonicalVariants({ scenarioIds, variant = "all" } = {}
   };
 }
 
-export async function verifyAnswer(scenarioId, answer) {
+export async function verifyAnswer(scenarioId, answer, options = {}) {
   await Promise.all([ensureDir("/tmp/home"), ensureDir("/tmp/go-cache"), ensureDir("/tmp/go-mod-cache")]);
 
   const scenario = getScenarioById(scenarioId);
@@ -214,11 +389,40 @@ export async function verifyAnswer(scenarioId, answer) {
 
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bugfind-answer-"));
   const results = [];
+  const controller = new AbortController();
+  registerScenarioController(scenarioId, controller);
+  const combinedSignal = options?.signal
+    ? AbortSignal.any([options.signal, controller.signal])
+    : controller.signal;
 
   try {
     for (const candidate of candidates) {
-      const candidateResult = await executeCandidate(tempRoot, scenario, "fixed", candidate);
+      if (combinedSignal.aborted) {
+        return {
+          scenarioId,
+          status: "fail",
+          cancelled: true,
+          summary: "Sandbox verification cancelled.",
+          candidatesTried: results.length,
+          results
+        };
+      }
+      const candidateResult = await executeCandidate(tempRoot, scenario, "fixed", candidate, {
+        ...options,
+        signal: combinedSignal
+      });
       results.push(candidateResult);
+
+      if (candidateResult.cancelled || combinedSignal.aborted) {
+        return {
+          scenarioId,
+          status: "fail",
+          cancelled: true,
+          summary: "Sandbox verification cancelled.",
+          candidatesTried: results.length,
+          results
+        };
+      }
 
       if (candidateResult.status === "passed") {
         return {
@@ -235,6 +439,7 @@ export async function verifyAnswer(scenarioId, answer) {
       }
     }
   } finally {
+    unregisterScenarioController(scenarioId, controller);
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 

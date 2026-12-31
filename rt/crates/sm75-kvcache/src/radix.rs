@@ -62,14 +62,22 @@ const HASH_SEED_K1: u64 = 0x9e37_79b9_7f4a_7c15;
 const HASH_SEED_K2: u64 = 0xbf58_476d_1ce4_e5b9;
 const HASH_SEED_K3: u64 = 0x94d0_49bb_1331_11eb;
 
+static BLOCK_HASH_STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+
+#[inline]
+fn block_hash_state() -> &'static RandomState {
+    BLOCK_HASH_STATE.get_or_init(|| {
+        RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3)
+    })
+}
+
 #[inline]
 fn hash_one_block(
     parent_hash: Option<BlockHash>,
     tokens: &[u32],
     mm_salt: &[[u8; 32]],
 ) -> BlockHash {
-    let state = RandomState::with_seeds(HASH_SEED_K0, HASH_SEED_K1, HASH_SEED_K2, HASH_SEED_K3);
-    let mut h = state.build_hasher();
+    let mut h = block_hash_state().build_hasher();
     match parent_hash {
         Some(p) => {
             h.write_u8(1);
@@ -80,8 +88,25 @@ fn hash_one_block(
         }
     }
     h.write_usize(tokens.len());
-    for &t in tokens {
-        h.write_u32(t);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding bytes and `tokens` is valid for `tokens.len() * 4` bytes.
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        h.write(byte_slice);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; 64];
+        for chunk in tokens.chunks(16) {
+            let mut off = 0usize;
+            for &t in chunk {
+                buf[off..off + 4].copy_from_slice(&t.to_le_bytes());
+                off += 4;
+            }
+            h.write(&buf[..off]);
+        }
     }
     h.write_usize(mm_salt.len());
     for digest in mm_salt {
@@ -107,6 +132,145 @@ pub fn compute_next_block_hash(
         &[]
     };
     hash_one_block(parent_hash, block_tokens, salt)
+}
+
+/// Map multimodal image content digests onto the logical block index where each
+/// image's visual tokens start.
+///
+/// Falls back to placing all digests on block `0` when `vision_token_positions`
+/// and `tokens_per_image` do not align 1:1 with `mm_block_hashes`, preserving
+/// strict backward compatibility with legacy callers.
+pub fn build_mm_block_salts(
+    vision_token_positions: &[u32],
+    tokens_per_image: &[u32],
+    mm_block_hashes: &[[u8; 32]],
+    page_size: u32,
+) -> Vec<(usize, [u8; 32])> {
+    if mm_block_hashes.is_empty() {
+        return Vec::new();
+    }
+    let ps = page_size.max(1) as usize;
+    let total_img_tokens: usize = tokens_per_image.iter().map(|&n| n as usize).sum();
+    let aligned = tokens_per_image.len() == mm_block_hashes.len()
+        && tokens_per_image.iter().all(|&n| n > 0)
+        && total_img_tokens == vision_token_positions.len();
+    if !aligned {
+        return mm_block_hashes.iter().map(|&h| (0, h)).collect();
+    }
+    let mut salts = Vec::with_capacity(mm_block_hashes.len());
+    let mut cursor = 0usize;
+    for (&count, &digest) in tokens_per_image.iter().zip(mm_block_hashes.iter()) {
+        let first_pos = vision_token_positions[cursor] as usize;
+        salts.push((first_pos / ps, digest));
+        cursor += count as usize;
+    }
+    salts
+}
+
+/// Incrementally compute the next chained `BlockHash` with position-aware
+/// multimodal salts. Only digests assigned to `block_idx` are folded into this
+/// block; earlier text-only blocks stay completely unsalted so appending an image
+/// later in a long conversation preserves the entire text prefix cache.
+#[inline]
+pub fn compute_next_block_hash_at(
+    parent_hash: Option<BlockHash>,
+    block_idx: usize,
+    block_tokens: &[u32],
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> BlockHash {
+    if mm_block_salts.is_empty() {
+        return hash_one_block(parent_hash, block_tokens, &[]);
+    }
+    let mut stack = [[0u8; 32]; 4];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<[u8; 32]>> = None;
+    for &(blk, digest) in mm_block_salts {
+        if blk == block_idx {
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
+        }
+    }
+    if let Some(ref v) = overflow {
+        hash_one_block(parent_hash, block_tokens, v)
+    } else {
+        hash_one_block(parent_hash, block_tokens, &stack[..count])
+    }
+}
+
+/// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
+/// injecting each multimodal image digest at its exact logical block index.
+pub fn compute_block_hashes_with_mm_salts(
+    token_ids: &[u32],
+    page_size: u32,
+    mm_block_salts: &[(usize, [u8; 32])],
+) -> Vec<BlockHash> {
+    let ps = page_size.max(1) as usize;
+    let num_full_blocks = token_ids.len() / ps;
+    let mut hashes = Vec::with_capacity(num_full_blocks);
+    let mut parent: Option<BlockHash> = None;
+    if mm_block_salts.is_empty() {
+        for blk in 0..num_full_blocks {
+            let start = blk * ps;
+            let h = hash_one_block(parent, &token_ids[start..start + ps], &[]);
+            hashes.push(h);
+            parent = Some(h);
+        }
+        return hashes;
+    }
+
+    let is_sorted = mm_block_salts.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted_owned: Option<Vec<(usize, [u8; 32])>> = if is_sorted {
+        None
+    } else {
+        let mut v = mm_block_salts.to_vec();
+        v.sort_by_key(|&(blk, _)| blk);
+        Some(v)
+    };
+    let salts: &[(usize, [u8; 32])] = sorted_owned.as_deref().unwrap_or(mm_block_salts);
+    let mut cursor = 0usize;
+    let mut stack = [[0u8; 32]; 4];
+
+    for blk in 0..num_full_blocks {
+        while cursor < salts.len() && salts[cursor].0 < blk {
+            cursor += 1;
+        }
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<[u8; 32]>> = None;
+        while cursor < salts.len() && salts[cursor].0 == blk {
+            let digest = salts[cursor].1;
+            if let Some(ref mut v) = overflow {
+                v.push(digest);
+            } else if count < stack.len() {
+                stack[count] = digest;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(stack.len() + 4);
+                v.extend_from_slice(&stack);
+                v.push(digest);
+                overflow = Some(v);
+            }
+            cursor += 1;
+        }
+        let start = blk * ps;
+        let slice = &token_ids[start..start + ps];
+        let h = if let Some(ref v) = overflow {
+            hash_one_block(parent, slice, v)
+        } else {
+            hash_one_block(parent, slice, &stack[..count])
+        };
+        hashes.push(h);
+        parent = Some(h);
+    }
+    hashes
 }
 
 /// Compute chained `BlockHash`es for all full pages of `page_size` tokens,
@@ -149,9 +313,15 @@ pub struct RadixNode {
     pub parent: Option<BlockHash>,
     pub children: Vec<BlockHash>,
     pub block_id: Option<i32>,
+    /// Changes on GPU page replacement, independently of LRU touches.
+    pub page_generation: u64,
     pub in_cpu_offload: bool,
     pub ref_count: u32,
     pub checkpoint_slot: Option<i32>,
+    /// Pool 1A SWA-2048 L1 GPU checkpoint slot (`0..pool1a_swa_ckpt_slots`) bound on Muse nodes.
+    pub swa_ckpt_slot: Option<u32>,
+    /// Optional L2 Host RAM slab slot handle when a Muse SWA checkpoint is spilled to Host RAM.
+    pub swa_l2_host_slot: Option<usize>,
     pub depth: u32,
     pub recompute_cost: f64,
     pub access_count: u64,
@@ -303,6 +473,10 @@ pub struct PrefixMatch {
     pub best_checkpoint: Option<(usize, i32)>,
     /// Block hash corresponding to `best_checkpoint`.
     pub best_checkpoint_hash: Option<BlockHash>,
+    /// Deepest `(block_index, swa_ckpt_slot)` bound along the matched prefix (Muse Pool 1A).
+    pub best_swa_checkpoint: Option<(usize, u32)>,
+    /// Block hash corresponding to `best_swa_checkpoint`.
+    pub best_swa_checkpoint_hash: Option<BlockHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +484,7 @@ pub struct EvictedBlock {
     pub hash: BlockHash,
     pub block_id: i32,
     pub checkpoint_slot: Option<i32>,
+    pub swa_ckpt_slot: Option<u32>,
     pub recompute_cost: f64,
     pub gds_priority: f64,
     pub depth: u32,
@@ -537,6 +712,9 @@ impl RadixPrefixCache {
             }
             let was_gpu = node.block_id.is_some();
 
+            if node.block_id != Some(block_id) {
+                node.page_generation = now;
+            }
             node.block_id = Some(block_id);
             if node.parent.is_none() {
                 node.parent = safe_parent;
@@ -558,7 +736,7 @@ impl RadixPrefixCache {
                 clock,
                 node.recompute_cost,
                 hits,
-                node.checkpoint_slot.is_some(),
+                node.checkpoint_slot.is_some() || node.swa_ckpt_slot.is_some(),
                 node.is_fork,
             );
 
@@ -588,9 +766,12 @@ impl RadixPrefixCache {
                 parent: safe_parent,
                 children: Vec::new(),
                 block_id: Some(block_id),
+                page_generation: now,
                 in_cpu_offload: false,
                 ref_count: 0,
                 checkpoint_slot,
+                swa_ckpt_slot: None,
+                swa_l2_host_slot: None,
                 depth,
                 recompute_cost: cost,
                 access_count: 1,
@@ -657,7 +838,7 @@ impl RadixPrefixCache {
                             clock,
                             p_node.recompute_cost,
                             hits,
-                            p_node.checkpoint_slot.is_some(),
+                            p_node.checkpoint_slot.is_some() || p_node.swa_ckpt_slot.is_some(),
                             true,
                         );
                     }
@@ -863,7 +1044,7 @@ impl RadixPrefixCache {
             clock,
             node.recompute_cost,
             hits,
-            false,
+            node.swa_ckpt_slot.is_some(),
             node.is_fork,
         );
         if was_leaf {
@@ -876,6 +1057,186 @@ impl RadixPrefixCache {
             );
         }
         Some(prev)
+    }
+
+    /// Atomically bind a Muse Pool 1A SWA-2048 GPU checkpoint slot to an existing prefix node.
+    pub fn bind_swa_checkpoint(&mut self, hash: BlockHash, swa_ckpt_slot: u32) -> bool {
+        let clock = self.gds_clock;
+        let now_secs = self.now_secs();
+        let idle = self.leaf_idle_seconds;
+        if let Some(node) = self.nodes.get_mut(&hash) {
+            let was_leaf = is_node_evictable_leaf(node);
+            if was_leaf {
+                remove_leaf_from_sets(
+                    &mut self.evictable_leaves,
+                    &mut self.protected_leaf_expiries,
+                    node,
+                );
+            }
+            let had_swa = node.swa_ckpt_slot.is_some();
+            node.swa_ckpt_slot = Some(swa_ckpt_slot);
+            if !had_swa {
+                node.state_count = node.state_count.saturating_add(1);
+            }
+            let hits = node.access_count.max(node.fork_hits).max(1);
+            node.gds_priority = compute_gds_priority(
+                clock,
+                node.recompute_cost,
+                hits,
+                true,
+                node.is_fork,
+            );
+            if was_leaf {
+                insert_leaf_into_sets(
+                    &mut self.evictable_leaves,
+                    &mut self.protected_leaf_expiries,
+                    node,
+                    idle,
+                    now_secs,
+                );
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Register restored L2 Host / L3 V5 SSD / Peer P2P prefix blocks back into `RadixPrefixCache`
+    /// (fixing the L3-restore Radix bypass bug so subsequent turns hit L1 GPU directly!).
+    ///
+    /// Returns the atomic `page_generation` token assigned to each restored block (matching
+    /// `block_hashes[i] -> gpu_block_ids[i]`), optionally marking `in_cpu_offload` (`L1HotMirrored`)
+    /// and binding a restored `checkpoint_slot` on the final block.
+    pub fn inject_restored_blocks(
+        &mut self,
+        block_hashes: &[BlockHash],
+        gpu_block_ids: &[i32],
+        page_size: usize,
+        mark_in_cpu_offload: bool,
+        final_checkpoint_slot: Option<i32>,
+    ) -> Vec<u64> {
+        let count = block_hashes.len().min(gpu_block_ids.len());
+        let mut generations = Vec::with_capacity(count);
+        let mut parent: Option<BlockHash> = None;
+        for i in 0..count {
+            let h = block_hashes[i];
+            let bid = gpu_block_ids[i];
+            let cost = self.compute_block_recompute_cost(i, page_size.max(1));
+            let ckpt = if i + 1 == count {
+                final_checkpoint_slot
+            } else {
+                None
+            };
+            self.insert_or_touch(parent, h, bid, cost, ckpt);
+            if mark_in_cpu_offload {
+                self.mark_cpu_offloaded(h, true);
+            }
+            let gen = self.nodes.get(&h).map_or(0, |n| n.page_generation);
+            generations.push(gen);
+            parent = Some(h);
+        }
+        generations
+    }
+
+    /// Atomic generation check (PR #54/#57): returns `true` iff every `(hash, expected_block_id,
+    /// expected_generation)` tuple is still resident in GPU L1 with the exact matching generation.
+    pub fn verify_block_generations(&self, checks: &[(BlockHash, i32, u64)]) -> bool {
+        checks.iter().all(|&(h, bid, gen)| {
+            self.nodes.get(&h).is_some_and(|n| {
+                n.block_id == Some(bid) && (gen == 0 || n.page_generation == gen)
+            })
+        })
+    }
+
+    /// Detach a Muse Pool 1A SWA-2048 GPU checkpoint slot from an existing prefix node.
+    pub fn clear_swa_checkpoint(&mut self, hash: BlockHash) -> Option<u32> {
+        let clock = self.gds_clock;
+        let now_secs = self.now_secs();
+        let idle = self.leaf_idle_seconds;
+        let node = self.nodes.get_mut(&hash)?;
+        let prev = node.swa_ckpt_slot.take()?;
+        let was_leaf = is_node_evictable_leaf(node);
+        if was_leaf {
+            remove_leaf_from_sets(
+                &mut self.evictable_leaves,
+                &mut self.protected_leaf_expiries,
+                node,
+            );
+        }
+        node.state_count = node.state_count.saturating_sub(1);
+        let hits = node.access_count.max(node.fork_hits).max(1);
+        node.gds_priority = compute_gds_priority(
+            clock,
+            node.recompute_cost,
+            hits,
+            node.checkpoint_slot.is_some(),
+            node.is_fork,
+        );
+        if was_leaf {
+            insert_leaf_into_sets(
+                &mut self.evictable_leaves,
+                &mut self.protected_leaf_expiries,
+                node,
+                idle,
+                now_secs,
+            );
+        }
+        Some(prev)
+    }
+
+    /// Record or clear the L2 Host RAM slab slot handle for a Muse Pool 1A SWA checkpoint.
+    pub fn set_swa_l2_host_slot(&mut self, hash: BlockHash, l2_slot: Option<usize>) -> bool {
+        let Some(node) = self.nodes.get_mut(&hash) else {
+            return false;
+        };
+        node.swa_l2_host_slot = l2_slot;
+        true
+    }
+
+    /// Select the lowest-priority unpinned Muse Pool 1A SWA checkpointed node among `candidates`
+    /// using the shared GDS + Leaf-Last + `leaf_idle_seconds` eviction order.
+    pub fn select_swa_checkpoint_eviction_victim<I>(
+        &mut self,
+        candidates: I,
+    ) -> Option<(BlockHash, u32)>
+    where
+        I: IntoIterator<Item = BlockHash>,
+    {
+        let now_secs = self.now_secs();
+        self.demote_idle_leaves(now_secs);
+        let idle = self.leaf_idle_seconds;
+        let mut best: Option<((u8, u8, OrderedGdsPriority, u64, BlockHash), u32)> = None;
+        for h in candidates {
+            let Some(node) = self.nodes.get(&h) else {
+                continue;
+            };
+            let Some(slot) = node.swa_ckpt_slot else {
+                continue;
+            };
+            if node.ref_count > 0 {
+                continue;
+            }
+            let is_leaf = node.gpu_child_count == 0;
+            let protected = is_leaf && is_timestamp_protected(idle, node.last_access_secs, now_secs);
+            let protect_bucket = if node.role == PrefixNodeRole::Superseded {
+                0
+            } else if node.is_fork {
+                2
+            } else {
+                1
+            };
+            let rank = (
+                u8::from(protected),
+                protect_bucket,
+                OrderedGdsPriority(node.gds_priority),
+                node.last_access_tick,
+                h,
+            );
+            if best.map_or(true, |(b_rank, _)| rank < b_rank) {
+                best = Some((rank, slot));
+            }
+        }
+        best.map(|(k, slot)| (k.4, slot))
     }
 
     /// Select the lowest-priority unpinned checkpointed node among `candidates` using the exact
@@ -994,7 +1355,7 @@ impl RadixPrefixCache {
                         clock,
                         node.recompute_cost,
                         hits,
-                        node.checkpoint_slot.is_some(),
+                        node.checkpoint_slot.is_some() || node.swa_ckpt_slot.is_some(),
                         node.is_fork,
                     );
                     if was_leaf {
@@ -1012,6 +1373,10 @@ impl RadixPrefixCache {
                     if let Some(ckpt) = node.checkpoint_slot {
                         out.best_checkpoint = Some((idx, ckpt));
                         out.best_checkpoint_hash = Some(h);
+                    }
+                    if let Some(swa_ckpt) = node.swa_ckpt_slot {
+                        out.best_swa_checkpoint = Some((idx, swa_ckpt));
+                        out.best_swa_checkpoint_hash = Some(h);
                     }
                     continue;
                 }
@@ -1035,7 +1400,7 @@ impl RadixPrefixCache {
                     clock,
                     node.recompute_cost,
                     hits,
-                    node.checkpoint_slot.is_some(),
+                    node.checkpoint_slot.is_some() || node.swa_ckpt_slot.is_some(),
                     node.is_fork,
                 );
                 if was_leaf {
@@ -1052,6 +1417,10 @@ impl RadixPrefixCache {
                 if let Some(ckpt) = node.checkpoint_slot {
                     out.best_checkpoint = Some((idx, ckpt));
                     out.best_checkpoint_hash = Some(h);
+                }
+                if let Some(swa_ckpt) = node.swa_ckpt_slot {
+                    out.best_swa_checkpoint = Some((idx, swa_ckpt));
+                    out.best_swa_checkpoint_hash = Some(h);
                 }
             } else {
                 break;
@@ -1089,7 +1458,7 @@ impl RadixPrefixCache {
                         clock,
                         node.recompute_cost,
                         hits,
-                        node.checkpoint_slot.is_some(),
+                        node.checkpoint_slot.is_some() || node.swa_ckpt_slot.is_some(),
                         true,
                     );
                 }
@@ -1195,7 +1564,15 @@ impl RadixPrefixCache {
         self.demote_idle_leaves(now_secs);
 
         let key = self.evictable_leaves.pop_first()?;
-        let (block_id, checkpoint_slot, recompute_cost, gds_priority, depth, parent) = {
+        let (
+            block_id,
+            checkpoint_slot,
+            swa_ckpt_slot,
+            recompute_cost,
+            gds_priority,
+            depth,
+            parent,
+        ) = {
             let node = self.nodes.get_mut(&key.hash)?;
             if node.leaf_protected {
                 self.protected_leaf_expiries
@@ -1207,9 +1584,14 @@ impl RadixPrefixCache {
             if checkpoint_slot.is_some() {
                 node.state_count = node.state_count.saturating_sub(1);
             }
+            let swa_ckpt_slot = node.swa_ckpt_slot.take();
+            if swa_ckpt_slot.is_some() {
+                node.state_count = node.state_count.saturating_sub(1);
+            }
             (
                 block_id,
                 checkpoint_slot,
+                swa_ckpt_slot,
                 node.recompute_cost,
                 node.gds_priority,
                 node.depth,
@@ -1242,6 +1624,7 @@ impl RadixPrefixCache {
             hash: key.hash,
             block_id,
             checkpoint_slot,
+            swa_ckpt_slot,
             recompute_cost,
             gds_priority,
             depth,
@@ -1426,7 +1809,9 @@ mod tests {
                 "gpu_child_count mismatch at node {hash}"
             );
             assert!(
-                node.state_count >= u32::from(node.checkpoint_slot.is_some()),
+                node.state_count
+                    >= u32::from(node.checkpoint_slot.is_some())
+                        + u32::from(node.swa_ckpt_slot.is_some()),
                 "state_count below checkpoint anchor at node {hash}"
             );
             if node.block_id.is_some() {
@@ -1778,5 +2163,111 @@ mod tests {
         cache.mark_node_periodic(3);
         let victim = cache.select_checkpoint_eviction_victim_with_policy([3u64, 4u64], 1, None);
         assert_eq!(victim, Some((4, 3)));
+    }
+
+    #[test]
+    fn position_aware_mm_block_salts_preserve_earlier_text_prefix_blocks() {
+        let tokens: Vec<u32> = (1..=64).collect(); // 4 blocks @ page_size=16
+        let text_only = compute_block_hashes(&tokens, 16, &[]);
+
+        // Image inserted starting at token 34 -> block 2 (tokens 32..48).
+        let digest_a = [0xAAu8; 32];
+        let digest_b = [0xBBu8; 32];
+        let salts_a = build_mm_block_salts(&[34, 35, 36], &[3], &[digest_a], 16);
+        let salts_b = build_mm_block_salts(&[34, 35, 36], &[3], &[digest_b], 16);
+        assert_eq!(salts_a, vec![(2, digest_a)]);
+
+        let hashes_a = compute_block_hashes_with_mm_salts(&tokens, 16, &salts_a);
+        let hashes_b = compute_block_hashes_with_mm_salts(&tokens, 16, &salts_b);
+        assert_eq!(hashes_a.len(), 4);
+
+        // Blocks 0 & 1 MUST remain identical to pure text prefix (zero Block 0 cache poisoning!).
+        assert_eq!(hashes_a[0], text_only[0]);
+        assert_eq!(hashes_a[1], text_only[1]);
+        assert_eq!(hashes_b[0], text_only[0]);
+        assert_eq!(hashes_b[1], text_only[1]);
+
+        // Block 2 (image block) and Block 3 (chained descendant) MUST differ by image digest.
+        assert_ne!(hashes_a[2], text_only[2]);
+        assert_ne!(hashes_a[2], hashes_b[2]);
+        assert_ne!(hashes_a[3], hashes_b[3]);
+
+        // Incremental `compute_next_block_hash_at` matches batch hashing bit-for-bit,
+        // including >4 digests on the same block (overflow path) and unsorted salts.
+        let many_salts = vec![
+            (2, [5u8; 32]),
+            (1, [1u8; 32]),
+            (1, [2u8; 32]),
+            (1, [3u8; 32]),
+            (1, [4u8; 32]),
+            (1, [6u8; 32]),
+        ];
+        let batch_many = compute_block_hashes_with_mm_salts(&tokens, 16, &many_salts);
+        let mut parent = None;
+        for blk in 0..4 {
+            let h = compute_next_block_hash_at(
+                parent,
+                blk,
+                &tokens[blk * 16..(blk + 1) * 16],
+                &many_salts,
+            );
+            assert_eq!(h, batch_many[blk]);
+            parent = Some(h);
+        }
+
+        // Unaligned legacy metadata falls back to block 0 salts matching `compute_block_hashes`.
+        let fallback_salts = build_mm_block_salts(&[], &[], &[digest_a], 16);
+        assert_eq!(fallback_salts, vec![(0, digest_a)]);
+        assert_eq!(
+            compute_block_hashes_with_mm_salts(&tokens, 16, &fallback_salts),
+            compute_block_hashes(&tokens, 16, &[digest_a])
+        );
+    }
+
+    #[test]
+    fn page_generation_tracks_gpu_page_replacement_independently_of_lru_touches() {
+        let mut cache = RadixPrefixCache::with_leaf_idle_seconds(None);
+        let h1: BlockHash = 0x1001;
+        let h2: BlockHash = 0x1002;
+
+        // New GPU node initializes `page_generation == last_access_tick` (> 0).
+        cache.insert_or_touch(None, h1, 10, 1.0, None);
+        let g1_initial = cache.get(h1).unwrap().page_generation;
+        let t1_initial = cache.get(h1).unwrap().last_access_tick;
+        assert!(g1_initial > 0);
+        assert_eq!(g1_initial, t1_initial);
+
+        // Touching the same GPU block_id updates LRU tick & access_count, NOT page_generation.
+        cache.insert_or_touch(None, h1, 10, 1.0, None);
+        let node = cache.get(h1).unwrap();
+        assert_eq!(node.page_generation, g1_initial);
+        assert!(node.last_access_tick > t1_initial);
+        assert_eq!(node.access_count, 2);
+
+        // match_prefix / pin_chain / unpin_chain LRU touches MUST NOT change page_generation.
+        let _ = cache.match_prefix(&[h1]);
+        cache.pin_chain(&[h1]);
+        cache.unpin_chain(&[h1]);
+        assert_eq!(cache.get(h1).unwrap().page_generation, g1_initial);
+
+        // Replacing with a different GPU block_id MUST advance page_generation.
+        cache.insert_or_touch(None, h1, 11, 1.0, None);
+        let g1_replaced = cache.get(h1).unwrap().page_generation;
+        assert!(g1_replaced > g1_initial);
+
+        // Evicting to CPU-only (`block_id = None`) then re-inserting even the SAME block_id
+        // MUST advance page_generation because the GPU page was replaced.
+        cache.mark_cpu_offloaded(h1, true);
+        let ev = cache.evict_one_gpu_block().unwrap();
+        assert_eq!(ev.hash, h1);
+        assert!(cache.get(h1).unwrap().block_id.is_none());
+        cache.insert_or_touch(None, h1, 11, 1.0, None);
+        let g1_reloaded = cache.get(h1).unwrap().page_generation;
+        assert!(g1_reloaded > g1_replaced);
+
+        // Distinct sibling gets its own newer generation.
+        cache.insert_or_touch(Some(h1), h2, 12, 1.0, None);
+        assert!(cache.get(h2).unwrap().page_generation > g1_reloaded);
+        assert_radix_invariants(&cache);
     }
 }

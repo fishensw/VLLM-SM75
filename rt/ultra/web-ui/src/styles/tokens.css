@@ -1,0 +1,182 @@
+/* VLLM-SM75-RT v0.2.2-beta5 Design Tokens
+ * Crisp Zed / Linear / OpenWebUI / modern Grafana aesthetic
+ * WCAG AA >= 5.6:1 secondary & muted text contrast in both dark & light themes
+ * Dynamic typography scaled cleanly via --ui-fs (fontPx / 14, range 12px-17px)
+ */
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Layered Dark Surfaces */
+  --bg-app: #0b0e14;
+  --bg-canvas: #0b0e14;
+  --bg-sidebar: #10141d;
+  --bg-surface: #0f131a;
+  --bg-elevated: #161b24;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(59, 130, 246, 0.15);
+  --bg-input: #0b0f16;
+  --bg-code: #0a0d12;
+  --bg-backdrop: rgba(5, 8, 14, 0.68);
+  --bg-topbar: rgba(11, 14, 20, 0.92);
+
+  /* Crisp 1px Hairlines */
+  --border-hairline: rgba(255, 255, 255, 0.085);
+  --border-subtle: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-focus: #3b82f6;
+
+  /* High-Contrast Typography (verified >= 5.8:1 on #161b24 and >= 6.2:1 on #0f131a) */
+  --text-primary: #eef2f7;
+  --text-secondary: #9aa4b2;
+  --text-muted: #8b96a6;
+  --text-inverse: #ffffff;
+
+  /* Brand & Accent */
+  --brand-navy: #101c30;
+  --brand-gold: #ffb510;
+  --brand-blue: #2999f5;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-text: #7cb3ff;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-border: rgba(59, 130, 246, 0.42);
+
+  /* Semantic Colors */
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.13);
+  --ok-border: rgba(52, 211, 153, 0.34);
+
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.36);
+
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.38);
+
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.14);
+  --info-border: rgba(56, 189, 248, 0.36);
+
+  --chart-purple: #a78bfa;
+
+  /* Shadows & Focus Ring */
+  --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.35);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --shadow-drawer: -14px 0 42px rgba(0, 0, 0, 0.56), -1px 0 0 rgba(255, 255, 255, 0.09);
+  --shadow-modal: 0 20px 52px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* Layered Light Surfaces */
+  --bg-app: #f6f8fa;
+  --bg-canvas: #f6f8fa;
+  --bg-sidebar: #f1f4f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f8fafc;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(37, 99, 235, 0.1);
+  --bg-input: #ffffff;
+  --bg-code: #f3f6fa;
+  --bg-backdrop: rgba(15, 23, 42, 0.34);
+  --bg-topbar: rgba(255, 255, 255, 0.94);
+
+  /* Crisp 1px Hairlines */
+  --border-hairline: rgba(15, 23, 42, 0.09);
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-focus: #2563eb;
+
+  /* High-Contrast Typography (verified >= 5.8:1 on #f1f4f8 and >= 6.4:1 on #ffffff) */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #526071;
+  --text-inverse: #ffffff;
+
+  /* Brand & Accent */
+  --brand-navy: #101c30;
+  --brand-gold: #d99100;
+  --brand-blue: #1d7ed8;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-text: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-border: rgba(37, 99, 235, 0.34);
+
+  /* Semantic Colors */
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.09);
+  --ok-border: rgba(4, 120, 87, 0.28);
+
+  --warn: #9a3412;
+  --warn-soft: rgba(180, 83, 9, 0.1);
+  --warn-border: rgba(180, 83, 9, 0.28);
+
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.09);
+  --danger-border: rgba(185, 28, 28, 0.28);
+
+  --info: #0369a1;
+  --info-soft: rgba(3, 105, 161, 0.09);
+  --info-border: rgba(3, 105, 161, 0.28);
+
+  --chart-purple: #7c3aed;
+
+  /* Shadows & Focus Ring */
+  --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.28);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --shadow-drawer: -12px 0 36px rgba(15, 23, 42, 0.14), -1px 0 0 rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 20px 48px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,
+    monospace;
+
+  /* Scalable Typography — ZERO sub-12px ant text */
+  --ui-font-px: 14px;
+  --ui-fs: 1;
+  --text-xs: calc(12px * var(--ui-fs, 1));
+  --text-sm: calc(13px * var(--ui-fs, 1));
+  --text-md: calc(14px * var(--ui-fs, 1));
+  --text-lg: calc(16px * var(--ui-fs, 1));
+  --text-xl: calc(18px * var(--ui-fs, 1));
+  --text-2xl: calc(22px * var(--ui-fs, 1));
+
+  /* Shell Dimensions */
+  --sidebar-w: 236px;
+  --sidebar-collapsed-w: 54px;
+  --sidebar-w-collapsed: 54px;
+  --topbar-h: 44px;
+  --control-h: 34px;
+  --control-h-lg: 36px;
+
+  /* Spacing Scale (4px base) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* Radii */
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
+  --r-xl: 14px;
+  --r-pill: 999px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --t-fast: 120ms var(--ease);
+  --t-med: 180ms var(--ease);
+}

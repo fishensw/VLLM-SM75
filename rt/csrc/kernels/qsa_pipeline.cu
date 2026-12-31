@@ -11,6 +11,7 @@
 
 #include "sm75_aot.h"
 
+#include <atomic>
 #include <cmath>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -314,9 +315,7 @@ __device__ __forceinline__ uint8_t float_to_e2m1_nibble(float v) {
     return static_cast<uint8_t>(sign | code);
 }
 
-// =========================================================================
 // 1. QSA KV Quant Store (FP16 / FP8 E4M3fn / NVFP4 144B; supports K-only)
-// =========================================================================
 template <bool HAS_V>
 __global__ __launch_bounds__(kKvThreads)
 void qsa_kv_store_fp16_vec8_kernel(
@@ -776,10 +775,8 @@ void qsa_kv_store_nvfp4_kernel(
     }
 }
 
-// =========================================================================
 // 2. QSA FP16 MQA Indexer Scoring
 //    scores_out[t, pos] = sum_h relu(q_idx[t, h] . k_idx_cache[page, off, h]) * scale
-// =========================================================================
 __global__ __launch_bounds__(kIdxThreads)
 void qsa_mqa_indexer_fp16_kernel(
     const __half* __restrict__ q_idx,
@@ -898,12 +895,10 @@ void qsa_mqa_indexer_fp16_kernel(
     }
 }
 
-// =========================================================================
 // 3. QSA Persistent Top-K (Exact 32-bit MSB Radix Select in SMEM, 0 B LMEM)
 //    indices_out shape: [num_tokens, top_k + 1]
 //    indices_out[t, 0..top_k-1]: selected positions (-1 if padded)
 //    indices_out[t, top_k]:      valid count (directly consumed by sm75_qsa_paged_wmma)
-// =========================================================================
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float x) {
     uint32_t bits = __float_as_uint(x);
     if ((bits & 0x7fffffffu) > 0x7f800000u) {
@@ -1097,12 +1092,10 @@ void qsa_persistent_topk_kernel(
     }
 }
 
-// =========================================================================
 // 4. Wave 1: QSA ReLU + 4-Head Sum (Post-cuBLAS MQA Indexer GEMM)
 //    raw_scores: FP16 [num_rows, 4, kv_len]
 //    out_scores[r, kv_offset + k] = (kv_offset + k < vis_lens[r])
 //        ? sum_{h=0..3} relu(raw_scores[r, h, k]) * scale : -INF
-// =========================================================================
 __global__ __launch_bounds__(256)
 void qsa_relu_sum_4heads_half2_kernel(
     const __half2* __restrict__ raw_scores,
@@ -1177,11 +1170,9 @@ void qsa_relu_sum_4heads_scalar_kernel(
     out_row[gpos] = s;
 }
 
-// =========================================================================
 // 5. Wave 1: QSA Paged KV Dequant / Gather into Contiguous FP16 Tile
 //    Supports FP16, FP8 (LUT or SW), NVFP4 144B (exact qsa_sm75_paged.cu decode),
 //    optional V (K-only for indexer K gather), and optional sparse token_indices.
-// =========================================================================
 template <int KV_FORMAT, bool HAS_V>
 __global__ __launch_bounds__(256)
 void qsa_dequant_kv_range_vec8_kernel(
@@ -1380,9 +1371,7 @@ void qsa_dequant_kv_range_scalar_kernel(
     }
 }
 
-// =========================================================================
 // 6. Wave 1: QSA Prefill Online Softmax + Causal Mask + O_acc Rescale
-// =========================================================================
 template <bool SCORES_FP32>
 __global__ __launch_bounds__(256)
 void qsa_prefill_softmax_mask_kernel(
@@ -1551,9 +1540,7 @@ void qsa_prefill_finalize_gate_kernel(
     }
 }
 
-// =========================================================================
 // 7. Wave 2: QSA DCP2/4 Packed Index Localization & FP32->FP16 Output Gate
-// =========================================================================
 __global__ __launch_bounds__(256)
 void qsa_dcp_localize_packed_i32_kernel(
     const int32_t* __restrict__ src_indices,
@@ -1672,14 +1659,12 @@ void qsa_dcp_gate_f32_to_f16_kernel(
     }
 }
 
-// =========================================================================
 // 8. R1A-02: QSA Compress4 Store (2-Step Race-Free Prefill / Decode / Spec)
 //    Step 1: Completing groups ((pos + 1) % R == 0) -> FP32 mean over R raw K
 //            vectors (from raw_k_in or prior-step raw_k_ring) -> GemmaRMSNorm
 //            -> NeoX partial RoPE at first_pos -> lossless FP16 compressed_k_cache
 //    Step 2: Commit only the last <= ring_cap tokens per request into raw_k_ring
 //            (strictly race-free for arbitrary prefill lengths & spec verify).
-// =========================================================================
 __global__ __launch_bounds__(kCompressThreads)
 void qsa_compress_store_step1_kernel(
     const __half* __restrict__ raw_k_in,
@@ -1920,7 +1905,6 @@ void qsa_compress_store_step2_ring_scalar_kernel(
     }
 }
 
-// =========================================================================
 // 9. R1A-03: Single-Kernel GPU-Driven Paged MQA Indexer Decode (1 KV Head)
 //    - 100% CUDA Graph safe from 1 token to max_model_len (zero ctx_bucket).
 //    - Early-exits inactive CTAs (tile_start >= max_vis) BEFORE loading Q.
@@ -1928,9 +1912,8 @@ void qsa_compress_store_step2_ring_scalar_kernel(
 //      sharing 1 compressed K load across all 4 Q heads AND up to 8 decode/spec
 //      query tokens per request!
 //    - Writes only positions < visible_blocks[t] (matched by qsa_persistent_topk).
-// =========================================================================
 template <int MAX_Q>
-__global__ __launch_bounds__(kDecodeThreads)
+__global__ __launch_bounds__(kDecodeThreads, (MAX_Q == 1) ? 8 : 4)
 void qsa_mqa_paged_decode_h4_d128_vec8_kernel(
     const uint4* __restrict__ q_idx,
     const uint4* __restrict__ compressed_k_cache,
@@ -2228,13 +2211,11 @@ void qsa_mqa_paged_decode_general_kernel(
     }
 }
 
-// =========================================================================
 // 10. R1A-02: Expand Compressed Block Top-K Indices + Open Tail + Valid Count
 //     Exact match with vllm-sm75 qsa_indexer.py::_expand_qsa_indices_kernel.
 //     out_indices layout: [num_tokens, output_width + 1]
 //       where output_width = block_topk * compress_ratio + compress_ratio - 1
 //       (2051 for block_topk=512, compress_ratio=4; column 2051 = valid count).
-// =========================================================================
 template <bool R_IS_4>
 __global__ __launch_bounds__(256)
 void qsa_expand_block_indices_kernel(
@@ -2309,7 +2290,6 @@ void qsa_expand_block_indices_kernel(
     }
 }
 
-// =========================================================================
 // 11. R1-A.3: Fast Multi-CTA Exact Top-K (11-bit MSB Hist + 3-Pass Tie Radix)
 //     5 Graph-safe launches, 0 B LMEM, zero __match_any_sync:
 //       K0: init workspace + fast path (eff_len <= top_k) + small-len flag
@@ -2321,7 +2301,6 @@ void qsa_expand_block_indices_kernel(
 //       [0] = b_thr, [1] = strict_cnt, [2] = tie_needed,
 //       [3] = strict_write_pos, [4] = tie_write_pos, [5] = fallback_flag,
 //       [6] = eff_len, [7] = fast_mode (0=done, 1=multi-CTA, 2=1-CTA fallback)
-// =========================================================================
 __device__ __forceinline__ void topk_scan_256_desc(
     int tid,
     int warp,
@@ -2970,11 +2949,9 @@ void qsa_topk_fast_finish_kernel(
     }
 }
 
-// =========================================================================
 // 11. #2019 Zero-SMEM Vectorized Fused QK-RMSNorm + Warp-Shuffle NeoX RoPE + KV Store
 //     Fuses 4 launches (qk_rmsnorm Q/K + neox_partial_rope + kv_quant_store) into 1 launch.
 //     Supports FP16, FP8 (E4M3fn), and NVFP4 (144 B / 72 B) with 0 B SMEM, 0 B LMEM, 0 B STACK.
-// =========================================================================
 __device__ __forceinline__ void warp_neox_rope_elem(
     float& x,
     int partner,
@@ -4485,7 +4462,29 @@ extern "C" Sm75Status sm75_fused_qknorm_rope_kv_store(
     const float inv_v_scale = (v_scale > 0.0f) ? (1.0f / v_scale) : 1.0f;
 
     const int64_t total_warps = static_cast<int64_t>(num_tokens) * w_per_tok;
-    const int32_t warps_per_cta = (total_warps <= 56) ? 1 : ((total_warps <= 112) ? 2 : 4);
+    static std::atomic<int32_t> s_qsa_sm_count_cache[64];
+    int32_t dev_sm_count = 56;
+    {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
+            int32_t cached = s_qsa_sm_count_cache[cur_dev].load(std::memory_order_relaxed);
+            if (cached <= 0) {
+                int attr_sms = 56;
+                if (cudaDeviceGetAttribute(&attr_sms, cudaDevAttrMultiProcessorCount, cur_dev) != cudaSuccess ||
+                    attr_sms <= 0) {
+                    (void)cudaGetLastError();
+                    attr_sms = 56;
+                }
+                cached = static_cast<int32_t>(attr_sms);
+                s_qsa_sm_count_cache[cur_dev].store(cached, std::memory_order_relaxed);
+            }
+            dev_sm_count = cached;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    const int64_t sm1 = static_cast<int64_t>(dev_sm_count);
+    const int32_t warps_per_cta = (total_warps <= sm1) ? 1 : ((total_warps <= sm1 * 2) ? 2 : 4);
     const unsigned int block_threads = static_cast<unsigned int>(warps_per_cta * 32);
     const unsigned int grid_x =
         static_cast<unsigned int>((total_warps + warps_per_cta - 1) / warps_per_cta);

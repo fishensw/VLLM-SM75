@@ -10,7 +10,8 @@ use crate::executor::{
 };
 use crate::grammar::{resolve_request_constraints_for_parser, ToolChoiceSpec};
 use crate::openai_stream::{
-    recv_delta_with_deadline, StreamOutcomeTracker, StreamTermination, SSE_CHANNEL_CAPACITY,
+    recv_delta_with_deadline, sse_response_with_headers, StreamOutcomeTracker, StreamTermination,
+    SSE_CHANNEL_CAPACITY,
 };
 use crate::protocol::{try_resolve_effective_max_tokens, JsonSchemaConfig, ResponseFormat};
 use crate::responses_stream::{drive_responses_sse, ResponsesSseStreamCtx};
@@ -18,7 +19,8 @@ use crate::routes::{
     capacity_unavailable_response, decode_collected_media,
     encode_chat_prompt_with_response_format, error_response_with_code, is_stripped_control_token,
     merge_parsed_delta, now_unix_secs, prompt_tail_is_muse_content, prompt_tail_opened_think,
-    resolved_max_model_len, resolved_request_deadline, CollectedMediaItem, DecodedMediaBundle,
+    resolved_max_model_len, resolved_request_deadline_for_config,
+    toolcall_parser_options_for_config, CollectedMediaItem, DecodedMediaBundle,
     RequestTelemetryObserver, ServerState, AUDIO_UNSUPPORTED_MESSAGE,
     DEFAULT_IMAGE_TOKENS_FALLBACK,
 };
@@ -752,10 +754,8 @@ fn parse_input_turns(
                         let parts = parse_content_parts(obj.get("output"), "function_call_output")?;
                         for p in &parts {
                             match p {
-                                ParsedInputPart::ImageSource(_) => {
-                                    return Err(Sm75Error::InvalidConfig(format!(
-                                        "input[{idx}] input_image is not supported in function_call_output; only role='user' messages may include images"
-                                    )));
+                                ParsedInputPart::ImageSource(src) => {
+                                    media_items.push(CollectedMediaItem::Image(src.clone()));
                                 }
                                 ParsedInputPart::VideoSource { .. } => {
                                     return Err(Sm75Error::InvalidConfig(format!(
@@ -1281,7 +1281,8 @@ pub async fn create_response_handler(
         prompt_tokens_est as u64,
     );
 
-    let deadline = resolved_request_deadline();
+    let deadline = resolved_request_deadline_for_config(cfg);
+    let tc_opts = toolcall_parser_options_for_config(cfg);
     if stream_mode {
         let (sse_tx, sse_rx) =
             mpsc::channel::<std::result::Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
@@ -1293,11 +1294,13 @@ pub async fn create_response_handler(
             store_enabled,
             history_turns,
             prompt_tokens_est,
+            enable_thinking,
             prompt_opened_think,
             initial_muse_content,
             // `responses_stream` gates tool parsing via `!ctx.tools.is_empty()`, so clear when `!has_tools`.
             tools: if has_tools { tools } else { Vec::new() },
             parser_kind: state.parser_kind,
+            toolcall_options: tc_opts,
             tokenizer: Arc::clone(&state.tokenizer),
             executor: Arc::clone(&state.executor),
             responses_store: Arc::clone(&state.responses_store),
@@ -1308,16 +1311,16 @@ pub async fn create_response_handler(
         let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return sse_response_with_headers(Sse::new(stream).keep_alive(KeepAlive::default()));
     }
 
     // Non-streaming JSON response (RAII guard cancels GPU compute if client disconnects)
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&state.executor), response_id.clone());
     let sp = state.tokenizer.special_tokens();
     let mut inc = state.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(state.parser_kind, tools)
+    let mut parser = StreamOutputParser::new_with_options(state.parser_kind, tools, tc_opts)
+        .with_special_tokens(sp)
+        .with_thinking_parsing(enable_thinking || prompt_opened_think)
         .with_tool_parsing(has_tools)
         .with_initial_thinking(prompt_opened_think)
         .with_call_id_prefix(call_prefix.clone());
@@ -1357,13 +1360,13 @@ pub async fn create_response_handler(
         completion_tokens = td.completion_tokens;
         cached_tokens = td.cached_tokens;
 
-        let mut text_chunk = String::new();
+        let mut parsed = sm75_tokenizer::ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             if !matches!(outcome.finalize(), StreamTermination::Finished { .. }) {
@@ -1371,7 +1374,7 @@ pub async fn create_response_handler(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                merge_parsed_delta(&mut parsed, parser.feed(&tail_str));
+                merge_parsed_delta(&mut parsed, parser.push_text(&tail_str));
             }
             merge_parsed_delta(&mut parsed, parser.finish());
         }
@@ -1638,10 +1641,52 @@ mod tests {
             {"type": "function_call_output", "call_id": "call_1", "output": [img_part.clone()]}
         ]))
         .unwrap();
-        let fco_err = parse_input_turns(Some(&fco_inp))
-            .err()
-            .expect("expected function_call_output image rejection");
-        assert!(fco_err.to_string().contains("function_call_output"));
+        let (fco_turns, fco_media, fco_audio) = parse_input_turns(Some(&fco_inp))
+            .expect("function_call_output with input_image must succeed");
+        assert_eq!(fco_turns.len(), 1);
+        assert_eq!(fco_media.len(), 1);
+        assert!(matches!(&fco_media[0], CollectedMediaItem::Image(s) if s == img_url));
+        assert_eq!(fco_audio, 0);
+        let fco_msgs = materialize_input_messages(fco_turns, &[64], &[], 16);
+        assert_eq!(fco_msgs.len(), 1);
+        assert_eq!(fco_msgs[0].role, "tool");
+        assert_eq!(fco_msgs[0].tool_call_id.as_deref(), Some("call_1"));
+        assert!(matches!(
+            fco_msgs[0].content.as_slice(),
+            [ContentPart::Image { num_visual_tokens: 64 }]
+        ));
+
+        let img_part_b = json!({"type": "input_image", "image_url": "https://example.com/b.png"});
+        let mixed_inp: ResponsesInput = serde_json::from_value(json!([
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "inspect this"},
+                img_part.clone()
+            ]},
+            {"type": "function_call", "call_id": "call_2", "name": "crop", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": [
+                {"type": "input_text", "text": "cropped result"},
+                img_part_b
+            ]}
+        ]))
+        .unwrap();
+        let (mixed_turns, mixed_media, mixed_audio) = parse_input_turns(Some(&mixed_inp))
+            .expect("mixed user + function_call_output images must succeed");
+        assert_eq!(mixed_audio, 0);
+        assert_eq!(mixed_media.len(), 2);
+        assert!(matches!(&mixed_media[0], CollectedMediaItem::Image(s) if s == img_url));
+        assert!(matches!(&mixed_media[1], CollectedMediaItem::Image(s) if s == "https://example.com/b.png"));
+        let mixed_msgs = materialize_input_messages(mixed_turns, &[32, 48], &[], 16);
+        assert_eq!(mixed_msgs.len(), 3);
+        assert_eq!(mixed_msgs[0].role, "user");
+        assert!(matches!(
+            mixed_msgs[0].content.as_slice(),
+            [ContentPart::Text(_), ContentPart::Image { num_visual_tokens: 32 }]
+        ));
+        assert_eq!(mixed_msgs[2].role, "tool");
+        assert!(matches!(
+            mixed_msgs[2].content.as_slice(),
+            [ContentPart::Text(_), ContentPart::Image { num_visual_tokens: 48 }]
+        ));
 
         let user_inp: ResponsesInput = serde_json::from_value(json!([
             {"type": "message", "role": "user", "content": [img_part]}

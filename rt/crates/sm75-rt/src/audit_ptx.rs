@@ -641,6 +641,18 @@ fn find_default_so(candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
+fn resolve_humming_env_path(
+    primary: Option<&Path>,
+    legacy_fallback: Option<&Path>,
+) -> Option<PathBuf> {
+    for cand in [primary, legacy_fallback].into_iter().flatten() {
+        if !cand.as_os_str().is_empty() && cand.is_file() {
+            return Some(cand.to_path_buf());
+        }
+    }
+    None
+}
+
 fn discover_targets(args: &AuditPtxArgs) -> (Option<PathBuf>, Option<PathBuf>) {
     let aot = args.aot_so.clone().or_else(|| {
         std::env::var_os("SM75_AOT_LIB_PATH")
@@ -657,11 +669,11 @@ fn discover_targets(args: &AuditPtxArgs) -> (Option<PathBuf>, Option<PathBuf>) {
                 ])
             })
     });
+    let humming_primary = std::env::var_os("SM75_HUMMING_LIB_PATH").map(PathBuf::from);
+    let humming_legacy = std::env::var_os("SM75_HUMMING_AOT_LIB_PATH").map(PathBuf::from);
     let humming = args.humming_so.clone().or_else(|| {
-        std::env::var_os("SM75_HUMMING_AOT_LIB_PATH")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
+        resolve_humming_env_path(humming_primary.as_deref(), humming_legacy.as_deref()).or_else(
+            || {
                 if let Some(ref aot_path) = aot {
                     if let Some(parent) = aot_path.parent() {
                         let sibling = parent.join("libhumming_sm75_aot.so");
@@ -678,7 +690,8 @@ fn discover_targets(args: &AuditPtxArgs) -> (Option<PathBuf>, Option<PathBuf>) {
                     "/work/rt/build/libhumming_sm75_aot.so",
                     "/opt/sm75-rt/lib/libhumming_sm75_aot.so",
                 ])
-            })
+            },
+        )
     });
     (aot, humming)
 }
@@ -965,5 +978,27 @@ Function: huge_smem_and_local
         assert!(!over_res.passed);
         assert_eq!(over_res.local_violations.len(), 1);
         assert_eq!(over_res.smem_violations.len(), 1);
+
+        // Verify unified SM75_HUMMING_LIB_PATH primary + SM75_HUMMING_AOT_LIB_PATH fallback.
+        let p_primary = std::env::temp_dir().join(format!(
+            "sm75_humming_primary_{}.so",
+            std::process::id()
+        ));
+        let p_legacy = std::env::temp_dir().join(format!(
+            "sm75_humming_legacy_{}.so",
+            std::process::id()
+        ));
+        std::fs::write(&p_primary, b"primary").unwrap();
+        std::fs::write(&p_legacy, b"legacy").unwrap();
+        assert_eq!(
+            resolve_humming_env_path(Some(&p_primary), Some(&p_legacy)).as_deref(),
+            Some(p_primary.as_path())
+        );
+        assert_eq!(
+            resolve_humming_env_path(None, Some(&p_legacy)).as_deref(),
+            Some(p_legacy.as_path())
+        );
+        let _ = std::fs::remove_file(&p_primary);
+        let _ = std::fs::remove_file(&p_legacy);
     }
 }

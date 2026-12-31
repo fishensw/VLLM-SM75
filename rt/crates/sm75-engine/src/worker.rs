@@ -13,17 +13,24 @@
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use sm75_core::{
-    DecodedImage, ForwardOutput, GrammarMaskHook, KvBlockDmaOp, ModelArch, PackCacheStatus,
-    Pool3OpKind, Result, SamplingParams, SequenceStep, Sm75Config, Sm75Error, StepPlan,
-    DEFAULT_PLE_PAD_TOKEN_ID,
+    DecodedImage, DpKvP2pMode, ForwardOutput, GrammarMaskHook, KvBlockDmaOp, KvDmaDirection,
+    ModelArch, PackCacheStatus, Pool3OpKind, Result, SamplingParams, SequenceStep, Sm75Config,
+    Sm75Error, StepPlan, DEFAULT_PLE_PAD_TOKEN_ID,
 };
 use sm75_cuda::{
-    BlockingSyncGuard, CudaRuntime, NcclComm, P2pTopologyMatrix, ThreadLocalCudaGraph,
+    AbortableBarrier, AsyncP2pPacer, AsyncPeerKvTransfer, BlockingSyncGuard, CudaRuntime,
+    CudaStream, NcclComm, P2pPacingConfig, P2pTopologyMatrix, PeerKvCopySlice, PeerKvDomain,
+    PeerKvPolicy, PeerKvTransferHeader, ThreadLocalCudaGraph,
 };
+use sm75_kvcache::KvReplicaGroup;
 use sm75_loader::PinnedEngramTable;
 use sm75_models::{
     build_model, build_real_model, KvPoolAddrs, ModelExecutionContext, RealPleDiskTable,
     Sm75AotLibrary, TpSyncState,
+};
+pub use sm75_models::context::{
+    last_live_runtime_facts, model_arch_label, reset_live_runtime_facts, update_live_runtime_facts,
+    LiveRuntimeFacts,
 };
 use sm75_vision::{
     spawn_preencode_vision, Qwen3VisionTransformer, VisionEmbedCache, VisionPreencodeHandle,
@@ -502,6 +509,12 @@ enum WorkerCommand {
         grammar_hook: Option<Arc<GrammarMaskHook>>,
     },
     ExecutePool3Ops(Arc<Vec<Pool3OpKind>>),
+    SwaBoundary {
+        slot: i32,
+        tokens: usize,
+        payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
+        save: bool,
+    },
     ExecuteKvBlockDma(Arc<Vec<KvBlockDmaOp>>),
     AttachSharedSsdV5 {
         shared: Arc<dyn Any + Send + Sync>,
@@ -535,6 +548,7 @@ struct BroadcastPayload {
     rank0_output: Option<ForwardOutput>,
     pool3_completed: Option<usize>,
     kv_dma_bytes_per_op: Vec<usize>,
+    kv_dma_bytes_by_rank: Vec<Vec<usize>>,
     ssd_exported_any: bool,
     ssd_restored_tokens: Option<u32>,
     first_error: Option<String>,
@@ -555,6 +569,7 @@ struct BroadcastState {
     total_graph_captures: AtomicU64,
     total_graph_replays: AtomicU64,
     world_size: usize,
+    init_barrier: AbortableBarrier,
     alloc_barrier: LockstepAllocBarrier,
     graph_consensus: GraphConsensusBarrier,
     graph_invalidate_epoch: AtomicU64,
@@ -576,6 +591,7 @@ impl BroadcastState {
             total_graph_captures: AtomicU64::new(0),
             total_graph_replays: AtomicU64::new(0),
             world_size,
+            init_barrier: AbortableBarrier::new(world_size),
             alloc_barrier: LockstepAllocBarrier::new(world_size),
             graph_consensus: GraphConsensusBarrier::new(world_size),
             graph_invalidate_epoch: AtomicU64::new(0),
@@ -588,6 +604,7 @@ impl BroadcastState {
                 rank0_output: None,
                 pool3_completed: None,
                 kv_dma_bytes_per_op: Vec::new(),
+                kv_dma_bytes_by_rank: Vec::new(),
                 ssd_exported_any: false,
                 ssd_restored_tokens: None,
                 first_error: None,
@@ -614,6 +631,7 @@ fn poison_broadcast_state(shared: &BroadcastState, active_gen: u64, msg: String)
     if active_gen > 0 {
         shared.failed_gen.store(active_gen, Ordering::Release);
     }
+    shared.init_barrier.abort(msg.clone());
     shared.alloc_barrier.abort_all();
     shared.graph_consensus.abort_all();
     {
@@ -626,6 +644,42 @@ fn poison_broadcast_state(shared: &BroadcastState, active_gen: u64, msg: String)
     shared.done_cv.notify_all();
     shared.idle_cv.notify_all();
     shared.work_cv.notify_all();
+}
+
+/// RAII guard active during worker initialization: if a worker exits early with an error or
+/// unwinds before signaling readiness, immediately aborts `shared.init_barrier` so no sibling
+/// rank can deadlock waiting in peer-exchange or model-init barriers.
+struct WorkerInitAbortGuard<'a> {
+    shared: &'a BroadcastState,
+    rank: u32,
+    device_id: i32,
+    disarmed: bool,
+}
+
+impl<'a> WorkerInitAbortGuard<'a> {
+    fn new(shared: &'a BroadcastState, rank: u32, device_id: i32) -> Self {
+        Self {
+            shared,
+            rank,
+            device_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerInitAbortGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.shared.init_barrier.abort(format!(
+                "rank={} dev={}: worker aborted during initialization",
+                self.rank, self.device_id
+            ));
+        }
+    }
 }
 
 struct WorkerPanicGuard<'a> {
@@ -671,13 +725,201 @@ impl Drop for WorkerPanicGuard<'_> {
     }
 }
 
+/// Emit a single-line flushed `SM75_STAGE {...}` startup timing record on stderr matching
+/// Contract C-501 JSON schema (`event`, `stage`, `load_source`, `ms`, `stages`) with zero
+/// compile coupling to `sm75-core/src/metrics.rs`.
+pub(crate) fn emit_stage_timing(stage: &str, elapsed_ms: f64, island_id: Option<usize>) {
+    use std::io::Write as _;
+    let ms = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    };
+    let line = match island_id {
+        Some(id) => format!(
+            "SM75_STAGE {{\"event\":\"stage_done\",\"stage\":\"{stage}\",\"load_source\":null,\"ms\":{ms:.2},\"stages\":null,\"island_id\":{id}}}"
+        ),
+        None => format!(
+            "SM75_STAGE {{\"event\":\"stage_done\",\"stage\":\"{stage}\",\"load_source\":null,\"ms\":{ms:.2},\"stages\":null}}"
+        ),
+    };
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = writeln!(handle, "{line}");
+    let _ = handle.flush();
+}
+
+/// Thread-safe deferred handle allowing `RealPleDiskTable` loading to overlap 100% with
+/// P2P topology probe, NCCL init, GPU weight hydration (warm `.sm75pack` or cold Safetensors),
+/// and KV pool allocation, joining ONLY right before CUDA Graph warmup.
+pub(crate) struct DeferredPleLoad {
+    async_table: Option<Arc<RealPleDiskTable>>,
+    state: Mutex<Option<(Option<Arc<RealPleDiskTable>>, f64)>>,
+    cv: Condvar,
+}
+
+impl DeferredPleLoad {
+    #[allow(dead_code)]
+    pub(crate) fn new_pending() -> Arc<Self> {
+        Arc::new(Self {
+            async_table: None,
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn from_async_table(table: Arc<RealPleDiskTable>) -> Arc<Self> {
+        Arc::new(Self {
+            async_table: Some(table),
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn ready(table: Option<Arc<RealPleDiskTable>>, elapsed_ms: f64) -> Arc<Self> {
+        Arc::new(Self {
+            async_table: None,
+            state: Mutex::new(Some((table, elapsed_ms))),
+            cv: Condvar::new(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn resolve(&self, table: Option<Arc<RealPleDiskTable>>, elapsed_ms: f64) {
+        let mut guard = self.state.lock();
+        if guard.is_none() {
+            *guard = Some((table, elapsed_ms));
+            self.cv.notify_all();
+        }
+    }
+
+    /// Non-blocking handle accessor returning the lightweight `Arc<RealPleDiskTable>` immediately
+    /// when backed by an async loader (or already resolved), allowing `build_real_model` to run
+    /// concurrently with background 19.1 GiB PLE loading.
+    pub(crate) fn table_handle(&self) -> Option<Arc<RealPleDiskTable>> {
+        if let Some(ref tbl) = self.async_table {
+            return Some(Arc::clone(tbl));
+        }
+        let guard = self.state.lock();
+        guard.as_ref().and_then(|(tbl, _)| tbl.clone())
+    }
+
+    /// True when backed by `RealPleDiskTable::open_deferred_with_ram_mode` so workers attach
+    /// the handle without blocking and join right before CUDA Graph warmup.
+    pub(crate) fn is_async_overlap(&self) -> bool {
+        self.async_table.is_some()
+    }
+
+    /// Block until deferred PLE loading completes, propagating any background shard I/O failure.
+    pub(crate) fn wait_ready(&self) -> Result<(Option<Arc<RealPleDiskTable>>, f64)> {
+        if let Some(ref tbl) = self.async_table {
+            let ms = tbl.wait_ready()?;
+            return Ok((Some(Arc::clone(tbl)), ms));
+        }
+        Ok(self.wait())
+    }
+
+    pub(crate) fn wait(&self) -> (Option<Arc<RealPleDiskTable>>, f64) {
+        if let Some(ref tbl) = self.async_table {
+            return match tbl.wait_ready() {
+                Ok(ms) => (Some(Arc::clone(tbl)), ms),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "deferred RealPleDiskTable background load failed"
+                    );
+                    (None, 0.0)
+                }
+            };
+        }
+        let mut guard = self.state.lock();
+        while guard.is_none() {
+            self.cv.wait(&mut guard);
+        }
+        let (tbl, ms) = guard.as_ref().expect("DeferredPleLoad resolved");
+        (tbl.clone(), *ms)
+    }
+}
+
+/// Countdown latch signaled as soon as every worker finishes `BlockingSyncGuard::init_device`
+/// so background `init_cpu_kv_offload_store` (`cudaHostAlloc`) overlaps 100% with weight load
+/// without racing `cudaSetDeviceFlags(0x04)`.
+pub(crate) struct BlockingSyncLatch {
+    state: Mutex<(usize, bool)>,
+    cv: Condvar,
+}
+
+impl BlockingSyncLatch {
+    pub(crate) fn new(world_size: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((world_size, false)),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn arrive(&self) {
+        let mut g = self.state.lock();
+        g.0 = g.0.saturating_sub(1);
+        if g.0 == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn abort(&self) {
+        let mut g = self.state.lock();
+        g.1 = true;
+        g.0 = 0;
+        self.cv.notify_all();
+    }
+
+    /// Wait until all workers complete `BlockingSyncGuard::init_device`.
+    /// Returns `true` on clean arrival, `false` if startup aborted early.
+    pub(crate) fn wait(&self) -> bool {
+        let mut g = self.state.lock();
+        while g.0 > 0 && !g.1 {
+            self.cv.wait(&mut g);
+        }
+        !g.1
+    }
+}
+
+struct WorkerLatchGuard {
+    latch: Option<Arc<BlockingSyncLatch>>,
+}
+
+impl WorkerLatchGuard {
+    fn new(latch: Arc<BlockingSyncLatch>) -> Self {
+        Self { latch: Some(latch) }
+    }
+
+    fn arrive(&mut self) {
+        if let Some(l) = self.latch.take() {
+            l.arrive();
+        }
+    }
+
+    fn disarm(&mut self) {
+        let _ = self.latch.take();
+    }
+}
+
+impl Drop for WorkerLatchGuard {
+    fn drop(&mut self) {
+        if let Some(l) = self.latch.take() {
+            l.abort();
+        }
+    }
+}
+
 struct WorkerInitInfo {
     blocking_sync_enabled: bool,
     allocated_kv_blocks: Option<u64>,
+    allocated_swa_ckpt_slots: Option<u32>,
     weights_vram_bytes: u64,
     kv_vram_bytes: u64,
     kv_block_payload_bytes_per_rank: usize,
     pack_cache_status: Option<PackCacheStatus>,
+    model_and_kv_init_ms: f64,
 }
 
 /// Interconnect tier connecting two TP ranks within a `WorkerPool`.
@@ -777,7 +1019,9 @@ fn parse_pix_group_size_override(raw: Option<&str>) -> Option<u32> {
 
 impl P2pDomainTopology {
     /// Derive `P2pDomainTopology` directly from an already-probed (and post-`enable_all_peers`)
-    /// `P2pTopologyMatrix` so `p2p_all_pairs_connected` and `pix_group_size` are never stale (G03).
+    /// `P2pTopologyMatrix` while preserving its authoritative sysfs-probed `pix_group_size`,
+    /// `node_group_size`, and per-rank `numa_nodes` (never clobbering `pix_group_size = 2` on
+    /// 4xSwitchtec G292 hosts back to `4` / `world_size`!).
     pub fn from_topology_matrix(
         matrix: &P2pTopologyMatrix,
         dcp_size: u32,
@@ -791,7 +1035,15 @@ impl P2pDomainTopology {
                 can_access[i][j] = matrix.can_access_peer(i, j);
             }
         }
-        Self::from_can_access(device_ids, can_access, dcp_size, pix_group_override)
+        Self::from_can_access_with_probed(
+            device_ids,
+            can_access,
+            dcp_size,
+            pix_group_override,
+            Some(matrix.pix_group_size()),
+            Some(matrix.node_group_size()),
+            Some(matrix.numa_nodes()),
+        )
     }
 
     /// Probe `runtime`'s peer-access matrix once and derive the 2-level `PIX + NODE` domain
@@ -813,20 +1065,35 @@ impl P2pDomainTopology {
         Ok((matrix, domain))
     }
 
-    /// Derive the 2-level `PIX + NODE` topology from an explicit `can_access` matrix.
-    ///
-    /// Rules:
-    /// - `world_size == 8`: if both 4-GPU quads `[0..4]` and `[4..8]` are mutually P2P-connected,
-    ///   defaults to `pix_group_size = 4`, `node_group_size = 4`, `node_group_count = 2`
-    ///   (optimal 0.25x cross-RC `PIX4+NODE2` AllReduce and intra-RC Direct `DCP4`). Falls back
-    ///   safely to `pix_group_size = 2` (4 Switchtec pairs) when quads lack intra-quad P2P, or `1`.
-    /// - `world_size == 4`: preserves 4×T10 Switchtec `pix_group_size = 2` (`node_group_count = 1`),
-    ///   keeping existing 4-GPU deployments and `DP=2 × TP4` islands 100% compatible.
+    /// Derive the 2-level `PIX + NODE` topology from an explicit `can_access` matrix
+    /// (without sysfs/NUMA topology hints — use [`Self::from_topology_matrix`] whenever a probed
+    /// `P2pTopologyMatrix` is available so real sysfs `pix_group_size` & NUMA nodes are preserved).
     pub fn from_can_access(
         device_ids: &[i32],
         can_access: Vec<Vec<bool>>,
         dcp_size: u32,
         pix_group_override: Option<u32>,
+    ) -> Result<Self> {
+        Self::from_can_access_with_probed(
+            device_ids,
+            can_access,
+            dcp_size,
+            pix_group_override,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_can_access_with_probed(
+        device_ids: &[i32],
+        can_access: Vec<Vec<bool>>,
+        dcp_size: u32,
+        pix_group_override: Option<u32>,
+        probed_pix_group_size: Option<u32>,
+        probed_node_group_size: Option<u32>,
+        probed_numa_nodes: Option<&[i32]>,
     ) -> Result<Self> {
         let n = device_ids.len();
         if n == 0 {
@@ -850,45 +1117,56 @@ impl P2pDomainTopology {
         let pairs_ok = n >= 2 && n % 2 == 0 && all_groups_connected(&can_access, 2);
         let switchtec_pair_size = if pairs_ok { 2 } else { 1 };
 
-        let (auto_pix, default_node_size, cross_node_all_connected, mut dual_root_complex) =
-            match n {
-                8 => {
-                    let quads_ok = all_groups_connected(&can_access, 4);
-                    let cross_quad_ok = (0..4)
-                        .all(|i| (4..8).all(|j| can_access[i][j] && can_access[j][i]));
-                    let pix = if quads_ok {
-                        4u32
-                    } else if pairs_ok {
-                        2u32
-                    } else {
-                        1u32
-                    };
-                    let dual_rc = quads_ok || (pairs_ok && !cross_quad_ok);
-                    (pix, 4u32, cross_quad_ok, dual_rc)
+        // Preserve authoritative sysfs-probed `pix_group_size` from `P2pTopologyMatrix` whenever
+        // present and supported by `can_access`, instead of overwriting e.g. `2` on 4xSwitchtec
+        // G292 8xT10 hosts back to `4` / `world_size`.
+        let fallback_pix = match n {
+            8 => {
+                if all_groups_connected(&can_access, 4) {
+                    4u32
+                } else if pairs_ok {
+                    2u32
+                } else {
+                    1u32
                 }
-                4 => {
-                    let pix = if pairs_ok {
-                        2u32
-                    } else if all_pairs_connected {
-                        4u32
-                    } else {
-                        1u32
-                    };
-                    (pix, 4u32, true, false)
+            }
+            4 => {
+                if pairs_ok {
+                    2u32
+                } else if all_pairs_connected {
+                    4u32
+                } else {
+                    1u32
                 }
-                2 => (if pairs_ok { 2u32 } else { 1u32 }, 2u32, true, false),
-                1 => (1u32, 1u32, true, false),
-                _ => {
-                    let pix = if n >= 4 && n % 2 == 0 && pairs_ok {
-                        2u32
-                    } else if all_pairs_connected {
-                        n as u32
-                    } else {
-                        1u32
-                    };
-                    (pix, n as u32, true, false)
+            }
+            2 => {
+                if pairs_ok {
+                    2u32
+                } else {
+                    1u32
                 }
-            };
+            }
+            1 => 1u32,
+            _ => {
+                if n >= 4 && n % 2 == 0 && pairs_ok {
+                    2u32
+                } else if all_pairs_connected {
+                    n as u32
+                } else {
+                    1u32
+                }
+            }
+        };
+        let auto_pix = match probed_pix_group_size {
+            Some(p)
+                if p >= 1
+                    && (n as u32) % p == 0
+                    && (p == 1 || all_groups_connected(&can_access, p as usize)) =>
+            {
+                p
+            }
+            _ => fallback_pix,
+        };
 
         let pix_group_size = match pix_group_override {
             Some(ov)
@@ -911,15 +1189,45 @@ impl P2pDomainTopology {
             None => auto_pix,
         };
 
+        let has_real_numa = probed_numa_nodes.is_some_and(|nodes| {
+            nodes.len() == n && nodes.iter().any(|&node| node >= 0)
+        });
+        let default_node_size = match probed_node_group_size {
+            Some(ng) if ng >= 1 && (n as u32) % ng == 0 => ng,
+            _ => {
+                if n == 8 {
+                    4u32
+                } else {
+                    n as u32
+                }
+            }
+        };
         let node_group_size = if pix_group_size > default_node_size {
             pix_group_size
         } else {
             default_node_size
         };
         let node_group_count = (n as u32) / node_group_size;
-        if n == 8 && node_group_count != 2 {
-            dual_root_complex = false;
-        }
+        let cross_node_all_connected = if node_group_count <= 1 {
+            true
+        } else {
+            let ng = node_group_size as usize;
+            (0..n).all(|i| {
+                (0..n).all(|j| (i / ng == j / ng) || (can_access[i][j] && can_access[j][i]))
+            })
+        };
+        let dual_root_complex = if has_real_numa {
+            node_group_count > 1
+        } else if n == 8 {
+            if node_group_count != 2 {
+                false
+            } else {
+                let quads_ok = all_groups_connected(&can_access, 4);
+                quads_ok || (pairs_ok && !cross_node_all_connected)
+            }
+        } else {
+            node_group_count > 1
+        };
         let intra_pix_all_connected = all_groups_connected(&can_access, pix_group_size as usize);
 
         let pix_groups: Vec<Vec<u32>> = (0..n as u32)
@@ -953,11 +1261,11 @@ impl P2pDomainTopology {
             let pix_group_id = r / pix_group_size;
             let pix_local_rank = r % pix_group_size;
             let node_group_id = r / node_group_size;
-            let physical_node_group_id = if device_id >= 0 {
-                (device_id as u32) / 4
-            } else {
-                0
-            };
+            let physical_node_group_id = probed_numa_nodes
+                .and_then(|nodes| nodes.get(rank_idx).copied())
+                .filter(|&node| node >= 0)
+                .map(|node| node as u32)
+                .unwrap_or_else(|| if device_id >= 0 { (device_id as u32) / 4 } else { 0 });
             let dcp_group_id = r / dcp;
             let dcp_rank = r % dcp;
             ranks.push(RankTopologyInfo {
@@ -1062,6 +1370,7 @@ pub struct GpuWorkerThread {
     topology: RankTopologyInfo,
     blocking_sync_enabled: bool,
     allocated_kv_blocks: Option<u64>,
+    allocated_swa_ckpt_slots: Option<u32>,
     weights_vram_bytes: u64,
     kv_vram_bytes: u64,
     kv_block_payload_bytes_per_rank: usize,
@@ -1127,6 +1436,10 @@ impl GpuWorkerThread {
         self.allocated_kv_blocks
     }
 
+    pub fn allocated_swa_ckpt_slots(&self) -> Option<u32> {
+        self.allocated_swa_ckpt_slots
+    }
+
     pub fn weights_vram_bytes(&self) -> u64 {
         self.weights_vram_bytes
     }
@@ -1146,17 +1459,48 @@ impl GpuWorkerThread {
     }
 }
 
+/// Reorder logical TP rank -> physical GPU device mapping via `P2pTopologyMatrix` when
+/// `world_size >= 4` so interleaved PCIe BDF / Switchtec / dual-socket layouts place adjacent
+/// TP/DCP pairs onto the same PIX switch and NUMA socket while keeping already-grouped
+/// `[0, 1, 2, 3]` unchanged with zero overhead.
+fn reorder_device_ids_from_topology(
+    p2p_topology: &P2pTopologyMatrix,
+    runtime: Option<&CudaRuntime>,
+) -> (Vec<i32>, bool) {
+    let current = p2p_topology.device_ids();
+    if current.len() < 4 {
+        return (current.to_vec(), false);
+    }
+    let optimal = p2p_topology.compute_optimal_rank_order(runtime);
+    if optimal.len() == current.len() && optimal != current {
+        (optimal, true)
+    } else {
+        (current.to_vec(), false)
+    }
+}
+
 /// Single-process N-GPU TP worker pool broadcasting `Arc<StepPlan>` across `N` GPU threads.
 pub struct WorkerPool {
+    runtime: Arc<CudaRuntime>,
     device_ids: Vec<i32>,
     p2p_topology: P2pTopologyMatrix,
     domain_topology: P2pDomainTopology,
+    replica_groups: Vec<KvReplicaGroup>,
+    is_mock: bool,
+    load_real_weights: bool,
     shared: Arc<BroadcastState>,
     workers: Vec<GpuWorkerThread>,
     min_allocated_kv_blocks: Option<u64>,
+    min_allocated_swa_ckpt_slots: Option<u32>,
     kv_block_payload_bytes_per_rank: usize,
     pack_cache_status: Option<PackCacheStatus>,
+    model_and_kv_init_ms: f64,
+    cudagraph_warmup_ms: f64,
     vision_embed_cache: RwLock<Option<Arc<VisionEmbedCache>>>,
+    /// Optional Phase-3 PIX-only L1.5 cross-DP direct GPU<->GPU KV transfer domain (0 B VRAM).
+    peer_kv_domain: RwLock<Option<Arc<PeerKvDomain>>>,
+    /// Non-blocking `CudaEvent`-polled bandwidth pacer shared across cross-DP L1.5 P2P transfers.
+    peer_kv_pacer: Arc<AsyncP2pPacer>,
     worker_spin_us: u64,
     shut_down: AtomicBool,
 }
@@ -1210,6 +1554,37 @@ impl WorkerPool {
         real_ple_table: Option<Arc<RealPleDiskTable>>,
         load_real_weights: bool,
     ) -> Result<Self> {
+        let deferred_ple = DeferredPleLoad::ready(real_ple_table, 0.0);
+        Self::spawn_with_deferred_ple(
+            config,
+            device_ids,
+            runtime,
+            aot,
+            engram_table,
+            kv_pools,
+            deferred_ple,
+            load_real_weights,
+            None,
+            None,
+        )
+    }
+
+    /// Spawn `device_ids.len()` dedicated GPU worker threads overlapping deferred PLE loading
+    /// and optional background CPU KV offload initialization gated on `blocking_sync_latch`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_deferred_ple(
+        config: Sm75Config,
+        mut device_ids: Vec<i32>,
+        runtime: Arc<CudaRuntime>,
+        aot: Option<Arc<Sm75AotLibrary>>,
+        engram_table: Option<Arc<PinnedEngramTable>>,
+        kv_pools: KvPoolAddrs,
+        deferred_ple: Arc<DeferredPleLoad>,
+        load_real_weights: bool,
+        blocking_sync_latch: Option<Arc<BlockingSyncLatch>>,
+        island_id: Option<usize>,
+    ) -> Result<Self> {
+        let mut spawn_latch_guard = blocking_sync_latch.clone().map(WorkerLatchGuard::new);
         if device_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(
                 "WorkerPool requires at least 1 GPU device_id".to_string(),
@@ -1218,24 +1593,76 @@ impl WorkerPool {
         for &dev in &device_ids {
             let _ = runtime.device_info(dev)?;
         }
+        // Fail-closed startup GPU health preflight BEFORE P2P/NCCL initialization: immediately
+        // surfaces any preexisting sticky CUDA/Xid error (e.g. Xid 719/700/716/999) with exact
+        // GPU index + PCI BDF instead of hanging inside P2P canary or NCCL communicator setup.
+        runtime.preflight_gpu_health(&device_ids)?;
+        // [P1-2] Reset cancel & arm the post-ready `.sm75pack` gate on island-0 / standalone
+        // `WorkerPool` entry so sequential real-weight runs/tests never see stale cancellation.
+        if island_id.unwrap_or(0) == 0 && load_real_weights && !runtime.is_mock() {
+            sm75_loader::model_pack::reset_pack_commit_ready_gate();
+        }
 
         // Probe N×N GPU P2P peer-access matrix + 2-level PIX/NODE domains (4×T10 pairs / 8×T10 dual-RC quads).
-        let pix_override =
-            parse_pix_group_size_override(std::env::var("SM75_PIX_GROUP_SIZE").ok().as_deref());
-        let (mut p2p_topology, _) = P2pDomainTopology::probe_with_override(
-            &runtime,
-            &device_ids,
-            config.topology.dcp,
-            pix_override,
-        )?;
+        // Honor explicit `config.tuning.pix_group_size` / `effective_tuning.pix_group_size` before env fallback.
+        let pix_override = config
+            .tuning
+            .pix_group_size
+            .filter(|&g| g >= 1)
+            .or_else(|| {
+                config.effective_tuning.as_ref().and_then(|eff| {
+                    let is_explicit = eff.resolved_params.iter().any(|p| {
+                        p.key == "pix_group_size"
+                            && !matches!(
+                                p.source,
+                                sm75_core::ParamSource::Default | sm75_core::ParamSource::HwAuto
+                            )
+                    });
+                    (is_explicit && eff.pix_group_size >= 1).then_some(eff.pix_group_size)
+                })
+            })
+            .or_else(|| {
+                parse_pix_group_size_override(std::env::var("SM75_PIX_GROUP_SIZE").ok().as_deref())
+            });
+        let mut p2p_topology = P2pTopologyMatrix::probe(&runtime, &device_ids)?;
+        // Interleaved PCIe logical rank reordering for world_size >= 4: keep already-grouped
+        // [0,1,2,3] unchanged (zero overhead) while aligning interleaved Switchtec / dual-NUMA
+        // layouts (e.g. [0,2,4,6,1,3,5,7]) onto contiguous PIX pairs and NUMA sockets.
+        let (ordered_ids, reordered) =
+            reorder_device_ids_from_topology(&p2p_topology, Some(&runtime));
+        if reordered {
+            let logical_to_physical: Vec<(usize, i32)> =
+                ordered_ids.iter().copied().enumerate().collect();
+            tracing::info!(
+                world_size = ordered_ids.len(),
+                original_devices = ?device_ids,
+                ordered_devices = ?ordered_ids,
+                logical_to_physical = ?logical_to_physical,
+                "reordered logical TP ranks to align adjacent PIX switch pairs and NUMA sockets"
+            );
+            device_ids = ordered_ids;
+            p2p_topology = P2pTopologyMatrix::probe(&runtime, &device_ids)?;
+        }
+        if let Some(ov) = pix_override {
+            let prelim = P2pDomainTopology::from_topology_matrix(
+                &p2p_topology,
+                config.topology.dcp,
+                Some(ov),
+            )?;
+            if prelim.pix_group_size != p2p_topology.pix_group_size() {
+                p2p_topology = p2p_topology.with_pix_group_size(prelim.pix_group_size as usize);
+            }
+        }
         let enabled_links = p2p_topology.enable_all_peers(&runtime)?;
         // Contract 2.1.3: Verify real SM UVA remote-store reachability via `sm75_p2p_sm_uva_canary`
-        // BEFORE recomputing `domain_topology`, so Copy-Engine-only boards fail over cleanly to NCCL.
+        // BEFORE recomputing `domain_topology` and BEFORE `init_nccl_comms`. Any fatal sticky CUDA
+        // error (e.g. 719/700/716/999) aborts startup immediately with GPU index + PCI BDF rather
+        // than cascading into NCCL hangs; Copy-Engine-only boards still fail over cleanly.
         let sm_uva_canary_ok = if let Some(ref aot_lib) = aot {
             if aot_lib.has_p2p_sm_uva_canary() {
-                p2p_topology.verify_sm_uva_canary_with(&runtime, |ptr, pat, stream| unsafe {
+                p2p_topology.verify_sm_uva_canary_checked(&runtime, |ptr, pat, stream| unsafe {
                     aot_lib.p2p_sm_uva_canary(ptr, pat, stream.raw())
-                })
+                })?
             } else {
                 true
             }
@@ -1243,7 +1670,7 @@ impl WorkerPool {
             true
         };
         // G03: Recompute `domain_topology` AFTER `enable_all_peers` + SM UVA canary completes so any
-        // silicon-probe downgrades are reflected in `all_pairs_connected` / `pix_group_size` (never stale!).
+        // silicon-probe downgrades are reflected while preserving authoritative sysfs `pix_group_size`.
         let domain_topology = P2pDomainTopology::from_topology_matrix(
             &p2p_topology,
             config.topology.dcp,
@@ -1319,27 +1746,47 @@ impl WorkerPool {
         };
 
         let world_size = device_ids.len();
-        let worker_spin_us = resolve_worker_spin_us();
+        let replica_groups: Vec<KvReplicaGroup> = (0..world_size as u32)
+            .map(|r| KvReplicaGroup::from_config(r, &config))
+            .collect();
+        let is_mock = runtime.is_mock();
+        let rank_numa_nodes: Vec<Option<i32>> = (0..world_size)
+            .map(|idx| {
+                p2p_topology
+                    .numa_nodes()
+                    .get(idx)
+                    .copied()
+                    .filter(|&n| n >= 0)
+            })
+            .collect();
+        let worker_spin_us = config
+            .effective_tuning
+            .as_ref()
+            .map(|e| e.worker_spin_us)
+            .unwrap_or_else(resolve_worker_spin_us);
         let shared = Arc::new(BroadcastState::new(world_size));
         let tp_sync = TpSyncState::new(world_size);
 
         // CRITICAL: Spawn ALL `world_size` threads FIRST before waiting on `init_rx`, so:
         // 1. All ranks participate in `TpSyncState::register_and_exchange_p2p` without deadlock!
-        // 2. All 4 GPUs load their 40-layer real weights IN PARALLEL!
+        // 2. All GPUs load their real weights IN PARALLEL!
         let mut pending: Vec<(u32, i32, JoinHandle<()>, std_mpsc::Receiver<Result<WorkerInitInfo>>)> =
             Vec::with_capacity(world_size);
         for (rank_idx, &device_id) in device_ids.iter().enumerate() {
             let rank = rank_idx as u32;
             let rank_topo = domain_topology.ranks[rank_idx].clone();
+            let numa_node = rank_numa_nodes[rank_idx];
+            let domain_dev_ids = device_ids.clone();
             let cfg_clone = config.clone();
             let rt_clone = Arc::clone(&runtime);
             let aot_clone = aot.clone();
             let engram_clone = engram_table.clone();
-            let ple_clone = if config.arch == ModelArch::Qwen4Moe35BA3B {
-                real_ple_table.clone()
+            let deferred_ple_clone = if config.arch == ModelArch::Qwen4Moe35BA3B {
+                Some(Arc::clone(&deferred_ple))
             } else {
                 None
             };
+            let latch_clone = blocking_sync_latch.clone();
             let tp_sync_clone = Arc::clone(&tp_sync);
             let shared_clone = Arc::clone(&shared);
             let nccl_comm = nccl_comms[rank_idx].take();
@@ -1350,11 +1797,13 @@ impl WorkerPool {
                 worker_thread_main(
                     rank,
                     device_id,
+                    numa_node,
+                    domain_dev_ids,
                     cfg_clone,
                     rt_clone,
                     aot_clone,
                     engram_clone,
-                    ple_clone,
+                    deferred_ple_clone,
                     kv_pools,
                     rank_topo,
                     intra_pix_dcp_ok,
@@ -1362,6 +1811,7 @@ impl WorkerPool {
                     tp_sync_clone,
                     load_real_weights,
                     worker_spin_us,
+                    latch_clone,
                     shared_clone,
                     init_tx,
                 );
@@ -1369,6 +1819,9 @@ impl WorkerPool {
                 Ok(h) => h,
                 Err(e) => {
                     shared.shutdown_atomic.store(true, Ordering::Release);
+                    shared.init_barrier.abort(format!(
+                        "failed to spawn GPU worker thread rank={rank} dev={device_id}: {e}"
+                    ));
                     shared.alloc_barrier.abort_all();
                     shared.graph_consensus.abort_all();
                     {
@@ -1387,8 +1840,14 @@ impl WorkerPool {
             pending.push((rank, device_id, handle, init_rx));
         }
 
+        // All worker threads spawned: each thread now owns its `WorkerLatchGuard` arrival/abort.
+        if let Some(ref mut g) = spawn_latch_guard {
+            g.disarm();
+        }
+
         let mut workers = Vec::with_capacity(world_size);
         let mut pack_cache_status: Option<PackCacheStatus> = None;
+        let mut max_model_and_kv_init_ms: f64 = 0.0;
         let mut first_err: Option<Sm75Error> = None;
         let mut failed_handles: Vec<JoinHandle<()>> = Vec::new();
         for (rank, device_id, handle, init_rx) in pending {
@@ -1397,6 +1856,9 @@ impl WorkerPool {
                     if rank == 0 {
                         pack_cache_status = info.pack_cache_status;
                     }
+                    if info.model_and_kv_init_ms > max_model_and_kv_init_ms {
+                        max_model_and_kv_init_ms = info.model_and_kv_init_ms;
+                    }
                     let rank_topo = domain_topology.ranks[rank as usize].clone();
                     workers.push(GpuWorkerThread {
                         rank,
@@ -1404,6 +1866,7 @@ impl WorkerPool {
                         topology: rank_topo,
                         blocking_sync_enabled: info.blocking_sync_enabled,
                         allocated_kv_blocks: info.allocated_kv_blocks,
+                        allocated_swa_ckpt_slots: info.allocated_swa_ckpt_slots,
                         weights_vram_bytes: info.weights_vram_bytes,
                         kv_vram_bytes: info.kv_vram_bytes,
                         kv_block_payload_bytes_per_rank: info.kv_block_payload_bytes_per_rank,
@@ -1411,16 +1874,36 @@ impl WorkerPool {
                     });
                 }
                 Ok(Err(err)) => {
+                    let msg = err.to_string();
                     if first_err.is_none() {
                         first_err = Some(err);
+                    }
+                    shared.init_barrier.abort(msg);
+                    shared.shutdown_atomic.store(true, Ordering::Release);
+                    shared.alloc_barrier.abort_all();
+                    shared.graph_consensus.abort_all();
+                    {
+                        let mut g = shared.mu.lock();
+                        g.shutdown = true;
+                        shared.work_cv.notify_all();
                     }
                     failed_handles.push(handle);
                 }
                 Err(_) => {
+                    let msg = format!(
+                        "GPU worker rank={rank} exited unexpectedly during initialization"
+                    );
                     if first_err.is_none() {
-                        first_err = Some(Sm75Error::Internal(format!(
-                            "GPU worker rank={rank} exited unexpectedly during initialization"
-                        )));
+                        first_err = Some(Sm75Error::Internal(msg.clone()));
+                    }
+                    shared.init_barrier.abort(msg);
+                    shared.shutdown_atomic.store(true, Ordering::Release);
+                    shared.alloc_barrier.abort_all();
+                    shared.graph_consensus.abort_all();
+                    {
+                        let mut g = shared.mu.lock();
+                        g.shutdown = true;
+                        shared.work_cv.notify_all();
                     }
                     failed_handles.push(handle);
                 }
@@ -1428,7 +1911,12 @@ impl WorkerPool {
         }
 
         if let Some(err) = first_err {
+            if load_real_weights {
+                sm75_loader::model_pack::request_cancel_pending_pack_commits();
+                let _ = sm75_loader::model_pack::wait_pending_pack_commits(Duration::from_secs(5));
+            }
             shared.shutdown_atomic.store(true, Ordering::Release);
+            shared.init_barrier.abort(err.to_string());
             shared.alloc_barrier.abort_all();
             shared.graph_consensus.abort_all();
             {
@@ -1451,22 +1939,70 @@ impl WorkerPool {
             .iter()
             .filter_map(|w| w.allocated_kv_blocks)
             .min();
+        let min_allocated_swa_ckpt_slots = workers
+            .iter()
+            .filter_map(|w| w.allocated_swa_ckpt_slots)
+            .min();
         let kv_block_payload_bytes_per_rank = workers
             .iter()
             .map(|w| w.kv_block_payload_bytes_per_rank)
             .min()
             .unwrap_or(0);
 
-        let pool = Self {
+        let per_gpu_vram_min = device_ids
+            .iter()
+            .filter_map(|&dev| runtime.device_info(dev).ok())
+            .map(|d| d.total_global_mem_bytes as u64)
+            .min();
+        let probed_num_sms = device_ids
+            .first()
+            .and_then(|&dev| runtime.device_info(dev).ok())
+            .map(|d| d.multi_processor_count.max(1) as u32);
+        if island_id.unwrap_or(0) == 0 {
+            update_live_runtime_facts(|facts| {
+                facts
+                    .arch
+                    .get_or_insert_with(|| model_arch_label(config.arch).to_string());
+                facts.tp.get_or_insert(device_ids.len() as u32);
+                facts.pix_group_size = Some(domain_topology.pix_group_size);
+                if facts.device_ids.is_empty() {
+                    facts.device_ids = device_ids.clone();
+                }
+                facts.all_pairs_p2p = Some(domain_topology.all_pairs_connected);
+                facts.intra_pair_p2p =
+                    Some(domain_topology.intra_pix_all_connected || intra_pix_dcp_ok);
+                facts.has_nccl = Some(runtime.has_nccl());
+                if facts.per_gpu_vram_bytes.is_none() {
+                    facts.per_gpu_vram_bytes = per_gpu_vram_min;
+                }
+                if facts.num_sms.is_none() {
+                    facts.num_sms = probed_num_sms;
+                }
+                if let Some(kv_blocks) = min_allocated_kv_blocks {
+                    facts.kv_blocks = Some(kv_blocks);
+                }
+            });
+        }
+
+        let mut pool = Self {
+            runtime: Arc::clone(&runtime),
             device_ids,
             p2p_topology,
             domain_topology,
+            replica_groups,
+            is_mock,
+            load_real_weights,
             shared,
             workers,
             min_allocated_kv_blocks,
+            min_allocated_swa_ckpt_slots,
             kv_block_payload_bytes_per_rank,
             pack_cache_status,
+            model_and_kv_init_ms: max_model_and_kv_init_ms,
+            cudagraph_warmup_ms: 0.0,
             vision_embed_cache: RwLock::new(None),
+            peer_kv_domain: RwLock::new(None),
+            peer_kv_pacer: AsyncP2pPacer::new(P2pPacingConfig::default()),
             worker_spin_us,
             shut_down: AtomicBool::new(false),
         };
@@ -1474,30 +2010,84 @@ impl WorkerPool {
 
         let disable_graph_for_profile =
             std::env::var("SM75_PROFILE_DISABLE_GRAPH").as_deref() == Ok("1");
+        let graphs_enabled = sm75_models::context::cuda_graph_enabled_for_config(&config);
         if load_real_weights
-            && config.enable_cuda_graph
+            && graphs_enabled
             && !runtime.is_mock()
             && !disable_graph_for_profile
         {
-            pool.precapture_decode_graphs(&config)?;
+            if island_id.unwrap_or(0) == 0 {
+                sm75_core::metrics::emit_startup_stage(
+                    "stage_start",
+                    "cudagraph_warmup",
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let warmup_ms = pool.precapture_decode_graphs(&config)?;
+            pool.cudagraph_warmup_ms = warmup_ms;
+            emit_stage_timing("cudagraph_warmup", warmup_ms, island_id);
             let _ = pool.wait_until_all_idle(Duration::from_secs(2));
+        }
+
+        // For standalone `WorkerPool` callers (outside `Sm75Engine`, i.e. `island_id.is_none()`),
+        // unblock deferred post-ready `.sm75pack` commits once KV setup and warmup complete.
+        if island_id.is_none() && load_real_weights && !runtime.is_mock() {
+            sm75_loader::model_pack::notify_engine_ready_for_pack_commits();
         }
 
         Ok(pool)
     }
 
-    /// Startup decode CUDA Graph pre-capture across all TP ranks in lockstep, eliminating first-request
-    /// cold-capture latency spikes for C=1/C=2/C=4 greedy/stochastic decode & speculative verify.
-    fn precapture_decode_graphs(&self, config: &Sm75Config) -> Result<()> {
-        let t0 = Instant::now();
+    /// Compute the deterministic list of `(num_seqs, toks_per_seq, greedy)` decode CUDA Graph
+    /// shapes to precapture at startup:
+    /// - Honors `effective_tuning.disable_cuda_graph` (returns empty when disabled).
+    /// - Uses `effective_tuning.cuda_graph_capture_sizes` (or powers of 2 `<= max_num_seqs`)
+    ///   instead of hardcoded `[1, 2, 4]`, guaranteeing `4×T10 max_num_seqs=4` still precaptures
+    ///   exact `[1, 2, 4]` greedy + `(1, 1)` stochastic + spec verify for `bs in {1, min(4, max_num_seqs)}`
+    ///   where `bs * (k + 1) <= 64`!
+    pub fn compute_precapture_decode_shapes(config: &Sm75Config) -> Vec<(usize, usize, bool)> {
+        if !sm75_models::context::cuda_graph_enabled_for_config(config) {
+            return Vec::new();
+        }
         let max_s = (config.max_num_seqs as usize).clamp(1, 64);
         let spec_k = config.spec_mode.num_draft_tokens() as usize;
 
-        let mut shapes: Vec<(usize, usize, bool)> = Vec::new();
-        for bs in [1usize, 2, 4] {
-            if bs <= max_s {
-                shapes.push((bs, 1, true));
+        let mut capture_sizes: Vec<usize> = Vec::new();
+        let configured_sizes: Option<&[usize]> = config
+            .effective_tuning
+            .as_ref()
+            .map(|e| e.cuda_graph_capture_sizes.as_slice())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .tuning
+                    .cuda_graph_capture_sizes
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(sizes) = configured_sizes {
+            for &bs in sizes {
+                if bs >= 1 && bs <= max_s && !capture_sizes.contains(&bs) {
+                    capture_sizes.push(bs);
+                }
             }
+        }
+        if capture_sizes.is_empty() {
+            let mut bs = 1usize;
+            while bs <= max_s {
+                capture_sizes.push(bs);
+                match bs.checked_mul(2) {
+                    Some(next) => bs = next,
+                    None => break,
+                }
+            }
+        }
+
+        let mut shapes: Vec<(usize, usize, bool)> = Vec::new();
+        for bs in capture_sizes {
+            shapes.push((bs, 1, true));
         }
         shapes.push((1, 1, false));
         if spec_k > 0 {
@@ -1506,9 +2096,26 @@ impl WorkerPool {
                 shapes.push((1, vlen, true));
                 shapes.push((1, vlen, false));
             }
-            if max_s >= 4 && 4 * vlen <= 64 {
-                shapes.push((4, vlen, true));
+            let spec_hi = max_s.min(4);
+            if spec_hi > 1 && spec_hi.saturating_mul(vlen) <= 64 {
+                shapes.push((spec_hi, vlen, true));
             }
+        }
+        shapes
+    }
+
+    /// Return the latest post-probe live GPU runtime facts snapshot recorded by runners & worker pool.
+    pub fn live_runtime_facts() -> Option<LiveRuntimeFacts> {
+        last_live_runtime_facts()
+    }
+
+    /// Startup decode CUDA Graph pre-capture across all TP ranks in lockstep, eliminating first-request
+    /// cold-capture latency spikes for configured batch sizes & speculative verify shapes.
+    fn precapture_decode_graphs(&self, config: &Sm75Config) -> Result<f64> {
+        let t0 = Instant::now();
+        let shapes = Self::compute_precapture_decode_shapes(config);
+        if shapes.is_empty() {
+            return Ok(0.0);
         }
 
         let before = self.total_graph_captures();
@@ -1556,6 +2163,7 @@ impl WorkerPool {
                     sampling: sampling.clone(),
                     vision_token_positions: Vec::new(),
                     mrope_position_delta: 0,
+                    penalty_prefix: Vec::new(),
                 });
             }
             let plan = StepPlan {
@@ -1574,13 +2182,14 @@ impl WorkerPool {
         }
 
         let captured = self.total_graph_captures().saturating_sub(before);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
             world_size = self.shared.world_size,
             captured_graphs = captured,
-            elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+            elapsed_ms = format_args!("{:.1}", elapsed_ms),
             "startup decode CUDA Graph pre-capture completed"
         );
-        Ok(())
+        Ok(elapsed_ms)
     }
 
     /// Broadcast `Arc<StepPlan>` to all TP ranks concurrently and return rank-0 `ForwardOutput`.
@@ -1651,6 +2260,7 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -1714,9 +2324,35 @@ impl WorkerPool {
         if ops.is_empty() {
             return Ok(0);
         }
+        self.checkpoint_command(WorkerCommand::ExecutePool3Ops(Arc::new(ops.to_vec())))
+    }
+
+    /// Broadcast an opt-in Muse-Glimmer SWA-2048 boundary snapshot save (`save == true`) or
+    /// restore (`save == false`) across all TP ranks in lockstep (PR #23).
+    /// Returns `Ok(true)` strictly when every TP rank reports `Ok(true)`.
+    pub(crate) fn swa_boundary(
+        &self,
+        slot: i32,
+        tokens: usize,
+        payload: Arc<[std::sync::OnceLock<Vec<u8>>]>,
+        save: bool,
+    ) -> Result<bool> {
+        if payload.len() != self.shared.world_size || slot < 0 || tokens == 0 {
+            return Ok(false);
+        }
+        self.checkpoint_command(WorkerCommand::SwaBoundary {
+            slot,
+            tokens,
+            payload,
+            save,
+        })
+        .map(|min_completed| min_completed == 1)
+    }
+
+    fn checkpoint_command(&self, command: WorkerCommand) -> Result<usize> {
         if self.shut_down.load(Ordering::Acquire) {
             return Err(Sm75Error::Internal(
-                "WorkerPool::execute_pool3_ops called after shutdown".to_string(),
+                "WorkerPool::checkpoint_command called after shutdown".to_string(),
             ));
         }
         if self.shared.poisoned.load(Ordering::Acquire) {
@@ -1746,11 +2382,12 @@ impl WorkerPool {
 
         let next_gen = guard.generation + 1;
         guard.generation = next_gen;
-        guard.command = Some(WorkerCommand::ExecutePool3Ops(Arc::new(ops.to_vec())));
+        guard.command = Some(command);
         guard.completed_ranks = 0;
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -1780,12 +2417,12 @@ impl WorkerPool {
         }
         if is_poisoned {
             return Err(Sm75Error::Internal(format!(
-                "WorkerPool poisoned during execute_pool3_ops generation {next_gen}"
+                "WorkerPool poisoned during checkpoint command generation {next_gen}"
             )));
         }
         if aborted {
             return Err(Sm75Error::Internal(
-                "WorkerPool shut down during execute_pool3_ops".to_string(),
+                "WorkerPool shut down during checkpoint command".to_string(),
             ));
         }
         Ok(completed.unwrap_or(0))
@@ -1835,6 +2472,7 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op = vec![0usize; ops.len()];
+        guard.kv_dma_bytes_by_rank = vec![vec![0usize; ops.len()]; self.shared.world_size];
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -1855,7 +2493,8 @@ impl WorkerPool {
             || self.shared.failed_gen.load(Ordering::Acquire) == next_gen;
         let aborted = guard.shutdown && guard.completed_ranks < self.shared.world_size;
         let err = guard.first_error.take();
-        let bytes_per_op = std::mem::take(&mut guard.kv_dma_bytes_per_op);
+        let mut bytes_per_op = std::mem::take(&mut guard.kv_dma_bytes_per_op);
+        let rank_bytes = std::mem::take(&mut guard.kv_dma_bytes_by_rank);
         guard.command = None;
         drop(guard);
 
@@ -1871,6 +2510,59 @@ impl WorkerPool {
             return Err(Sm75Error::Internal(
                 "WorkerPool shut down during execute_kv_block_dma".to_string(),
             ));
+        }
+        // When DCP==1 KV-head replica-group deduplication is active on real weights, follower
+        // ranks skipped redundant GPU->CPU PCIe D2H and reported 0. Mirror each leader's
+        // synchronized pinned slice to its replica siblings in host RAM and count follower bytes
+        // ONLY when that group's leader rank actually copied `payload_per_rank` bytes.
+        let payload_per_rank = self.kv_block_payload_bytes_per_rank;
+        let total_needed = payload_per_rank.saturating_mul(self.shared.world_size);
+        if self.load_real_weights
+            && !self.is_mock
+            && payload_per_rank > 0
+            && total_needed > 0
+            && self.replica_groups.first().is_some_and(|g| g.dedup_active)
+        {
+            for (idx, op) in ops.iter().enumerate() {
+                if op.direction != KvDmaDirection::GpuToCpu
+                    || op.host_ptr_addr == 0
+                    || op.byte_len < total_needed
+                {
+                    continue;
+                }
+                for grp in &self.replica_groups {
+                    if !grp.is_leader {
+                        let leader_rank = grp.leader_rank as usize;
+                        let leader_copied = rank_bytes
+                            .get(leader_rank)
+                            .and_then(|v| v.get(idx))
+                            .copied()
+                            .unwrap_or(0);
+                        let follower_copied = rank_bytes
+                            .get(grp.rank as usize)
+                            .and_then(|v| v.get(idx))
+                            .copied()
+                            .unwrap_or(0);
+                        if leader_copied != payload_per_rank || follower_copied != 0 {
+                            continue;
+                        }
+                        let src_off = leader_rank * payload_per_rank;
+                        let dst_off = (grp.rank as usize) * payload_per_rank;
+                        if src_off != dst_off {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    (op.host_ptr_addr + src_off) as *const u8,
+                                    (op.host_ptr_addr + dst_off) as *mut u8,
+                                    payload_per_rank,
+                                );
+                            }
+                        }
+                        if let Some(total) = bytes_per_op.get_mut(idx) {
+                            *total = total.saturating_add(payload_per_rank);
+                        }
+                    }
+                }
+            }
         }
         Ok(bytes_per_op)
     }
@@ -1914,6 +2606,7 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -2045,6 +2738,7 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -2141,6 +2835,7 @@ impl WorkerPool {
         guard.rank0_output = None;
         guard.pool3_completed = None;
         guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
         guard.ssd_exported_any = false;
         guard.ssd_restored_tokens = None;
         guard.first_error = None;
@@ -2263,6 +2958,17 @@ impl WorkerPool {
         self.min_allocated_kv_blocks
     }
 
+    /// Minimum allocated Muse Pool 1A SWA-2048 checkpoint slot capacity across all TP ranks.
+    pub fn allocated_swa_ckpt_slots(&self) -> Option<u32> {
+        self.min_allocated_swa_ckpt_slots
+    }
+
+    /// Execute Muse Pool 1A SWA-2048 checkpoint Save/Restore/Evict ops in lockstep across all
+    /// TP ranks (transported via `ModelForward::execute_pool3_ops`).
+    pub fn execute_swa_ckpt_ops(&self, ops: &[Pool3OpKind]) -> Result<usize> {
+        self.execute_pool3_ops(ops)
+    }
+
     /// Serialized byte payload of one physical KV block on a single TP rank.
     pub fn kv_block_payload_bytes_per_rank(&self) -> usize {
         self.kv_block_payload_bytes_per_rank
@@ -2287,6 +2993,16 @@ impl WorkerPool {
         self.pack_cache_status.as_ref()
     }
 
+    /// Elapsed milliseconds spent in startup decode CUDA Graph pre-capture (`0.0` if skipped).
+    pub fn cudagraph_warmup_ms(&self) -> f64 {
+        self.cudagraph_warmup_ms
+    }
+
+    /// Max per-rank elapsed milliseconds spent in model + GPU KV pool initialization.
+    pub fn model_and_kv_init_ms(&self) -> f64 {
+        self.model_and_kv_init_ms
+    }
+
     /// Attach or replace the shared Rank-0 `VisionEmbedCache` used for async ViT pre-encoding.
     pub fn set_vision_embed_cache(&self, cache: Option<Arc<VisionEmbedCache>>) {
         *self.vision_embed_cache.write() = cache;
@@ -2295,6 +3011,134 @@ impl WorkerPool {
     /// Retrieve the shared Rank-0 `VisionEmbedCache` attached to this worker pool.
     pub fn vision_embed_cache(&self) -> Option<Arc<VisionEmbedCache>> {
         self.vision_embed_cache.read().clone()
+    }
+
+    /// Map `sm75_core::DpKvP2pMode` to `sm75_cuda::PeerKvPolicy` for Phase-3 PIX L1.5 P2P gating.
+    #[inline]
+    pub const fn dp_kv_p2p_mode_to_policy(mode: DpKvP2pMode) -> PeerKvPolicy {
+        match mode {
+            DpKvP2pMode::Auto => PeerKvPolicy::Auto,
+            DpKvP2pMode::Off => PeerKvPolicy::Off,
+            DpKvP2pMode::On => PeerKvPolicy::On,
+        }
+    }
+
+    /// Probe and build a Phase-3 PIX-only cross-DP [`PeerKvDomain`] across all island device sets.
+    ///
+    /// Strictly enables L1.5 direct GPU<->GPU KV transfer ONLY when `dp >= 2`, policy allows it,
+    /// and every cross-island same-rank pair resides under the SAME physical PCIe Switch (`PIX`).
+    /// On X299 / dual-socket `SYS` boards, returns an inactive domain (`is_enabled() == false`)
+    /// so cross-DP hits stay cleanly on the unified Manager-owned `L2HostSlabPool` (`ClassA`).
+    pub fn init_cross_dp_peer_kv_domain(
+        runtime: &CudaRuntime,
+        island_device_ids: &[Vec<i32>],
+        full_matrix: &P2pTopologyMatrix,
+        mode: DpKvP2pMode,
+    ) -> Result<Arc<PeerKvDomain>> {
+        let policy = Self::dp_kv_p2p_mode_to_policy(mode);
+        let domain = PeerKvDomain::from_matrix(runtime, island_device_ids, full_matrix, policy)?;
+        if domain.is_enabled() {
+            tracing::info!(
+                dp = domain.dp(),
+                tp = domain.tp(),
+                mode = %mode,
+                "enabled Phase-3 PIX-only L1.5 cross-DP direct GPU<->GPU KV P2P domain (0 B VRAM)"
+            );
+        } else {
+            tracing::info!(
+                dp = domain.dp(),
+                tp = domain.tp(),
+                mode = %mode,
+                reason = domain.disabled_reason().unwrap_or("topology ineligible"),
+                "Phase-3 cross-DP L1.5 KV P2P inactive; using unified L2HostSlabPool ClassA"
+            );
+        }
+        Ok(Arc::new(domain))
+    }
+
+    /// Underlying CUDA runtime shared by this worker pool.
+    #[inline]
+    pub fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.runtime
+    }
+
+    /// Attach or clear the cross-DP Phase-3 PIX [`PeerKvDomain`] for this worker pool.
+    pub fn set_peer_kv_domain(&self, domain: Option<Arc<PeerKvDomain>>) {
+        *self.peer_kv_domain.write() = domain;
+    }
+
+    /// Return the currently attached cross-DP Phase-3 PIX [`PeerKvDomain`], if any.
+    pub fn peer_kv_domain(&self) -> Option<Arc<PeerKvDomain>> {
+        self.peer_kv_domain.read().clone()
+    }
+
+    /// Shared non-blocking [`AsyncP2pPacer`] governing L1.5 cross-DP copy bandwidth & decode ITL.
+    #[inline]
+    pub fn peer_kv_pacer(&self) -> &Arc<AsyncP2pPacer> {
+        &self.peer_kv_pacer
+    }
+
+    /// Create a dedicated low-priority CUDA copy stream bound to `rank`'s GPU so background
+    /// L1.5 peer copies / L2 offload transfers never preempt compute streams.
+    pub fn create_low_priority_copy_stream(&self, rank: usize) -> Result<CudaStream> {
+        let &dev_id = self.device_ids.get(rank).ok_or_else(|| {
+            Sm75Error::InvalidConfig(format!(
+                "WorkerPool::create_low_priority_copy_stream rank={rank} out of bounds (world_size={})",
+                self.device_ids.len()
+            ))
+        })?;
+        self.runtime.set_device(dev_id)?;
+        self.runtime.create_low_priority_stream()
+    }
+
+    /// Start a non-blocking, zero-VRAM, `CudaEvent`-paced Phase-3 PIX L1.5 peer KV transfer
+    /// between `src_island` and `dst_island` for `rank`.
+    ///
+    /// Returns `Ok(None)` cleanly if no PIX [`PeerKvDomain`] is attached/enabled, the pair is not
+    /// PIX-eligible, or the pacer backpressures (caller falls back seamlessly to L2 Host RAM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_peer_kv_transfer(
+        &self,
+        src_island: usize,
+        dst_island: usize,
+        rank: usize,
+        src_header: &PeerKvTransferHeader,
+        dst_header: &PeerKvTransferHeader,
+        slices: &[PeerKvCopySlice],
+        group_abort: Arc<AtomicBool>,
+    ) -> Result<Option<AsyncPeerKvTransfer>> {
+        let Some(domain) = self.peer_kv_domain() else {
+            return Ok(None);
+        };
+        if !domain.is_enabled() {
+            return Ok(None);
+        }
+        let Ok((src_dev, dst_dev)) = domain.peer_devices(src_island, dst_island, rank) else {
+            return Ok(None);
+        };
+        if src_header.rank != rank as u32 || dst_header.rank != rank as u32 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "PeerKvTransferHeader ranks ({}, {}) mismatch target rank={rank} for islands ({src_island}->{dst_island})",
+                src_header.rank, dst_header.rank
+            )));
+        }
+        if let Some(bad) = slices
+            .iter()
+            .find(|s| s.src_dev != src_dev || s.dst_dev != dst_dev)
+        {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "PeerKvCopySlice devices ({}, {}) mismatch PIX pair ({src_dev}, {dst_dev}) for islands ({src_island}->{dst_island}, rank={rank})",
+                bad.src_dev, bad.dst_dev
+            )));
+        }
+        AsyncPeerKvTransfer::start(
+            &self.runtime,
+            &self.peer_kv_pacer,
+            src_header,
+            dst_header,
+            slices,
+            group_abort,
+        )
     }
 
     /// Launch non-blocking Rank-0 ViT pre-encoding backed by this pool's `VisionEmbedCache`.
@@ -2325,7 +3169,12 @@ impl WorkerPool {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        if self.load_real_weights {
+            sm75_loader::model_pack::request_cancel_pending_pack_commits();
+            let _ = sm75_loader::model_pack::wait_pending_pack_commits(Duration::from_secs(5));
+        }
         self.shared.shutdown_atomic.store(true, Ordering::Release);
+        self.shared.init_barrier.abort("WorkerPool shut down");
         self.shared.alloc_barrier.abort_all();
         self.shared.graph_consensus.abort_all();
         {
@@ -2333,6 +3182,7 @@ impl WorkerPool {
             guard.shutdown = true;
             guard.command = None;
             guard.kv_dma_bytes_per_op.clear();
+        guard.kv_dma_bytes_by_rank.clear();
             self.shared.work_cv.notify_all();
             self.shared.done_cv.notify_all();
             self.shared.idle_cv.notify_all();
@@ -2353,11 +3203,13 @@ impl Drop for WorkerPool {
 fn worker_thread_main(
     rank: u32,
     device_id: i32,
+    numa_node: Option<i32>,
+    domain_device_ids: Vec<i32>,
     config: Sm75Config,
     runtime: Arc<CudaRuntime>,
     aot: Option<Arc<Sm75AotLibrary>>,
     engram_table: Option<Arc<PinnedEngramTable>>,
-    real_ple_table: Option<Arc<RealPleDiskTable>>,
+    deferred_ple: Option<Arc<DeferredPleLoad>>,
     kv_pools: KvPoolAddrs,
     rank_topo: RankTopologyInfo,
     intra_pix_dcp_ok: bool,
@@ -2365,6 +3217,7 @@ fn worker_thread_main(
     tp_sync: Arc<TpSyncState>,
     load_real_weights: bool,
     worker_spin_us: u64,
+    blocking_sync_latch: Option<Arc<BlockingSyncLatch>>,
     shared: Arc<BroadcastState>,
     init_tx: std_mpsc::Sender<Result<WorkerInitInfo>>,
 ) {
@@ -2375,11 +3228,13 @@ fn worker_thread_main(
         worker_thread_inner(
             rank,
             device_id,
+            numa_node,
+            domain_device_ids,
             config,
             runtime,
             aot,
             engram_table,
-            real_ple_table,
+            deferred_ple,
             kv_pools,
             rank_topo,
             intra_pix_dcp_ok,
@@ -2387,6 +3242,7 @@ fn worker_thread_main(
             tp_sync,
             load_real_weights,
             worker_spin_us,
+            blocking_sync_latch,
             Arc::clone(&shared),
             &mut init_tx_slot,
             &active_gen_cell,
@@ -2413,11 +3269,13 @@ fn worker_thread_main(
 fn worker_thread_inner(
     rank: u32,
     device_id: i32,
+    numa_node: Option<i32>,
+    domain_device_ids: Vec<i32>,
     config: Sm75Config,
     runtime: Arc<CudaRuntime>,
     aot: Option<Arc<Sm75AotLibrary>>,
     engram_table: Option<Arc<PinnedEngramTable>>,
-    real_ple_table: Option<Arc<RealPleDiskTable>>,
+    deferred_ple: Option<Arc<DeferredPleLoad>>,
     kv_pools: KvPoolAddrs,
     rank_topo: RankTopologyInfo,
     intra_pix_dcp_ok: bool,
@@ -2425,15 +3283,56 @@ fn worker_thread_inner(
     tp_sync: Arc<TpSyncState>,
     load_real_weights: bool,
     worker_spin_us: u64,
+    blocking_sync_latch: Option<Arc<BlockingSyncLatch>>,
     shared: Arc<BroadcastState>,
     init_tx_slot: &mut Option<std_mpsc::Sender<Result<WorkerInitInfo>>>,
     active_gen_cell: &AtomicU64,
 ) {
+    let mut init_abort_guard = WorkerInitAbortGuard::new(&shared, rank, device_id);
+    let mut latch_guard = blocking_sync_latch.map(WorkerLatchGuard::new);
     let send_init = |slot: &mut Option<std_mpsc::Sender<Result<WorkerInitInfo>>>,
                      val: Result<WorkerInitInfo>|
      -> bool {
         slot.take().is_some_and(|tx| tx.send(val).is_ok())
     };
+
+    // 0. Best-effort Linux NUMA thread pinning (`sched_setaffinity`) to this physical GPU's local
+    //    NUMA node CPUs so host memory touches and worker wakeups avoid cross-socket UPI hops.
+    //    Never fails startup when container seccomp/cpuset restricts affinity changes.
+    #[cfg(target_os = "linux")]
+    if !runtime.is_mock() {
+        let resolved_numa = numa_node.or_else(|| {
+            runtime
+                .query_device_props(device_id)
+                .ok()
+                .and_then(|props| sm75_core::read_pci_bdf_numa_node(&props.pci_bdf))
+        });
+        if let Some(node) = resolved_numa.filter(|&n| n >= 0) {
+            if sm75_cuda::bind_current_thread_to_numa_node(node) {
+                tracing::debug!(
+                    rank,
+                    device_id,
+                    numa_node = node,
+                    "pinned GPU worker thread to local NUMA node CPUs via sched_setaffinity"
+                );
+            } else {
+                tracing::warn!(
+                    rank,
+                    device_id,
+                    numa_node = node,
+                    "unable to pin GPU worker thread to local NUMA node (container cpuset/seccomp restriction); continuing"
+                );
+            }
+        } else {
+            tracing::debug!(
+                rank,
+                device_id,
+                "GPU sysfs numa_node unavailable; skipping worker NUMA CPU affinity pinning"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = numa_node;
 
     // 1. Configure `cudaDeviceScheduleBlockingSync` (0x04) FIRST so idle T10 GPUs drop to P8 (~10 W).
     let blocking_guard = if config.pstate_blocking_sync {
@@ -2451,6 +3350,10 @@ fn worker_thread_inner(
         }
         None
     };
+    // Signal background `init_cpu_kv_offload_store` as soon as `cudaSetDeviceFlags(0x04)` completes.
+    if let Some(ref mut g) = latch_guard {
+        g.arrive();
+    }
 
     let blocking_ok = blocking_guard
         .as_ref()
@@ -2480,6 +3383,7 @@ fn worker_thread_inner(
         }
     };
     ctx = ctx
+        .with_device_ids(domain_device_ids)
         .with_kv_pools(kv_pools)
         .with_domain_topology(
             rank_topo.pix_group_size,
@@ -2508,13 +3412,17 @@ fn worker_thread_inner(
     if let Some(engram) = engram_table {
         ctx = ctx.with_engram_table(engram);
     }
-    if config.arch == ModelArch::Qwen4Moe35BA3B {
-        if let Some(ple) = real_ple_table {
-            ctx = ctx.with_real_ple_table(ple);
-        }
-    }
     if let Some(comm) = nccl_comm {
         ctx = ctx.with_nccl_comm(comm);
+    }
+
+    // Abortable init barrier BEFORE entering `TpSyncState` barriers so if 1 of N ranks failed
+    // during CUDA device/stream/context creation, sibling ranks abort cleanly with zero hang.
+    if shared.world_size > 1 {
+        if let Err(err) = shared.init_barrier.wait() {
+            let _ = send_init(init_tx_slot, Err(err));
+            return;
+        }
     }
 
     // Exchange Direct UVA P2P staging & flag pointers across all TP ranks when full P2P is connected,
@@ -2522,11 +3430,13 @@ fn worker_thread_inner(
     // Dual-RC `[0..4]|[4..8]`) so TP AllReduce uses NCCL cleanly while DCP All2All runs direct UVA P2P (G03).
     if shared.world_size > 1 && rank_topo.p2p_all_pairs_connected {
         if let Err(err) = ctx.exchange_p2p_peers() {
+            shared.init_barrier.abort(err.to_string());
             let _ = send_init(init_tx_slot, Err(err));
             return;
         }
     } else if shared.world_size > 1 && intra_pix_dcp_ok {
         if let Err(err) = ctx.exchange_intra_pix_dcp_peers(rank_topo.dcp_size as usize) {
+            shared.init_barrier.abort(err.to_string());
             let _ = send_init(init_tx_slot, Err(err));
             return;
         }
@@ -2550,19 +3460,63 @@ fn worker_thread_inner(
         );
     }
 
-    let (mut model, allocated_kv_blocks, weights_vram_bytes, kv_vram_bytes): (
+    // Second abortable init barrier before model load so any peer-exchange error stops all ranks.
+    if shared.world_size > 1 {
+        if let Err(err) = shared.init_barrier.wait() {
+            let _ = send_init(init_tx_slot, Err(err));
+            return;
+        }
+    }
+
+    // Attach deferred `RealPleDiskTable` handle WITHOUT blocking when backed by async
+    // `RealPleDiskTable::open_deferred_with_ram_mode`, so 19.1 GiB PLE loading overlaps 100%
+    // with GPU weight hydration (warm `.sm75pack` or cold Safetensors) and KV pool allocation!
+    // Join happens strictly after `build_real_model` and before CUDA Graph warmup.
+    if config.arch == ModelArch::Qwen4Moe35BA3B {
+        if let Some(ref deferred) = deferred_ple {
+            if deferred.is_async_overlap() {
+                if let Some(ple) = deferred.table_handle() {
+                    ctx = ctx.with_real_ple_table(ple);
+                }
+            } else {
+                let (ple_opt, _ple_ms) = deferred.wait();
+                if let Some(ple) = ple_opt {
+                    ctx = ctx.with_real_ple_table(ple);
+                }
+            }
+        }
+    }
+
+    let replica_group = KvReplicaGroup::from_config(rank, &config);
+    let t_model_kv = Instant::now();
+    let (
+        mut model,
+        allocated_kv_blocks,
+        allocated_swa_ckpt_slots,
+        weights_vram_bytes,
+        kv_vram_bytes,
+    ): (
         Box<dyn sm75_core::ModelForward>,
         Option<u64>,
+        Option<u32>,
         u64,
         u64,
     ) = if load_real_weights {
         match build_real_model(ctx) {
-            Ok(loaded) => (
-                loaded.model,
-                Some(loaded.allocated_kv_blocks),
-                loaded.weights_vram_bytes,
-                loaded.kv_vram_bytes,
-            ),
+            Ok(loaded) => {
+                // Query SWA checkpoint slot capacity directly from `LoadedRealModel` instance
+                // (zero hidden global static device lookup).
+                let swa_ckpt_slots = loaded
+                    .allocated_swa_ckpt_slots()
+                    .map(|slots| u32::try_from(slots).unwrap_or(u32::MAX));
+                (
+                    loaded.model,
+                    Some(loaded.allocated_kv_blocks),
+                    swa_ckpt_slots,
+                    loaded.weights_vram_bytes,
+                    loaded.kv_vram_bytes,
+                )
+            }
             Err(err) => {
                 let _ = send_init(init_tx_slot, Err(err));
                 return;
@@ -2570,13 +3524,27 @@ fn worker_thread_inner(
         }
     } else {
         match build_model(ctx) {
-            Ok(m) => (m, None, 0, 0),
+            Ok(m) => (m, None, None, 0, 0),
             Err(err) => {
                 let _ = send_init(init_tx_slot, Err(err));
                 return;
             }
         }
     };
+    let model_and_kv_init_ms = t_model_kv.elapsed().as_secs_f64() * 1000.0;
+
+    // Join async deferred PLE load right after GPU weight load + KV setup and strictly BEFORE
+    // `send_init` / CUDA Graph warmup so zero races exist on the first forward pass.
+    if config.arch == ModelArch::Qwen4Moe35BA3B {
+        if let Some(ref deferred) = deferred_ple {
+            if deferred.is_async_overlap() {
+                if let Err(err) = deferred.wait_ready() {
+                    let _ = send_init(init_tx_slot, Err(err));
+                    return;
+                }
+            }
+        }
+    }
 
     let use_split_decode_graph = config.enable_cuda_graph && model.supports_decode_cuda_graph();
     let use_mock_whole_step_graph = config.enable_cuda_graph
@@ -2602,14 +3570,18 @@ fn worker_thread_inner(
         Ok(WorkerInitInfo {
             blocking_sync_enabled: blocking_ok,
             allocated_kv_blocks,
+            allocated_swa_ckpt_slots,
             weights_vram_bytes,
             kv_vram_bytes,
             kv_block_payload_bytes_per_rank,
             pack_cache_status,
+            model_and_kv_init_ms,
         }),
     ) {
         return;
     }
+    init_abort_guard.disarm();
+    drop(init_abort_guard);
 
     // Drop guard guarantees any unexpected unwind poisons `BroadcastState` and wakes `done_cv`.
     let mut panic_guard = WorkerPanicGuard::new(&shared, rank, device_id);
@@ -2647,11 +3619,23 @@ fn worker_thread_inner(
         panic_guard.set_active_gen(seen_gen);
 
         let (plan, grammar_hook) = match cmd {
-            WorkerCommand::ExecutePool3Ops(ops) => {
-                let res = model.execute_pool3_ops(&ops);
+            ref command @ (WorkerCommand::ExecutePool3Ops(_) | WorkerCommand::SwaBoundary { .. }) => {
+                let res = match command {
+                    WorkerCommand::ExecutePool3Ops(ops) => model.execute_pool3_ops(ops),
+                    WorkerCommand::SwaBoundary {
+                        slot,
+                        tokens,
+                        payload,
+                        save,
+                    } => model
+                        .transfer_swa_boundary(*slot, *tokens, &payload[rank as usize], *save)
+                        .map(usize::from),
+                    _ => unreachable!(),
+                };
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
+                    shared.graph_consensus.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
                 match res {
@@ -2666,7 +3650,7 @@ fn worker_thread_inner(
                             rank,
                             device_id,
                             error = %msg,
-                            "skipping Pool 3 cache op due to CapacityUnavailable"
+                            "skipping Pool 3 / SWA boundary cache op due to CapacityUnavailable"
                         );
                         guard.pool3_completed = Some(match guard.pool3_completed {
                             Some(prev) => prev.min(0),
@@ -2689,10 +3673,42 @@ fn worker_thread_inner(
                 continue;
             }
             WorkerCommand::ExecuteKvBlockDma(ops) => {
-                let res = model.execute_kv_block_dma(&ops);
+                // On real weights with DCP==1 replicated KV heads, non-leader ranks skip redundant
+                // GPU->CPU D2H transfers (leader slice is mirrored in host RAM by WorkerPool).
+                let res = if load_real_weights
+                    && replica_group.dedup_active
+                    && !replica_group.should_execute_d2h()
+                    && kv_block_payload_bytes_per_rank > 0
+                {
+                    let mut h2d_ops = Vec::new();
+                    let mut h2d_indices = Vec::new();
+                    let mut out = vec![0usize; ops.len()];
+                    for (idx, op) in ops.iter().enumerate() {
+                        if op.direction != KvDmaDirection::GpuToCpu {
+                            h2d_ops.push(*op);
+                            h2d_indices.push(idx);
+                        }
+                        // Skipped GpuToCpu ops MUST report 0; WorkerPool mirrors and counts
+                        // follower slices ONLY if this group's leader actually copied
+                        // `kv_block_payload_bytes_per_rank` bytes.
+                    }
+                    if h2d_ops.is_empty() {
+                        Ok(out)
+                    } else {
+                        model.execute_kv_block_dma(&h2d_ops).map(|h2d_bytes| {
+                            for (orig_idx, bytes) in h2d_indices.into_iter().zip(h2d_bytes) {
+                                out[orig_idx] = bytes;
+                            }
+                            out
+                        })
+                    }
+                } else {
+                    model.execute_kv_block_dma(&ops)
+                };
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
+                    shared.graph_consensus.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
                 match res {
@@ -2706,6 +3722,13 @@ fn worker_thread_inner(
                                 ));
                             }
                         } else {
+                            if let Some(rank_slot) =
+                                guard.kv_dma_bytes_by_rank.get_mut(rank as usize)
+                            {
+                                if rank_slot.len() == bytes_vec.len() {
+                                    rank_slot.copy_from_slice(&bytes_vec);
+                                }
+                            }
                             for (dst, &src) in
                                 guard.kv_dma_bytes_per_op.iter_mut().zip(bytes_vec.iter())
                             {
@@ -2743,6 +3766,7 @@ fn worker_thread_inner(
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
+                    shared.graph_consensus.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
                 match res {
@@ -2807,6 +3831,7 @@ fn worker_thread_inner(
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
+                    shared.graph_consensus.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
                 match res {
@@ -2855,6 +3880,7 @@ fn worker_thread_inner(
                 let is_cap_skip = matches!(res, Err(Sm75Error::CapacityUnavailable(_)));
                 if res.is_err() && !is_cap_skip {
                     shared.alloc_barrier.abort_gen(seen_gen);
+                    shared.graph_consensus.abort_gen(seen_gen);
                 }
                 let mut guard = shared.mu.lock();
                 match res {
@@ -3439,5 +4465,193 @@ mod tests {
         assert_eq!(domain.node_group_count, 2);
         assert_eq!(domain.ranks[5].dcp_group_id, 1);
         assert_eq!(domain.ranks[5].dcp_rank, 1);
+    }
+
+    #[test]
+    fn from_topology_matrix_preserves_sysfs_probed_pix_group_size_on_8gpu_switchtec() {
+        // 8-GPU 4xSwitchtec G292: all 56 P2P links enabled, sysfs probed pix_group_size=2,
+        // NUMA [0,0,0,0,1,1,1,1] -> MUST preserve pix_group_size=2 (never clobber back to 4!).
+        let full8 = vec![vec![true; 8]; 8];
+        let g292 = P2pTopologyMatrix::from_adjacency_with_numa(
+            (0..8).collect(),
+            full8.clone(),
+            2,
+            vec![0, 0, 0, 0, 1, 1, 1, 1],
+        )
+        .unwrap();
+        let dom_g292 = P2pDomainTopology::from_topology_matrix(&g292, 2, None).unwrap();
+        assert_eq!(dom_g292.pix_group_size, 2);
+        assert_eq!(dom_g292.node_group_size, 4);
+        assert_eq!(dom_g292.node_group_count, 2);
+        assert!(dom_g292.dual_root_complex);
+        assert!(dom_g292.dcp_intra_pix);
+        assert_eq!(dom_g292.ranks[0].physical_node_group_id, 0);
+        assert_eq!(dom_g292.ranks[4].physical_node_group_id, 1);
+
+        // Single-socket 8-GPU 4xSwitchtec (EPYC NPS1, all NUMA=0): node_group_size=8, dual_rc=false, pix=2!
+        let single_sock = P2pTopologyMatrix::from_adjacency_with_numa(
+            (0..8).collect(),
+            full8,
+            2,
+            vec![0; 8],
+        )
+        .unwrap();
+        let dom_single = P2pDomainTopology::from_topology_matrix(&single_sock, 2, None).unwrap();
+        assert_eq!(dom_single.pix_group_size, 2);
+        assert_eq!(dom_single.node_group_size, 8);
+        assert_eq!(dom_single.node_group_count, 1);
+        assert!(!dom_single.dual_root_complex);
+
+        // Synthetic switchtec_t10_mock(8) also preserves pix_group_size=2.
+        let sw8 = P2pTopologyMatrix::switchtec_t10_mock(8);
+        let dom_sw8 = P2pDomainTopology::from_topology_matrix(&sw8, 2, None).unwrap();
+        assert_eq!(dom_sw8.pix_group_size, 2);
+    }
+
+    #[test]
+    fn interleaved_rank_reordering_groups_numa_and_switchtec_pairs() {
+        // Interleaved dual-socket 8-GPU: even GPUs [0,2,4,6] on NUMA 0 with pairs (0,2)/(4,6),
+        // odd GPUs [1,3,5,7] on NUMA 1 with pairs (1,3)/(5,7).
+        let mut adj = vec![vec![false; 8]; 8];
+        for i in 0..8 {
+            adj[i][i] = true;
+        }
+        for &(a, b) in &[(0, 2), (4, 6), (1, 3), (5, 7)] {
+            adj[a][b] = true;
+            adj[b][a] = true;
+        }
+        let interleaved = P2pTopologyMatrix::from_adjacency_with_numa(
+            (0..8).collect(),
+            adj,
+            1,
+            vec![0, 1, 0, 1, 0, 1, 0, 1],
+        )
+        .unwrap();
+        let (ordered, reordered) = reorder_device_ids_from_topology(&interleaved, None);
+        assert!(reordered);
+        assert_eq!(ordered, vec![0, 2, 4, 6, 1, 3, 5, 7]);
+
+        // Already-grouped standard 4xT10 stays unchanged with zero overhead.
+        let std4 = P2pTopologyMatrix::switchtec_t10_mock(4);
+        let (ordered4, reordered4) = reorder_device_ids_from_topology(&std4, None);
+        assert!(!reordered4);
+        assert_eq!(ordered4, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn init_barrier_aborts_peers_when_one_of_eight_ranks_fails() {
+        let shared = Arc::new(BroadcastState::new(8));
+        let mut handles = Vec::new();
+        for rank in 0..8usize {
+            let s = Arc::clone(&shared);
+            handles.push(thread::spawn(move || {
+                let mut guard = WorkerInitAbortGuard::new(&s, rank as u32, rank as i32);
+                if rank == 5 {
+                    // Rank 5 errors early before reaching `init_barrier`; guard drop aborts all peers!
+                    return Err(Sm75Error::Internal("rank 5 simulated init error".into()));
+                }
+                let res = s.init_barrier.wait();
+                if res.is_ok() {
+                    guard.disarm();
+                }
+                res
+            }));
+        }
+        let start = Instant::now();
+        let mut errs = 0usize;
+        for h in handles {
+            if h.join().unwrap().is_err() {
+                errs += 1;
+            }
+        }
+        assert_eq!(errs, 8);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn startup_preflight_aborts_worker_pool_on_fatal_sticky_cuda_error() {
+        let rt = CudaRuntime::new_mock(2, sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES);
+        rt.inject_mock_device_error(0, 719);
+        let cfg = Sm75Config {
+            topology: sm75_core::ParallelTopology::auto_for_gpus(2, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        let err = WorkerPool::spawn(
+            cfg,
+            vec![0, 1],
+            rt,
+            None,
+            None,
+            KvPoolAddrs::default(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("GPU #0"), "msg={msg}");
+        assert!(msg.contains("719"), "msg={msg}");
+        assert!(msg.contains("Xid"), "msg={msg}");
+    }
+
+    #[test]
+    fn cross_dp_peer_kv_domain_gates_pix_vs_sys_and_exposes_low_priority_copy_stream() {
+        let rt = CudaRuntime::new_mock(4, sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES);
+        // 4 GPUs sharing 1 PIX switch (`pix_group_size=4`) with DP=2 x TP=2 islands [0,1] & [2,3].
+        let full4 = vec![vec![true; 4]; 4];
+        let pix_mat = P2pTopologyMatrix::from_adjacency_with_numa(
+            vec![0, 1, 2, 3],
+            full4.clone(),
+            4,
+            vec![0, 0, 0, 0],
+        )
+        .unwrap();
+        let islands = vec![vec![0, 1], vec![2, 3]];
+        let dom_pix = WorkerPool::init_cross_dp_peer_kv_domain(
+            &rt,
+            &islands,
+            &pix_mat,
+            DpKvP2pMode::Auto,
+        )
+        .unwrap();
+        assert!(dom_pix.is_enabled());
+        assert_eq!(dom_pix.peer_devices(0, 1, 0).unwrap(), (0, 2));
+        assert_eq!(dom_pix.peer_devices(0, 1, 1).unwrap(), (1, 3));
+
+        // X299 / dual-socket SYS (`pix_group_size=2` => [0,1] and [2,3] in different switches):
+        // Auto MUST stay inactive!
+        let sys_mat = P2pTopologyMatrix::from_adjacency_with_numa(
+            vec![0, 1, 2, 3],
+            full4,
+            2,
+            vec![0, 0, 1, 1],
+        )
+        .unwrap();
+        let dom_sys = WorkerPool::init_cross_dp_peer_kv_domain(
+            &rt,
+            &islands,
+            &sys_mat,
+            DpKvP2pMode::Auto,
+        )
+        .unwrap();
+        assert!(!dom_sys.is_enabled());
+
+        // Spawn a mock 2-GPU WorkerPool and verify attachment + low-priority copy stream helper.
+        let cfg = Sm75Config {
+            topology: sm75_core::ParallelTopology::auto_for_gpus(2, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        let mut pool = WorkerPool::spawn(
+            cfg,
+            vec![0, 1],
+            Arc::clone(&rt),
+            None,
+            None,
+            KvPoolAddrs::default(),
+        )
+        .unwrap();
+        assert!(pool.peer_kv_domain().is_none());
+        pool.set_peer_kv_domain(Some(Arc::clone(&dom_pix)));
+        assert!(pool.peer_kv_domain().unwrap().is_enabled());
+        let _copy_stream = pool.create_low_priority_copy_stream(0).unwrap();
+        assert!(pool.create_low_priority_copy_stream(9).is_err());
+        pool.shutdown();
     }
 }

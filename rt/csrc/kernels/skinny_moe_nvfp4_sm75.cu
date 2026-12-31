@@ -16,6 +16,7 @@
 
 #include "sm75_aot.h"
 
+#include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mutex>
@@ -28,9 +29,33 @@ constexpr int kMoeThreads = 128;  // 4 warps/CTA
 constexpr int kMoeWarps = kMoeThreads / 32;
 constexpr int kSkinnyMaxRows = 16;      // W13 & W2 activation chunk height (bm = 16)
 constexpr int kSkinnyW2MaxTokens = 32;  // W2 accepts up to 32 tokens (e.g. C=4 + DFlash2-7 verify)
-constexpr int kW2SplitU = 3;            // 64 N-tiles x 3 = 192 CTAs = 1 full wave @ 4 CTAs/SM on 56 SMs!
+constexpr int kW2SplitU = 3;            // 56-SM T10 baseline: 64 N-tiles x 3 = 192 CTAs (1 wave @ 4 CTAs/SM)
+constexpr int kW2MaxSplitU = 4;         // Upper bound for 68/72-SM Turing GPUs (64 x 4 = 256 CTAs = 1 wave)
 constexpr int kW2MaxStreamSlots = 8;    // Fixed (device, stream) slots; overflow falls back cleanly to SPLIT_U=1.
 constexpr float kLog2E = 1.44269504088896340736f;
+
+std::atomic<int32_t> g_skinny_sm_count_cache[64];
+
+inline int32_t cached_skinny_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return 56;
+    }
+    int32_t cached = g_skinny_sm_count_cache[dev].load(std::memory_order_relaxed);
+    if (cached > 0) {
+        return cached;
+    }
+    int attr_sms = 56;
+    if (cudaDeviceGetAttribute(&attr_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        attr_sms <= 0) {
+        (void)cudaGetLastError();
+        attr_sms = 56;
+    }
+    cached = static_cast<int32_t>(attr_sms);
+    g_skinny_sm_count_cache[dev].store(cached, std::memory_order_relaxed);
+    return cached;
+}
 
 struct W2Split3Scratch {
     cudaStream_t stream;
@@ -93,7 +118,7 @@ inline bool acquire_w2_split3_scratch(
     }
     const int32_t new_cap = (req_n_tiles > 256) ? req_n_tiles : 256;
     const size_t partial_bytes =
-        static_cast<size_t>(new_cap) * kW2SplitU * kSkinnyW2MaxTokens * 32u * sizeof(float);
+        static_cast<size_t>(new_cap) * kW2MaxSplitU * kSkinnyW2MaxTokens * 32u * sizeof(float);
     const size_t done_bytes = static_cast<size_t>(new_cap) * sizeof(int32_t);
     float* new_partial = nullptr;
     int32_t* new_done = nullptr;
@@ -106,7 +131,7 @@ inline bool acquire_w2_split3_scratch(
         (void)cudaGetLastError();
         return false;
     }
-    if (cudaMemset(new_done, 0, done_bytes) != cudaSuccess) {
+    if (cudaMemsetAsync(new_done, 0, done_bytes, cu_stream) != cudaSuccess) {
         (void)cudaFree(new_partial);
         (void)cudaFree(new_done);
         (void)cudaGetLastError();
@@ -1018,9 +1043,20 @@ extern "C" Sm75Status sm75_skinny_moe_nvfp4_w2_shared_reduce(
     cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
     float* partial_buf = nullptr;
     int32_t* tile_done = nullptr;
-    const bool use_split3 =
-        (max_blocks >= kW2SplitU) &&
-        acquire_w2_split3_scratch(cu_stream, num_n_tiles, &partial_buf, &tile_done);
+    // Choose 1-wave SPLIT_U from real GPU SM count @ 4 CTAs/SM:
+    //   - 56-SM T10 (num_n_tiles=64): (56*4)/64 = 3 (bit-identical to kW2SplitU=3!)
+    //   - 40-SM T4  (num_n_tiles=64): (40*4)/64 = 2 (128 CTAs = 1 full wave)
+    //   - 68/72-SM  (num_n_tiles=64): (68*4)/64 = 4 (256 CTAs = 1 full wave)
+    const int32_t sm_count = cached_skinny_sm_count();
+    const int32_t ideal_split = (num_n_tiles > 0) ? ((sm_count * 4) / num_n_tiles) : 1;
+    const int32_t target_split =
+        (ideal_split >= kW2MaxSplitU) ? kW2MaxSplitU
+                                      : ((ideal_split >= 2) ? ideal_split : 1);
+    const int32_t active_split =
+        (target_split > 1 && max_blocks >= target_split &&
+         acquire_w2_split3_scratch(cu_stream, num_n_tiles, &partial_buf, &tile_done))
+            ? target_split
+            : 1;
 
 #define LAUNCH_W2(MAX_R, SPL)                                                                     \
     skinny_moe_nvfp4_w2_shared_reduce_kernel<MAX_R, SPL>                                          \
@@ -1048,25 +1084,27 @@ extern "C" Sm75Status sm75_skinny_moe_nvfp4_w2_shared_reduce(
             hidden_size,                                                                          \
             inter_size)
 
+#define DISPATCH_W2_SPLIT(MAX_R)                                                                  \
+    do {                                                                                          \
+        if (active_split == 3) {                                                                  \
+            LAUNCH_W2(MAX_R, 3);                                                                  \
+        } else if (active_split == 4) {                                                           \
+            LAUNCH_W2(MAX_R, 4);                                                                  \
+        } else if (active_split == 2) {                                                           \
+            LAUNCH_W2(MAX_R, 2);                                                                  \
+        } else {                                                                                  \
+            LAUNCH_W2(MAX_R, 1);                                                                  \
+        }                                                                                         \
+    } while (0)
+
     if (num_tokens <= 8) {
-        if (use_split3) {
-            LAUNCH_W2(8, kW2SplitU);
-        } else {
-            LAUNCH_W2(8, 1);
-        }
+        DISPATCH_W2_SPLIT(8);
     } else if (num_tokens <= 16) {
-        if (use_split3) {
-            LAUNCH_W2(16, kW2SplitU);
-        } else {
-            LAUNCH_W2(16, 1);
-        }
+        DISPATCH_W2_SPLIT(16);
     } else {
-        if (use_split3) {
-            LAUNCH_W2(32, kW2SplitU);
-        } else {
-            LAUNCH_W2(32, 1);
-        }
+        DISPATCH_W2_SPLIT(32);
     }
+#undef DISPATCH_W2_SPLIT
 #undef LAUNCH_W2
     return cudaGetLastError() == cudaSuccess ? SM75_OK : SM75_ERR_CUDA;
 }

@@ -10,29 +10,31 @@ Dockerfile* text eol=lf
 *.html text eol=lf
 *.svg text eol=lf
 
-# Vendored unified diffs have meaningful single-space context lines.
-ultra/source/lmcache/patches/packed4d.patch text eol=lf -whitespace
-ultra/source/lmcache/patches/LICENSE text eol=lf
-
 # Keep publication filters consistent across Windows and Linux.
 .gitattributes text eol=lf
 .gitignore text eol=lf
 .dockerignore text eol=lf
 
+# Python v0.1.7 and v0.1.8 standalone build sources
 docker/v0.1.7/* text eol=lf
 docker/v0.1.7/metrics/* text eol=lf
+docker/v0.1.7/ultra/** text eol=lf
+docker/v0.1.8/** text eol=lf
+docker/v0.1.8/ultra/workbench/lmcache/patches/packed4d.patch text eol=lf -whitespace
+docker/vllm-main-sm75/** text eol=lf
 docker/vllm-main-sm75/patches/*.patch text eol=lf -whitespace
-docker/vllm-main-sm75/flashqla-sm75/*.cu text eol=lf
 docker/vllm-sm75-beta7/*.patch text eol=lf -whitespace
 docker/vllm-sm75-beta7/*.sha256 text eol=lf
 docker/vllm-sm75-beta7/cards/* text eol=lf
 docker/vllm-sm75-beta7/profiles/*.json text eol=lf
 docs/validation/v0.1.7/*.csv text eol=lf
 
-# Standalone v0.1.7 and v0.1.8 sources and brand icons
-docker/VERSION text eol=lf
-docker/v0.1.7/ultra/** text eol=lf
-docker/v0.1.8/** text eol=lf
-docker/v0.1.8/ultra/workbench/lmcache/patches/packed4d.patch text eol=lf -whitespace
+# VLLM-SM75-RT (rt/) cross-platform LF enforcement (binary overrides must stay below)
+rt/** text eol=lf
 *.png binary
 *.ico binary
+*.woff2 binary
+*.ttf binary
+*.woff binary
+*.jpg binary
+*.webp binary

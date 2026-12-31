@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ctypes
 import json
 import os
 import re
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 FORBIDDEN_LDD_RE = re.compile(r"libtorch|libc10|libpython|libaten", re.IGNORECASE)
+SHARED_CUDART_RE = re.compile(r"\blibcudart\.so(?:\.\d+)*\b", re.IGNORECASE)
 
 ULTRA_KV_SIZE_RE = re.compile(r"GPU KV cache size:\s*([\d,]+)\s*tokens")
 ULTRA_CONCURRENCY_RE = re.compile(
@@ -78,11 +80,47 @@ BINARY_SUFFIXES = frozenset({
 })
 
 HYGIENE_SKIP_DIRS = frozenset({"target", ".git", "node_modules"})
+FORBIDDEN_REMOVED_FILES: tuple[str, ...] = (
+    "crates/sm75-kvcache/src/disk_offload.rs",
+)
+STRICT_CR_ZERO_PREFIXES: tuple[str, ...] = (
+    "crates/sm75-console/",
+    "ultra/web-ui/",
+    "ultra/dsh-worker/",
+)
 
 SM75_MAX_STATIC_SMEM_BYTES = 65536
 SM75_SMEM_WARN_BYTES = 56 * 1024  # 57344 B (56 KiB recommended budget)
 HUMMING_DEFAULT_MAX_LOCAL_BYTES = 0
 HUMMING_DEFAULT_MAX_SPILL_BYTES = 96  # Humming 0.1.20 bm64 INT8 REG=128 templates use 8..96 B STACK
+HUMMING_DEFAULT_MIN_NVFP4 = 266
+HUMMING_DEFAULT_MIN_FP8 = 177
+HUMMING_DEFAULT_MIN_INT8 = 268
+HUMMING_REQUIRED_CABI_SYMBOLS: tuple[str, ...] = (
+    "sm75_humming_gemm",
+    "sm75_humming_gemm_bm",
+    "sm75_humming_select_block_m",
+    "sm75_humming_registered_kernel_count",
+    "sm75_humming_gemm_int8_group128",
+    "sm75_humming_int8_registered_kernel_count",
+    "sm75_humming_repack_weight",
+)
+HUMMING_HELPER_SUFFIXES: tuple[str, ...] = (
+    "_smem_bytes",
+    "_num_threads",
+    "_num_ctas_per_sm",
+)
+# Canonical production dispatch canaries for zero-GPU `sm75_humming_select_block_m(...)` probe:
+# (label, family, gemm_kind, weight_dtype, num_experts, shape_m, shape_n, shape_k, rs, sk, expected_bm)
+HUMMING_DISPATCH_CANARIES: tuple[tuple[str, str, int, int, int, int, int, int, int, int, int], ...] = (
+    ("muse_nvfp4_tp4_decode", "nvfp4", 0, 1, 0, 1, 2304, 6656, 0, 1, 16),
+    ("muse_nvfp4_tp4_prefill", "nvfp4", 0, 1, 0, 128, 2304, 6656, 0, 0, 64),
+    ("qwen4_nvfp4_ep4_moe_w13", "nvfp4", 1, 1, 64, 16, 1024, 2048, 0, 1, 16),
+    ("qwen4_nvfp4_ep4_moe_w2_rs1", "nvfp4", 1, 1, 64, 16, 2048, 512, 1, 0, 16),
+    ("qwen4_fp8_ep4_moe_w13", "fp8", 1, 0, 64, 16, 1024, 2048, 0, 1, 16),
+    ("qwen38_nvfp4_tp4_mlp_decode", "nvfp4", 0, 1, 0, 1, 8704, 5120, 0, 1, 16),
+    ("qwen38_nvfp4_tp4_mlp_prefill", "nvfp4", 0, 1, 0, 128, 8704, 5120, 0, 0, 64),
+)
 MAX_NEW_CU_LOC = 1500
 
 # Ratchet allowlist of legacy `.cu` files exceeding 1500 LOC (relative to `rt/`).
@@ -130,6 +168,151 @@ C403_REQUIRED_DEVICE_KERNELS: tuple[str, ...] = tuple(
 C403_AOT_HEADER_REL = "csrc/include/sm75_aot.h"
 C403_BUILD_AOT_REL = "csrc/build_aot.py"
 C403_LOADER_RS_REL = "crates/sm75-aot-sys/src/loader.rs"
+
+# v0.2.2-beta9 required SM75 CUDA sources, device kernels, and 17 exported C-ABI symbols.
+BETA9_REQUIRED_CU_SPECS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/hc_prefill_fp16_sm75.cu": (
+        "sm75_hc_stage1_combine_norm_inj_fp16",
+        "sm75_hc_stage2a_down_hmma_fp16",
+        "sm75_hc_stage2_up_hmma_gate_mix_fp16",
+    ),
+    "csrc/kernels/qsa_indexer_rev32k_sm75.cu": (
+        "sm75_qsa_indexer_rev32k_workspace_bytes",
+        "sm75_qsa_indexer_rev32k_topk512_fp16",
+    ),
+    "csrc/kernels/beta9_moe_gdn_strided_sm75.cu": (
+        "sm75_topk_softmax_strided_fp16",
+        "sm75_silu_and_mul_gated_fp16",
+        "sm75_silu_mul_gated_to_int8_g128",
+        "sm75_gdn_conv1d_split_l2norm_strided_fp16",
+        "sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16",
+        "sm75_gdn_fused_sigmoid_gating_strided_fp16",
+    ),
+}
+BETA9_SPLIT_MOE_CU_SPECS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/moe_nvfp4_fp32_2cta_sm75.cu": (
+        "sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75",
+        "sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75",
+    ),
+    "csrc/kernels/moe_prefill_fused_sm75.cu": (
+        "sm75_moe_prefill_fused_gateup_sm75",
+        "sm75_moe_prefill_fused_down_sm75",
+    ),
+    "csrc/kernels/moe_prefill_int8_fp8_sm75.cu": (
+        "sm75_moe_prefill_fused_int8_g128_gateup_sm75",
+        "sm75_moe_prefill_fused_int8_g128_down_sm75",
+    ),
+}
+BETA9_REQUIRED_CU_KERNELS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/hc_prefill_fp16_sm75.cu": (
+        "hc_stage1_combine_norm_inj_fp16_kernel",
+        "hc_stage2a_down_hmma_fp16_kernel",
+        "hc_stage2a_reduce_splitk4_kernel",
+        "hc_stage2_up_hmma_gate_mix_fp16_kernel",
+    ),
+    "csrc/kernels/qsa_indexer_rev32k_sm75.cu": (
+        "qsa_rev32k_fast_emit_kernel",
+        "qsa_rev32k_stage1a_scores_kernel",
+        "qsa_rev32k_stage1b_select_kernel",
+        "qsa_rev32k_stage2_scan_kernel",
+        "qsa_rev32k_stage3_merge_kernel",
+        "qsa_rev32k_stage3b_overflow_kernel",
+        "qsa_rev32k_epilogue_sort_kernel",
+    ),
+    "csrc/kernels/beta9_moe_gdn_strided_sm75.cu": (
+        "topk_softmax_strided_fp16_kernel",
+        "silu_and_mul_gated_fp16_vec8_kernel",
+        "silu_and_mul_gated_fp16_scalar_kernel",
+        "silu_mul_gated_to_int8_g128_kernel",
+        "gdn_conv1d_split_l2norm_d128_k4_strided_kernel",
+        "gdn_conv1d_split_l2norm_gen_strided_kernel",
+        "gdn_conv1d_state_update_seqs_strided_kernel",
+        "gdn_rmsnorm_sigmoid_gate_strided_d128_kernel",
+        "gdn_rmsnorm_sigmoid_gate_strided_gen_kernel",
+        "gdn_fused_sigmoid_gating_strided_fp16_kernel",
+    ),
+}
+BETA9_REQUIRED_CABI_SYMBOLS: tuple[str, ...] = (
+    tuple(sym for syms in BETA9_REQUIRED_CU_SPECS.values() for sym in syms)
+    + tuple(sym for syms in BETA9_SPLIT_MOE_CU_SPECS.values() for sym in syms)
+)
+BETA9_REQUIRED_DEVICE_KERNELS: tuple[str, ...] = tuple(
+    k for ks in BETA9_REQUIRED_CU_KERNELS.values() for k in ks
+)
+
+# v0.2.2-beta10 required Head-Split DCP2 C-ABI symbols and static contracts.
+BETA10_HEADSPLIT_CU_SPECS: dict[str, tuple[str, ...]] = {
+    "csrc/kernels/qsa_sparse_prefill_sm75.cu": (
+        "sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx",
+    ),
+    "csrc/kernels/qsa_sparse_bq2_sm75.cu": (
+        "sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx",
+    ),
+}
+BETA10_REQUIRED_CABI_SYMBOLS: tuple[str, ...] = tuple(
+    sym for syms in BETA10_HEADSPLIT_CU_SPECS.values() for sym in syms
+)
+BETA10_BQ4_CU_REL = "csrc/kernels/qsa_sparse_prefill_sm75.cu"
+BETA10_BQ2_CU_REL = "csrc/kernels/qsa_sparse_bq2_sm75.cu"
+BETA10_REV32K_CU_REL = "csrc/kernels/qsa_indexer_rev32k_sm75.cu"
+BETA10_DOCKERFILE_REL = "docker/Dockerfile.rt-ultra"
+BETA10_HOST_BROKER_REL = "ultra/host-broker/host-broker.go"
+BETA10_CONTRACT_CU_FILES: tuple[str, ...] = (
+    BETA10_BQ4_CU_REL,
+    BETA10_BQ2_CU_REL,
+    BETA10_REV32K_CU_REL,
+)
+
+# v0.2.2-beta11 required PR #797 Full INT8 Turbo CUDA files, 11 C-ABI v1 symbols & invariants.
+BETA11_P2P_INT8_CU_REL = "csrc/kernels/p2p_int8_ar_sm75.cu"
+BETA11_QSA_POOL2_CU_REL = "csrc/kernels/qsa_pool2_int8_sm75.cu"
+BETA11_QSA_REV32K_INT8_CU_REL = "csrc/kernels/qsa_indexer_rev32k_int8_sm75.cu"
+BETA11_HC_IMMA_CU_REL = "csrc/kernels/hc_prefill_imma_sm75.cu"
+BETA11_NEW_CU_FILES: tuple[str, ...] = (
+    BETA11_P2P_INT8_CU_REL,
+    BETA11_QSA_POOL2_CU_REL,
+    BETA11_QSA_REV32K_INT8_CU_REL,
+)
+BETA11_CU_SPECS: dict[str, tuple[str, ...]] = {
+    BETA11_P2P_INT8_CU_REL: (
+        "sm75_ar_quant_fp16_to_int8_g128",
+        "sm75_ar_dequant_int8_g128_to_fp16",
+        "sm75_p2p_pair_reduce_int8_g128_to_int8_g128",
+        "sm75_p2p_pair_reduce_int8_g128_to_fp16",
+        "sm75_p2p_push_reducescatter4_int8_g128",
+        "sm75_p2p_push_allgather4_int8_g128",
+    ),
+    BETA11_QSA_POOL2_CU_REL: (
+        "sm75_qsa_compress_store_int8_soa",
+        "sm75_qsa_scorer_dp4a_int8_soa",
+        "sm75_qsa_dequant_pool2_int8_soa_to_fp16",
+    ),
+    BETA11_QSA_REV32K_INT8_CU_REL: (
+        "sm75_qsa_indexer_rev32k_int8_soa_sm75",
+    ),
+    BETA11_HC_IMMA_CU_REL: (
+        "sm75_hc_stage2a_down_imma_silu_sm75",
+    ),
+}
+BETA11_REQUIRED_CABI_SYMBOLS: tuple[str, ...] = tuple(
+    sym for syms in BETA11_CU_SPECS.values() for sym in syms
+)
+BETA11_TYPES_RS_REL = "crates/sm75-aot-sys/src/types.rs"
+BETA11_METRICS_RS_REL = "crates/sm75-core/src/metrics.rs"
+BETA11_TUNING_RS_REL = "crates/sm75-core/src/tuning.rs"
+BETA11_EXPECTED_SCHEMA_HASH = "c701-v022-beta11-int8v2-ssot-20261231"
+
+# v0.2.2-beta12 static architecture & reliability contracts.
+BETA12_HUMMING_CODEGEN_REL = "csrc/codegen_humming_aot.py"
+BETA12_LOADER_CACHE_RS_REL = "crates/sm75-loader/src/cache.rs"
+BETA12_SCHEDULER_RS_REL = "crates/sm75-scheduler/src/scheduler.rs"
+BETA12_SERVER_ROUTES_RS_REL = "crates/sm75-server/src/routes.rs"
+BETA12_TIER0_GATE_REL = "tests/tier0_gate.py"
+BETA12_FORBIDDEN_HOST_LEAK_RE = re.compile(
+    r"(?:\b10\.76\.\d+\.\d+\b|\\\\10\.|[A-Za-z]:\\Users\\|/mnt/cache\b)",
+    re.IGNORECASE,
+)
+
 NON_SM75_ARCH_RE = re.compile(r"\b(?:sm|compute)_(?!75\b)\d+\b", re.IGNORECASE)
 CUDA_ARCH_MACRO_CMP_RE = re.compile(r"\b__CUDA_ARCH__\s*(?:==|!=|<=|>=|<|>)\s*(\d+)\b")
 
@@ -168,6 +351,8 @@ class ConfigProfile:
     num_spec_tokens: int | None = None
     draft_model: str | None = None
     moe_top_k: int | None = None
+    dense_quant: str | None = None
+    lm_head_quant: str | None = None
 
     @property
     def is_moe(self) -> bool:
@@ -202,6 +387,10 @@ class ConfigProfile:
             args.extend(["--num-spec-tokens", str(self.num_spec_tokens)])
         if self.draft_model is not None:
             args.extend(["--draft-model", self.draft_model])
+        if self.dense_quant is not None:
+            args.extend(["--dense-quant", self.dense_quant])
+        if self.lm_head_quant is not None:
+            args.extend(["--lm-head-quant", self.lm_head_quant])
         return args
 
 
@@ -333,6 +522,10 @@ def build_18_profile_matrix() -> list[ConfigProfile]:
             max_model_len="-1",
         ),
         # --- Qwen3.8-27B FP8 (4 profiles) ---
+        # Profiles 12-14 target 4x16G (TP=4) where Qwen3.8-27B FP8 has no native FP8 linear
+        # layout (~12.51 GiB/rank in FP16), so they explicitly pass --dense-quant int8-group128
+        # --lm-head-quant w8a16 (also covering CLI quant override regression in Tier-0),
+        # while Profile 15 (TP=8) and all Qwen4 / Qwen3.8-NVFP4 profiles exercise default fp16/fp16.
         ConfigProfile(
             name="12_qwen38_fp8_off_kv_fp8_tp4",
             arch="qwen38",
@@ -341,6 +534,8 @@ def build_18_profile_matrix() -> list[ConfigProfile]:
             spec_method="off",
             tp=4, ep=1, dcp=1, dp=1,
             max_model_len="-1",
+            dense_quant="int8-group128",
+            lm_head_quant="w8a16",
         ),
         ConfigProfile(
             name="13_qwen38_fp8_mtp4_kv_fp8_tp4",
@@ -351,6 +546,8 @@ def build_18_profile_matrix() -> list[ConfigProfile]:
             num_spec_tokens=4,
             tp=4, ep=1, dcp=1, dp=1,
             max_model_len="-1",
+            dense_quant="int8-group128",
+            lm_head_quant="w8a16",
         ),
         ConfigProfile(
             name="14_qwen38_fp8_dflash2_kv_fp8_tp4",
@@ -362,6 +559,8 @@ def build_18_profile_matrix() -> list[ConfigProfile]:
             num_spec_tokens=7,
             tp=4, ep=1, dcp=1, dp=1,
             max_model_len="-1",
+            dense_quant="int8-group128",
+            lm_head_quant="w8a16",
         ),
         ConfigProfile(
             name="15_qwen38_fp8_dspark_kv_fp8_tp8_dcp4",
@@ -859,7 +1058,385 @@ def check_c403_binary_symbols(
     }
 
 
-def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
+def check_beta9_binary_symbols(
+    so_path: Path,
+    required_symbols: tuple[str, ...] = BETA9_REQUIRED_CABI_SYMBOLS,
+) -> dict[str, Any]:
+    """Verify all 17 v0.2.2-beta9 C-ABI entrypoints are exported as defined dynamic symbols."""
+    res = check_c403_binary_symbols(so_path, required_symbols=required_symbols)
+    if not res["passed"] and res.get("missing_symbols"):
+        res["error"] = (
+            f"missing v0.2.2-beta9 exported C-ABI symbol(s): {', '.join(res['missing_symbols'])}"
+        )
+    return res
+
+
+def check_beta10_binary_symbols(
+    so_path: Path,
+    required_symbols: tuple[str, ...] = BETA10_REQUIRED_CABI_SYMBOLS,
+) -> dict[str, Any]:
+    """Verify all v0.2.2-beta10 Head-Split DCP2 C-ABI entrypoints are exported as defined dynamic symbols."""
+    res = check_c403_binary_symbols(so_path, required_symbols=required_symbols)
+    if not res["passed"] and res.get("missing_symbols"):
+        res["error"] = (
+            f"missing v0.2.2-beta10 exported C-ABI symbol(s): {', '.join(res['missing_symbols'])}"
+        )
+    return res
+
+
+def check_beta11_binary_symbols(
+    so_path: Path,
+    required_symbols: tuple[str, ...] = BETA11_REQUIRED_CABI_SYMBOLS,
+) -> dict[str, Any]:
+    """Verify all 11 v0.2.2-beta11 PR #797 INT8 Turbo C-ABI entrypoints are exported as defined dynamic symbols."""
+    res = check_c403_binary_symbols(so_path, required_symbols=required_symbols)
+    if not res["passed"] and res.get("missing_symbols"):
+        res["error"] = (
+            f"missing v0.2.2-beta11 exported C-ABI symbol(s): {', '.join(res['missing_symbols'])}"
+        )
+    return res
+
+
+def count_humming_launcher_symbols(defined_symbols: set[str]) -> dict[str, int]:
+    """Count unique Humming shapes exported in `.dynsym` by quant family.
+
+    On real `nvcc --shared` builds, per-shape launchers are `LOCAL` (`t` in `.symtab`)
+    while their `extern "C"` companion `{c_symbol}_smem_bytes` is `GLOBAL` (`T` in `.dynsym`).
+    Skip `_num_threads`/`_num_ctas_per_sm`, strip trailing `_smem_bytes` if present, and
+    deduplicate by base symbol name so both real `.dynsym` and bare-launcher symbol sets match.
+    """
+    families: dict[str, set[str]] = {"nvfp4": set(), "fp8": set(), "int8_g128": set()}
+    for sym in defined_symbols:
+        if sym.endswith(("_num_threads", "_num_ctas_per_sm")):
+            continue
+        base = sym[:-len("_smem_bytes")] if sym.endswith("_smem_bytes") else sym
+        if base.startswith("sm75_humming_nvfp4_"):
+            families["nvfp4"].add(base)
+        elif base.startswith("sm75_humming_fp8_"):
+            families["fp8"].add(base)
+        elif base.startswith("sm75_humming_int8_g128_"):
+            families["int8_g128"].add(base)
+    return {k: len(v) for k, v in families.items()}
+
+
+def _preload_cudart_for_ctypes(so_path: Path) -> None:
+    """Best-effort RTLD_GLOBAL preload of libcudart so ctypes.CDLL works in Stage 1 and Stage 3."""
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+    so_dir = so_path.resolve().parent
+    candidates = [
+        "libcudart.so",
+        "libcudart.so.13",
+        "libcudart.so.12",
+        str(so_dir / "cuda-libs" / "libcudart.so.13"),
+        str(so_dir / "cuda-libs" / "libcudart.so.12"),
+        "/usr/local/lib/libcudart.so.13",
+        "/usr/local/lib/libcudart.so.12",
+        "/usr/local/cuda/lib64/libcudart.so.13",
+        "/usr/local/cuda/lib64/libcudart.so.12",
+        "/usr/local/cuda/lib64/libcudart.so",
+    ]
+    for cand in candidates:
+        try:
+            ctypes.CDLL(cand, mode=rtld_global)
+            return
+        except OSError:
+            continue
+
+
+def probe_humming_so_ctypes(
+    so_path: Path,
+    *,
+    min_nvfp4: int = HUMMING_DEFAULT_MIN_NVFP4,
+    min_fp8: int = HUMMING_DEFAULT_MIN_FP8,
+) -> dict[str, Any]:
+    """Zero-GPU ctypes probe of static dispatch registries inside `libhumming_sm75_aot.so`."""
+    _preload_cudart_for_ctypes(so_path)
+    try:
+        lib = ctypes.CDLL(str(so_path))
+    except OSError as exc:
+        return {"loaded": False, "error": f"ctypes.CDLL({so_path}) failed: {exc}"}
+
+    try:
+        fn_fp_cnt = lib.sm75_humming_registered_kernel_count
+        fn_fp_cnt.argtypes = []
+        fn_fp_cnt.restype = ctypes.c_int32
+
+        fn_i8_cnt = lib.sm75_humming_int8_registered_kernel_count
+        fn_i8_cnt.argtypes = []
+        fn_i8_cnt.restype = ctypes.c_int32
+
+        fn_sel_bm = lib.sm75_humming_select_block_m
+        fn_sel_bm.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        fn_sel_bm.restype = ctypes.c_uint32
+
+        registered_fp = int(fn_fp_cnt())
+        registered_int8 = int(fn_i8_cnt())
+
+        canaries: dict[str, dict[str, int]] = {}
+        for (
+            label,
+            family,
+            gemm_kind,
+            weight_dtype,
+            num_experts,
+            shape_m,
+            shape_n,
+            shape_k,
+            rs,
+            sk,
+            expected_bm,
+        ) in HUMMING_DISPATCH_CANARIES:
+            if (family == "nvfp4" and min_nvfp4 <= 0) or (family == "fp8" and min_fp8 <= 0):
+                continue
+            obs_bm = int(
+                fn_sel_bm(
+                    gemm_kind,
+                    weight_dtype,
+                    num_experts,
+                    shape_m,
+                    shape_n,
+                    shape_k,
+                    rs,
+                    sk,
+                )
+            )
+            canaries[label] = {"expected_bm": expected_bm, "observed_bm": obs_bm}
+    except Exception as exc:  # noqa: BLE001
+        return {"loaded": False, "error": f"ctypes registry probe raised: {exc}"}
+
+    return {
+        "loaded": True,
+        "registered_fp_count": registered_fp,
+        "registered_int8_count": registered_int8,
+        "canaries": canaries,
+        "error": None,
+    }
+
+
+def evaluate_humming_registry_coverage(
+    defined_symbols: set[str],
+    *,
+    target_label: str = "libhumming_sm75_aot.so",
+    min_nvfp4: int = HUMMING_DEFAULT_MIN_NVFP4,
+    min_fp8: int = HUMMING_DEFAULT_MIN_FP8,
+    min_int8: int = HUMMING_DEFAULT_MIN_INT8,
+    ctypes_probe: dict[str, Any] | None = None,
+    manifest_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate Humming C-ABI dispatch entrypoints, quant-family floors, ctypes probe, and manifest."""
+    missing_cabi = [sym for sym in HUMMING_REQUIRED_CABI_SYMBOLS if sym not in defined_symbols]
+    nm_counts = count_humming_launcher_symbols(defined_symbols)
+    nm_fp_total = nm_counts["nvfp4"] + nm_counts["fp8"]
+    nm_int8_total = nm_counts["int8_g128"]
+    min_fp_total = min_nvfp4 + min_fp8
+
+    errors: list[str] = []
+    if missing_cabi:
+        errors.append(f"missing required Humming C-ABI symbol(s): {', '.join(missing_cabi)}")
+    if nm_counts["nvfp4"] < min_nvfp4:
+        errors.append(f"NVFP4 launcher symbol count {nm_counts['nvfp4']} < floor {min_nvfp4}")
+    if nm_counts["fp8"] < min_fp8:
+        errors.append(f"FP8 launcher symbol count {nm_counts['fp8']} < floor {min_fp8}")
+    if nm_int8_total < min_int8:
+        errors.append(f"INT8_G128 launcher symbol count {nm_int8_total} < floor {min_int8}")
+
+    failed_canaries: list[str] = []
+    if ctypes_probe is not None:
+        if not ctypes_probe.get("loaded"):
+            errors.append(str(ctypes_probe.get("error") or "ctypes registry probe failed"))
+        else:
+            reg_fp = int(ctypes_probe.get("registered_fp_count", -1))
+            reg_i8 = int(ctypes_probe.get("registered_int8_count", -1))
+            if reg_fp < min_fp_total:
+                errors.append(
+                    f"sm75_humming_registered_kernel_count()={reg_fp} < floor {min_fp_total}"
+                )
+            if reg_i8 < min_int8:
+                errors.append(
+                    f"sm75_humming_int8_registered_kernel_count()={reg_i8} < floor {min_int8}"
+                )
+            if reg_fp != nm_fp_total:
+                errors.append(
+                    f"ctypes registered FP4/FP8 count ({reg_fp}) != nm exported count ({nm_fp_total})"
+                )
+            if reg_i8 != nm_int8_total:
+                errors.append(
+                    f"ctypes registered INT8 count ({reg_i8}) != nm exported count ({nm_int8_total})"
+                )
+            for label, info in (ctypes_probe.get("canaries") or {}).items():
+                obs_bm = int(info.get("observed_bm", 0))
+                exp_bm = int(info.get("expected_bm", 0))
+                if obs_bm <= 0 or (exp_bm > 0 and obs_bm != exp_bm):
+                    failed_canaries.append(f"{label}(got={obs_bm},exp={exp_bm})")
+            if failed_canaries:
+                errors.append(
+                    f"sm75_humming_select_block_m canary failure(s): {', '.join(failed_canaries)}"
+                )
+
+    manifest_summary: dict[str, int] | None = None
+    if manifest_data is not None:
+        skipped_list = manifest_data.get("skipped")
+        skipped_cnt = manifest_data.get("skipped_count")
+        if not isinstance(skipped_cnt, int):
+            skipped_cnt = len(skipped_list) if isinstance(skipped_list, list) else -1
+        if skipped_cnt != 0 or (isinstance(skipped_list, list) and len(skipped_list) != 0):
+            sample = ""
+            if isinstance(skipped_list, list) and skipped_list:
+                first = skipped_list[0]
+                if isinstance(first, dict):
+                    sample = f" (first={first.get('c_symbol')}: {first.get('skip_reason')!r})"
+            errors.append(f"humming manifest has skipped_count={skipped_cnt} != 0{sample}")
+
+        gen_entries = manifest_data.get("generated")
+        m_nvfp4 = 0
+        m_fp8 = 0
+        m_int8 = 0
+        if isinstance(gen_entries, list):
+            for entry in gen_entries:
+                if not isinstance(entry, dict):
+                    continue
+                wd = str(entry.get("weight_dtype", "")).upper()
+                if wd == "NVFP4_E2M1":
+                    m_nvfp4 += 1
+                elif wd == "FP8_E4M3":
+                    m_fp8 += 1
+                elif wd == "INT8_G128":
+                    m_int8 += 1
+        gen_fp_cnt = manifest_data.get("generated_fp_count")
+        if not isinstance(gen_fp_cnt, int):
+            gen_fp_cnt = m_nvfp4 + m_fp8
+        gen_i8_cnt = manifest_data.get("generated_int8_count")
+        if not isinstance(gen_i8_cnt, int):
+            gen_i8_cnt = m_int8
+        manifest_summary = {
+            "nvfp4": m_nvfp4,
+            "fp8": m_fp8,
+            "int8_g128": m_int8,
+            "generated_fp_count": gen_fp_cnt,
+            "generated_int8_count": gen_i8_cnt,
+            "skipped_count": skipped_cnt,
+        }
+        if gen_fp_cnt < min_fp_total:
+            errors.append(f"manifest generated_fp_count={gen_fp_cnt} < floor {min_fp_total}")
+        if gen_i8_cnt < min_int8:
+            errors.append(f"manifest generated_int8_count={gen_i8_cnt} < floor {min_int8}")
+        if isinstance(gen_entries, list):
+            if m_nvfp4 != nm_counts["nvfp4"]:
+                errors.append(f"manifest NVFP4 count ({m_nvfp4}) != nm count ({nm_counts['nvfp4']})")
+            if m_fp8 != nm_counts["fp8"]:
+                errors.append(f"manifest FP8 count ({m_fp8}) != nm count ({nm_counts['fp8']})")
+            if m_int8 != nm_int8_total:
+                errors.append(f"manifest INT8 count ({m_int8}) != nm count ({nm_int8_total})")
+        if ctypes_probe is not None and ctypes_probe.get("loaded"):
+            if int(ctypes_probe.get("registered_fp_count", -1)) != gen_fp_cnt:
+                errors.append(
+                    f"manifest generated_fp_count ({gen_fp_cnt}) != ctypes registered ({ctypes_probe.get('registered_fp_count')})"
+                )
+            if int(ctypes_probe.get("registered_int8_count", -1)) != gen_i8_cnt:
+                errors.append(
+                    f"manifest generated_int8_count ({gen_i8_cnt}) != ctypes registered ({ctypes_probe.get('registered_int8_count')})"
+                )
+
+    passed = not errors
+    return {
+        "passed": passed,
+        "target": target_label,
+        "missing_cabi_symbols": missing_cabi,
+        "nm_counts": nm_counts,
+        "floors": {"nvfp4": min_nvfp4, "fp8": min_fp8, "int8_g128": min_int8},
+        "ctypes_probe": ctypes_probe,
+        "failed_canaries": failed_canaries,
+        "manifest_summary": manifest_summary,
+        "error": None if passed else " | ".join(errors),
+    }
+
+
+def check_humming_registry_coverage(
+    so_path: Path,
+    *,
+    manifest_path: Path | None = None,
+    min_nvfp4: int = HUMMING_DEFAULT_MIN_NVFP4,
+    min_fp8: int = HUMMING_DEFAULT_MIN_FP8,
+    min_int8: int = HUMMING_DEFAULT_MIN_INT8,
+) -> dict[str, Any]:
+    """Fail-closed binary & runtime dispatch coverage gate for `libhumming_sm75_aot.so`."""
+    if not so_path.is_file():
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "error": f"file not found: {so_path}",
+        }
+    try:
+        proc = subprocess.run(
+            ["nm", "-D", "--defined-only", str(so_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "error": f"nm invocation failed: {exc}",
+        }
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "target": str(so_path),
+            "error": f"nm -D --defined-only failed (rc={proc.returncode}): {proc.stderr.strip()}",
+        }
+    defined = parse_nm_defined_symbols(proc.stdout)
+    ctypes_probe = probe_humming_so_ctypes(so_path, min_nvfp4=min_nvfp4, min_fp8=min_fp8)
+
+    manifest_data: dict[str, Any] | None = None
+    if manifest_path is not None:
+        if not manifest_path.is_file():
+            return {
+                "passed": False,
+                "target": str(so_path),
+                "error": f"humming manifest not found: {manifest_path}",
+            }
+        try:
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                return {
+                    "passed": False,
+                    "target": str(so_path),
+                    "error": f"humming manifest root is not a JSON object: {manifest_path}",
+                }
+            manifest_data = parsed
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "passed": False,
+                "target": str(so_path),
+                "error": f"failed to parse humming manifest {manifest_path}: {exc}",
+            }
+
+    return evaluate_humming_registry_coverage(
+        defined,
+        target_label=str(so_path),
+        min_nvfp4=min_nvfp4,
+        min_fp8=min_fp8,
+        min_int8=min_int8,
+        ctypes_probe=ctypes_probe,
+        manifest_data=manifest_data,
+    )
+
+
+def check_ldd_zero_python_torch(
+    bin_path: Path,
+    *,
+    require_shared_cudart: bool = False,
+) -> dict[str, Any]:
     if not bin_path.is_file():
         return {
             "passed": False,
@@ -867,6 +1444,8 @@ def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
             "error": f"file not found: {bin_path}",
             "forbidden": [],
             "deps": [],
+            "has_shared_cudart": False,
+            "require_shared_cudart": require_shared_cudart,
         }
     proc = subprocess.run(
         ["ldd", str(bin_path)],
@@ -877,14 +1456,21 @@ def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
     if proc.returncode != 0:
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         if "not a dynamic executable" in combined.lower() or "statically linked" in combined.lower():
+            passed = not require_shared_cudart
             return {
-                "passed": True,
+                "passed": passed,
                 "target": str(bin_path),
                 "statically_linked": True,
                 "deps": [],
                 "forbidden": [],
                 "missing_warnings": [],
-                "error": None,
+                "has_shared_cudart": False,
+                "require_shared_cudart": require_shared_cudart,
+                "error": (
+                    None
+                    if passed
+                    else "missing shared libcudart.so linkage on statically linked artifact (build with -cudart shared)"
+                ),
             }
         return {
             "passed": False,
@@ -892,9 +1478,17 @@ def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
             "error": f"ldd failed (rc={proc.returncode}): {combined}",
             "forbidden": [],
             "deps": [],
+            "has_shared_cudart": False,
+            "require_shared_cudart": require_shared_cudart,
         }
     deps, forbidden, missing = parse_ldd_output(proc.stdout)
-    passed = len(forbidden) == 0
+    has_shared_cudart = any(SHARED_CUDART_RE.search(d) for d in deps)
+    err_parts: list[str] = []
+    if forbidden:
+        err_parts.append(f"forbidden Python/PyTorch shared library linkage: {forbidden}")
+    if require_shared_cudart and not has_shared_cudart:
+        err_parts.append("missing shared libcudart.so linkage (build with nvcc -cudart shared)")
+    passed = not err_parts
     return {
         "passed": passed,
         "target": str(bin_path),
@@ -902,11 +1496,9 @@ def check_ldd_zero_python_torch(bin_path: Path) -> dict[str, Any]:
         "deps": deps,
         "forbidden": forbidden,
         "missing_warnings": missing,
-        "error": (
-            None
-            if passed
-            else f"forbidden Python/PyTorch shared library linkage: {forbidden}"
-        ),
+        "has_shared_cudart": has_shared_cudart,
+        "require_shared_cudart": require_shared_cudart,
+        "error": None if passed else "; ".join(err_parts),
     }
 
 
@@ -1289,6 +1881,825 @@ def check_c403_kernel_contracts(
     }
 
 
+def check_beta9_kernel_contracts(
+    rt_root: Path,
+    *,
+    max_cu_loc: int = MAX_NEW_CU_LOC,
+    cu_loc_allowlist: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Verify static v0.2.2-beta9 contracts: 3 new .cu files, <=1500 LOC, pure LF, sm_75-only,
+    SOURCES + STRICT_IEEE_SOURCES registration, and all 17 C-ABI symbols in header & loader.rs."""
+    if cu_loc_allowlist is None:
+        cu_loc_allowlist = LEGACY_CU_LOC_ALLOWLIST
+
+    missing_files: list[str] = []
+    missing_symbols: list[str] = []
+    missing_kernels: list[str] = []
+    arch_violations: list[str] = []
+    loc_violations: list[str] = []
+    cr_violations: list[str] = []
+    wiring_errors: list[str] = []
+    cu_metrics: dict[str, dict[str, Any]] = {}
+
+    all_cu_specs: dict[str, tuple[str, ...]] = {
+        **BETA9_REQUIRED_CU_SPECS,
+        **BETA9_SPLIT_MOE_CU_SPECS,
+    }
+    for rel_cu, symbols in all_cu_specs.items():
+        if rel_cu in cu_loc_allowlist:
+            wiring_errors.append(f"{rel_cu} must not be allowlisted in LEGACY_CU_LOC_ALLOWLIST")
+        cu_path = rt_root / rel_cu
+        if not cu_path.is_file():
+            missing_files.append(rel_cu)
+            continue
+        data = cu_path.read_bytes()
+        loc = len(data.splitlines())
+        cu_metrics[rel_cu] = {"loc": loc, "limit": max_cu_loc, "symbols": list(symbols)}
+        if b"\r" in data:
+            cr_violations.append(rel_cu)
+        if loc > max_cu_loc:
+            loc_violations.append(f"{rel_cu}={loc}>{max_cu_loc}")
+        stripped = _strip_c_comments(data.decode("utf-8", errors="replace"))
+        for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(stripped))):
+            arch_violations.append(f"{rel_cu}: forbidden arch token {bad_arch}")
+        for m in CUDA_ARCH_MACRO_CMP_RE.finditer(stripped):
+            if m.group(1) != "750":
+                arch_violations.append(f"{rel_cu}: non-SM75 __CUDA_ARCH__ check {m.group(0)}")
+        for sym in symbols:
+            pat = re.compile(rf'\bextern\s+"C"\s+Sm75Status\s+{re.escape(sym)}\s*\(')
+            if not pat.search(stripped):
+                missing_symbols.append(f"{rel_cu}:{sym}")
+        for kname in BETA9_REQUIRED_CU_KERNELS.get(rel_cu, ()):
+            kpat = re.compile(rf"\bvoid\s+(?:__launch_bounds__\([^)]*\)\s+)?{re.escape(kname)}\s*\(")
+            if not kpat.search(stripped):
+                missing_kernels.append(f"{rel_cu}:{kname}")
+
+    hdr_path = rt_root / C403_AOT_HEADER_REL
+    if not hdr_path.is_file():
+        missing_files.append(C403_AOT_HEADER_REL)
+    else:
+        hdr_data = hdr_path.read_bytes()
+        if b"\r" in hdr_data:
+            cr_violations.append(C403_AOT_HEADER_REL)
+        hdr_stripped = _strip_c_comments(hdr_data.decode("utf-8", errors="replace"))
+        for sym in BETA9_REQUIRED_CABI_SYMBOLS:
+            if not re.search(rf"\bSm75Status\s+{re.escape(sym)}\s*\(", hdr_stripped):
+                missing_symbols.append(f"{C403_AOT_HEADER_REL}:{sym}")
+
+    build_path = rt_root / C403_BUILD_AOT_REL
+    if not build_path.is_file():
+        missing_files.append(C403_BUILD_AOT_REL)
+    else:
+        build_data = build_path.read_bytes()
+        if b"\r" in build_data:
+            cr_violations.append(C403_BUILD_AOT_REL)
+        build_text = build_data.decode("utf-8", errors="replace")
+        try:
+            tree = ast.parse(build_text, filename=str(build_path))
+        except SyntaxError as exc:
+            wiring_errors.append(f"{C403_BUILD_AOT_REL}: syntax error: {exc}")
+            tree = None
+        if tree is not None:
+            sources = _extract_py_string_set(tree, "SOURCES")
+            strict_sources = _extract_py_string_set(tree, "STRICT_IEEE_SOURCES")
+            if sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing top-level SOURCES list")
+            if strict_sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing top-level STRICT_IEEE_SOURCES set")
+            for rel_cu in all_cu_specs:
+                cu_name = Path(rel_cu).name
+                if sources is not None and cu_name not in sources:
+                    wiring_errors.append(f"{C403_BUILD_AOT_REL}: SOURCES missing {cu_name}")
+                if strict_sources is not None and cu_name not in strict_sources:
+                    wiring_errors.append(f"{C403_BUILD_AOT_REL}: STRICT_IEEE_SOURCES missing {cu_name}")
+            str_constants = [
+                n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            ]
+            if not any("arch=compute_75,code=sm_75" in s for s in str_constants):
+                arch_violations.append(f"{C403_BUILD_AOT_REL}: missing -gencode=arch=compute_75,code=sm_75")
+            for s in str_constants:
+                for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(s))):
+                    arch_violations.append(f"{C403_BUILD_AOT_REL}: forbidden arch token {bad_arch}")
+
+    loader_path = rt_root / C403_LOADER_RS_REL
+    if not loader_path.is_file():
+        missing_files.append(C403_LOADER_RS_REL)
+    else:
+        loader_data = loader_path.read_bytes()
+        if b"\r" in loader_data:
+            cr_violations.append(C403_LOADER_RS_REL)
+        loader_stripped = _strip_rust_comments(loader_data.decode("utf-8", errors="replace"))
+        for sym in BETA9_REQUIRED_CABI_SYMBOLS:
+            if f'b"{sym}\\0"' not in loader_stripped:
+                missing_symbols.append(f"{C403_LOADER_RS_REL}:{sym}")
+
+    err_parts: list[str] = []
+    if missing_files:
+        err_parts.append(f"missing file(s): {', '.join(missing_files)}")
+    if cr_violations:
+        err_parts.append(f"CR byte(s) in: {', '.join(cr_violations)}")
+    if loc_violations:
+        err_parts.append(f"LOC exceeded: {', '.join(loc_violations)}")
+    if arch_violations:
+        err_parts.append(f"non-sm_75 arch issue(s): {'; '.join(arch_violations[:4])}")
+    if missing_symbols:
+        err_parts.append(f"missing C-ABI symbol(s): {', '.join(missing_symbols[:6])}")
+    if missing_kernels:
+        err_parts.append(f"missing kernel definition(s): {', '.join(missing_kernels[:6])}")
+    if wiring_errors:
+        err_parts.append(f"wiring error(s): {'; '.join(wiring_errors[:4])}")
+
+    passed = not err_parts
+    return {
+        "passed": passed,
+        "rt_root": str(rt_root),
+        "checked_files": [*all_cu_specs.keys(), C403_AOT_HEADER_REL, C403_BUILD_AOT_REL, C403_LOADER_RS_REL],
+        "checked_symbols": list(BETA9_REQUIRED_CABI_SYMBOLS),
+        "cu_metrics": cu_metrics,
+        "missing_files": missing_files,
+        "cr_violations": cr_violations,
+        "loc_violations": loc_violations,
+        "arch_violations": arch_violations,
+        "missing_symbols": missing_symbols,
+        "missing_kernels": missing_kernels,
+        "wiring_errors": wiring_errors,
+        "error": None if passed else "v0.2.2-beta9 contract violations: " + " | ".join(err_parts),
+    }
+
+
+def _extract_brace_block(text: str, marker_re: re.Pattern[str]) -> str | None:
+    """Extract the brace-delimited body immediately following the first match of marker_re."""
+    m = marker_re.search(text)
+    return _extract_brace_block_from(text, m.end()) if m else None
+
+
+def _extract_brace_block_from(text: str, start_idx: int) -> str | None:
+    """Extract the brace-delimited body starting from the first '{' at or after start_idx."""
+    brace_start = text.find("{", start_idx)
+    if brace_start == -1:
+        return None
+    depth = 0
+    n = len(text)
+    i = brace_start
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "`":
+            end_bt = text.find("`", i + 1)
+            i = (end_bt + 1) if end_bt != -1 else n
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_start : i + 1]
+        i += 1
+    return None
+
+
+def check_beta10_contracts(
+    rt_root: Path,
+    *,
+    max_cu_loc: int = MAX_NEW_CU_LOC,
+    cu_loc_allowlist: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Verify Wave 0 / 0.5 static v0.2.2-beta10 contracts:
+      1. qsa_sparse_prefill_sm75.cu sets PreferredSharedMemoryCarveout=100 and exports Bq=4 headsplit.
+      2. qsa_sparse_bq2_sm75.cu exports Bq=2 headsplit (with carveout=100).
+      3. qsa_indexer_rev32k_sm75.cu Stage 1b uses shared select_topk512_hist11_smem.
+      4. Dockerfile.rt-ultra sets NODE_COMPILE_CACHE & NODE_COMPILE_CACHE_READONLY=1.
+      5. host-broker.go has protocolVersion >= 2 and non-blocking ping/pstate-status handling.
+      6. Beta10 .cu files are <=1500 LOC, pure LF, sm_75-only, and export no extern "C" outside sm75_aot.h.
+    """
+    if cu_loc_allowlist is None:
+        cu_loc_allowlist = LEGACY_CU_LOC_ALLOWLIST
+
+    missing_files: list[str] = []
+    cr_violations: list[str] = []
+    loc_violations: list[str] = []
+    arch_violations: list[str] = []
+    missing_symbols: list[str] = []
+    extern_c_leaks: list[str] = []
+    contract_errors: list[str] = []
+    wiring_errors: list[str] = []
+
+    hdr_syms: set[str] = set()
+    hdr_path = rt_root / C403_AOT_HEADER_REL
+    if not hdr_path.is_file():
+        missing_files.append(C403_AOT_HEADER_REL)
+    else:
+        hdr_data = hdr_path.read_bytes()
+        if b"\r" in hdr_data:
+            cr_violations.append(C403_AOT_HEADER_REL)
+        hdr_stripped = _strip_c_comments(hdr_data.decode("utf-8", errors="replace"))
+        for sym in BETA10_REQUIRED_CABI_SYMBOLS:
+            if not re.search(rf"\bSm75Status\s+{re.escape(sym)}\s*\(", hdr_stripped):
+                missing_symbols.append(f"{C403_AOT_HEADER_REL}:{sym}")
+        hdr_syms.update(
+            re.findall(
+                r"\b(?:Sm75Status|int32_t|uint32_t|int|void|size_t)\s+(sm75_[a-zA-Z0-9_]+|gdn_[a-zA-Z0-9_]+)\s*\(",
+                hdr_stripped,
+            )
+        )
+
+    carveout_re_fmt = (
+        r"cudaFuncSetAttribute\s*\(\s*{fn}\s*,\s*"
+        r"cudaFuncAttributePreferredSharedMemoryCarveout\s*,\s*100\s*\)"
+    )
+    extern_c_def_re = re.compile(
+        r'\bextern\s+"C"\s+(?:Sm75Status|int32_t|uint32_t|int|void|size_t)\s+([a-zA-Z0-9_]+)\s*\('
+    )
+
+    for rel_cu in BETA10_CONTRACT_CU_FILES:
+        if rel_cu in cu_loc_allowlist:
+            wiring_errors.append(f"{rel_cu} must not be allowlisted in LEGACY_CU_LOC_ALLOWLIST")
+        cu_path = rt_root / rel_cu
+        if not cu_path.is_file():
+            missing_files.append(rel_cu)
+            continue
+        data = cu_path.read_bytes()
+        loc = len(data.splitlines())
+        if b"\r" in data:
+            cr_violations.append(rel_cu)
+        if loc > max_cu_loc:
+            loc_violations.append(f"{rel_cu}={loc}>{max_cu_loc}")
+        stripped = _strip_c_comments(data.decode("utf-8", errors="replace"))
+        for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(stripped))):
+            arch_violations.append(f"{rel_cu}: forbidden arch token {bad_arch}")
+        for m in CUDA_ARCH_MACRO_CMP_RE.finditer(stripped):
+            if m.group(1) != "750":
+                arch_violations.append(f"{rel_cu}: non-SM75 __CUDA_ARCH__ check {m.group(0)}")
+        for sym in BETA10_HEADSPLIT_CU_SPECS.get(rel_cu, ()):
+            if not re.search(rf'\bextern\s+"C"\s+Sm75Status\s+{re.escape(sym)}\s*\(', stripped):
+                missing_symbols.append(f"{rel_cu}:{sym}")
+        if hdr_syms:
+            for m in extern_c_def_re.finditer(stripped):
+                exported = m.group(1)
+                if exported not in hdr_syms:
+                    extern_c_leaks.append(f"{rel_cu}:{exported}")
+
+        if rel_cu == BETA10_BQ4_CU_REL:
+            for kname in (
+                r"qsa_plan_direct_bq4_dcp2_kernel",
+                r"qsa_flash_bq4_g8_bn32_ptx_kernel\s*<\s*false\s*>",
+                r"qsa_flash_bq4_g8_bn32_ptx_kernel\s*<\s*true\s*>",
+            ):
+                if not re.search(carveout_re_fmt.format(fn=kname), stripped):
+                    contract_errors.append(
+                        f"{rel_cu}: missing PreferredSharedMemoryCarveout=100 for {kname}"
+                    )
+        elif rel_cu == BETA10_BQ2_CU_REL:
+            for kname in (
+                r"qsa_flash_bq2_g8_bn32_ptx_kernel\s*<\s*false\s*>",
+                r"qsa_flash_bq2_g8_bn32_ptx_kernel\s*<\s*true\s*>",
+            ):
+                if not re.search(carveout_re_fmt.format(fn=kname), stripped):
+                    contract_errors.append(
+                        f"{rel_cu}: missing PreferredSharedMemoryCarveout=100 for {kname}"
+                    )
+        elif rel_cu == BETA10_REV32K_CU_REL:
+            stage1b_body = _extract_brace_block(
+                stripped,
+                re.compile(r"\bvoid\s+qsa_rev32k_stage1b_select_kernel\s*\("),
+            )
+            if stage1b_body is None:
+                contract_errors.append(f"{rel_cu}: missing qsa_rev32k_stage1b_select_kernel definition")
+            else:
+                if "select_topk512_hist11_smem(" not in stage1b_body:
+                    contract_errors.append(
+                        f"{rel_cu}: Stage 1b must call shared select_topk512_hist11_smem"
+                    )
+                if re.search(r"\bfor\s*\([^;]*;\s*[a-zA-Z_]\w*\s*<\s*25\b", stage1b_body):
+                    contract_errors.append(
+                        f"{rel_cu}: Stage 1b regressed to 25-pass global midpoint loop"
+                    )
+
+    build_path = rt_root / C403_BUILD_AOT_REL
+    if not build_path.is_file():
+        missing_files.append(C403_BUILD_AOT_REL)
+    else:
+        build_data = build_path.read_bytes()
+        if b"\r" in build_data:
+            cr_violations.append(C403_BUILD_AOT_REL)
+        try:
+            tree = ast.parse(build_data.decode("utf-8", errors="replace"), filename=str(build_path))
+        except SyntaxError as exc:
+            wiring_errors.append(f"{C403_BUILD_AOT_REL}: syntax error: {exc}")
+            tree = None
+        if tree is not None:
+            sources = _extract_py_string_set(tree, "SOURCES")
+            strict_sources = _extract_py_string_set(tree, "STRICT_IEEE_SOURCES")
+            if sources is None or strict_sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing SOURCES or STRICT_IEEE_SOURCES")
+            else:
+                missing_strict = sorted(sources - strict_sources)
+                if missing_strict:
+                    wiring_errors.append(
+                        f"{C403_BUILD_AOT_REL}: STRICT_IEEE_SOURCES missing {', '.join(missing_strict)}"
+                    )
+                for rel_cu in BETA10_CONTRACT_CU_FILES:
+                    cu_name = Path(rel_cu).name
+                    if cu_name not in sources:
+                        wiring_errors.append(f"{C403_BUILD_AOT_REL}: SOURCES missing {cu_name}")
+                    if cu_name not in strict_sources:
+                        wiring_errors.append(f"{C403_BUILD_AOT_REL}: STRICT_IEEE_SOURCES missing {cu_name}")
+
+    loader_path = rt_root / C403_LOADER_RS_REL
+    if not loader_path.is_file():
+        missing_files.append(C403_LOADER_RS_REL)
+    else:
+        loader_data = loader_path.read_bytes()
+        if b"\r" in loader_data:
+            cr_violations.append(C403_LOADER_RS_REL)
+        loader_stripped = _strip_rust_comments(loader_data.decode("utf-8", errors="replace"))
+        for sym in BETA10_REQUIRED_CABI_SYMBOLS:
+            if f'b"{sym}\\0"' not in loader_stripped:
+                missing_symbols.append(f"{C403_LOADER_RS_REL}:{sym}")
+        for helper in ("fn has_qsa_flash_bq4_headsplit(", "fn has_qsa_flash_bq2_headsplit("):
+            if helper not in loader_stripped:
+                wiring_errors.append(f"{C403_LOADER_RS_REL}: missing helper {helper}")
+
+    df_path = rt_root / BETA10_DOCKERFILE_REL
+    if not df_path.is_file():
+        missing_files.append(BETA10_DOCKERFILE_REL)
+    else:
+        df_data = df_path.read_bytes()
+        if b"\r" in df_data:
+            cr_violations.append(BETA10_DOCKERFILE_REL)
+        df_text = df_data.decode("utf-8", errors="replace")
+        if "NODE_COMPILE_CACHE=/opt/sm75-workbench/node-compile-cache" not in df_text:
+            contract_errors.append(
+                f"{BETA10_DOCKERFILE_REL}: missing NODE_COMPILE_CACHE=/opt/sm75-workbench/node-compile-cache"
+            )
+        if "NODE_COMPILE_CACHE_READONLY=1" not in df_text:
+            contract_errors.append(f"{BETA10_DOCKERFILE_REL}: missing NODE_COMPILE_CACHE_READONLY=1")
+        if "v0.2.2-beta9" in df_text or "0.2.2-beta.9" in df_text:
+            contract_errors.append(f"{BETA10_DOCKERFILE_REL}: stale v0.2.2-beta9 / 0.2.2-beta.9 reference")
+
+    hb_path = rt_root / BETA10_HOST_BROKER_REL
+    if not hb_path.is_file():
+        missing_files.append(BETA10_HOST_BROKER_REL)
+    else:
+        hb_data = hb_path.read_bytes()
+        if b"\r" in hb_data:
+            cr_violations.append(BETA10_HOST_BROKER_REL)
+        hb_text = _strip_c_comments(hb_data.decode("utf-8", errors="replace"))
+        m_proto = re.search(r"\bbrokerProtocolVersion\s*=\s*(\d+)", hb_text)
+        if not m_proto or int(m_proto.group(1)) < 2:
+            contract_errors.append(f"{BETA10_HOST_BROKER_REL}: brokerProtocolVersion must be >= 2")
+        if '"protocolVersion"' not in hb_text:
+            contract_errors.append(f"{BETA10_HOST_BROKER_REL}: missing protocolVersion JSON field")
+        read_loops = [
+            blk
+            for m in re.finditer(r"\bw\.read\s*\(\s*func\s*\(", hb_text)
+            if (blk := _extract_brace_block_from(hb_text, m.end())) is not None
+        ]
+        if not read_loops:
+            contract_errors.append(f"{BETA10_HOST_BROKER_REL}: missing w.read loop")
+        else:
+            cmd_loops = [blk for blk in read_loops if "commands <-" in blk]
+            target_loop = cmd_loops[0] if cmd_loops else read_loops[-1]
+            cmd_idx = target_loop.find("commands <-")
+            for cmd_name in ("ping", "pstate-status"):
+                m_case = re.search(rf'case\s+"{re.escape(cmd_name)}"\s*:', target_loop)
+                if not m_case:
+                    contract_errors.append(
+                        f"{BETA10_HOST_BROKER_REL}: missing non-blocking case \"{cmd_name}\" in read loop"
+                    )
+                elif cmd_idx != -1 and m_case.start() > cmd_idx:
+                    contract_errors.append(
+                        f"{BETA10_HOST_BROKER_REL}: case \"{cmd_name}\" must run before blocking commands queue"
+                    )
+
+    err_parts: list[str] = []
+    if missing_files:
+        err_parts.append(f"missing file(s): {', '.join(missing_files)}")
+    if cr_violations:
+        err_parts.append(f"CR byte(s) in: {', '.join(cr_violations)}")
+    if loc_violations:
+        err_parts.append(f"LOC exceeded: {', '.join(loc_violations)}")
+    if arch_violations:
+        err_parts.append(f"non-sm_75 arch issue(s): {'; '.join(arch_violations[:4])}")
+    if missing_symbols:
+        err_parts.append(f"missing C-ABI symbol(s): {', '.join(missing_symbols[:6])}")
+    if extern_c_leaks:
+        err_parts.append(f"extern \"C\" leak(s) outside sm75_aot.h: {', '.join(extern_c_leaks[:6])}")
+    if wiring_errors:
+        err_parts.append(f"wiring error(s): {'; '.join(wiring_errors[:4])}")
+    if contract_errors:
+        err_parts.append(f"contract error(s): {'; '.join(contract_errors[:6])}")
+
+    passed = not err_parts
+    return {
+        "passed": passed,
+        "rt_root": str(rt_root),
+        "checked_symbols": list(BETA10_REQUIRED_CABI_SYMBOLS),
+        "missing_files": missing_files,
+        "cr_violations": cr_violations,
+        "loc_violations": loc_violations,
+        "arch_violations": arch_violations,
+        "missing_symbols": missing_symbols,
+        "extern_c_leaks": extern_c_leaks,
+        "wiring_errors": wiring_errors,
+        "contract_errors": contract_errors,
+        "error": None if passed else "v0.2.2-beta10 contract violations: " + " | ".join(err_parts),
+    }
+
+
+def check_beta11_contracts(
+    rt_root: Path,
+    *,
+    max_cu_loc: int = MAX_NEW_CU_LOC,
+    cu_loc_allowlist: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Verify v0.2.2-beta11 static PR #797 Full INT8 Turbo contracts:
+      1. All 3 new .cu files + hc_prefill_imma_sm75.cu exist, pure LF, <= 1500 LOC, sm_75-only,
+         and export no undeclared extern "C" symbols outside sm75_aot.h.
+      2. All 3 new .cu files + hc_prefill_imma_sm75.cu are registered in BOTH SOURCES and
+         STRICT_IEEE_SOURCES in csrc/build_aot.py.
+      3. All 11 new additive C-ABI v1 symbols exist in csrc/include/sm75_aot.h, their .cu
+         implementations, and crates/sm75-aot-sys/src/loader.rs.
+      4. SM75_AOT_ABI_VERSION == 1 (sm75_aot.h & types.rs), PROMETHEUS_METRIC_GROUP_COUNT == 54
+         (metrics.rs), SCHEMA_HASH matches beta11 (tuning.rs), and Carveout=100 is wired in
+         hc_prefill_imma_sm75.cu & qsa_indexer_rev32k_int8_sm75.cu.
+    """
+    if cu_loc_allowlist is None:
+        cu_loc_allowlist = LEGACY_CU_LOC_ALLOWLIST
+
+    missing_files: list[str] = []
+    cr_violations: list[str] = []
+    loc_violations: list[str] = []
+    arch_violations: list[str] = []
+    missing_symbols: list[str] = []
+    extern_c_leaks: list[str] = []
+    wiring_errors: list[str] = []
+    contract_errors: list[str] = []
+
+    hdr_syms: set[str] = set()
+    hdr_path = rt_root / C403_AOT_HEADER_REL
+    if not hdr_path.is_file():
+        missing_files.append(C403_AOT_HEADER_REL)
+    else:
+        hdr_data = hdr_path.read_bytes()
+        if b"\r" in hdr_data:
+            cr_violations.append(C403_AOT_HEADER_REL)
+        hdr_stripped = _strip_c_comments(hdr_data.decode("utf-8", errors="replace"))
+        if not re.search(r"#\s*define\s+SM75_AOT_ABI_VERSION\s+1\b", hdr_stripped):
+            contract_errors.append(f"{C403_AOT_HEADER_REL}: SM75_AOT_ABI_VERSION must remain 1")
+        for sym in BETA11_REQUIRED_CABI_SYMBOLS:
+            if not re.search(rf"\bSm75Status\s+{re.escape(sym)}\s*\(", hdr_stripped):
+                missing_symbols.append(f"{C403_AOT_HEADER_REL}:{sym}")
+        hdr_syms.update(
+            re.findall(
+                r"\b(?:Sm75Status|int32_t|uint32_t|int|void|size_t)\s+(sm75_[a-zA-Z0-9_]+|gdn_[a-zA-Z0-9_]+)\s*\(",
+                hdr_stripped,
+            )
+        )
+
+    extern_c_def_re = re.compile(
+        r'\bextern\s+"C"\s+(?:Sm75Status|int32_t|uint32_t|int|void|size_t)\s+([a-zA-Z0-9_]+)\s*\('
+    )
+    carveout_any_re = re.compile(
+        r"cudaFuncSetAttribute\s*\([^,]+,\s*cudaFuncAttributePreferredSharedMemoryCarveout\s*,\s*100\s*\)"
+    )
+
+    for rel_cu, syms in BETA11_CU_SPECS.items():
+        if rel_cu in cu_loc_allowlist:
+            wiring_errors.append(f"{rel_cu} must not be allowlisted in LEGACY_CU_LOC_ALLOWLIST")
+        cu_path = rt_root / rel_cu
+        if not cu_path.is_file():
+            missing_files.append(rel_cu)
+            continue
+        data = cu_path.read_bytes()
+        loc = len(data.splitlines())
+        if b"\r" in data:
+            cr_violations.append(rel_cu)
+        if loc > max_cu_loc:
+            loc_violations.append(f"{rel_cu}={loc}>{max_cu_loc}")
+        stripped = _strip_c_comments(data.decode("utf-8", errors="replace"))
+        for bad_arch in sorted(set(NON_SM75_ARCH_RE.findall(stripped))):
+            arch_violations.append(f"{rel_cu}: forbidden arch token {bad_arch}")
+        for m in CUDA_ARCH_MACRO_CMP_RE.finditer(stripped):
+            if m.group(1) != "750":
+                arch_violations.append(f"{rel_cu}: non-SM75 __CUDA_ARCH__ check {m.group(0)}")
+        for sym in syms:
+            if not re.search(rf'\bextern\s+"C"\s+Sm75Status\s+{re.escape(sym)}\s*\(', stripped):
+                missing_symbols.append(f"{rel_cu}:{sym}")
+        if hdr_syms:
+            for m in extern_c_def_re.finditer(stripped):
+                exported = m.group(1)
+                if exported not in hdr_syms:
+                    extern_c_leaks.append(f"{rel_cu}:{exported}")
+        if rel_cu in (BETA11_HC_IMMA_CU_REL, BETA11_QSA_REV32K_INT8_CU_REL):
+            if not carveout_any_re.search(stripped):
+                contract_errors.append(f"{rel_cu}: missing PreferredSharedMemoryCarveout=100")
+
+    build_path = rt_root / C403_BUILD_AOT_REL
+    if not build_path.is_file():
+        missing_files.append(C403_BUILD_AOT_REL)
+    else:
+        build_data = build_path.read_bytes()
+        if b"\r" in build_data:
+            cr_violations.append(C403_BUILD_AOT_REL)
+        try:
+            tree = ast.parse(build_data.decode("utf-8", errors="replace"), filename=str(build_path))
+        except SyntaxError as exc:
+            wiring_errors.append(f"{C403_BUILD_AOT_REL}: syntax error: {exc}")
+            tree = None
+        if tree is not None:
+            sources = _extract_py_string_set(tree, "SOURCES")
+            strict_sources = _extract_py_string_set(tree, "STRICT_IEEE_SOURCES")
+            if sources is None or strict_sources is None:
+                wiring_errors.append(f"{C403_BUILD_AOT_REL}: missing SOURCES or STRICT_IEEE_SOURCES")
+            else:
+                for rel_cu in BETA11_CU_SPECS:
+                    cu_name = Path(rel_cu).name
+                    if cu_name not in sources:
+                        wiring_errors.append(f"{C403_BUILD_AOT_REL}: SOURCES missing {cu_name}")
+                    if cu_name not in strict_sources:
+                        wiring_errors.append(f"{C403_BUILD_AOT_REL}: STRICT_IEEE_SOURCES missing {cu_name}")
+
+    loader_path = rt_root / C403_LOADER_RS_REL
+    if not loader_path.is_file():
+        missing_files.append(C403_LOADER_RS_REL)
+    else:
+        loader_data = loader_path.read_bytes()
+        if b"\r" in loader_data:
+            cr_violations.append(C403_LOADER_RS_REL)
+        loader_stripped = _strip_rust_comments(loader_data.decode("utf-8", errors="replace"))
+        for sym in BETA11_REQUIRED_CABI_SYMBOLS:
+            if f'b"{sym}\\0"' not in loader_stripped:
+                missing_symbols.append(f"{C403_LOADER_RS_REL}:{sym}")
+        for helper in (
+            "fn has_p2p_int8_ar_all(",
+            "fn has_qsa_int8_indexer_all(",
+            "fn has_hc_stage2a_down_imma_silu_sm75(",
+        ):
+            if helper not in loader_stripped:
+                wiring_errors.append(f"{C403_LOADER_RS_REL}: missing helper {helper}")
+
+    types_path = rt_root / BETA11_TYPES_RS_REL
+    if not types_path.is_file():
+        missing_files.append(BETA11_TYPES_RS_REL)
+    else:
+        types_data = types_path.read_bytes()
+        if b"\r" in types_data:
+            cr_violations.append(BETA11_TYPES_RS_REL)
+        types_text = _strip_rust_comments(types_data.decode("utf-8", errors="replace"))
+        if not re.search(r"pub\s+const\s+SM75_AOT_ABI_VERSION\s*:\s*i32\s*=\s*1\s*;", types_text):
+            contract_errors.append(f"{BETA11_TYPES_RS_REL}: SM75_AOT_ABI_VERSION must remain 1")
+
+    metrics_path = rt_root / BETA11_METRICS_RS_REL
+    if not metrics_path.is_file():
+        missing_files.append(BETA11_METRICS_RS_REL)
+    else:
+        metrics_data = metrics_path.read_bytes()
+        if b"\r" in metrics_data:
+            cr_violations.append(BETA11_METRICS_RS_REL)
+        metrics_text = _strip_rust_comments(metrics_data.decode("utf-8", errors="replace"))
+        if not re.search(
+            r"pub\s+const\s+PROMETHEUS_METRIC_GROUP_COUNT\s*:\s*usize\s*=\s*54\s*;",
+            metrics_text,
+        ):
+            contract_errors.append(
+                f"{BETA11_METRICS_RS_REL}: PROMETHEUS_METRIC_GROUP_COUNT must remain 54"
+            )
+
+    tuning_path = rt_root / BETA11_TUNING_RS_REL
+    if not tuning_path.is_file():
+        missing_files.append(BETA11_TUNING_RS_REL)
+    else:
+        tuning_data = tuning_path.read_bytes()
+        if b"\r" in tuning_data:
+            cr_violations.append(BETA11_TUNING_RS_REL)
+        tuning_text = _strip_rust_comments(tuning_data.decode("utf-8", errors="replace"))
+        if f'"{BETA11_EXPECTED_SCHEMA_HASH}"' not in tuning_text:
+            contract_errors.append(
+                f"{BETA11_TUNING_RS_REL}: missing SCHEMA_HASH={BETA11_EXPECTED_SCHEMA_HASH}"
+            )
+
+    err_parts: list[str] = []
+    if missing_files:
+        err_parts.append(f"missing file(s): {', '.join(missing_files)}")
+    if cr_violations:
+        err_parts.append(f"CR byte(s) in: {', '.join(cr_violations)}")
+    if loc_violations:
+        err_parts.append(f"LOC exceeded: {', '.join(loc_violations)}")
+    if arch_violations:
+        err_parts.append(f"non-sm_75 arch issue(s): {'; '.join(arch_violations[:4])}")
+    if missing_symbols:
+        err_parts.append(f"missing C-ABI symbol(s): {', '.join(missing_symbols[:6])}")
+    if extern_c_leaks:
+        err_parts.append(f"extern \"C\" leak(s) outside sm75_aot.h: {', '.join(extern_c_leaks[:6])}")
+    if wiring_errors:
+        err_parts.append(f"wiring error(s): {'; '.join(wiring_errors[:4])}")
+    if contract_errors:
+        err_parts.append(f"contract error(s): {'; '.join(contract_errors[:6])}")
+
+    passed = not err_parts
+    return {
+        "passed": passed,
+        "rt_root": str(rt_root),
+        "checked_symbols": list(BETA11_REQUIRED_CABI_SYMBOLS),
+        "missing_files": missing_files,
+        "cr_violations": cr_violations,
+        "loc_violations": loc_violations,
+        "arch_violations": arch_violations,
+        "missing_symbols": missing_symbols,
+        "extern_c_leaks": extern_c_leaks,
+        "wiring_errors": wiring_errors,
+        "contract_errors": contract_errors,
+        "error": None if passed else "v0.2.2-beta11 contract violations: " + " | ".join(err_parts),
+    }
+
+
+def _py_ast_has_adjacent_string_pair(tree: ast.AST, first: str, second: str) -> bool:
+    """Return True if any list/tuple literal in the Python AST contains adjacent strings (first, second)."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            elts = node.elts
+            for idx in range(len(elts) - 1):
+                a, b = elts[idx], elts[idx + 1]
+                if (
+                    isinstance(a, ast.Constant)
+                    and isinstance(b, ast.Constant)
+                    and a.value == first
+                    and b.value == second
+                ):
+                    return True
+    return False
+
+
+def check_beta12_contracts(rt_root: Path) -> dict[str, Any]:
+    """Verify v0.2.2-beta12 static architecture & reliability contracts:
+      1. SM75_AOT_ABI_VERSION == 1 (sm75_aot.h & types.rs) and PROMETHEUS_METRIC_GROUP_COUNT == 54 (metrics.rs).
+      2. csrc/build_aot.py (and csrc/codegen_humming_aot.py) links with `nvcc -cudart shared`.
+      3. crates/sm75-loader/src/cache.rs defines SM75PACK_CACHE_KEY_V3 content-only cache key.
+      4. crates/sm75-scheduler/src/scheduler.rs `snap_prefill_chunk_for_ssd` has NO mid-prefill
+         `ssd_interval` / `next_grid` chunk clamp.
+      5. crates/sm75-core/src/metrics.rs & crates/sm75-server/src/routes.rs wire real
+         `enable_prefix_caching` (no hardcoded `enable_prefix_caching="True"`).
+      6. Pure LF (CR=0) and zero private LAN IP / host path leaks across beta12 contract files.
+    """
+    missing_files: list[str] = []
+    cr_violations: list[str] = []
+    host_leak_violations: list[str] = []
+    contract_errors: list[str] = []
+
+    def read_checked(rel: str, *, check_host_leaks: bool = True) -> str | None:
+        path = rt_root / rel
+        if not path.is_file():
+            missing_files.append(rel)
+            return None
+        raw = path.read_bytes()
+        if b"\r" in raw:
+            cr_violations.append(rel)
+        text = raw.decode("utf-8", errors="replace")
+        if check_host_leaks and rel != BETA12_TIER0_GATE_REL:
+            for m in BETA12_FORBIDDEN_HOST_LEAK_RE.finditer(text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                host_leak_violations.append(f"{rel}:{line_no} ({m.group(0)})")
+        return text
+
+    # 1. SM75_AOT_ABI_VERSION == 1
+    hdr_text = read_checked(C403_AOT_HEADER_REL)
+    if hdr_text is not None:
+        if not re.search(r"#\s*define\s+SM75_AOT_ABI_VERSION\s+1\b", _strip_c_comments(hdr_text)):
+            contract_errors.append(f"{C403_AOT_HEADER_REL}: SM75_AOT_ABI_VERSION must remain 1")
+
+    types_text = read_checked(BETA11_TYPES_RS_REL)
+    if types_text is not None:
+        if not re.search(
+            r"pub\s+const\s+SM75_AOT_ABI_VERSION\s*:\s*i32\s*=\s*1\s*;",
+            _strip_rust_comments(types_text),
+        ):
+            contract_errors.append(f"{BETA11_TYPES_RS_REL}: SM75_AOT_ABI_VERSION must remain 1")
+
+    # 2. PROMETHEUS_METRIC_GROUP_COUNT == 54 + truthful enable_prefix_caching
+    metrics_text = read_checked(BETA11_METRICS_RS_REL)
+    if metrics_text is not None:
+        m_stripped = _strip_rust_comments(metrics_text)
+        if not re.search(
+            r"pub\s+const\s+PROMETHEUS_METRIC_GROUP_COUNT\s*:\s*usize\s*=\s*54\s*;",
+            m_stripped,
+        ):
+            contract_errors.append(
+                f"{BETA11_METRICS_RS_REL}: PROMETHEUS_METRIC_GROUP_COUNT must remain 54"
+            )
+        if "ctx.enable_prefix_caching" not in m_stripped:
+            contract_errors.append(
+                f"{BETA11_METRICS_RS_REL}: vllm:cache_config_info must wire ctx.enable_prefix_caching"
+            )
+        if 'enable_prefix_caching=\\"True\\"' in m_stripped:
+            contract_errors.append(
+                f"{BETA11_METRICS_RS_REL}: hardcoded enable_prefix_caching=\"True\" detected"
+            )
+
+    routes_text = read_checked(BETA12_SERVER_ROUTES_RS_REL)
+    if routes_text is not None:
+        r_stripped = _strip_rust_comments(routes_text)
+        if "ctx.enable_prefix_caching" not in r_stripped:
+            contract_errors.append(
+                f"{BETA12_SERVER_ROUTES_RS_REL}: build_metrics_render_context must set ctx.enable_prefix_caching"
+            )
+        if re.search(r"\bctx\.enable_prefix_caching\s*=\s*true\s*;", r_stripped):
+            contract_errors.append(
+                f"{BETA12_SERVER_ROUTES_RS_REL}: ctx.enable_prefix_caching must not be hardcoded true"
+            )
+
+    # 3. `-cudart shared` in csrc/build_aot.py (and optional csrc/codegen_humming_aot.py)
+    for py_rel, required in (
+        (C403_BUILD_AOT_REL, True),
+        (BETA12_HUMMING_CODEGEN_REL, False),
+    ):
+        py_path = rt_root / py_rel
+        if not py_path.is_file():
+            if required:
+                missing_files.append(py_rel)
+            continue
+        py_text = read_checked(py_rel)
+        if py_text is not None:
+            try:
+                tree = ast.parse(py_text, filename=str(py_path))
+            except SyntaxError as exc:
+                contract_errors.append(f"{py_rel}: syntax error: {exc}")
+                tree = None
+            if tree is not None and not _py_ast_has_adjacent_string_pair(tree, "-cudart", "shared"):
+                contract_errors.append(
+                    f"{py_rel}: nvcc --shared link command missing \"-cudart\", \"shared\""
+                )
+
+    # 4. SM75PACK_CACHE_KEY_V3 in crates/sm75-loader/src/cache.rs
+    cache_text = read_checked(BETA12_LOADER_CACHE_RS_REL)
+    if cache_text is not None:
+        c_stripped = _strip_rust_comments(cache_text)
+        if "SM75PACK_CACHE_KEY_V3" not in c_stripped:
+            contract_errors.append(
+                f"{BETA12_LOADER_CACHE_RS_REL}: missing SM75PACK_CACHE_KEY_V3 cache key domain"
+            )
+
+    # 5. scheduler.rs `snap_prefill_chunk_for_ssd` has NO mid-prefill SSD interval chunk clamp
+    sched_text = read_checked(BETA12_SCHEDULER_RS_REL)
+    if sched_text is not None:
+        s_stripped = _strip_rust_comments(sched_text)
+        snap_body = _extract_brace_block(
+            s_stripped,
+            re.compile(r"\bfn\s+snap_prefill_chunk_for_ssd\s*\("),
+        )
+        if snap_body is None:
+            contract_errors.append(
+                f"{BETA12_SCHEDULER_RS_REL}: missing fn snap_prefill_chunk_for_ssd definition"
+            )
+        else:
+            for forbidden_clamp_re, desc in (
+                (r"\bnext_grid\b", "next_grid mid-prefill SSD interval clamp"),
+                (r"\bssd_interval_aligned\b", "ssd_interval_aligned mid-prefill chunk clamp"),
+                (r"\bssd_interval\s*(?:>|>=|!=)\s*0\b", "active ssd_interval clamp branch"),
+            ):
+                if re.search(forbidden_clamp_re, snap_body):
+                    contract_errors.append(
+                        f"{BETA12_SCHEDULER_RS_REL}: snap_prefill_chunk_for_ssd regressed with {desc}"
+                    )
+
+    # 6. tier0_gate.py LF hygiene (when present under rt_root)
+    gate_path = rt_root / BETA12_TIER0_GATE_REL
+    if gate_path.is_file() and b"\r" in gate_path.read_bytes():
+        cr_violations.append(BETA12_TIER0_GATE_REL)
+
+    err_parts: list[str] = []
+    if missing_files:
+        err_parts.append(f"missing file(s): {', '.join(missing_files)}")
+    if cr_violations:
+        err_parts.append(f"CR byte(s) in: {', '.join(cr_violations)}")
+    if host_leak_violations:
+        err_parts.append(f"private LAN IP/host path leak(s): {', '.join(host_leak_violations[:4])}")
+    if contract_errors:
+        err_parts.append(f"contract error(s): {'; '.join(contract_errors[:6])}")
+
+    passed = not err_parts
+    return {
+        "passed": passed,
+        "rt_root": str(rt_root),
+        "missing_files": missing_files,
+        "cr_violations": cr_violations,
+        "host_leak_violations": host_leak_violations,
+        "contract_errors": contract_errors,
+        "error": None if passed else "v0.2.2-beta12 contract violations: " + " | ".join(err_parts),
+    }
+
+
 def _strip_rust_comments(text: str) -> str:
     """Replace Rust line/nested-block comments with spaces, preserving newlines and literals."""
     out: list[str] = []
@@ -1396,12 +2807,18 @@ def check_source_hygiene(
     pycache_dirs: list[str] = []
     pyc_files: list[str] = []
     crlf_files: list[dict[str, Any]] = []
+    cr_files: list[str] = []
+    forbidden_files: list[str] = []
     cu_loc_violations: list[dict[str, Any]] = []
     cu_loc_shrink_candidates: list[dict[str, Any]] = []
     extern_c_violations: list[dict[str, Any]] = []
     scanned_files = 0
     scanned_cu_files = 0
     scanned_rust_files = 0
+
+    for rel_forbidden in FORBIDDEN_REMOVED_FILES:
+        if (rt_root / rel_forbidden).exists():
+            forbidden_files.append(rel_forbidden)
 
     for dirpath, dirnames, filenames in os.walk(rt_root):
         cur = Path(dirpath)
@@ -1433,6 +2850,8 @@ def check_source_hygiene(
             crlf_count = data.count(b"\r\n")
             if crlf_count > 0:
                 crlf_files.append({"file": rel, "crlf_lines": crlf_count})
+            if rel.startswith(STRICT_CR_ZERO_PREFIXES) and b"\r" in data:
+                cr_files.append(rel)
 
             # Ratchet check 1: `.cu` LOC limit (new files <= max_cu_loc, legacy files shrink-only)
             if fpath.suffix.lower() == ".cu":
@@ -1488,6 +2907,8 @@ def check_source_hygiene(
         not pycache_dirs
         and not pyc_files
         and not crlf_files
+        and not cr_files
+        and not forbidden_files
         and not cu_loc_violations
         and not extern_c_violations
     )
@@ -1498,6 +2919,10 @@ def check_source_hygiene(
         err_parts.append(f"{len(pyc_files)} .pyc/.pyo file(s)")
     if crlf_files:
         err_parts.append(f"{len(crlf_files)} CRLF file(s)")
+    if cr_files:
+        err_parts.append(f"{len(cr_files)} CR byte file(s) in console/web-ui")
+    if forbidden_files:
+        err_parts.append(f"{len(forbidden_files)} forbidden file(s) ({', '.join(forbidden_files)})")
     if cu_loc_violations:
         sample = ", ".join(f"{v['file']}={v['loc']}>{v['limit']}" for v in cu_loc_violations[:3])
         err_parts.append(f"{len(cu_loc_violations)} .cu LOC violation(s) ({sample})")
@@ -1515,6 +2940,8 @@ def check_source_hygiene(
         "pycache_dirs": sorted(pycache_dirs),
         "pyc_files": sorted(pyc_files),
         "crlf_files": sorted(crlf_files, key=lambda x: x["file"]),
+        "cr_files": sorted(cr_files),
+        "forbidden_files": sorted(forbidden_files),
         "cu_loc_violations": sorted(cu_loc_violations, key=lambda x: x["file"]),
         "cu_loc_ratchet_shrink_candidates": sorted(cu_loc_shrink_candidates, key=lambda x: x["file"]),
         "extern_c_violations": sorted(extern_c_violations, key=lambda x: (x["file"], x["line"])),
@@ -1670,6 +3097,16 @@ def run_self_test() -> int:
     check({4, 8, 16}.issubset(q4_ks), f"expected moe_top_k 4/8/16 coverage, got {q4_ks}")
     topos = {(p.dp, p.tp, p.ep, p.dcp) for p in matrix if p.arch == "qwen4"}
     check({(1, 2, 1, 1), (1, 4, 4, 2), (1, 8, 1, 4), (2, 4, 4, 2)}.issubset(topos), "missing Qwen4 topology")
+    # Profiles 12-14 (Qwen3.8-27B FP8 TP=4) explicitly opt into int8-group128/w8a16; others default to fp16/fp16
+    for idx in (11, 12, 13):
+        cli_q38_tp4 = matrix[idx].build_cli_args()
+        check(
+            "--dense-quant" in cli_q38_tp4 and "int8-group128" in cli_q38_tp4
+            and "--lm-head-quant" in cli_q38_tp4 and "w8a16" in cli_q38_tp4,
+            f"profile {matrix[idx].name} must pass explicit int8-group128/w8a16 CLI flags",
+        )
+    check("--dense-quant" not in matrix[0].build_cli_args(), "Qwen4 profile 01 should exercise default fp16")
+    check("--dense-quant" not in matrix[14].build_cli_args(), "Qwen3.8 FP8 TP=8 profile 15 should exercise default fp16")
 
     # Validate check-config output validator on synthetic k=4 Watch Your Norms profile
     p_wyn = matrix[2]
@@ -1742,9 +3179,15 @@ def run_self_test() -> int:
         (td / "crates" / "sm75-engine" / "src" / "leak.rs").write_bytes(
             b'let s = "/*";\nextern\n"C" { fn leaked(); }\n'
         )
+        (td / "crates" / "sm75-kvcache" / "src").mkdir(parents=True)
+        (td / "crates" / "sm75-kvcache" / "src" / "disk_offload.rs").write_bytes(b"// forbidden\n")
+        (td / "ultra" / "web-ui" / "src").mkdir(parents=True)
+        (td / "ultra" / "web-ui" / "src" / "bad_cr.ts").write_bytes(b"export const x = 1;\r")
         res_dirty = check_source_hygiene(td, cu_loc_allowlist={"csrc/kernels/legacy.cu": 1900})
         check(not res_dirty["passed"], "dirty hygiene should have failed")
         check(len(res_dirty["crlf_files"]) == 1, "expected 1 CRLF file")
+        check(len(res_dirty["cr_files"]) == 1, "expected 1 strict lone-CR file")
+        check(len(res_dirty["forbidden_files"]) == 1, "expected 1 forbidden disk_offload.rs file")
         check(len(res_dirty["pycache_dirs"]) == 1, "expected 1 __pycache__ dir")
         check(len(res_dirty["cu_loc_violations"]) == 2, f"expected 2 .cu LOC violations, got {res_dirty['cu_loc_violations']}")
         check(len(res_dirty["extern_c_violations"]) == 1, f"expected 1 extern C leak, got {res_dirty['extern_c_violations']}")
@@ -1862,6 +3305,370 @@ def run_self_test() -> int:
         check(len(c403_bad["missing_symbols"]) == 4, f"expected 4 missing loader symbols: {c403_bad}")
         check(len(c403_bad["wiring_errors"]) == 2, f"expected 2 STRICT_IEEE_SOURCES errors: {c403_bad}")
 
+    # 8. v0.2.2-beta9 required CUDA files, 17 C-ABI symbols, sm_75-only, <=1500 LOC & STRICT_IEEE_SOURCES
+    check(len(BETA9_REQUIRED_CU_SPECS) == 3, f"expected 3 beta9 new .cu specs, got {len(BETA9_REQUIRED_CU_SPECS)}")
+    check(len(BETA9_REQUIRED_CABI_SYMBOLS) == 17, f"expected 17 beta9 C-ABI symbols, got {len(BETA9_REQUIRED_CABI_SYMBOLS)}")
+    with tempfile.TemporaryDirectory() as tmp_b9:
+        rd = Path(tmp_b9)
+        (rd / "csrc" / "kernels").mkdir(parents=True)
+        (rd / "csrc" / "include").mkdir(parents=True)
+        (rd / "crates" / "sm75-aot-sys" / "src").mkdir(parents=True)
+        all_b9_specs = {**BETA9_REQUIRED_CU_SPECS, **BETA9_SPLIT_MOE_CU_SPECS}
+        for rel_cu, syms in all_b9_specs.items():
+            body = ["// clean sm_75 only\n"]
+            for kname in BETA9_REQUIRED_CU_KERNELS.get(rel_cu, ()):
+                body.append(f"__global__ void {kname}() {{}}\n")
+            for sym in syms:
+                body.append(f'extern "C" Sm75Status {sym}(void* p) {{ return SM75_OK; }}\n')
+            (rd / rel_cu).write_bytes("".join(body).encode("utf-8"))
+        hdr_body = "".join(f"Sm75Status {sym}(void* p);\n" for sym in BETA9_REQUIRED_CABI_SYMBOLS)
+        (rd / C403_AOT_HEADER_REL).write_bytes(hdr_body.encode("utf-8"))
+        cu_names = [Path(p).name for p in all_b9_specs]
+        build_body = (
+            f"SOURCES = {cu_names!r}\n"
+            f"STRICT_IEEE_SOURCES = {set(cu_names)!r}\n"
+            'FLAGS = ["-gencode=arch=compute_75,code=sm_75"]\n'
+        )
+        (rd / C403_BUILD_AOT_REL).write_bytes(build_body.encode("utf-8"))
+        loader_body = "".join(f'load_opt(&lib, b"{sym}\\0");\n' for sym in BETA9_REQUIRED_CABI_SYMBOLS)
+        (rd / C403_LOADER_RS_REL).write_bytes(loader_body.encode("utf-8"))
+        b9_ok = check_beta9_kernel_contracts(rd)
+        check(b9_ok["passed"], f"clean beta9 contract failed: {b9_ok}")
+
+        (rd / C403_BUILD_AOT_REL).write_bytes(
+            f'SOURCES = {cu_names!r}\nSTRICT_IEEE_SOURCES = {{"other.cu"}}\nFLAGS = ["-gencode=arch=compute_75,code=sm_75"]\n'.encode("utf-8")
+        )
+        (rd / C403_LOADER_RS_REL).write_bytes(b"// stripped\n")
+        b9_bad = check_beta9_kernel_contracts(rd)
+        check(not b9_bad["passed"], "dirty beta9 contract must fail")
+        check(len(b9_bad["missing_symbols"]) == 17, f"expected 17 missing loader symbols: {b9_bad}")
+        check(len(b9_bad["wiring_errors"]) == 6, f"expected 6 STRICT_IEEE_SOURCES errors: {b9_bad}")
+
+    # 9. v0.2.2-beta10 Head-Split DCP2, carveout=100, Stage 1b hist11, V8 cache & host-broker contracts
+    with tempfile.TemporaryDirectory() as tmp_b10:
+        rd = Path(tmp_b10)
+        (rd / "csrc" / "kernels").mkdir(parents=True)
+        (rd / "csrc" / "include").mkdir(parents=True)
+        (rd / "crates" / "sm75-aot-sys" / "src").mkdir(parents=True)
+        (rd / "docker").mkdir(parents=True)
+        (rd / "ultra" / "host-broker").mkdir(parents=True)
+        (rd / BETA10_BQ4_CU_REL).write_bytes(
+            (
+                "void setup() {\n"
+                "  cudaFuncSetAttribute(qsa_plan_direct_bq4_dcp2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                "  cudaFuncSetAttribute(qsa_flash_bq4_g8_bn32_ptx_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                "  cudaFuncSetAttribute(qsa_flash_bq4_g8_bn32_ptx_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                "}\n"
+                'extern "C" Sm75Status sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx(void* p) { return SM75_OK; }\n'
+            ).encode("utf-8")
+        )
+        (rd / BETA10_BQ2_CU_REL).write_bytes(
+            (
+                "void setup() {\n"
+                "  cudaFuncSetAttribute(qsa_flash_bq2_g8_bn32_ptx_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                "  cudaFuncSetAttribute(qsa_flash_bq2_g8_bn32_ptx_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                "}\n"
+                'extern "C" Sm75Status sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx(void* p) { return SM75_OK; }\n'
+            ).encode("utf-8")
+        )
+        (rd / BETA10_REV32K_CU_REL).write_bytes(
+            (
+                "__global__ void qsa_rev32k_stage1b_select_kernel(int n) {\n"
+                "  select_topk512_hist11_smem(n);\n"
+                "}\n"
+            ).encode("utf-8")
+        )
+        (rd / C403_AOT_HEADER_REL).write_bytes(
+            "".join(f"Sm75Status {sym}(void* p);\n" for sym in BETA10_REQUIRED_CABI_SYMBOLS).encode("utf-8")
+        )
+        b10_names = [Path(p).name for p in BETA10_CONTRACT_CU_FILES]
+        (rd / C403_BUILD_AOT_REL).write_bytes(
+            f"SOURCES = {b10_names!r}\nSTRICT_IEEE_SOURCES = {set(b10_names)!r}\n".encode("utf-8")
+        )
+        (rd / C403_LOADER_RS_REL).write_bytes(
+            (
+                "".join(f'load_opt(&lib, b"{sym}\\0");\n' for sym in BETA10_REQUIRED_CABI_SYMBOLS)
+                + "pub fn has_qsa_flash_bq4_headsplit(&self) -> bool { true }\n"
+                + "pub fn has_qsa_flash_bq2_headsplit(&self) -> bool { true }\n"
+            ).encode("utf-8")
+        )
+        (rd / BETA10_DOCKERFILE_REL).write_bytes(
+            (
+                "ARG VERSION_TAG=v0.2.2-beta10-ultra\n"
+                "ENV NODE_COMPILE_CACHE=/opt/sm75-workbench/node-compile-cache \\\n"
+                "    NODE_COMPILE_CACHE_READONLY=1\n"
+            ).encode("utf-8")
+        )
+        (rd / BETA10_HOST_BROKER_REL).write_bytes(
+            (
+                "const brokerProtocolVersion = 2\n"
+                'var m = map[string]any{"protocolVersion": brokerProtocolVersion}\n'
+                "func serve() { w.read(func(f Frame) error {\n"
+                '  switch typ { case "ping": return nil; case "pstate-status": return nil; default: commands <- f }\n'
+                "  return nil }) }\n"
+            ).encode("utf-8")
+        )
+        b10_ok = check_beta10_contracts(rd)
+        check(b10_ok["passed"], f"clean beta10 contract failed: {b10_ok}")
+
+        (rd / BETA10_REV32K_CU_REL).write_bytes(
+            b"__global__ void qsa_rev32k_stage1b_select_kernel(int n) { for (int it = 0; it < 25; ++it) {} }\n"
+        )
+        (rd / BETA10_BQ4_CU_REL).write_bytes(
+            b'extern "C" Sm75Status sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx(void* p) { return SM75_OK; }\n'
+            b'extern "C" Sm75Status sm75_undeclared_leak(void* p) { return SM75_OK; }\n'
+        )
+        (rd / BETA10_DOCKERFILE_REL).write_bytes(b"ARG VERSION_TAG=v0.2.2-beta9-ultra\n")
+        (rd / BETA10_HOST_BROKER_REL).write_bytes(
+            b"const brokerProtocolVersion = 1\nfunc serve() { w.read(func(f Frame) error { commands <- f; return nil }) }\n"
+        )
+        b10_bad = check_beta10_contracts(rd)
+        check(not b10_bad["passed"], "dirty beta10 contract must fail")
+        check(len(b10_bad["extern_c_leaks"]) == 1, f"expected 1 extern C leak: {b10_bad}")
+        check(len(b10_bad["contract_errors"]) >= 8, f"expected >=8 beta10 contract errors: {b10_bad}")
+
+    # 10. v0.2.2-beta11 PR #797 Full INT8 Turbo contracts (3 new .cu + HC Stage 2a, 11 symbols, ABI=1, metrics=54)
+    check(len(BETA11_REQUIRED_CABI_SYMBOLS) == 11, f"expected 11 beta11 C-ABI symbols, got {len(BETA11_REQUIRED_CABI_SYMBOLS)}")
+    with tempfile.TemporaryDirectory() as tmp_b11:
+        rd = Path(tmp_b11)
+        (rd / "csrc" / "kernels").mkdir(parents=True)
+        (rd / "csrc" / "include").mkdir(parents=True)
+        (rd / "crates" / "sm75-aot-sys" / "src").mkdir(parents=True)
+        (rd / "crates" / "sm75-core" / "src").mkdir(parents=True)
+        for rel_cu, syms in BETA11_CU_SPECS.items():
+            lines_cu = ["// sm_75 only\n"]
+            if rel_cu in (BETA11_HC_IMMA_CU_REL, BETA11_QSA_REV32K_INT8_CU_REL):
+                lines_cu.append(
+                    "void setup() { cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100); }\n"
+                )
+            for sym in syms:
+                lines_cu.append(f'extern "C" Sm75Status {sym}(void* p) {{ return SM75_OK; }}\n')
+            (rd / rel_cu).write_bytes("".join(lines_cu).encode("utf-8"))
+        hdr_b11 = "#define SM75_AOT_ABI_VERSION 1\n" + "".join(
+            f"Sm75Status {sym}(void* p);\n" for sym in BETA11_REQUIRED_CABI_SYMBOLS
+        )
+        (rd / C403_AOT_HEADER_REL).write_bytes(hdr_b11.encode("utf-8"))
+        b11_names = [Path(p).name for p in BETA11_CU_SPECS]
+        (rd / C403_BUILD_AOT_REL).write_bytes(
+            f"SOURCES = {b11_names!r}\nSTRICT_IEEE_SOURCES = {set(b11_names)!r}\n".encode("utf-8")
+        )
+        (rd / C403_LOADER_RS_REL).write_bytes(
+            (
+                "".join(f'load_opt(&lib, b"{sym}\\0");\n' for sym in BETA11_REQUIRED_CABI_SYMBOLS)
+                + "pub fn has_p2p_int8_ar_all(&self) -> bool { true }\n"
+                + "pub fn has_qsa_int8_indexer_all(&self) -> bool { true }\n"
+                + "pub fn has_hc_stage2a_down_imma_silu_sm75(&self) -> bool { true }\n"
+            ).encode("utf-8")
+        )
+        (rd / BETA11_TYPES_RS_REL).write_bytes(b"pub const SM75_AOT_ABI_VERSION: i32 = 1;\n")
+        (rd / BETA11_METRICS_RS_REL).write_bytes(b"pub const PROMETHEUS_METRIC_GROUP_COUNT: usize = 54;\n")
+        (rd / BETA11_TUNING_RS_REL).write_bytes(
+            f'pub const SCHEMA_HASH: &str = "{BETA11_EXPECTED_SCHEMA_HASH}";\n'.encode("utf-8")
+        )
+        b11_ok = check_beta11_contracts(rd)
+        check(b11_ok["passed"], f"clean beta11 contract failed: {b11_ok}")
+
+        (rd / BETA11_TYPES_RS_REL).write_bytes(b"pub const SM75_AOT_ABI_VERSION: i32 = 2;\n")
+        (rd / BETA11_METRICS_RS_REL).write_bytes(b"pub const PROMETHEUS_METRIC_GROUP_COUNT: usize = 55;\n")
+        (rd / C403_LOADER_RS_REL).write_bytes(b"// stripped\n")
+        b11_bad = check_beta11_contracts(rd)
+        check(not b11_bad["passed"], "dirty beta11 contract must fail")
+        check(len(b11_bad["missing_symbols"]) == 11, f"expected 11 missing beta11 symbols: {b11_bad}")
+        check(len(b11_bad["contract_errors"]) >= 2, f"expected >=2 beta11 contract errors: {b11_bad}")
+
+    # 11. v0.2.2-beta12 static contracts (-cudart shared, SM75PACK_CACHE_KEY_V3, no SSD mid-prefill clamp,
+    #     truthful enable_prefix_caching, ABI=1, metrics=54, zero private LAN IP/host path leaks)
+    deps_cudart, forb_cudart, _ = parse_ldd_output(
+        "\tlibcudart.so.12 => /usr/local/cuda/lib64/libcudart.so.12 (0x00007f00)\n"
+        "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f00)\n"
+    )
+    check(not forb_cudart, f"libcudart.so.12 must not be treated as forbidden: {forb_cudart}")
+    check(
+        any(SHARED_CUDART_RE.search(d) for d in deps_cudart),
+        f"SHARED_CUDART_RE failed to match libcudart.so.12: {deps_cudart}",
+    )
+    with tempfile.TemporaryDirectory() as tmp_b12:
+        rd = Path(tmp_b12)
+        for sub in (
+            "csrc/include",
+            "crates/sm75-aot-sys/src",
+            "crates/sm75-core/src",
+            "crates/sm75-loader/src",
+            "crates/sm75-scheduler/src",
+            "crates/sm75-server/src",
+        ):
+            (rd / sub).mkdir(parents=True, exist_ok=True)
+        (rd / C403_AOT_HEADER_REL).write_bytes(b"#define SM75_AOT_ABI_VERSION 1\n")
+        (rd / BETA11_TYPES_RS_REL).write_bytes(b"pub const SM75_AOT_ABI_VERSION: i32 = 1;\n")
+        (rd / BETA11_METRICS_RS_REL).write_bytes(
+            b"pub const PROMETHEUS_METRIC_GROUP_COUNT: usize = 54;\n"
+            b"let lbl = if ctx.enable_prefix_caching { \"True\" } else { \"False\" };\n"
+        )
+        (rd / BETA12_SERVER_ROUTES_RS_REL).write_bytes(
+            b"ctx.enable_prefix_caching = resolved_enable_prefix_caching_for_config(cfg);\n"
+        )
+        (rd / C403_BUILD_AOT_REL).write_bytes(
+            b"cmd = ['nvcc', '--shared', '-cudart', 'shared', '-o', 'lib.so']\n"
+        )
+        (rd / BETA12_HUMMING_CODEGEN_REL).write_bytes(
+            b"link_cmd = ['nvcc', '--shared', '-cudart', 'shared', '-o', 'hum.so']\n"
+        )
+        (rd / BETA12_LOADER_CACHE_RS_REL).write_bytes(
+            b"pub const PACK_CACHE_KEY_DOMAIN_V3: &[u8] = b\"SM75PACK_CACHE_KEY_V3\\0\";\n"
+        )
+        (rd / BETA12_SCHEDULER_RS_REL).write_bytes(
+            b"fn snap_prefill_chunk_for_ssd(start_pos: usize, end_pos: usize, _ssd_interval: usize) -> usize {\n"
+            b"    // Mid-prefill ssd_interval next_grid clamp removed in beta12.\n"
+            b"    end_pos\n"
+            b"}\n"
+        )
+        b12_ok = check_beta12_contracts(rd)
+        check(b12_ok["passed"], f"clean beta12 contract failed: {b12_ok}")
+        check(
+            parse_args(["--contracts-v022-only"]).contracts_beta12_only is True,
+            "--contracts-v022-only flag parse failed",
+        )
+        check(
+            parse_args(["--contracts-beta12-only"]).contracts_beta12_only is True,
+            "--contracts-beta12-only flag parse failed",
+        )
+        check(
+            main(["--contracts-v022-only", "--rt-root", str(rd)]) == 0,
+            "--contracts-v022-only must pass on clean v0.2.2 contract tree",
+        )
+        check(
+            main(["--contracts-beta12-only", "--rt-root", str(rd)]) == 0,
+            "--contracts-beta12-only must pass on clean v0.2.2 contract tree",
+        )
+
+        # Dirty mutations must fail every beta12 invariant
+        (rd / C403_BUILD_AOT_REL).write_bytes(b"cmd = ['nvcc', '--shared', '-o', 'lib.so']\n")
+        (rd / BETA12_LOADER_CACHE_RS_REL).write_bytes(b"pub const KEY: &[u8] = b\"SM75PACK_CACHE_KEY_V2\\0\";\n")
+        (rd / BETA12_SCHEDULER_RS_REL).write_bytes(
+            b"fn snap_prefill_chunk_for_ssd(start_pos: usize, end_pos: usize, ssd_interval: usize) -> usize {\n"
+            b"    if ssd_interval > 0 { let next_grid = start_pos + ssd_interval; return end_pos.min(next_grid); }\n"
+            b"    end_pos\n"
+            b"}\n"
+        )
+        (rd / BETA12_SERVER_ROUTES_RS_REL).write_bytes(b"ctx.enable_prefix_caching = true;\n")
+        b12_bad = check_beta12_contracts(rd)
+        check(not b12_bad["passed"], "dirty beta12 contract must fail")
+        check(
+            len(b12_bad["contract_errors"]) >= 4,
+            f"expected >=4 beta12 contract errors, got: {b12_bad}",
+        )
+
+    # 12. Check 2f Humming registry coverage (catches 0-NVFP4/0-FP8 270-kernel regression)
+    full_syms = set(HUMMING_REQUIRED_CABI_SYMBOLS)
+    for i in range(HUMMING_DEFAULT_MIN_NVFP4):
+        base = f"sm75_humming_nvfp4_dense_n{i}"
+        full_syms.update({base, f"{base}_smem_bytes", f"{base}_num_threads", f"{base}_num_ctas_per_sm"})
+    for i in range(HUMMING_DEFAULT_MIN_FP8):
+        full_syms.add(f"sm75_humming_fp8_dense_n{i}")
+    for i in range(HUMMING_DEFAULT_MIN_INT8):
+        full_syms.add(f"sm75_humming_int8_g128_dense_n{i}")
+    ok_canaries = {
+        label: {"expected_bm": exp_bm, "observed_bm": exp_bm}
+        for label, *_rest, exp_bm in HUMMING_DISPATCH_CANARIES
+    }
+    ok_ctypes = {
+        "loaded": True,
+        "registered_fp_count": HUMMING_DEFAULT_MIN_NVFP4 + HUMMING_DEFAULT_MIN_FP8,
+        "registered_int8_count": HUMMING_DEFAULT_MIN_INT8,
+        "canaries": ok_canaries,
+        "error": None,
+    }
+    ok_manifest = {
+        "skipped_count": 0,
+        "skipped": [],
+        "generated_fp_count": HUMMING_DEFAULT_MIN_NVFP4 + HUMMING_DEFAULT_MIN_FP8,
+        "generated_int8_count": HUMMING_DEFAULT_MIN_INT8,
+        "generated": (
+            [{"weight_dtype": "NVFP4_E2M1"}] * HUMMING_DEFAULT_MIN_NVFP4
+            + [{"weight_dtype": "FP8_E4M3"}] * HUMMING_DEFAULT_MIN_FP8
+            + [{"weight_dtype": "INT8_G128"}] * HUMMING_DEFAULT_MIN_INT8
+        ),
+    }
+    h_ok = evaluate_humming_registry_coverage(
+        full_syms,
+        ctypes_probe=ok_ctypes,
+        manifest_data=ok_manifest,
+    )
+    check(h_ok["passed"], f"full 711-kernel humming coverage must pass: {h_ok}")
+
+    # Real nvcc --shared `.dynsym` layout: bare launchers are LOCAL (absent from nm -D),
+    # while `{c_symbol}_smem_bytes` / `_num_threads` / `_num_ctas_per_sm` are GLOBAL.
+    dynsym_only = set(HUMMING_REQUIRED_CABI_SYMBOLS)
+    for i in range(HUMMING_DEFAULT_MIN_NVFP4):
+        b = f"sm75_humming_nvfp4_dense_n{i}"
+        dynsym_only.update({f"{b}_smem_bytes", f"{b}_num_threads", f"{b}_num_ctas_per_sm"})
+    for i in range(HUMMING_DEFAULT_MIN_FP8):
+        b = f"sm75_humming_fp8_dense_n{i}"
+        dynsym_only.update({f"{b}_smem_bytes", f"{b}_num_threads", f"{b}_num_ctas_per_sm"})
+    for i in range(HUMMING_DEFAULT_MIN_INT8):
+        b = f"sm75_humming_int8_g128_dense_n{i}"
+        dynsym_only.update({f"{b}_smem_bytes", f"{b}_num_threads", f"{b}_num_ctas_per_sm"})
+    h_dyn = evaluate_humming_registry_coverage(
+        dynsym_only,
+        ctypes_probe=ok_ctypes,
+        manifest_data=ok_manifest,
+    )
+    check(h_dyn["passed"], f"real .dynsym _smem_bytes-only humming coverage must pass: {h_dyn}")
+
+    # Broken 270-kernel regression: 0 NVFP4, 0 FP8, 268 INT8, skipped=443
+    broken_syms = set(HUMMING_REQUIRED_CABI_SYMBOLS) | {
+        f"sm75_humming_int8_g128_dense_n{i}" for i in range(HUMMING_DEFAULT_MIN_INT8)
+    }
+    broken_ctypes = {
+        "loaded": True,
+        "registered_fp_count": 0,
+        "registered_int8_count": HUMMING_DEFAULT_MIN_INT8,
+        "canaries": {
+            label: {"expected_bm": exp_bm, "observed_bm": 0}
+            for label, *_rest, exp_bm in HUMMING_DISPATCH_CANARIES
+        },
+        "error": None,
+    }
+    broken_manifest = {
+        "skipped_count": 443,
+        "skipped": [{"c_symbol": "sm75_humming_nvfp4_dense_n2048_k2048_rs0_sk1", "skip_reason": ""}],
+        "generated_fp_count": 0,
+        "generated_int8_count": HUMMING_DEFAULT_MIN_INT8,
+        "generated": [{"weight_dtype": "INT8_G128"}] * HUMMING_DEFAULT_MIN_INT8,
+    }
+    h_bad = evaluate_humming_registry_coverage(
+        broken_syms,
+        ctypes_probe=broken_ctypes,
+        manifest_data=broken_manifest,
+    )
+    check(not h_bad["passed"], "270-kernel 0-NVFP4/0-FP8 humming regression MUST fail")
+    check(len(h_bad["failed_canaries"]) == len(HUMMING_DISPATCH_CANARIES), f"all canaries must fail on 0-FP table: {h_bad}")
+
+    # Narrow profile override (--humming-min-nvfp4 0 --humming-min-fp8 0) passes INT8-only build with 0 skips
+    narrow_manifest = {
+        "skipped_count": 0,
+        "skipped": [],
+        "generated_fp_count": 0,
+        "generated_int8_count": HUMMING_DEFAULT_MIN_INT8,
+        "generated": [{"weight_dtype": "INT8_G128"}] * HUMMING_DEFAULT_MIN_INT8,
+    }
+    h_narrow = evaluate_humming_registry_coverage(
+        broken_syms,
+        min_nvfp4=0,
+        min_fp8=0,
+        min_int8=HUMMING_DEFAULT_MIN_INT8,
+        ctypes_probe={"loaded": True, "registered_fp_count": 0, "registered_int8_count": HUMMING_DEFAULT_MIN_INT8, "canaries": {}, "error": None},
+        manifest_data=narrow_manifest,
+    )
+    check(h_narrow["passed"], f"narrow INT8-only floor override must pass: {h_narrow}")
+
+    # Missing required C-ABI symbol must fail
+    missing_syms = full_syms - {"sm75_humming_gemm_bm"}
+    h_miss = evaluate_humming_registry_coverage(missing_syms, ctypes_probe=ok_ctypes, manifest_data=ok_manifest)
+    check(not h_miss["passed"] and "sm75_humming_gemm_bm" in h_miss["missing_cabi_symbols"], "missing sm75_humming_gemm_bm must fail")
+
+    check(parse_args(["--humming-min-nvfp4", "0", "--humming-min-fp8", "0", "--humming-min-int8", "0"]).humming_min_nvfp4 == 0, "--humming-min-* flag parse failed")
+
     check(main(["--strict", "--max-cu-loc", str(MAX_NEW_CU_LOC + 1), "--hygiene-only"]) == 2, "--strict must reject --max-cu-loc > 1500")
 
     if failures:
@@ -1882,6 +3689,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--humming-so",
         type=Path,
         help="Optional path to libhumming_sm75_aot.so (strict LOCAL == 0 B, LOCAL+STACK <= 96 B)",
+    )
+    p.add_argument(
+        "--humming-manifest",
+        type=Path,
+        help="Optional path to humming_aot_manifest.json for skipped_count==0 and per-family consistency verification",
+    )
+    p.add_argument(
+        "--humming-min-nvfp4",
+        type=int,
+        default=HUMMING_DEFAULT_MIN_NVFP4,
+        help=f"Minimum exported NVFP4 Humming launcher symbols under --strict (default: {HUMMING_DEFAULT_MIN_NVFP4})",
+    )
+    p.add_argument(
+        "--humming-min-fp8",
+        type=int,
+        default=HUMMING_DEFAULT_MIN_FP8,
+        help=f"Minimum exported FP8 Humming launcher symbols under --strict (default: {HUMMING_DEFAULT_MIN_FP8})",
+    )
+    p.add_argument(
+        "--humming-min-int8",
+        type=int,
+        default=HUMMING_DEFAULT_MIN_INT8,
+        help=f"Minimum exported INT8_G128 Humming launcher symbols under --strict (default: {HUMMING_DEFAULT_MIN_INT8})",
     )
     p.add_argument(
         "--sm75-rt-bin",
@@ -1946,6 +3776,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run only Check 5 static source-tree & ratchet hygiene checks (no GPU/cuobjdump/ldd required)",
     )
     p.add_argument(
+        "--contracts-v022-only",
+        "--contracts-beta12-only",
+        dest="contracts_beta12_only",
+        action="store_true",
+        help="Run only Check 5f static v0.2.2 release contracts (for staged Standard container verification without Ultra sources)",
+    )
+    p.add_argument(
         "--skip-hygiene",
         action="store_true",
         help="Skip Check 5 source tree hygiene check (useful inside staged container builds)",
@@ -1967,11 +3804,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.hygiene_only and args.skip_hygiene:
         print("[TIER0][FAIL] --hygiene-only and --skip-hygiene cannot be combined.", file=sys.stderr)
         return 2
+    if args.contracts_beta12_only and (args.hygiene_only or args.skip_hygiene):
+        print(
+            "[TIER0][FAIL] --contracts-beta12-only cannot be combined with --hygiene-only or --skip-hygiene.",
+            file=sys.stderr,
+        )
+        return 2
 
     for flag, val in (
         ("--aot-max-spill", args.aot_max_spill),
         ("--humming-max-local", args.humming_max_local),
         ("--humming-max-spill", args.humming_max_spill),
+        ("--humming-min-nvfp4", args.humming_min_nvfp4),
+        ("--humming-min-fp8", args.humming_min_fp8),
+        ("--humming-min-int8", args.humming_min_int8),
         ("--max-smem-bytes", args.max_smem_bytes),
         ("--smem-warn-bytes", args.smem_warn_bytes),
         ("--max-cu-loc", args.max_cu_loc),
@@ -2021,7 +3867,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[TIER0][DETAIL] {key} smem: {format_kernel_violation(v)}", flush=True)
             report["passed"] = False
 
-    if not args.hygiene_only:
+    if not args.hygiene_only and not args.contracts_beta12_only:
         # Check 1, 2, 3 on libvllm_sm75_aot.so
         if args.aot_so is not None:
             record("check1_elf_arch_aot_so", check_elf_arch(args.aot_so))
@@ -2034,14 +3880,24 @@ def main(argv: list[str] | None = None) -> int:
                     max_smem_bytes=args.max_smem_bytes,
                     smem_warn_bytes=args.smem_warn_bytes,
                     fail_on_smem_warn=args.fail_on_smem_warn,
-                    required_kernels=C403_REQUIRED_DEVICE_KERNELS if args.strict else (),
+                    required_kernels=(
+                        (C403_REQUIRED_DEVICE_KERNELS + BETA9_REQUIRED_DEVICE_KERNELS)
+                        if args.strict
+                        else ()
+                    ),
                 ),
             )
             if args.strict:
                 record("check2b_c403_abi_symbols_aot_so", check_c403_binary_symbols(args.aot_so))
-            record("check3_ldd_aot_so", check_ldd_zero_python_torch(args.aot_so))
+                record("check2c_beta9_abi_symbols_aot_so", check_beta9_binary_symbols(args.aot_so))
+                record("check2d_beta10_abi_symbols_aot_so", check_beta10_binary_symbols(args.aot_so))
+                record("check2e_beta11_abi_symbols_aot_so", check_beta11_binary_symbols(args.aot_so))
+            record(
+                "check3_ldd_aot_so",
+                check_ldd_zero_python_torch(args.aot_so, require_shared_cudart=args.strict),
+            )
 
-        # Check 1, 2, 3 on libhumming_sm75_aot.so
+        # Check 1, 2, 2f, 3 on libhumming_sm75_aot.so
         if args.humming_so is not None:
             record("check1_elf_arch_humming_so", check_elf_arch(args.humming_so))
             record(
@@ -2055,15 +3911,34 @@ def main(argv: list[str] | None = None) -> int:
                     fail_on_smem_warn=args.fail_on_smem_warn,
                 ),
             )
-            record("check3_ldd_humming_so", check_ldd_zero_python_torch(args.humming_so))
+            if args.strict or args.humming_manifest is not None:
+                record(
+                    "check2f_humming_registry_coverage",
+                    check_humming_registry_coverage(
+                        args.humming_so,
+                        manifest_path=args.humming_manifest,
+                        min_nvfp4=args.humming_min_nvfp4,
+                        min_fp8=args.humming_min_fp8,
+                        min_int8=args.humming_min_int8,
+                    ),
+                )
+            record(
+                "check3_ldd_humming_so",
+                check_ldd_zero_python_torch(args.humming_so, require_shared_cudart=args.strict),
+            )
 
         # Check 3 & Check 4 on sm75-rt binary
         if args.sm75_rt_bin is not None:
             record("check3_ldd_sm75_rt_bin", check_ldd_zero_python_torch(args.sm75_rt_bin))
             record("check4_config_matrix_18", check_config_matrix(args.sm75_rt_bin))
 
-    # Check 5 Source Tree & Ratchet Hygiene + C-403 Static Kernel Contracts
-    if args.hygiene_only or not args.skip_hygiene:
+    # Check 5 Source Tree & Ratchet Hygiene + Static Release Contracts
+    if args.contracts_beta12_only:
+        record(
+            "check5f_beta12_contracts",
+            check_beta12_contracts(args.rt_root),
+        )
+    elif args.hygiene_only or not args.skip_hygiene:
         record(
             "check5_source_tree_hygiene",
             check_source_hygiene(args.rt_root, max_cu_loc=args.max_cu_loc),
@@ -2071,6 +3946,22 @@ def main(argv: list[str] | None = None) -> int:
         record(
             "check5b_c403_kernel_contracts",
             check_c403_kernel_contracts(args.rt_root, max_cu_loc=args.max_cu_loc),
+        )
+        record(
+            "check5c_beta9_kernel_contracts",
+            check_beta9_kernel_contracts(args.rt_root, max_cu_loc=args.max_cu_loc),
+        )
+        record(
+            "check5d_beta10_contracts",
+            check_beta10_contracts(args.rt_root, max_cu_loc=args.max_cu_loc),
+        )
+        record(
+            "check5e_beta11_contracts",
+            check_beta11_contracts(args.rt_root, max_cu_loc=args.max_cu_loc),
+        )
+        record(
+            "check5f_beta12_contracts",
+            check_beta12_contracts(args.rt_root),
         )
 
     if not report["checks"]:

@@ -6,7 +6,9 @@
 //! extra decoding cost.
 
 use sm75_core::GrammarMaskHook;
-use sm75_tokenizer::{Sm75Tokenizer, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END};
+use sm75_tokenizer::{
+    Sm75Tokenizer, TOK_THINK_END, TOK_THINK_START, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
+};
 use std::sync::Arc;
 
 /// Build a compact packed vocabulary bitmask permitting only `allowed_ids` (`< vocab_size`).
@@ -63,32 +65,40 @@ impl TagWindow {
     }
 }
 
-/// Lightweight streaming guard forcing EOS immediately after the first `</tool_call>`.
+/// Lightweight streaming guard forcing EOS immediately after the first `</tool_call>`
+/// that follows an actual `<tool_call>` opening tag outside `<think>...</think>`.
 #[derive(Debug, Clone)]
 pub struct SingleToolStopMask {
     vocab_size: usize,
     eos_mask: Arc<[u32]>,
+    open_tag: String,
     close_tag: String,
+    open_win: TagWindow,
     close_win: TagWindow,
     think_open_win: TagWindow,
     think_close_win: TagWindow,
     in_thinking: bool,
+    in_tool_call: bool,
     triggered: bool,
 }
 
 impl SingleToolStopMask {
-    /// Construct a mask enforcing only `eos_token_ids` once the first `</tool_call>` closes.
+    /// Construct a mask enforcing only `eos_token_ids` once the first `<tool_call>...</tool_call>` closes.
     pub fn new(vocab_size: usize, eos_token_ids: &[u32]) -> Self {
         let eos_mask = build_allow_list_bitmask(vocab_size, eos_token_ids);
+        let open_tag = TOK_TOOL_CALL_START.to_string();
         let close_tag = TOK_TOOL_CALL_END.to_string();
         Self {
             vocab_size,
             eos_mask,
+            open_win: TagWindow::new(&open_tag),
             close_win: TagWindow::new(&close_tag),
+            open_tag,
             close_tag,
             think_open_win: TagWindow::new(TOK_THINK_START),
             think_close_win: TagWindow::new(TOK_THINK_END),
             in_thinking: false,
+            in_tool_call: false,
             triggered: false,
         }
     }
@@ -97,6 +107,14 @@ impl SingleToolStopMask {
     pub fn from_tokenizer(tokenizer: &Sm75Tokenizer) -> Self {
         let stop_ids = tokenizer.special_tokens().default_stop_token_ids();
         Self::new(tokenizer.vocab_size(), &stop_ids)
+    }
+
+    /// Override the opening tool-call tag (defaults to `<tool_call>`).
+    pub fn with_open_tag(mut self, tag: impl Into<String>) -> Self {
+        let t = tag.into();
+        self.open_win = TagWindow::new(&t);
+        self.open_tag = t;
+        self
     }
 
     /// Override the closing tool-call tag (defaults to `</tool_call>`).
@@ -130,10 +148,12 @@ impl SingleToolStopMask {
 
     /// Reset streaming tag detection state for reuse.
     pub fn reset(&mut self) {
+        self.open_win.reset();
         self.close_win.reset();
         self.think_open_win.reset();
         self.think_close_win.reset();
         self.in_thinking = false;
+        self.in_tool_call = false;
         self.triggered = false;
     }
 
@@ -164,7 +184,8 @@ impl SingleToolStopMask {
         self.observe_bytes(text.as_bytes())
     }
 
-    /// Observe raw decoded bytes while ignoring `</tool_call>` mentions inside `<think>...</think>`.
+    /// Observe raw decoded bytes while ignoring `</tool_call>` mentions inside `<think>...</think>`
+    /// or stray `</tool_call>` tags before an opening `<tool_call>` has been seen.
     pub fn observe_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.triggered || bytes.is_empty() {
             return self.triggered;
@@ -175,17 +196,27 @@ impl SingleToolStopMask {
                 if self.think_close_win.push_bytes(&single) {
                     self.in_thinking = false;
                     self.think_open_win.reset();
+                    self.open_win.reset();
                     self.close_win.reset();
                 }
                 continue;
             }
-            if self.think_open_win.push_bytes(&single) {
-                self.in_thinking = true;
-                self.think_close_win.reset();
-                self.close_win.reset();
+            if !self.in_tool_call {
+                if self.think_open_win.push_bytes(&single) {
+                    self.in_thinking = true;
+                    self.think_close_win.reset();
+                    self.open_win.reset();
+                    self.close_win.reset();
+                    continue;
+                }
+                if self.open_win.push_bytes(&single) {
+                    self.in_tool_call = true;
+                    self.close_win.reset();
+                }
                 continue;
             }
             if self.close_win.push_bytes(&single) {
+                self.in_tool_call = false;
                 self.triggered = true;
                 return true;
             }
@@ -252,5 +283,18 @@ mod tests {
         assert!(hook.is_token_allowed(0, sp.im_end as usize));
         assert!(hook.is_token_allowed(0, sp.endoftext as usize));
         assert!(!hook.is_token_allowed(0, b'{' as usize));
+    }
+
+    #[test]
+    fn single_tool_stop_mask_ignores_stray_closing_tag_without_opening_tag() {
+        let mut mask = SingleToolStopMask::new(64, &[2]);
+        assert!(!mask.observe_text("Do not emit stray </tool_call> in prose."));
+        assert!(!mask.is_triggered());
+        assert!(mask.active_mask().is_none());
+
+        assert!(!mask.observe_text("Now calling <tool_call>\n{\"k\":1}\n"));
+        assert!(!mask.is_triggered());
+        assert!(mask.observe_text("</tool_call>"));
+        assert!(mask.is_triggered());
     }
 }

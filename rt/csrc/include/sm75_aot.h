@@ -1992,11 +1992,11 @@ Sm75Status sm75_gdn_conv1d_split_l2norm_fp16(
 
 /* 13b. Contract C-102: Fused HC INT8 IMMA, 3-Stage Fused MoE Prefill,
  *      100% Lossless PIX P2P Push4 & DFlash Vectorized Peer Sum */
-/* Note: norm_w_fp32 consumes Qwen4 hc_norm FP16 [4 * hidden_dim] with (1.0f + w) offset. */
+/* Note: norm_w_fp16 consumes Qwen4 hc_norm FP16 [4 * hidden_dim] with (1.0f + w) offset. */
 Sm75Status sm75_hc_stage1_norm_int8_inj_sm75(
     void*       hc_streams_fp16,
     const void* block_out_fp16,
-    const void* norm_w_fp32,
+    const void* norm_w_fp16,
     const void* w_inj_fp16,
     int8_t*     out_q_int8,
     float*      out_s_fp32,
@@ -2014,7 +2014,7 @@ Sm75Status sm75_hc_stage2_up_imma_gate_mix_sm75(
     const float*  w_up_s_fp32,
     const void*   hc_streams_fp16,
     const float*  rrms_fp32,
-    const void*   norm_w_fp32,
+    const void*   norm_w_fp16,
     const void*   inj_fp16,
     void*         out_block_in_fp16,
     int32_t       rows,
@@ -2271,6 +2271,444 @@ Sm75Status sm75_moe_nvfp4_prefill_2cta_fp32_sm75(
     int32_t        top_k,
     int32_t        down_band_n_tiles,
     Sm75Stream     stream);
+
+/* ========================================================================= */
+/* 16. v0.2.2-beta9: Fused FP16 HC Prefill, QSA Rev32K Indexer, Strided/Gated */
+/*     MoE & GDN Helpers, and Split GateUp/Down Prefill MoE Entrypoints      */
+/* ========================================================================= */
+
+/* 16a. Fused FP16 Prefill HyperConnection HMMA Kernels (hc_prefill_fp16_sm75.cu) */
+Sm75Status sm75_hc_stage1_combine_norm_inj_fp16(
+    void*       hc_streams_fp16,
+    const void* block_out_fp16,
+    const void* prev_inj_fp16,
+    const void* norm_w_fp16,
+    const void* w_inj_fp16,
+    void*       out_rrms_fp32,
+    void*       out_inj_fp16,
+    void*       out_xn_fp16_opt,
+    int32_t     num_tokens,
+    int32_t     hidden_size,
+    float       eps,
+    Sm75Stream  stream);
+
+Sm75Status sm75_hc_stage2a_down_hmma_fp16(
+    const void* hc_streams_fp16,
+    const void* rrms_fp32,
+    const void* norm_w_fp16,
+    const void* w_down_fp16,
+    void*       out_down_fp16,
+    void*       workspace_fp32_opt,
+    int32_t     num_tokens,
+    int32_t     hidden_size,
+    int32_t     rank_dim,
+    int32_t     split_k,
+    Sm75Stream  stream);
+
+Sm75Status sm75_hc_stage2_up_hmma_gate_mix_fp16(
+    const void* down_fp16,
+    const void* w_up_fp16,
+    const void* hc_streams_fp16,
+    const void* rrms_fp32,
+    const void* norm_w_fp16,
+    const void* xn_fp16_opt,
+    void*       out_block_in_fp16,
+    int32_t     num_tokens,
+    int32_t     hidden_size,
+    int32_t     rank_dim,
+    Sm75Stream  stream);
+
+/* 16b. QSA10 Reverse-Latest-32K Lossless Indexer + Top-512 (qsa_indexer_rev32k_sm75.cu) */
+Sm75Status sm75_qsa_indexer_rev32k_workspace_bytes(
+    int32_t   max_row_chunk,
+    int32_t   max_vis_blocks,
+    uint64_t* out_bytes);
+
+Sm75Status sm75_qsa_indexer_rev32k_topk512_fp16(
+    const void*    q_idx_fp16,
+    const void*    comp_k_cache_fp16,
+    const int32_t* block_table,
+    const void*    head_weights_fp32_opt,
+    int32_t*       out_sorted_blocks_i32,
+    void*          workspace,
+    uint64_t       workspace_bytes,
+    int32_t        num_rows,
+    int32_t        row_start_offset,
+    int32_t        seq_start_pos,
+    int32_t        max_vis_blocks,
+    int32_t        comp_page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        idx_dim,
+    float          scale,
+    Sm75Stream     stream);
+
+/* 16c. Strided & Gated MoE / GDN Kernels (beta9_moe_gdn_strided_sm75.cu) */
+Sm75Status sm75_topk_softmax_strided_fp16(
+    const void* gating_fp16,
+    int32_t     gate_row_stride,
+    void*       out_weights_fp32,
+    int32_t*    out_ids_i32,
+    int32_t     num_tokens,
+    int32_t     num_experts,
+    int32_t     top_k,
+    int32_t     renormalize,
+    Sm75Stream  stream);
+
+Sm75Status sm75_silu_and_mul_gated_fp16(
+    const void* gate_up_fp16,
+    const void* scalar_gate_fp16,
+    int32_t     gate_row_stride,
+    void*       out_fp16,
+    int32_t     num_tokens,
+    int32_t     inter_dim,
+    Sm75Stream  stream);
+
+Sm75Status sm75_silu_mul_gated_to_int8_g128(
+    const void* gate_up_fp16,
+    const void* scalar_gate_fp16,
+    int32_t     gate_row_stride,
+    int8_t*     out_q_i8,
+    void*       out_scale_fp32,
+    int32_t     num_tokens,
+    int32_t     inter_dim,
+    Sm75Stream  stream);
+
+Sm75Status sm75_gdn_conv1d_split_l2norm_strided_fp16(
+    const void*    x_qkv_fp16,
+    int32_t        x_row_stride,
+    const void*    conv_w_fp16,
+    const void*    conv_b_fp16,
+    void*          conv_state_fp16,
+    const int32_t* cu_seqlens,
+    const int32_t* state_indices,
+    void*          out_q_fp16,
+    void*          out_k_fp16,
+    void*          out_v_fp16,
+    int32_t        num_seqs,
+    int32_t        total_tokens,
+    int32_t        q_heads,
+    int32_t        v_heads,
+    int32_t        head_dim,
+    int32_t        kernel_size,
+    float          l2_eps,
+    Sm75Stream     stream);
+
+Sm75Status sm75_gdn_rmsnorm_sigmoid_gate_strided_fp16(
+    const void* o_in,
+    const void* z_in,
+    int32_t     z_tok_stride,
+    const void* norm_w,
+    void*       out,
+    int64_t     num_tokens,
+    int32_t     v_heads,
+    int32_t     head_dim,
+    float       eps,
+    Sm75Stream  stream);
+
+Sm75Status sm75_gdn_fused_sigmoid_gating_strided_fp16(
+    const void*  ab_in,
+    int32_t      ab_tok_stride,
+    const float* a_log,
+    const float* dt_bias,
+    float*       g_out,
+    float*       beta_out,
+    int64_t      num_tokens,
+    int32_t      v_heads,
+    Sm75Stream   stream);
+
+/* 16d. Split GateUp / Down Prefill MoE Entrypoints (shared-expert overlap) */
+Sm75Status sm75_moe_nvfp4_prefill_2cta_fp32_gateup_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const void*    w13_packed,
+    const void*    w13_scales,
+    const float*   w13_gscales,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    Sm75Stream     stream);
+
+Sm75Status sm75_moe_nvfp4_prefill_2cta_fp32_down_sm75(
+    const float* topk_weights,
+    const void*  w2_packed,
+    const void*  w2_scales,
+    const float* w2_gscales,
+    void*        out_with_shared_fp16,
+    void*        workspace,
+    size_t       ws_bytes,
+    int32_t      num_tokens,
+    int32_t      hidden_size,
+    int32_t      inter_size,
+    int32_t      num_experts_local,
+    int32_t      top_k,
+    int32_t      down_band_n_tiles,
+    Sm75Stream   stream);
+
+Sm75Status sm75_moe_prefill_fused_gateup_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const void*    w13_packed,
+    const void*    w13_scales,
+    const float*   w13_gscales,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    int32_t        quant_kind,
+    int32_t        accum_mode,
+    Sm75Stream     stream);
+
+Sm75Status sm75_moe_prefill_fused_down_sm75(
+    const float* topk_weights,
+    const void*  w2_packed,
+    const void*  w2_scales,
+    const float* w2_gscales,
+    void*        out_with_shared_fp16,
+    void*        workspace,
+    size_t       ws_bytes,
+    int32_t      num_tokens,
+    int32_t      hidden_size,
+    int32_t      inter_size,
+    int32_t      num_experts_local,
+    int32_t      top_k,
+    int32_t      quant_kind,
+    int32_t      accum_mode,
+    int32_t      down_band_n_tiles,
+    Sm75Stream   stream);
+
+Sm75Status sm75_moe_prefill_fused_int8_g128_gateup_sm75(
+    const void*    x_fp16,
+    const int32_t* topk_ids,
+    const int8_t*  w13_int8,
+    const float*   w13_scales_f32,
+    void*          workspace,
+    size_t         ws_bytes,
+    int32_t        num_tokens,
+    int32_t        hidden_size,
+    int32_t        inter_size,
+    int32_t        num_experts_local,
+    int32_t        expert_offset,
+    int32_t        top_k,
+    int32_t        accum_mode,
+    Sm75Stream     stream);
+
+Sm75Status sm75_moe_prefill_fused_int8_g128_down_sm75(
+    const float*  topk_weights,
+    const int8_t* w2_int8,
+    const float*  w2_scales_f32,
+    void*         out_with_shared_fp16,
+    void*         workspace,
+    size_t        ws_bytes,
+    int32_t       num_tokens,
+    int32_t       hidden_size,
+    int32_t       inter_size,
+    int32_t       num_experts_local,
+    int32_t       top_k,
+    int32_t       accum_mode,
+    int32_t       down_band_n_tiles,
+    Sm75Stream    stream);
+
+/* ========================================================================= */
+/* === Section 17: v0.2.2-beta10 QSA Head-Split DCP2 Flash Prefill ===       */
+/* ========================================================================= */
+
+Sm75Status sm75_qsa_flash_bq4_g8_bn32_headsplit_ptx(
+    const void*    q_fp16,
+    const void*    k_cache_fp8,
+    const void*    v_cache_fp8,
+    const float*   k_scales,
+    const float*   v_scales,
+    const int32_t* block_table,
+    const int32_t* plan_blocks,
+    const uint8_t* plan_masks8,
+    const int32_t* plan_counts,
+    void*          local_o_headsplit_fp16,
+    float*         local_lse_headsplit_f32_2,
+    int32_t        num_queries,
+    int32_t        num_q_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        max_union_blocks,
+    int32_t        group_offset,
+    int32_t        group_count,
+    int32_t        out_row_offset,
+    int32_t        out_row_stride,
+    float          softmax_scale,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_flash_bq2_g8_bn32_headsplit_ptx(
+    const void*    q_fp16,
+    const void*    k_cache_fp8,
+    const void*    v_cache_fp8,
+    const float*   k_scales,
+    const float*   v_scales,
+    const int32_t* block_table,
+    const int32_t* plan_blocks,
+    const uint8_t* plan_masks8,
+    const int32_t* plan_counts,
+    void*          local_o_headsplit_fp16,
+    float*         local_lse_headsplit_f32_2,
+    int32_t        num_queries,
+    int32_t        num_q_heads,
+    int32_t        page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        max_union_blocks,
+    int32_t        group_offset,
+    int32_t        group_count,
+    int32_t        out_row_offset,
+    int32_t        out_row_stride,
+    float          softmax_scale,
+    Sm75Stream     stream);
+
+/* ========================================================================= */
+/* === Section 18: v0.2.2-beta11 PR #797 Full INT8 Turbo (Opt-In Mode) ===   */
+/* ========================================================================= */
+
+/* 18a. Pillar A: INT8-g128 Compressed Prefill AR / RS / AG (p2p_int8_ar_sm75.cu) */
+Sm75Status sm75_ar_quant_fp16_to_int8_g128(
+    const void* in_fp16,
+    void*       out_packed,
+    int64_t     num_elems,
+    Sm75Stream  stream);
+
+Sm75Status sm75_ar_dequant_int8_g128_to_fp16(
+    const void* in_packed,
+    void*       out_fp16,
+    int64_t     num_elems,
+    Sm75Stream  stream);
+
+Sm75Status sm75_p2p_pair_reduce_int8_g128_to_int8_g128(
+    const void* local_a_packed,
+    const void* peer_b_packed,
+    void*       out_packed,
+    int64_t     num_elems,
+    Sm75Stream  stream);
+
+Sm75Status sm75_p2p_pair_reduce_int8_g128_to_fp16(
+    const void* local_a_packed,
+    const void* peer_b_packed,
+    void*       out_fp16,
+    int64_t     num_elems,
+    Sm75Stream  stream);
+
+Sm75Status sm75_p2p_push_reducescatter4_int8_g128(
+    void* const*     peer_stage_ptrs,
+    const void*      local_in_fp16,
+    void*            local_shard_out_fp16,
+    uint32_t* const* peer_signal_ptrs,
+    uint32_t*        local_signal_ptr,
+    uint32_t         step_seq,
+    int32_t          rank,
+    int32_t          world_size,
+    int64_t          total_elems,
+    Sm75Stream       stream);
+
+Sm75Status sm75_p2p_push_allgather4_int8_g128(
+    void* const*     peer_out_ptrs,
+    const void*      local_shard_in_fp16,
+    void*            local_out_fp16,
+    uint32_t* const* peer_signal_ptrs,
+    uint32_t*        local_signal_ptr,
+    uint32_t         step_seq,
+    int32_t          rank,
+    int32_t          world_size,
+    int64_t          shard_elems,
+    Sm75Stream       stream);
+
+/* 18b. Pillar B: QSA10 Pool-2 Page-Local SoA INT8 (132 B/blk) + 130-TOPS IMMA */
+Sm75Status sm75_qsa_compress_store_int8_soa(
+    const void*    raw_k_in,
+    const int64_t* positions,
+    const int64_t* rope_positions,
+    const int32_t* token_to_req,
+    void*          raw_k_ring,
+    const void*    k_ln_weight,
+    const int32_t* comp_block_table,
+    void*          compressed_k_cache,
+    int32_t        num_tokens,
+    int32_t        idx_dim,
+    int32_t        compress_ratio,
+    int32_t        ring_cap,
+    int32_t        page_size,
+    int32_t        comp_table_width,
+    int32_t        rotary_dim,
+    float          rope_theta,
+    float          rms_eps,
+    int32_t        gemma_mode,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_scorer_dp4a_int8_soa(
+    const void*    q_idx,
+    const void*    compressed_k_cache,
+    const int32_t* comp_block_table,
+    const int32_t* token_to_req,
+    const int32_t* visible_blocks,
+    const float*   index_weights,
+    float*         scores_out,
+    int32_t        num_tokens,
+    int32_t        num_reqs,
+    int32_t        decode_query_len,
+    int32_t        idx_heads,
+    int32_t        idx_dim,
+    int32_t        page_size,
+    int32_t        comp_table_width,
+    int32_t        max_comp_blocks,
+    float          scale,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_dequant_pool2_int8_soa_to_fp16(
+    const void*    compressed_k_cache,
+    const int32_t* block_table,
+    void*          out_fp16,
+    int32_t        k_start,
+    int32_t        num_blocks_out,
+    int32_t        num_kv_blocks,
+    int32_t        comp_page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        idx_dim,
+    Sm75Stream     stream);
+
+Sm75Status sm75_qsa_indexer_rev32k_int8_soa_sm75(
+    const void*    q_idx_fp16,
+    const void*    comp_k_cache_int8_soa,
+    const int32_t* block_table,
+    const void*    head_weights_fp32_opt,
+    int32_t*       out_sorted_blocks_i32,
+    void*          workspace,
+    uint64_t       workspace_bytes,
+    int32_t        num_rows,
+    int32_t        row_start_offset,
+    int32_t        seq_start_pos,
+    int32_t        max_vis_blocks,
+    int32_t        comp_page_size,
+    int32_t        max_blocks_per_seq,
+    int32_t        idx_dim,
+    float          scale,
+    Sm75Stream     stream);
+
+/* 18c. Pillar C-1: Fused 130-TOPS HC Stage 2a Down IMMA + SiLU/hc + Group128 Quant */
+Sm75Status sm75_hc_stage2a_down_imma_silu_sm75(
+    const int8_t* x_q_int8,
+    const float*  x_s_fp32,
+    const int8_t* w_down_int8,
+    const float*  w_down_s_fp32,
+    int8_t*       out_down_q_int8,
+    float*        out_down_s_fp32,
+    int32_t       rows,
+    int32_t       bottleneck_dim,
+    int32_t       k_dim,
+    int32_t       hc_count,
+    int32_t       bs_is_humming_layout,
+    Sm75Stream    stream);
 
 #ifdef __cplusplus
 }

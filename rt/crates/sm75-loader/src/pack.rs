@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const SM75PACK_MAGIC: &[u8; 8] = b"SM75PK02";
 pub const SM75PACK_MAGIC_V1: &[u8; 8] = b"SM75PK01";
@@ -26,11 +28,517 @@ pub const SM75PACK_SECTION_ALIGN: usize = 4096;
 pub const SM75PACK_PAYLOAD_ALIGN: usize = 256;
 /// Streaming writer buffer capacity (`8 MiB`).
 pub const SM75PACK_WRITE_BUF_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum contiguous payload slice written between cancellation checks (`4 MiB`) so SIGTERM /
+/// runner drop aborts in-flight `.sm75pack` writes in `< 500 ms`.
+const WRITE_CANCEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Payload checksum streaming read chunk size (`8 MiB`).
 const PAYLOAD_VERIFY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 pub const SM75PACK_FLAG_REPACKED_SM75: u32 = 1 << 0;
 pub const SM75PACK_FLAG_HAS_PAYLOAD_SHA256: u32 = 1 << 1;
+
+/// Known non-optional float metadata keys inside model `.sm75pack` JSON entries that could
+/// historically be written as JSON `null` when a Rust float was `f32::INFINITY` / `NaN`
+/// (e.g. `Qwen4PackQuantSummary::min_sqnr_db` when `sqnr_count == 0` under FP16 defaults).
+pub const KNOWN_PACK_META_FLOAT_KEYS: &[&str] = &[
+    "min_sqnr_db",
+    "sqnr_sum_db",
+    "avg_sqnr_db",
+    "k_scale",
+    "v_scale",
+    "embed_scale2",
+];
+
+/// Deserialize an `f32` accepting JSON `null` (or non-finite values) as `0.0f32`.
+/// Intended for `#[serde(deserialize_with = "sm75_loader::pack::deserialize_f32_or_null")]`.
+pub fn deserialize_f32_or_null<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f32>::deserialize(deserializer)?;
+    Ok(opt.filter(|v| v.is_finite()).unwrap_or(0.0))
+}
+
+/// Deserialize an `f32` accepting legacy JSON `null` (written from `f32::INFINITY`) as `f32::INFINITY`.
+pub fn deserialize_f32_or_null_as_inf<'de, D>(
+    deserializer: D,
+) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f32>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or(f32::INFINITY))
+}
+
+/// Deserialize an `f64` accepting JSON `null` (or non-finite values) as `0.0f64`.
+pub fn deserialize_f64_or_null<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f64>::deserialize(deserializer)?;
+    Ok(opt.filter(|v| v.is_finite()).unwrap_or(0.0))
+}
+
+/// Serde module (`#[serde(with = "sm75_loader::pack::finite_f32")]`) guaranteeing that non-finite
+/// `f32` values (`NaN`, `+Inf`, `-Inf`) serialize as `0.0` (never JSON `null`), and that legacy
+/// JSON `null` values deserialize safely as `0.0f32`.
+pub mod finite_f32 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &f32, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_f32(if val.is_finite() { *val } else { 0.0 })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<f32, D::Error> {
+        super::deserialize_f32_or_null(deserializer)
+    }
+}
+
+/// Serde module (`#[serde(with = "sm75_loader::pack::finite_f64")]`) guaranteeing that non-finite
+/// `f64` values (`NaN`, `+Inf`, `-Inf`) serialize as `0.0` (never JSON `null`), and that legacy
+/// JSON `null` values deserialize safely as `0.0f64`.
+pub mod finite_f64 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_f64(if val.is_finite() { *val } else { 0.0 })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<f64, D::Error> {
+        super::deserialize_f64_or_null(deserializer)
+    }
+}
+
+struct FiniteSerialize<'a, T: ?Sized>(&'a T);
+
+impl<T: Serialize + ?Sized> Serialize for FiniteSerialize<'_, T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(FiniteSerializer(serializer))
+    }
+}
+
+struct FiniteSerializer<S>(S);
+struct FiniteCompound<C>(C);
+
+impl<C: serde::ser::SerializeSeq> serde::ser::SerializeSeq for FiniteCompound<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_element(&FiniteSerialize(value))
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeTuple> serde::ser::SerializeTuple for FiniteCompound<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_element(&FiniteSerialize(value))
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeTupleStruct> serde::ser::SerializeTupleStruct for FiniteCompound<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_field(&FiniteSerialize(value))
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeTupleVariant> serde::ser::SerializeTupleVariant
+    for FiniteCompound<C>
+{
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_field(&FiniteSerialize(value))
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeMap> serde::ser::SerializeMap for FiniteCompound<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(
+        &mut self,
+        key: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_key(&FiniteSerialize(key))
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_value(&FiniteSerialize(value))
+    }
+
+    fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0
+            .serialize_entry(&FiniteSerialize(key), &FiniteSerialize(value))
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeStruct> serde::ser::SerializeStruct for FiniteCompound<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_field(key, &FiniteSerialize(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> std::result::Result<(), Self::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant
+    for FiniteCompound<C>
+{
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.serialize_field(key, &FiniteSerialize(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> std::result::Result<(), Self::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::Serializer> serde::Serializer for FiniteSerializer<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = FiniteCompound<S::SerializeSeq>;
+    type SerializeTuple = FiniteCompound<S::SerializeTuple>;
+    type SerializeTupleStruct = FiniteCompound<S::SerializeTupleStruct>;
+    type SerializeTupleVariant = FiniteCompound<S::SerializeTupleVariant>;
+    type SerializeMap = FiniteCompound<S::SerializeMap>;
+    type SerializeStruct = FiniteCompound<S::SerializeStruct>;
+    type SerializeStructVariant = FiniteCompound<S::SerializeStructVariant>;
+
+    fn serialize_bool(self, v: bool) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_bool(v)
+    }
+
+    fn serialize_i8(self, v: i8) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_i8(v)
+    }
+
+    fn serialize_i16(self, v: i16) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_i16(v)
+    }
+
+    fn serialize_i32(self, v: i32) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_i32(v)
+    }
+
+    fn serialize_i64(self, v: i64) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_i64(v)
+    }
+
+    fn serialize_i128(self, v: i128) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_i128(v)
+    }
+
+    fn serialize_u8(self, v: u8) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_u8(v)
+    }
+
+    fn serialize_u16(self, v: u16) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_u16(v)
+    }
+
+    fn serialize_u32(self, v: u32) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_u32(v)
+    }
+
+    fn serialize_u64(self, v: u64) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_u64(v)
+    }
+
+    fn serialize_u128(self, v: u128) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_u128(v)
+    }
+
+    fn serialize_f32(self, v: f32) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_f32(if v.is_finite() { v } else { 0.0 })
+    }
+
+    fn serialize_f64(self, v: f64) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_f64(if v.is_finite() { v } else { 0.0 })
+    }
+
+    fn serialize_char(self, v: char) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_char(v)
+    }
+
+    fn serialize_str(self, v: &str) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_str(v)
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_bytes(v)
+    }
+
+    fn serialize_none(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_none()
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(
+        self,
+        value: &T,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_some(&FiniteSerialize(value))
+    }
+
+    fn serialize_unit(self) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit()
+    }
+
+    fn serialize_unit_struct(
+        self,
+        name: &'static str,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit_struct(name)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit_variant(name, variant_index, variant)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0
+            .serialize_newtype_struct(name, &FiniteSerialize(value))
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0
+            .serialize_newtype_variant(name, variant_index, variant, &FiniteSerialize(value))
+    }
+
+    fn serialize_seq(
+        self,
+        len: Option<usize>,
+    ) -> std::result::Result<Self::SerializeSeq, Self::Error> {
+        self.0.serialize_seq(len).map(FiniteCompound)
+    }
+
+    fn serialize_tuple(
+        self,
+        len: usize,
+    ) -> std::result::Result<Self::SerializeTuple, Self::Error> {
+        self.0.serialize_tuple(len).map(FiniteCompound)
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> std::result::Result<Self::SerializeTupleStruct, Self::Error> {
+        self.0.serialize_tuple_struct(name, len).map(FiniteCompound)
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> std::result::Result<Self::SerializeTupleVariant, Self::Error> {
+        self.0
+            .serialize_tuple_variant(name, variant_index, variant, len)
+            .map(FiniteCompound)
+    }
+
+    fn serialize_map(
+        self,
+        len: Option<usize>,
+    ) -> std::result::Result<Self::SerializeMap, Self::Error> {
+        self.0.serialize_map(len).map(FiniteCompound)
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> std::result::Result<Self::SerializeStruct, Self::Error> {
+        self.0.serialize_struct(name, len).map(FiniteCompound)
+    }
+
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> std::result::Result<Self::SerializeStructVariant, Self::Error> {
+        self.0
+            .serialize_struct_variant(name, variant_index, variant, len)
+            .map(FiniteCompound)
+    }
+
+    fn collect_str<T: ?Sized + std::fmt::Display>(
+        self,
+        value: &T,
+    ) -> std::result::Result<Self::Ok, Self::Error> {
+        self.0.collect_str(value)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+}
+
+/// Serialize `value` to JSON bytes while substituting any non-finite `f32`/`f64` (`NaN`, `+Inf`,
+/// `-Inf`) with `0.0` so `.sm75pack` metadata NEVER writes JSON `null` for required float fields,
+/// while preserving genuine `Option::None` fields as `null`.
+pub fn serialize_json_finite<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    {
+        let mut ser = serde_json::Serializer::new(&mut buf);
+        value
+            .serialize(FiniteSerializer(&mut ser))
+            .map_err(Sm75Error::from)?;
+    }
+    Ok(buf)
+}
+
+/// Recursively walk a parsed `serde_json::Value` and replace any `Value::Null` under `float_keys`
+/// with finite `0.0`, returning the number of sanitized fields.
+pub fn sanitize_json_nonfinite_keys(value: &mut serde_json::Value, float_keys: &[&str]) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut count = 0usize;
+            for (k, v) in map.iter_mut() {
+                if v.is_null() && float_keys.iter().any(|&fk| fk == k.as_str()) {
+                    *v = serde_json::Value::from(0.0f64);
+                    count += 1;
+                } else {
+                    count += sanitize_json_nonfinite_keys(v, float_keys);
+                }
+            }
+            count
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .map(|item| sanitize_json_nonfinite_keys(item, float_keys))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Sanitize known non-optional pack metadata float keys (`KNOWN_PACK_META_FLOAT_KEYS`) whose
+/// values were historically serialized as JSON `null` from `f32::INFINITY` / `NaN`.
+pub fn sanitize_json_nonfinite(value: &mut serde_json::Value) -> usize {
+    sanitize_json_nonfinite_keys(value, KNOWN_PACK_META_FLOAT_KEYS)
+}
+
+/// Fast-path JSON byte sanitizer: returns `Some(cleaned_bytes)` ONLY when `raw` is valid JSON
+/// containing at least one `null` value under [`KNOWN_PACK_META_FLOAT_KEYS`]; returns `None`
+/// (zero modification) otherwise.
+pub fn sanitize_json_bytes_if_needed(raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.windows(4).any(|w| w == b"null") {
+        return None;
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if sanitize_json_nonfinite(&mut val) == 0 {
+        return None;
+    }
+    serde_json::to_vec(&val).ok()
+}
+
+/// Deserialize JSON pack metadata with automatic recovery from legacy non-finite float `null`s
+/// (e.g. `ignoring .sm75pack with unreadable Qwen4 meta: invalid type: null, expected f32`).
+pub fn deserialize_json_with_null_f32_recovery<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T> {
+    match serde_json::from_slice::<T>(bytes) {
+        Ok(parsed) => Ok(parsed),
+        Err(first_err) => {
+            if let Some(cleaned) = sanitize_json_bytes_if_needed(bytes) {
+                if let Ok(parsed) = serde_json::from_slice::<T>(&cleaned) {
+                    return Ok(parsed);
+                }
+            }
+            Err(Sm75Error::from(first_err))
+        }
+    }
+}
 
 const HEADER_PREFIX_BYTES: usize = 160;
 const MAX_MANIFEST_BYTES: usize = SM75PACK_RESERVED_HEADER_BYTES - SM75PACK_HEADER_BYTES;
@@ -61,6 +569,52 @@ const POSIX_FADV_SEQUENTIAL: std::ffi::c_int = 2;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const POSIX_FADV_DONTNEED: std::ffi::c_int = 4;
+
+/// Advise the OS kernel that `file` will be read sequentially (no-op on non-Linux targets).
+pub fn advise_file_sequential(file: &std::fs::File) {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_SEQUENTIAL);
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = file;
+    }
+}
+
+/// Advise the OS kernel that `file`'s page-cache entries are no longer needed (no-op on non-Linux targets).
+pub fn advise_file_dontneed(file: &std::fs::File) {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = file;
+    }
+}
 
 #[inline]
 fn align_up_u64(v: u64, align: u64) -> Result<u64> {
@@ -232,6 +786,12 @@ pub struct Sm75PackEntry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sm75PackManifest {
     pub entries: Vec<Sm75PackEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision_mode: Option<String>,
 }
 
 impl Sm75PackManifest {
@@ -302,6 +862,10 @@ pub struct StreamingSm75PackWriter {
     seen_names: HashSet<String>,
     payload_cursor: u64,
     payload_hasher: Option<Sha256>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    model_name: Option<String>,
+    arch: Option<String>,
+    precision_mode: Option<String>,
 }
 
 impl StreamingSm75PackWriter {
@@ -339,7 +903,58 @@ impl StreamingSm75PackWriter {
             seen_names: HashSet::new(),
             payload_cursor: 0,
             payload_hasher: None,
+            cancel_flag: None,
+            model_name: None,
+            arch: None,
+            precision_mode: None,
         })
+    }
+
+    /// Attach optional human-readable metadata persisted in the `.sm75pack` JSON manifest
+    /// (`model_name`, `arch`, `precision_mode`) for Console storage governance visibility.
+    pub fn with_manifest_metadata(
+        mut self,
+        model_name: Option<String>,
+        arch: Option<String>,
+        precision_mode: Option<String>,
+    ) -> Self {
+        self.model_name = model_name.filter(|s| !s.trim().is_empty());
+        self.arch = arch.filter(|s| !s.trim().is_empty());
+        self.precision_mode = precision_mode.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Update readable manifest metadata in place.
+    pub fn set_manifest_metadata(
+        &mut self,
+        model_name: Option<String>,
+        arch: Option<String>,
+        precision_mode: Option<String>,
+    ) {
+        self.model_name = model_name.filter(|s| !s.trim().is_empty());
+        self.arch = arch.filter(|s| !s.trim().is_empty());
+        self.precision_mode = precision_mode.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Attach a per-writer cancellation flag checked alongside the process-global
+    /// `.sm75pack` cancellation flag between <= 4 MiB write chunks.
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
+
+    /// Update the per-writer cancellation flag in place.
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        crate::model_pack::is_pack_commit_cancelled()
+            || self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
     }
 
     /// Enable or disable streaming SHA-256 checksumming over the payload region.
@@ -440,15 +1055,31 @@ impl StreamingSm75PackWriter {
 
         let aligned_offset = align_up_u64(self.payload_cursor, SM75PACK_PAYLOAD_ALIGN as u64)?;
         let pad = (aligned_offset - self.payload_cursor) as usize;
+        if self.is_cancelled() {
+            return Err(Sm75Error::Loader(format!(
+                "rank {} .sm75pack write cancelled before tensor '{name}'",
+                self.tp_rank
+            )));
+        }
         self.write_padding_zeros(pad)?;
         self.payload_cursor = aligned_offset;
 
         for part in parts {
-            if !part.is_empty() {
-                self.writer.write_all(part)?;
-                if let Some(ref mut hasher) = self.payload_hasher {
-                    hasher.update(part);
+            let mut off = 0usize;
+            while off < part.len() {
+                if self.is_cancelled() {
+                    return Err(Sm75Error::Loader(format!(
+                        "rank {} .sm75pack write cancelled while streaming tensor '{name}'",
+                        self.tp_rank
+                    )));
                 }
+                let take = (part.len() - off).min(WRITE_CANCEL_CHUNK_BYTES);
+                let chunk = &part[off..off + take];
+                self.writer.write_all(chunk)?;
+                if let Some(ref mut hasher) = self.payload_hasher {
+                    hasher.update(chunk);
+                }
+                off += take;
             }
         }
         self.payload_cursor = self
@@ -480,7 +1111,19 @@ impl StreamingSm75PackWriter {
     /// Flush buffered payload bytes, seek back to offset `0` to write the fixed v2 header
     /// and JSON manifest with SHA-256 checksums, and call `sync_data()`.
     pub fn finish(mut self) -> Result<Sm75PackHeader> {
+        if self.is_cancelled() {
+            return Err(Sm75Error::Loader(format!(
+                "rank {} .sm75pack write cancelled before finish",
+                self.tp_rank
+            )));
+        }
         self.writer.flush()?;
+        if self.is_cancelled() {
+            return Err(Sm75Error::Loader(format!(
+                "rank {} .sm75pack write cancelled before header commit",
+                self.tp_rank
+            )));
+        }
         let mut file = self
             .writer
             .into_inner()
@@ -490,8 +1133,11 @@ impl StreamingSm75PackWriter {
             file.set_len(SM75PACK_RESERVED_HEADER_BYTES as u64)?;
         }
 
-        let manifest_bytes = serde_json::to_vec(&Sm75PackManifest {
+        let manifest_bytes = serialize_json_finite(&Sm75PackManifest {
             entries: self.entries,
+            model_name: self.model_name,
+            arch: self.arch,
+            precision_mode: self.precision_mode,
         })?;
         if manifest_bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Sm75Error::Loader(format!(
@@ -793,7 +1439,9 @@ fn verify_header_checksum_and_expectations(
         }
     }
     if let Some(topo) = expected_topology {
-        if header.tp_size != topo.tp || header.ep_size != topo.ep || header.dcp_size != topo.dcp {
+        // Weight layouts depend strictly on `(tp, ep)`; `dcp_size` is kept in header bytes `[28..32]`
+        // as informational metadata and never invalidates warm packs across `dcp=1 <-> dcp=2`!
+        if header.tp_size != topo.tp || header.ep_size != topo.ep {
             return Err(Sm75Error::Loader(format!(
                 ".sm75pack topology mismatch: cache=(rank={}, tp={}, ep={}, dcp={}) vs runtime=(tp={}, ep={}, dcp={})",
                 header.tp_rank,
@@ -1301,5 +1949,88 @@ impl Sm75PackReader {
     /// Drop page-cache pages for the entire payload region (best-effort kernel hint).
     pub fn advise_dontneed_payload(&self) {
         self.advise_dontneed_range(self.header.payload_offset, self.header.payload_len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct SampleQuantSummary {
+        #[serde(with = "finite_f32")]
+        min_sqnr_db: f32,
+        #[serde(with = "finite_f64")]
+        sqnr_sum_db: f64,
+        #[serde(deserialize_with = "deserialize_f32_or_null")]
+        aux_scale: f32,
+        #[serde(deserialize_with = "deserialize_f32_or_null_as_inf")]
+        sentinel_inf: f32,
+        opt_note: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct PlainQwen4MetaLike {
+        min_sqnr_db: f32,
+        sqnr_sum_db: f64,
+        k_scale: f32,
+        opt_label: Option<String>,
+    }
+
+    #[test]
+    fn finite_float_serde_and_json_sanitizer_eliminate_null_f32_errors() {
+        // 1. finite_f32 / finite_f64 modules never emit null for NaN / +/-Inf.
+        let sample = SampleQuantSummary {
+            min_sqnr_db: f32::INFINITY,
+            sqnr_sum_db: f64::NAN,
+            aux_scale: 1.25,
+            sentinel_inf: 42.0,
+            opt_note: None,
+        };
+        let encoded = serde_json::to_string(&sample).unwrap();
+        assert!(encoded.contains("\"min_sqnr_db\":0.0"));
+        assert!(encoded.contains("\"sqnr_sum_db\":0.0"));
+        assert!(encoded.contains("\"opt_note\":null"));
+        let decoded: SampleQuantSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.min_sqnr_db, 0.0);
+        assert_eq!(decoded.sqnr_sum_db, 0.0);
+        assert_eq!(decoded.aux_scale, 1.25);
+        assert_eq!(decoded.opt_note, None);
+
+        // 2. Deserializing legacy null values succeeds cleanly without `invalid type: null, expected f32`.
+        let legacy = r#"{"min_sqnr_db":null,"sqnr_sum_db":null,"aux_scale":null,"sentinel_inf":null,"opt_note":null}"#;
+        let from_legacy: SampleQuantSummary = serde_json::from_str(legacy).unwrap();
+        assert_eq!(from_legacy.min_sqnr_db, 0.0);
+        assert_eq!(from_legacy.sqnr_sum_db, 0.0);
+        assert_eq!(from_legacy.aux_scale, 0.0);
+        assert!(from_legacy.sentinel_inf.is_infinite() && from_legacy.sentinel_inf.is_sign_positive());
+
+        // 3. `serialize_json_finite` protects even plain structs without custom serde attributes
+        //    while preserving genuine Option::None as JSON null.
+        let plain = PlainQwen4MetaLike {
+            min_sqnr_db: f32::INFINITY,
+            sqnr_sum_db: f64::NEG_INFINITY,
+            k_scale: f32::NAN,
+            opt_label: None,
+        };
+        let raw_finite = serialize_json_finite(&plain).unwrap();
+        let parsed: PlainQwen4MetaLike = serde_json::from_slice(&raw_finite).unwrap();
+        assert_eq!(parsed.min_sqnr_db, 0.0);
+        assert_eq!(parsed.sqnr_sum_db, 0.0);
+        assert_eq!(parsed.k_scale, 0.0);
+        assert_eq!(parsed.opt_label, None);
+
+        // 4. `deserialize_json_with_null_f32_recovery` recovers legacy packs written with null floats.
+        let legacy_plain = br#"{"min_sqnr_db":null,"sqnr_sum_db":12.5,"k_scale":null,"opt_label":null}"#;
+        assert!(serde_json::from_slice::<PlainQwen4MetaLike>(legacy_plain).is_err());
+        let recovered: PlainQwen4MetaLike =
+            deserialize_json_with_null_f32_recovery(legacy_plain).unwrap();
+        assert_eq!(recovered.min_sqnr_db, 0.0);
+        assert_eq!(recovered.sqnr_sum_db, 12.5);
+        assert_eq!(recovered.k_scale, 0.0);
+        assert_eq!(recovered.opt_label, None);
+
+        // 5. `sanitize_json_bytes_if_needed` leaves clean JSON untouched (returns None).
+        assert!(sanitize_json_bytes_if_needed(br#"{"schema":1,"opt_label":null}"#).is_none());
     }
 }

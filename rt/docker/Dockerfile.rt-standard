@@ -1,29 +1,42 @@
 # syntax=docker/dockerfile:1.7
-# VLLM-SM75-RT v0.2.1 Standard Image (Target ~1.15 GB <= 1.40 GB)
-# ZERO Python, ZERO PyTorch, ZERO vLLM — sm75-rt binary + AOT SM75 CUDA kernels + CUDA 13.2.1 runtime libs + libnccl2 + nvidia-pstated + offline ffmpeg/ffprobe.
+# VLLM-SM75-RT v0.2.2 Standard Image (Target ~1.15 GB <= 1.40 GB)
+# 100% public, self-contained build from official nvidia/cuda + rust:1.89.0 + ubuntu:24.04.
+# Final runtime has ZERO Python, ZERO PyTorch, ZERO vLLM — only sm75-rt + sm75-console +
+# AOT SM75 CUDA kernels + minimal CUDA runtime libs + libnccl2 + nvidia-pstated + offline ffmpeg/ffprobe
+# + /opt/sm75/build-manifest.json reproducibility metadata.
 #
-# Build context MUST be the repository root:
-#   docker build -f rt/docker/Dockerfile.rt-standard -t vllm-sm75-rt:v0.2.1-standard .
+# Public self-contained build (context MUST be the repository root):
+#   # CUDA 12.4 (Default, NVIDIA Driver >= 550):
+#   docker build -f rt/docker/Dockerfile.rt-standard -t vllm-sm75-rt:v0.2.2-standard .
+#   # CUDA 13.0 (NVIDIA Driver >= 580):
+#   docker build -f rt/docker/Dockerfile.rt-standard \
+#     --build-arg AOT_BASE_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04 \
+#     --build-arg VERSION_TAG=v0.2.2-cu13-standard \
+#     -t vllm-sm75-rt:v0.2.2-cu13-standard .
 #
-# Fast offline Rust (e.g. sm75-rt-dev:latest w/ rustc 1.100.1+ for llguidance 1.11 and optional /cargo-home) + single-model Humming build example:
+# Optional fast local cache override (reuses pre-warmed CUDA/Humming/Rust layers):
 #   docker build -f rt/docker/Dockerfile.rt-standard \
 #     --build-arg AOT_BASE_IMAGE=vllm-sm75:v0.1.8 \
 #     --build-arg RUST_BASE_IMAGE=sm75-rt-dev:latest \
 #     --build-arg CARGO_FLAGS=--offline \
-#     --build-arg HUMMING_PROFILES=qwen4_nvfp4 \
-#     -t vllm-sm75-rt:v0.2.1-standard .
+#     -t vllm-sm75-rt:v0.2.2-standard .
 #
-# Optional persistent .sm75pack v2 warm-start cache volume at runtime:
+# Optional persistent .sm75pack v3 warm-start cache volume at runtime:
 #   -v /host/sm75-pack:/var/cache/sm75-pack
 
-ARG AOT_BASE_IMAGE=vllm-sm75:v0.1.8
-ARG RUST_BASE_IMAGE=rust:1.87-slim-bookworm
+ARG AOT_BASE_IMAGE=nvidia/cuda:12.4.1-devel-ubuntu22.04
+ARG RUST_BASE_IMAGE=rust:1.89.0-slim-bookworm
 ARG CUDA_RUNTIME_IMAGE=ubuntu:24.04
-ARG VERSION_TAG=v0.2.1-standard
-ARG SM75_RT_RELEASE_VERSION=0.2.1
+ARG VERSION_TAG=v0.2.2-standard
+ARG SM75_RT_RELEASE_VERSION=0.2.2
+ARG HUMMING_VERSION=0.1.20
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
+ARG PYTORCH_CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
 ARG MAX_JOBS=8
 ARG CARGO_FLAGS=
 ARG CARGO_HOME_DIR=
+ARG CARGO_REGISTRY_MIRROR=""
 ARG HUMMING_PROFILES=
 ARG HUMMING_PROFILE=
 ARG HUMMING_MODELS=all
@@ -34,10 +47,15 @@ ARG PSTATE_URL=https://github.com/sasha0552/nvidia-pstated/releases/download/${P
 
 # =============================================================================
 # Stage 1: AOT CUDA SM75 Kernel Builder (bare nvcc, ZERO PyTorch/Python linkage)
+# Default base is public official nvidia/cuda:12.4.1-devel-ubuntu22.04 (overridable).
 # =============================================================================
 FROM ${AOT_BASE_IMAGE} AS aot-builder
 USER root
 ARG AOT_BASE_IMAGE
+ARG HUMMING_VERSION
+ARG APT_MIRROR
+ARG PIP_INDEX_URL
+ARG PYTORCH_CPU_INDEX_URL
 ARG MAX_JOBS
 ARG HUMMING_PROFILES
 ARG HUMMING_PROFILE
@@ -48,17 +66,100 @@ ARG PSTATE_URL
 
 WORKDIR /build
 
-# Stage bundled libnccl.so.2 and offline-safe nvidia-pstated before copying CUDA sources
-# so kernel rebuilds reuse this cached layer and fail fast if libnccl.so.2 is absent.
+# Ensure public base image has python3/venv, pinned humming-kernels==0.1.20 (with CPU-only PyTorch),
+# CUDA-major-matched libnccl2, ffmpeg, curl. Pre-warmed local overrides skip apt/pip cleanly.
 RUN set -eux; \
-    mkdir -p /build/out /build/humming-aot; \
+    mkdir -p /build/out /build/out/cuda-libs /build/humming-aot; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    # Derive CUDA_LIB_MAJOR directly from active nvcc FIRST so libnccl2 and bundled runtime
+    # libraries ALWAYS match the exact CUDA major SONAME linked by `nvcc -cudart shared`.
+    CUDA_LIB_MAJOR="$(nvcc --version | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | head -n 1)"; \
+    if [ -z "${CUDA_LIB_MAJOR}" ]; then \
+      for maj in 12 13; do \
+        if [ -e "/usr/local/cuda/lib64/libcudart.so.${maj}" ]; then \
+          CUDA_LIB_MAJOR="${maj}"; \
+          break; \
+        fi; \
+      done; \
+    fi; \
+    if [ -z "${CUDA_LIB_MAJOR}" ]; then \
+      echo "ERROR: could not determine CUDA_LIB_MAJOR from nvcc in ${AOT_BASE_IMAGE}" >&2; \
+      exit 1; \
+    fi; \
+    printf '%s\n' "${CUDA_LIB_MAJOR}" > /build/out/cuda_lib_major.txt; \
+    echo "[AOT] Active nvcc CUDA_LIB_MAJOR=${CUDA_LIB_MAJOR}"; \
+    NEED_APT=0; \
+    NEED_NCCL=0; \
+    NEED_VENV=0; \
+    for cmd in python3 curl ffmpeg ffprobe; do \
+      if ! command -v "${cmd}" >/dev/null 2>&1; then NEED_APT=1; fi; \
+    done; \
+    if ! python3 -c "import humming" >/dev/null 2>&1; then \
+      NEED_VENV=1; \
+      if ! python3 -c "import ensurepip, venv" >/dev/null 2>&1; then NEED_APT=1; fi; \
+    fi; \
+    if ! find /usr -maxdepth 6 \( -type f -o -type l \) -name 'libnccl.so.2*' 2>/dev/null | grep -q .; then \
+      NEED_APT=1; \
+      NEED_NCCL=1; \
+    fi; \
+    if [ "${NEED_APT}" = "1" ]; then \
+      if [ -n "${APT_MIRROR}" ]; then \
+        MIRROR_HOST="${APT_MIRROR#http://}"; MIRROR_HOST="${MIRROR_HOST#https://}"; MIRROR_HOST="${MIRROR_HOST%%/*}"; \
+        for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+          if [ -f "$f" ]; then sed -i -E "s#(archive|security)\.ubuntu\.com#${MIRROR_HOST}#g" "$f"; fi; \
+        done; \
+      fi; \
+      apt-get update; \
+      NCCL_SPEC=""; \
+      if [ "${NEED_NCCL}" = "1" ]; then \
+        # Pin libnccl2 to matching +cuda${CUDA_LIB_MAJOR}. release (prevents pulling +cuda13.0 on CUDA 12.4)
+        # and omit unused libnccl-dev (~250 MB; sm75-cuda loads libnccl.so.2 via dlopen).
+        NCCL_VER="$(apt-cache madison libnccl2 2>/dev/null | awk -v maj="${CUDA_LIB_MAJOR}" 'index($3, "+cuda" maj ".") > 0 {print $3; exit}' || true)"; \
+        if [ -n "${NCCL_VER}" ]; then \
+          NCCL_SPEC="libnccl2=${NCCL_VER}"; \
+        else \
+          NCCL_SPEC="libnccl2"; \
+        fi; \
+        echo "[AOT] Installing NCCL package: ${NCCL_SPEC}"; \
+      fi; \
+      VENV_PKG=""; \
+      if [ "${NEED_VENV}" = "1" ]; then \
+        VENV_PKG="python3-venv"; \
+      fi; \
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl python3 ${VENV_PKG} ffmpeg ${NCCL_SPEC}; \
+      apt-get clean; \
+      rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    AOT_PYTHON="python3"; \
+    if ! python3 -c "import humming" >/dev/null 2>&1; then \
+      # Isolated Stage-1-only venv (/opt/aot-venv) works cleanly on both Ubuntu 22.04 (py3.10)
+      # and Ubuntu 24.04 (py3.12 PEP 668 EXTERNALLY-MANAGED); Stage 4 final stays Python-free.
+      python3 -m venv /opt/aot-venv; \
+      AOT_PYTHON="/opt/aot-venv/bin/python"; \
+      PIP_ARGS=""; \
+      if [ -n "${PIP_INDEX_URL}" ]; then \
+        PIP_ARGS="-i ${PIP_INDEX_URL}"; \
+      fi; \
+      "${AOT_PYTHON}" -m pip install --no-cache-dir --upgrade ${PIP_ARGS} pip; \
+      # Pre-install CPU-only PyTorch so `humming-kernels==0.1.20` (offline CPU AOT codegen)
+      # never pulls ~3.5 GB of GPU CUDA/NCCL wheels or pollutes system libcudart/libnccl.
+      if [ -n "${PIP_INDEX_URL}" ]; then \
+        "${AOT_PYTHON}" -m pip install --no-cache-dir --index-url "${PYTORCH_CPU_INDEX_URL}" --extra-index-url "${PIP_INDEX_URL}" "torch>=2.7,<2.11"; \
+      else \
+        "${AOT_PYTHON}" -m pip install --no-cache-dir --index-url "${PYTORCH_CPU_INDEX_URL}" "torch>=2.7,<2.11"; \
+      fi; \
+      "${AOT_PYTHON}" -m pip install --no-cache-dir ${PIP_ARGS} packaging "humming-kernels==${HUMMING_VERSION}"; \
+    fi; \
+    "${AOT_PYTHON}" -c "import humming; print(getattr(humming, '__version__', '${HUMMING_VERSION}'))" > /build/out/humming_version.txt; \
+    nvcc --version | tail -n 1 > /build/out/nvcc_version.txt; \
     NCCL_SO=""; \
     for cand in \
-      /usr/local/lib/python*/dist-packages/nvidia/nccl/lib/libnccl.so.2 \
-      /usr/local/lib/python*/site-packages/nvidia/nccl/lib/libnccl.so.2 \
       /usr/lib/x86_64-linux-gnu/libnccl.so.2 \
       /usr/local/cuda/lib64/libnccl.so.2 \
-      /usr/local/lib/libnccl.so.2; do \
+      /usr/local/lib/libnccl.so.2 \
+      /usr/local/lib/python*/dist-packages/nvidia/nccl/lib/libnccl.so.2 \
+      /usr/local/lib/python*/site-packages/nvidia/nccl/lib/libnccl.so.2; do \
       if [ -f "${cand}" ]; then \
         NCCL_SO="${cand}"; \
         break; \
@@ -79,11 +180,18 @@ RUN set -eux; \
     echo "[AOT] Bundling libnccl.so.2 from ${NCCL_SO} (-> ${NCCL_REAL})"; \
     install -m 0755 "${NCCL_REAL}" /build/out/libnccl.so.2; \
     ! ldd /build/out/libnccl.so.2 | grep -iE 'libtorch|libc10|libpython|libaten'; \
-    # Bundle minimal CUDA 13.2.1 runtime libraries (libcudart, libcublas, libcublasLt) directly
-    # from AOT_BASE_IMAGE so Stage 4 needs only ubuntu:24.04 (~0.9 GB final image, zero CUDA bloat).
-    for libname in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do \
-      SRC="/usr/local/cuda/lib64/${libname}"; \
-      if [ ! -e "${SRC}" ]; then \
+    for stem in libcudart libcublas libcublasLt; do \
+      libname="${stem}.so.${CUDA_LIB_MAJOR}"; \
+      SRC=""; \
+      for cand in \
+        "/usr/local/cuda/lib64/${libname}" \
+        "/usr/lib/x86_64-linux-gnu/${libname}"; do \
+        if [ -e "${cand}" ]; then \
+          SRC="${cand}"; \
+          break; \
+        fi; \
+      done; \
+      if [ -z "${SRC}" ]; then \
         SRC="$(find /usr/local/cuda /usr/lib -name "${libname}*" 2>/dev/null | sort | head -n 1 || true)"; \
       fi; \
       REAL="$(readlink -f "${SRC}")"; \
@@ -92,7 +200,7 @@ RUN set -eux; \
         exit 1; \
       fi; \
       echo "[AOT] Bundling ${libname} from ${REAL}"; \
-      install -m 0755 "${REAL}" "/build/out/${libname}"; \
+      install -m 0755 "${REAL}" "/build/out/cuda-libs/${libname}"; \
     done; \
     GOMP_REAL="$(readlink -f /usr/lib/x86_64-linux-gnu/libgomp.so.1)"; \
     install -m 0755 "${GOMP_REAL}" /build/out/libgomp.so.1; \
@@ -119,7 +227,11 @@ COPY rt/scripts/audit_lmem_sm75.sh /build/rt/scripts/audit_lmem_sm75.sh
 COPY rt/tests/tier0_gate.py /build/rt/tests/tier0_gate.py
 
 RUN set -eux; \
-    python3 -B /build/rt/csrc/build_aot.py \
+    AOT_PYTHON="python3"; \
+    if [ -x /opt/aot-venv/bin/python ]; then \
+      AOT_PYTHON="/opt/aot-venv/bin/python"; \
+    fi; \
+    "${AOT_PYTHON}" -B /build/rt/csrc/build_aot.py \
       --out /build/out/libvllm_sm75_aot.so \
       --jobs "${MAX_JOBS}" \
       --json-report /build/out/vllm_sm75_aot_report.json; \
@@ -129,7 +241,7 @@ RUN set -eux; \
     else \
       set -- --models "${HUMMING_MODELS}" --dtypes "${HUMMING_DTYPES}"; \
     fi; \
-    python3 -B /build/rt/csrc/codegen_humming_aot.py \
+    "${AOT_PYTHON}" -B /build/rt/csrc/codegen_humming_aot.py \
       --out-dir /build/humming-aot \
       "$@" \
       --build \
@@ -137,35 +249,42 @@ RUN set -eux; \
       --jobs "${MAX_JOBS}"; \
     install -m 0755 /build/humming-aot/libhumming_sm75_aot.so /build/out/libhumming_sm75_aot.so; \
     install -m 0644 /build/humming-aot/humming_aot_manifest.json /build/out/humming_aot_manifest.json; \
-    # Explicit v0.3.0 SM75 LMEM/STACK zero-spill audit on both AOT libraries
     chmod 0755 /build/rt/scripts/audit_lmem_sm75.sh; \
     bash /build/rt/scripts/audit_lmem_sm75.sh --max-lmem 0 --max-stack 0 /build/out/libvllm_sm75_aot.so; \
     bash /build/rt/scripts/audit_lmem_sm75.sh --max-lmem 0 --max-stack 96 /build/out/libhumming_sm75_aot.so; \
-    python3 -B /build/rt/tests/tier0_gate.py \
+    HUMMING_FLOOR_ARGS=""; \
+    if [ -n "${EFFECTIVE_PROFILES}" ] || [ "${HUMMING_MODELS}" != "all" ] || [ "${HUMMING_DTYPES}" != "all" ]; then \
+      HUMMING_FLOOR_ARGS="--humming-min-nvfp4 0 --humming-min-fp8 0 --humming-min-int8 0"; \
+    fi; \
+    "${AOT_PYTHON}" -B /build/rt/tests/tier0_gate.py \
       --strict \
       --aot-so /build/out/libvllm_sm75_aot.so \
       --humming-so /build/out/libhumming_sm75_aot.so \
+      --humming-manifest /build/out/humming_aot_manifest.json \
+      ${HUMMING_FLOOR_ARGS} \
       --skip-hygiene \
       --json-report /build/out/tier0_aot_audit.json
 
 # =============================================================================
-# Stage 2: Rust `sm75-rt` Release Builder
-# Works with `rust:1.87-slim-bookworm` and pre-warmed `sm75-rt-dev:latest`
-# (rustc 1.100.1+ supporting llguidance 1.11, optional pre-packaged /cargo-home).
+# Stage 2: Rust `sm75-rt` + `sm75-console` Release Builder
+# Pinned to rust:1.89.0-slim-bookworm matching rt/rust-toolchain.toml (supports
+# avx512f stabilization in sm75-cuda and llguidance 1.11). Fail-closed --locked
+# against committed rt/Cargo.lock.
 # =============================================================================
 FROM ${RUST_BASE_IMAGE} AS rust-builder
 USER root
 ARG MAX_JOBS
 ARG CARGO_FLAGS
 ARG CARGO_HOME_DIR
-ARG SM75_RT_RELEASE_VERSION=0.2.1
+ARG CARGO_REGISTRY_MIRROR
+ARG SM75_RT_RELEASE_VERSION=0.2.2
 
 ENV PATH="/root/.cargo/bin:/usr/local/cargo/bin:${PATH}" \
     SM75_RT_RELEASE_VERSION=${SM75_RT_RELEASE_VERSION}
 
 WORKDIR /build/rt
 
-COPY rt/Cargo.toml rt/Cargo.loc[k] /build/rt/
+COPY rt/rust-toolchain.toml rt/Cargo.toml rt/Cargo.lock /build/rt/
 COPY rt/crates/ /build/rt/crates/
 
 RUN set -eux; \
@@ -174,26 +293,182 @@ RUN set -eux; \
     elif [ -d /cargo-home/registry ] || [ -d /cargo-home/git ] || [ -f /cargo-home/config.toml ] || [ -f /cargo-home/config ]; then \
       export CARGO_HOME=/cargo-home; \
     fi; \
-    echo "[RUST] CARGO_HOME=${CARGO_HOME:-<default>} CARGO_FLAGS=${CARGO_FLAGS:-<none>}"; \
-    cargo --version; \
-    rustc --version; \
-    cargo build --release -j "${MAX_JOBS}" ${CARGO_FLAGS} --bin sm75-rt; \
+    if [ -n "${CARGO_REGISTRY_MIRROR}" ]; then \
+      # Cargo 1.89 ignores CARGO_SOURCE_* env vars for TOML [source.*] tables; write project .cargo/config.toml.
+      mkdir -p /build/rt/.cargo; \
+      printf '[registries.crates-io]\nprotocol = "sparse"\n\n[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' "${CARGO_REGISTRY_MIRROR}" > /build/rt/.cargo/config.toml; \
+      echo "[RUST] Configured Cargo crates.io mirror via /build/rt/.cargo/config.toml"; \
+    fi; \
+    LOCK_FLAG="--locked"; \
+    case " ${CARGO_FLAGS} " in \
+      *" --locked "*) LOCK_FLAG="" ;; \
+    esac; \
+    echo "[RUST] CARGO_HOME=${CARGO_HOME:-<default>} CARGO_FLAGS=${CARGO_FLAGS:-<none>} LOCK_FLAG=${LOCK_FLAG:-<in CARGO_FLAGS>}"; \
     mkdir -p /build/out; \
-    install -m 0755 /build/rt/target/release/sm75-rt /build/out/sm75-rt
+    cargo --version | tee /build/out/cargo_version.txt; \
+    rustc --version | tee /build/out/rustc_version.txt; \
+    cargo build --release -j "${MAX_JOBS}" ${LOCK_FLAG} ${CARGO_FLAGS} --bin sm75-rt --bin sm75-console; \
+    install -m 0755 /build/rt/target/release/sm75-rt /build/out/sm75-rt; \
+    install -m 0755 /build/rt/target/release/sm75-console /build/out/sm75-console
 
 # =============================================================================
-# Stage 3: Build-Time Tier 0 18-Profile & Binary Gate Verification
+# Stage 3: Build-Time Tier 0 Verification & /opt/sm75/build-manifest.json
+# Runs on ${CUDA_RUNTIME_IMAGE} (ubuntu:24.04, glibc 2.39) so BOTH cuobjdump
+# (from aot-builder, glibc <= 2.39) AND sm75-rt (from rust-builder, glibc 2.36)
+# execute cleanly without any glibc version inversion.
 # =============================================================================
-FROM aot-builder AS tier0-verify
-COPY --from=rust-builder /build/out/sm75-rt /build/out/sm75-rt
+FROM ${CUDA_RUNTIME_IMAGE} AS tier0-verify
+USER root
+ARG AOT_BASE_IMAGE
+ARG RUST_BASE_IMAGE
+ARG APT_MIRROR
+ARG VERSION_TAG
+ARG SM75_RT_RELEASE_VERSION
+ARG HUMMING_PROFILES
+ARG HUMMING_PROFILE
+ARG HUMMING_MODELS
+ARG HUMMING_DTYPES
+WORKDIR /build
 RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    if [ -n "${APT_MIRROR}" ]; then \
+      MIRROR_HOST="${APT_MIRROR#http://}"; MIRROR_HOST="${MIRROR_HOST#https://}"; MIRROR_HOST="${MIRROR_HOST%%/*}"; \
+      for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i -E "s#(archive|security)\.ubuntu\.com#${MIRROR_HOST}#g" "$f"; fi; \
+      done; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends python3-minimal python3 binutils; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=aot-builder /usr/local/cuda/bin/cuobjdump /usr/local/bin/cuobjdump
+COPY --from=aot-builder /build/out/ /build/out/
+COPY --from=aot-builder /build/out/cuda-libs/ /usr/local/lib/
+COPY --from=aot-builder /build/out/libgomp.so.1 /usr/local/lib/libgomp.so.1
+COPY --from=aot-builder /build/out/libnccl.so.2 /usr/local/lib/libnccl.so.2
+COPY --from=aot-builder /build/rt/tests/tier0_gate.py /build/rt/tests/tier0_gate.py
+COPY --from=aot-builder /build/rt/csrc/include/sm75_aot.h /build/rt/csrc/include/sm75_aot.h
+COPY --from=aot-builder /build/rt/csrc/build_aot.py /build/rt/csrc/build_aot.py
+COPY --from=aot-builder /build/rt/csrc/codegen_humming_aot.py /build/rt/csrc/codegen_humming_aot.py
+COPY --from=rust-builder /build/rt/crates/sm75-aot-sys/src/types.rs /build/rt/crates/sm75-aot-sys/src/types.rs
+COPY --from=rust-builder /build/rt/crates/sm75-core/src/metrics.rs /build/rt/crates/sm75-core/src/metrics.rs
+COPY --from=rust-builder /build/rt/crates/sm75-loader/src/cache.rs /build/rt/crates/sm75-loader/src/cache.rs
+COPY --from=rust-builder /build/rt/crates/sm75-scheduler/src/scheduler.rs /build/rt/crates/sm75-scheduler/src/scheduler.rs
+COPY --from=rust-builder /build/rt/crates/sm75-server/src/routes.rs /build/rt/crates/sm75-server/src/routes.rs
+COPY --from=rust-builder /build/out/sm75-rt /build/out/sm75-rt
+COPY --from=rust-builder /build/out/sm75-console /build/out/sm75-console
+COPY --from=rust-builder /build/out/rustc_version.txt /build/out/rustc_version.txt
+COPY --from=rust-builder /build/out/cargo_version.txt /build/out/cargo_version.txt
+RUN set -eux; \
+    printf '%s\n' '/usr/local/lib' > /etc/ld.so.conf.d/sm75-rt.conf; \
+    ldconfig; \
+    EFFECTIVE_PROFILES="${HUMMING_PROFILES:-${HUMMING_PROFILE}}"; \
+    HUMMING_FLOOR_ARGS=""; \
+    if [ -n "${EFFECTIVE_PROFILES}" ] || [ "${HUMMING_MODELS}" != "all" ] || [ "${HUMMING_DTYPES}" != "all" ]; then \
+      HUMMING_FLOOR_ARGS="--humming-min-nvfp4 0 --humming-min-fp8 0 --humming-min-int8 0"; \
+    fi; \
     python3 -B /build/rt/tests/tier0_gate.py \
       --strict \
       --aot-so /build/out/libvllm_sm75_aot.so \
       --humming-so /build/out/libhumming_sm75_aot.so \
+      --humming-manifest /build/out/humming_aot_manifest.json \
+      ${HUMMING_FLOOR_ARGS} \
       --sm75-rt-bin /build/out/sm75-rt \
       --skip-hygiene \
-      --json-report /build/out/tier0_final_gate.json
+      --json-report /build/out/tier0_final_gate.json; \
+    python3 -B /build/rt/tests/tier0_gate.py \
+      --contracts-v022-only \
+      --rt-root /build/rt \
+      --json-report /build/out/tier0_beta12_contracts.json; \
+    python3 -B - <<'PY'
+import hashlib, json, os, pathlib
+
+out = pathlib.Path("/build/out")
+
+def read_text(p: pathlib.Path) -> str:
+    return p.read_text("utf-8").strip() if p.is_file() else ""
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def count_kernels(manifest_path: pathlib.Path) -> int:
+    if not manifest_path.is_file():
+        return 0
+    data = json.loads(manifest_path.read_text("utf-8"))
+    if isinstance(data, dict):
+        audit = data.get("audit")
+        if isinstance(audit, dict) and isinstance(audit.get("kernel_count"), int):
+            return audit["kernel_count"]
+        for key in ("kernel_count", "generated_count", "total_kernels", "num_kernels", "count"):
+            if isinstance(data.get(key), int):
+                return data[key]
+        for key in ("kernels", "generated", "shapes", "entries", "symbols", "units"):
+            if isinstance(data.get(key), list):
+                return len(data[key])
+    elif isinstance(data, list):
+        return len(data)
+    return 0
+
+vllm_aot_count = count_kernels(out / "vllm_sm75_aot_report.json")
+humming_aot_count = count_kernels(out / "humming_aot_manifest.json")
+humming_breakdown = {"nvfp4": 0, "fp8": 0, "int8_g128": 0, "skipped": 0}
+humming_manifest_path = out / "humming_aot_manifest.json"
+if humming_manifest_path.is_file():
+    hm = json.loads(humming_manifest_path.read_text("utf-8"))
+    if isinstance(hm, dict):
+        for entry in hm.get("generated") or []:
+            if not isinstance(entry, dict):
+                continue
+            wd = str(entry.get("weight_dtype", "")).upper()
+            if wd == "NVFP4_E2M1":
+                humming_breakdown["nvfp4"] += 1
+            elif wd == "FP8_E4M3":
+                humming_breakdown["fp8"] += 1
+            elif wd == "INT8_G128":
+                humming_breakdown["int8_g128"] += 1
+        sc = hm.get("skipped_count")
+        humming_breakdown["skipped"] = sc if isinstance(sc, int) else len(hm.get("skipped") or [])
+
+artifacts = [
+    "sm75-rt",
+    "sm75-console",
+    "libvllm_sm75_aot.so",
+    "libhumming_sm75_aot.so",
+    "vllm_sm75_aot_report.json",
+    "humming_aot_manifest.json",
+]
+sha_map = {}
+for name in artifacts:
+    p = out / name
+    if p.is_file():
+        sha_map[name] = sha256_file(p)
+
+manifest = {
+    "schema_version": 1,
+    "version": os.environ.get("SM75_RT_RELEASE_VERSION", "0.2.2"),
+    "version_tag": os.environ.get("VERSION_TAG", "v0.2.2-standard"),
+    "aot_base_image": os.environ.get("AOT_BASE_IMAGE", ""),
+    "rust_base_image": os.environ.get("RUST_BASE_IMAGE", ""),
+    "rustc_version": read_text(out / "rustc_version.txt"),
+    "cargo_version": read_text(out / "cargo_version.txt"),
+    "nvcc_version": read_text(out / "nvcc_version.txt"),
+    "cuda_lib_major": read_text(out / "cuda_lib_major.txt"),
+    "humming_version": read_text(out / "humming_version.txt"),
+    "aot_kernel_counts": {
+        "vllm_sm75_aot": vllm_aot_count,
+        "humming_sm75_aot": humming_aot_count,
+        "humming_breakdown": humming_breakdown,
+        "total": vllm_aot_count + humming_aot_count,
+    },
+    "sha256": sha_map,
+}
+(out / "build-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", "utf-8")
+print("[MANIFEST]", json.dumps(manifest, sort_keys=True))
+PY
 
 # =============================================================================
 # Stage 3b: Offline Zero-APT ffmpeg + ffprobe Bundle (from AOT_BASE_IMAGE)
@@ -235,143 +510,37 @@ COPY --from=aot-builder /build/out/libgomp.so.1 /usr/local/lib/libgomp.so.1
 COPY --from=aot-builder /build/out/ssl/ /etc/ssl/certs/
 COPY --from=ffmpeg-pack /out/ffmpeg /opt/sm75-ffmpeg
 
-# Copy ONLY verified sm75-rt binary, AOT CUDA .so libraries, minimal CUDA 13.2.1 runtime libs, libnccl.so.2, nvidia-pstated, manifests, and pure-bash pstate hook
+# Copy ONLY verified sm75-rt + sm75-console binaries, AOT CUDA .so libraries, minimal CUDA runtime libs,
+# libnccl.so.2, nvidia-pstated, reproducibility build-manifest.json, and pure-bash T10-gated pstate entrypoint.
 COPY --from=rust-builder /build/out/sm75-rt /usr/local/bin/sm75-rt
+COPY --from=rust-builder /build/out/sm75-console /usr/local/bin/sm75-console
 COPY --from=aot-builder /build/out/nvidia-pstated /usr/local/bin/nvidia-pstated
 COPY --from=aot-builder /usr/local/cuda/bin/cuobjdump /usr/local/bin/cuobjdump
 COPY --from=aot-builder /build/out/libvllm_sm75_aot.so /usr/local/lib/libvllm_sm75_aot.so
 COPY --from=aot-builder /build/out/libhumming_sm75_aot.so /usr/local/lib/libhumming_sm75_aot.so
 COPY --from=aot-builder /build/out/libnccl.so.2 /usr/local/lib/libnccl.so.2
-COPY --from=aot-builder /build/out/libcudart.so.13 /usr/local/lib/libcudart.so.13
-COPY --from=aot-builder /build/out/libcublas.so.13 /usr/local/lib/libcublas.so.13
-COPY --from=aot-builder /build/out/libcublasLt.so.13 /usr/local/lib/libcublasLt.so.13
+COPY --from=aot-builder /build/out/cuda-libs/ /usr/local/lib/
+COPY --from=aot-builder /build/out/cuda_lib_major.txt /opt/sm75-rt/manifests/cuda_lib_major.txt
+COPY --from=tier0-verify /build/out/build-manifest.json /opt/sm75/build-manifest.json
+COPY --from=tier0-verify /build/out/build-manifest.json /opt/sm75-rt/manifests/build-manifest.json
 COPY --from=tier0-verify /build/out/tier0_final_gate.json /opt/sm75-rt/manifests/tier0_final_gate.json
+COPY --from=tier0-verify /build/out/tier0_beta12_contracts.json /opt/sm75-rt/manifests/tier0_beta12_contracts.json
 COPY --from=aot-builder /build/out/vllm_sm75_aot_report.json /opt/sm75-rt/manifests/vllm_sm75_aot_report.json
 COPY --from=aot-builder /build/out/humming_aot_manifest.json /opt/sm75-rt/manifests/humming_aot_manifest.json
 COPY rt/ultra/runtime/pstate-supervisor.sh /opt/vllm-sm75/pstate-supervisor.sh
-
-# Pure-bash default P-State launcher wrapper (ZERO curl/python3/jq; directly drives nvidia-pstated)
-COPY <<'EOF' /opt/vllm-sm75/rt-pstate-entrypoint.sh
-#!/usr/bin/env bash
-set -euo pipefail
-
-# Fast-path bypass: zero delay for config/help/version checks or explicit opt-out.
-if [[ "${SM75_PSTATE_DISABLE:-0}" == "1" || "${POWER_MODE:-pstate}" != "pstate" ]]; then
-  exec /usr/local/bin/sm75-rt "$@"
-fi
-case "${1:-}" in
-  doctor|plan|audit-ptx|pcie-throughput)
-    exec /usr/local/bin/sm75-rt "$@"
-    ;;
-esac
-for arg in "$@"; do
-  case "${arg}" in
-    --check-config|-h|--help|-V|--version)
-      exec /usr/local/bin/sm75-rt "$@"
-      ;;
-  esac
-done
-
-PSTATE_PID=""
-if [[ -x /usr/local/bin/nvidia-pstated ]]; then
-  GPU_IDS="${PSTATE_GPUS:-}"
-  if [[ -z "${GPU_IDS}" && -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-    cvd="${CUDA_VISIBLE_DEVICES//[[:space:]]/}"
-    case "${cvd}" in
-      all|ALL|"")
-        if command -v nvidia-smi >/dev/null 2>&1; then
-          GPU_IDS="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr -d ' \r' | grep -E '^[0-9]+$' | paste -sd, - || true)"
-        fi
-        ;;
-      none|void|NONE|VOID)
-        GPU_IDS=""
-        ;;
-      *)
-        if [[ "${cvd}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-          GPU_IDS="${cvd}"
-        elif command -v nvidia-smi >/dev/null 2>&1; then
-          GPU_IDS="$(nvidia-smi --query-gpu=index --format=csv,noheader -i "${cvd}" 2>/dev/null | tr -d ' \r' | grep -E '^[0-9]+$' | paste -sd, - || true)"
-        fi
-        ;;
-    esac
-  elif [[ -z "${GPU_IDS}" ]] && command -v nvidia-smi >/dev/null 2>&1; then
-    GPU_IDS="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr -d ' \r' | grep -E '^[0-9]+$' | paste -sd, - || true)"
-  fi
-  if [[ -n "${GPU_IDS}" ]]; then
-    PSTATE_LOW="${PSTATE_LOW:-8}"
-    PSTATE_HIGH="${PSTATE_HIGH:-16}"
-    if [[ "${PSTATE_LOW}" == "0" && "${PSTATE_HIGH}" == "0" ]]; then
-      echo "[pstate] refusing -psl 0 -psh 0 (pins T10 at ~645MHz)" >&2
-      exit 2
-    fi
-    PSTATE_UTIL="${PSTATE_UTIL:-0}"
-    PSTATE_IBS="${PSTATE_IBS:-5}"
-    PSTATE_POLL_MS="${PSTATE_POLL_MS:-100}"
-    /usr/local/bin/nvidia-pstated \
-      -i "${GPU_IDS}" \
-      -psl "${PSTATE_LOW}" \
-      -psh "${PSTATE_HIGH}" \
-      -ut "${PSTATE_UTIL}" \
-      -ibs "${PSTATE_IBS}" \
-      -si "${PSTATE_POLL_MS}" >&2 &
-    PSTATE_PID=$!
-    echo "[pstate] started nvidia-pstated pid=${PSTATE_PID} gpus=${GPU_IDS} (-psl ${PSTATE_LOW} -psh ${PSTATE_HIGH} -ut ${PSTATE_UTIL} -ibs ${PSTATE_IBS} -si ${PSTATE_POLL_MS})" >&2
-  fi
-fi
-
-/usr/local/bin/sm75-rt "$@" &
-RT_PID=$!
-
-stop_pstated() {
-  if [[ -n "${PSTATE_PID}" ]] && kill -0 "${PSTATE_PID}" 2>/dev/null; then
-    local i
-    kill -INT "${PSTATE_PID}" 2>/dev/null || true
-    for ((i = 0; i < 20; i++)); do
-      kill -0 "${PSTATE_PID}" 2>/dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "${PSTATE_PID}" 2>/dev/null; then
-      kill -TERM "${PSTATE_PID}" 2>/dev/null || true
-      for ((i = 0; i < 5; i++)); do
-        kill -0 "${PSTATE_PID}" 2>/dev/null || break
-        sleep 0.1
-      done
-    fi
-    if kill -0 "${PSTATE_PID}" 2>/dev/null; then
-      kill -KILL "${PSTATE_PID}" 2>/dev/null || true
-    fi
-    wait "${PSTATE_PID}" 2>/dev/null || true
-  fi
-  PSTATE_PID=""
-}
-on_term() {
-  kill -TERM "${RT_PID}" 2>/dev/null || true
-}
-trap on_term TERM INT
-
-rc=0
-while true; do
-  if wait "${RT_PID}"; then
-    rc=0
-    break
-  else
-    rc=$?
-    kill -0 "${RT_PID}" 2>/dev/null || break
-  fi
-done
-stop_pstated
-exit "${rc}"
-EOF
+COPY rt/docker/rt-pstate-entrypoint.sh /opt/vllm-sm75/rt-pstate-entrypoint.sh
 
 RUN set -eux; \
-    mkdir -p /opt/vllm-sm75/bin /data /var/cache/sm75-pack; \
+    mkdir -p /opt/vllm-sm75/bin /data /var/cache/sm75-pack /opt/sm75; \
     chmod 0755 /var/cache/sm75-pack; \
     ln -sfn /usr/local/bin/sm75-rt /opt/vllm-sm75/bin/sm75-rt; \
     ln -sfn libnccl.so.2 /usr/local/lib/libnccl.so; \
-    ln -sfn libcudart.so.13 /usr/local/lib/libcudart.so; \
-    ln -sfn libcublas.so.13 /usr/local/lib/libcublas.so; \
-    ln -sfn libcublasLt.so.13 /usr/local/lib/libcublasLt.so; \
-    chmod 0755 /usr/local/bin/sm75-rt /usr/local/bin/nvidia-pstated /opt/vllm-sm75/pstate-supervisor.sh /opt/vllm-sm75/rt-pstate-entrypoint.sh; \
+    CUDA_LIB_MAJOR="$(cat /opt/sm75-rt/manifests/cuda_lib_major.txt)"; \
+    ln -sfn "libcudart.so.${CUDA_LIB_MAJOR}" /usr/local/lib/libcudart.so; \
+    ln -sfn "libcublas.so.${CUDA_LIB_MAJOR}" /usr/local/lib/libcublas.so; \
+    ln -sfn "libcublasLt.so.${CUDA_LIB_MAJOR}" /usr/local/lib/libcublasLt.so; \
+    chmod 0755 /usr/local/bin/sm75-rt /usr/local/bin/sm75-console /usr/local/bin/nvidia-pstated \
+      /opt/vllm-sm75/pstate-supervisor.sh /opt/vllm-sm75/rt-pstate-entrypoint.sh; \
     printf '%s\n' '/usr/local/nvidia/lib64' '/usr/local/nvidia/lib' '/usr/local/lib' > /etc/ld.so.conf.d/sm75-rt.conf; \
     ldconfig; \
     # Deduplicate bundled ffmpeg shared libraries against base ubuntu:24.04 & /usr/local/lib
@@ -389,60 +558,66 @@ RUN set -eux; \
     ! LD_LIBRARY_PATH=/opt/sm75-ffmpeg/lib ldd /opt/sm75-ffmpeg/bin/ffprobe | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
     /usr/local/bin/ffmpeg -version >/dev/null && /usr/local/bin/ffprobe -version >/dev/null; \
     echo "[VERIFY] OFFLINE_FFMPEG_OK"; \
-    # Hard build-time guarantees: ZERO Python, ZERO PyTorch/vLLM linkage, NCCL + CUDA runtime present, valid config check
+    # Hard build-time guarantees: ZERO Python, ZERO PyTorch/vLLM linkage, NCCL + CUDA runtime present
     ! command -v python3 >/dev/null 2>&1; \
     ! find /usr /opt -maxdepth 4 \( -name 'libtorch*' -o -name 'libc10*' -o -name 'libaten*' \) | grep -q .; \
     ! ldd /usr/local/bin/sm75-rt | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
+    ! ldd /usr/local/bin/sm75-console | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
     ! ldd /usr/local/lib/libvllm_sm75_aot.so | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
     ! ldd /usr/local/lib/libhumming_sm75_aot.so | grep -iE 'libtorch|libc10|libpython|libaten|not found'; \
     ! ldd /usr/local/lib/libnccl.so.2 | grep -iE 'libtorch|libc10|libpython|libaten'; \
     ldconfig -p | grep -q 'libnccl\.so\.2'; \
-    ldconfig -p | grep -q 'libcudart\.so\.13'; \
-    ldconfig -p | grep -q 'libcublas\.so\.13'; \
-    ldconfig -p | grep -q 'libcublasLt\.so\.13'; \
+    ldconfig -p | grep -Eq 'libcudart\.so\.(12|13)'; \
+    ldconfig -p | grep -Eq 'libcublas\.so\.(12|13)'; \
+    ldconfig -p | grep -Eq 'libcublasLt\.so\.(12|13)'; \
     test -x /usr/local/bin/nvidia-pstated; \
     test -d /var/cache/sm75-pack; \
+    test -s /opt/sm75/build-manifest.json; \
     echo "[VERIFY] ZERO_PYTHON_OK"; \
     bash -n /opt/vllm-sm75/pstate-supervisor.sh; \
     bash -n /opt/vllm-sm75/rt-pstate-entrypoint.sh; \
-    /opt/vllm-sm75/rt-pstate-entrypoint.sh --arch qwen4 --quant nvfp4 --kv-cache-dtype nvfp4 \
-      --tp 4 --ep 4 --dcp 2 --max-model-len -1 --check-config >/dev/null
+    /opt/vllm-sm75/rt-pstate-entrypoint.sh --arch qwen4 --quant nvfp4 --kv-cache-dtype fp8 \
+      --tp 4 --ep 4 --dcp 2 --max-model-len -1 --check-config >/dev/null; \
+    DOCTOR_JSON="$(/opt/vllm-sm75/rt-pstate-entrypoint.sh doctor --preflight --skip-p2p --json || true)"; \
+    printf '%s' "${DOCTOR_JSON}" | grep -q '"preflight_checks"'; \
+    printf '%s' "${DOCTOR_JSON}" | grep -q '"nvapi_t10_pstate"'
 
+# NOTE: Topology-sensitive NCCL vars (NCCL_P2P_LEVEL, NCCL_IGNORE_CPU_AFFINITY,
+# NCCL_SHM_DISABLE, NCCL_BUFFSIZE, NCCL_P2P_DISABLE) are intentionally NOT hardcoded here!
+# sm75-rt probes real HostTopology at startup and applies safe dynamic defaults automatically.
 ENV SM75_EDITION=rt-standard \
     SM75_VERSION="${VERSION_TAG}" \
     SM75_ENGINE_RUNTIME=sm75-rt \
     SM75_RT_BIN=/usr/local/bin/sm75-rt \
     SM75_AOT_LIB_PATH=/usr/local/lib/libvllm_sm75_aot.so \
     SM75_HUMMING_AOT_LIB_PATH=/usr/local/lib/libhumming_sm75_aot.so \
+    SM75_BUILD_MANIFEST_PATH=/opt/sm75/build-manifest.json \
     CUDA_MODULE_LOADING=EAGER \
     SM75_PACK_CACHE_DIR=/var/cache/sm75-pack \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/local/lib \
     SM75_PLE_RAM_MODE=auto \
     POWER_MODE=pstate \
-    NCCL_P2P_LEVEL=SYS \
-    NCCL_P2P_DISABLE=0 \
     NCCL_IB_DISABLE=1 \
     NCCL_NET=Socket \
     NCCL_SOCKET_IFNAME=lo \
-    NCCL_BUFFSIZE=4194304 \
     NCCL_GIN_ENABLE=0 \
-    NCCL_SHM_DISABLE=0 \
     NCCL_CUMEM_ENABLE=0 \
-    NCCL_IGNORE_CPU_AFFINITY=1 \
     RUST_LOG=info \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 LABEL org.opencontainers.image.title="VLLM-SM75-RT Standard" \
       org.opencontainers.image.version="${VERSION_TAG}" \
-      org.opencontainers.image.description="SM75-RT inference runtime with bundled libnccl2 (ZERO Python, ZERO PyTorch, ZERO vLLM)" \
+      org.opencontainers.image.description="Self-contained SM75-RT inference runtime with bundled libnccl2 and dynamic HostTopology NCCL tuning (ZERO Python, ZERO PyTorch, ZERO vLLM)" \
       org.opencontainers.image.source="https://github.com/fishensw/VLLM-SM75" \
       io.vllm-sm75.release="${VERSION_TAG}" \
       io.vllm-sm75.engine="sm75-rt" \
       io.vllm-sm75.cuda-arch="sm_75" \
       io.vllm-sm75.cuda-module-loading="EAGER" \
       io.vllm-sm75.pack-cache-dir="/var/cache/sm75-pack" \
+      io.vllm-sm75.build-manifest="/opt/sm75/build-manifest.json" \
       io.vllm-sm75.nccl-bundled="true" \
+      io.vllm-sm75.nccl-dynamic-topology="true" \
       io.vllm-sm75.python-free="true"
 
 EXPOSE 8000

@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -713,9 +714,59 @@ def build_production_catalog(
     return out
 
 
-def install_offline_sm75_device_stub(sm_count: int = 56) -> None:
-    """Provide Turing SM75 hardware metadata so offline CPU builds need zero GPU/libcuda."""
+def _detect_nvcc_cuda_version() -> tuple[int, int]:
+    """Resolve active CUDA (major, minor) from `nvcc --version` without GPU or CUDA PyTorch."""
+    env_override = os.environ.get("SM75_OFFLINE_CUDA_VERSION", "").strip()
+    if env_override:
+        m_env = re.match(r"^(\d+)\.(\d+)", env_override)
+        if m_env:
+            return int(m_env.group(1)), int(m_env.group(2))
+    try:
+        out = subprocess.check_output(
+            ["nvcc", "--version"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        m = re.search(r"release\s+(\d+)\.(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    # Fallback when running pure-CPU codegen/tests without nvcc installed.
+    # For sm_75, Humming 0.1.20 evaluates all _cuda_compiler_version checks identically
+    # across CUDA 12.4 and 13.0 (use_native_dequant requires sm >= 89).
+    return (12, 4)
+
+
+def install_offline_sm75_device_stub(
+    sm_count: int = 56,
+    cuda_version: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Provide Turing SM75 hardware & compiler metadata so offline CPU builds need zero GPU/NVRTC/CUDA-PyTorch."""
+    import humming.config.config as humming_config
     import humming.device as humming_device
+    from humming.jit.runtime import KernelRuntime
+
+    major, minor = cuda_version if cuda_version is not None else _detect_nvcc_cuda_version()
+
+    class _OfflineNvccCompilerStub:
+        _major = major
+        _minor = minor
+
+        @classmethod
+        def _get_version(cls) -> tuple[int, int]:
+            return (cls._major, cls._minor)
+
+        @classmethod
+        def signature(cls) -> str:
+            return f"nvcc+{cls._major}.{cls._minor}"
+
+    KernelRuntime._get_compiler = staticmethod(lambda: _OfflineNvccCompilerStub)  # type: ignore[assignment]
+    if hasattr(humming_config, "_cuda_compiler_version") and hasattr(
+        humming_config._cuda_compiler_version, "cache_clear"
+    ):
+        humming_config._cuda_compiler_version.cache_clear()
 
     stub = SimpleNamespace(
         index=0,
@@ -743,19 +794,72 @@ def install_offline_sm75_device_stub(sm_count: int = 56) -> None:
     )
     humming_device.current_device._value = stub
     humming_device.DeviceInfo._instances[0] = humming_device.current_device
+    return (major, minor)
 
 
 def _make_offline_kernel_class():
+    from humming import dtypes
+    from humming.config.config import LayerConfig
     from humming.kernel.humming import HummingKernel
+
+    has_native_routed_scale = any(
+        f.name == "use_routed_output_scale" for f in dataclasses.fields(LayerConfig)
+    )
+
+    # Unpatched PyPI `humming-kernels==0.1.20` omits `LayerConfig.use_routed_output_scale`.
+    # Hook `LayerConfig.__post_init__` idempotently so SM75 indexed NVFP4 MoE W2 kernels
+    # (`rs=1`) set `has_input_scale_2=True` and `is_token_input_scale_2=True` BEFORE
+    # ComputeConfig / TuningConfig / utils.smem evaluate shared-memory & epilogue layouts.
+    if not has_native_routed_scale and not getattr(
+        LayerConfig.__post_init__, "_sm75_routed_scale_patched", False
+    ):
+        _orig_layer_post_init = LayerConfig.__post_init__
+
+        def _sm75_layer_post_init(self):
+            _orig_layer_post_init(self)
+            if getattr(self, "use_routed_output_scale", False):
+                assert (
+                    self.sm_version == 75
+                    and self.a_dtype == self.c_dtype == dtypes.float16
+                ), "use_routed_output_scale requires SM75 FP16 A/C"
+                assert (
+                    self.b_dtype == dtypes.float4e2m1
+                    and self.weight_scale_group_size == 16
+                ), "use_routed_output_scale requires NVFP4 E2M1 gs=16 weights"
+                assert (
+                    self.has_tensor_weight_scale
+                    and not self.has_bias
+                    and not self.has_input_scale
+                ), "use_routed_output_scale requires tensor weight scale, no bias, no input scale"
+                self.has_input_scale_2 = True
+                self.is_token_input_scale_2 = True
+                if hasattr(self, "_config_str"):
+                    object.__delattr__(self, "_config_str")
+
+        _sm75_layer_post_init._sm75_routed_scale_patched = True  # type: ignore[attr-defined]
+        LayerConfig.__post_init__ = _sm75_layer_post_init
 
     @dataclasses.dataclass(kw_only=True)
     class OfflineSm75HummingKernel(HummingKernel):
         """Subclasses HummingKernel to render pure CUDA C++ on CPU without GPU/NVRTC."""
 
+        if not has_native_routed_scale:
+            use_routed_output_scale: bool = False
+
         def __new__(cls, *args, **kwargs):
             obj = object.__new__(cls)
             obj.inited = False
             return obj
+
+        def __post_init__(self):
+            super().__post_init__()
+            if getattr(self, "use_routed_output_scale", False):
+                assert self.is_indexed_gemm and not self.use_f16_accum, (
+                    "use_routed_output_scale requires indexed GEMM with FP32 accumulation"
+                )
+                assert not self.use_stream_k, (
+                    "routed output scaling requires a complete FP32 tile"
+                )
 
         def init_sm_version(self):
             self.sm_version = 75
@@ -1251,6 +1355,13 @@ extern "C" int32_t {c_symbol}(
 }}
 """
     else:
+        routed_scale_assert = (
+            '    static_assert(\n'
+            '        LayerConfig::kHasInputScale2 && !LayerConfig::kIsTensorInputScale2,\n'
+            '        "SM75 NVFP4 MoE W2 rs=1 MUST compile with LayerConfig::kHasInputScale2=true");\n'
+            if spec.use_routed_scale
+            else ""
+        )
         tu = f"""// Auto-generated offline by codegen_humming_aot.py (ZERO PyTorch / Python deps)
 // Model: {spec.model} | Role: {spec.role} | Scale: {chosen_scale_tag}
 #include <cuda_runtime.h>
@@ -1291,7 +1402,7 @@ extern "C" int32_t {c_symbol}(
     uint32_t num_sms,
     void* stream) {{
     using namespace {ns};
-    constexpr int smem_bytes = static_cast<int>(sizeof(SharedStorageType));
+{routed_scale_assert}    constexpr int smem_bytes = static_cast<int>(sizeof(SharedStorageType));
     if constexpr (smem_bytes > 49152) {{
         static bool attr_done[64] = {{}};
         int dev = 0;
@@ -1380,6 +1491,7 @@ def instantiate_and_render_candidates(
     )
 
     last_err = "no candidate tile/scale config matched"
+    first_meaningful_err: str | None = None
     rendered: list[tuple[str, dict[str, Any]]] = []
     smem_rejected_history: list[dict[str, Any]] = []
     # Collect multiple ordered candidates for INT8 Group128 AND large-tile prefill (bm>=64)
@@ -1432,10 +1544,28 @@ def instantiate_and_render_candidates(
                 last_err = f"shape ({spec.shape_n},{spec.shape_k}) unaligned to block ({bn},{bk}) and pad_shape unsupported"
                 continue
 
-            # Drop any kwargs not present in installed HummingKernel dataclass
+            # Fail closed: NEVER silently drop `use_routed_output_scale` when an NVFP4 MoE W2
+            # kernel requires per-route FP32 output scaling (AS2), otherwise all routed experts
+            # sum unweighted and silently corrupt model outputs.
+            if spec.use_routed_scale and "use_routed_output_scale" not in valid_fields:
+                raise RuntimeError(
+                    f"{spec.c_symbol}: OfflineSm75HummingKernel lacks `use_routed_output_scale`; "
+                    "refusing to silently compile broken rs=1 NVFP4 MoE W2 kernel"
+                )
+
+            # Drop any other optional kwargs not present in installed HummingKernel dataclass
             filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_fields}
             try:
                 cand = offline_cls(**filtered_kwargs)
+                if spec.use_routed_scale and not (
+                    bool(getattr(cand, "has_input_scale_2", False))
+                    and bool(getattr(cand, "is_token_input_scale_2", False))
+                ):
+                    raise RuntimeError(
+                        f"{spec.c_symbol}: spec.use_routed_scale=True but candidate resolved "
+                        f"has_input_scale_2={getattr(cand, 'has_input_scale_2', None)}, "
+                        f"is_token_input_scale_2={getattr(cand, 'is_token_input_scale_2', None)}"
+                    )
                 smem_est = int(getattr(cand, "estimated_smem_size", 0))
                 if spec.is_int8_group128:
                     if smem_est > SM75_INT8_2CTA_SMEM_TARGET:
@@ -1495,12 +1625,24 @@ def instantiate_and_render_candidates(
                 if limit is not None and len(rendered) >= limit:
                     return rendered, None
             except Exception as exc:
-                last_err = f"{scale_tag} block={block_shape} warp={warp_shape} ctas={num_ctas_per_sm}: {exc}"
+                tb_frames = traceback.extract_tb(exc.__traceback__)
+                loc = (
+                    f" ({Path(tb_frames[-1].filename).name}:{tb_frames[-1].lineno})"
+                    if tb_frames
+                    else ""
+                )
+                exc_msg = str(exc).strip()
+                exc_detail = f"{type(exc).__name__}: {exc_msg}{loc}" if exc_msg else f"{type(exc).__name__}{loc}"
+                last_err = f"{scale_tag} block={block_shape} warp={warp_shape} ctas={num_ctas_per_sm}: {exc_detail}"
+                if first_meaningful_err is None and (exc_msg or not isinstance(exc, AssertionError)):
+                    first_meaningful_err = last_err
         if rendered and not spec.is_int8_group128:
             break
 
     if not rendered:
-        return [], last_err
+        if first_meaningful_err and first_meaningful_err != last_err:
+            return [], f"{first_meaningful_err} | last: {last_err}"
+        return [], first_meaningful_err or last_err
     return rendered, None
 
 
@@ -1912,11 +2054,28 @@ def _compile_tu_with_fallback(
     raise RuntimeError(f"Exhausted all INT8 tile candidates for {spec.c_symbol}")
 
 
+_REQUIRED_HUMMING_DISPATCH_SYMBOLS: tuple[str, ...] = (
+    "sm75_humming_gemm",
+    "sm75_humming_gemm_bm",
+    "sm75_humming_select_block_m",
+    "sm75_humming_registered_kernel_count",
+    "sm75_humming_gemm_int8_group128",
+    "sm75_humming_int8_registered_kernel_count",
+    "sm75_humming_repack_weight",
+)
+_LAUNCHER_SKIP_SUFFIXES: tuple[str, ...] = (
+    "_num_threads",
+    "_num_ctas_per_sm",
+)
+
+
 def audit_shared_library(
     so_path: Path,
     strict_zero_lmem: bool = True,
-    max_local_bytes: int = 64,
+    max_local_bytes: int = 0,
     expected_int8_count: int = 0,
+    expected_nvfp4_count: int = 0,
+    expected_fp8_count: int = 0,
 ) -> dict[str, Any]:
     elf = subprocess.check_output(["cuobjdump", "--list-elf", str(so_path)], text=True)
     archs = sorted(set(re.findall(r"sm_[0-9]+", elf)))
@@ -1928,7 +2087,19 @@ def audit_shared_library(
 
     max_local = max((k["local"] for k in kernels), default=0)
     max_stack = max((k["stack"] for k in kernels), default=0)
+    nvfp4_kernels = [k for k in kernels if "sm75_humming_nvfp4_" in k["func"]]
+    fp8_kernels = [k for k in kernels if "sm75_humming_fp8_" in k["func"]]
     int8_kernels = [k for k in kernels if "int8_g128" in k["func"]]
+    if expected_nvfp4_count > 0 and len(nvfp4_kernels) < expected_nvfp4_count:
+        raise RuntimeError(
+            f"NVFP4 device kernel audit coverage mismatch: expected >= {expected_nvfp4_count} "
+            f"kernel(s) matching 'sm75_humming_nvfp4_' in {so_path}, found {len(nvfp4_kernels)}"
+        )
+    if expected_fp8_count > 0 and len(fp8_kernels) < expected_fp8_count:
+        raise RuntimeError(
+            f"FP8 device kernel audit coverage mismatch: expected >= {expected_fp8_count} "
+            f"kernel(s) matching 'sm75_humming_fp8_' in {so_path}, found {len(fp8_kernels)}"
+        )
     if expected_int8_count > 0 and len(int8_kernels) < expected_int8_count:
         raise RuntimeError(
             f"INT8 W8A8 DynamicGroup128 audit coverage mismatch: expected >= {expected_int8_count} "
@@ -1952,6 +2123,45 @@ def audit_shared_library(
             f"STACK > 96 B in {len(over_stack)} kernel(s) (max={max_stack} B): {over_stack[:5]}"
         )
 
+    nm_out = subprocess.check_output(["nm", "-D", "--defined-only", str(so_path)], text=True)
+    exported_syms: set[str] = set()
+    for line in nm_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            exported_syms.add(parts[-1].split("@", 1)[0])
+    missing_dispatch = [s for s in _REQUIRED_HUMMING_DISPATCH_SYMBOLS if s not in exported_syms]
+    if missing_dispatch:
+        raise RuntimeError(
+            f"Missing required Humming C-ABI dispatch/query/repack symbols in {so_path}: {missing_dispatch}"
+        )
+
+    def _collect_launchers(prefix: str) -> set[str]:
+        bases: set[str] = set()
+        for sym in exported_syms:
+            if not sym.startswith(prefix) or sym.endswith(_LAUNCHER_SKIP_SUFFIXES):
+                continue
+            bases.add(sym[: -len("_smem_bytes")] if sym.endswith("_smem_bytes") else sym)
+        return bases
+
+    nvfp4_launchers = _collect_launchers("sm75_humming_nvfp4_")
+    fp8_launchers = _collect_launchers("sm75_humming_fp8_")
+    int8_launchers = _collect_launchers("sm75_humming_int8_g128_")
+    if expected_nvfp4_count > 0 and len(nvfp4_launchers) < expected_nvfp4_count:
+        raise RuntimeError(
+            f"NVFP4 launcher symbol coverage mismatch in {so_path}: "
+            f"expected >= {expected_nvfp4_count}, found {len(nvfp4_launchers)}"
+        )
+    if expected_fp8_count > 0 and len(fp8_launchers) < expected_fp8_count:
+        raise RuntimeError(
+            f"FP8 launcher symbol coverage mismatch in {so_path}: "
+            f"expected >= {expected_fp8_count}, found {len(fp8_launchers)}"
+        )
+    if expected_int8_count > 0 and len(int8_launchers) < expected_int8_count:
+        raise RuntimeError(
+            f"INT8_G128 launcher symbol coverage mismatch in {so_path}: "
+            f"expected >= {expected_int8_count}, found {len(int8_launchers)}"
+        )
+
     ldd = subprocess.check_output(["ldd", str(so_path)], text=True)
     if re.search(r"libtorch|libpython|libc10|libaten", ldd, re.I):
         raise RuntimeError(f"Forbidden runtime dependency linked:\n{ldd}")
@@ -1961,7 +2171,14 @@ def audit_shared_library(
         "size_bytes": so_path.stat().st_size,
         "archs": archs,
         "kernel_count": len(kernels),
+        "nvfp4_kernel_count": len(nvfp4_kernels),
+        "fp8_kernel_count": len(fp8_kernels),
         "int8_kernel_count": len(int8_kernels),
+        "nvfp4_launcher_count": len(nvfp4_launchers),
+        "fp8_launcher_count": len(fp8_launchers),
+        "int8_launcher_count": len(int8_launchers),
+        "expected_nvfp4_kernel_count": expected_nvfp4_count,
+        "expected_fp8_kernel_count": expected_fp8_count,
         "expected_int8_kernel_count": expected_int8_count,
         "max_local_bytes": max_local,
         "max_stack_bytes": max_stack,
@@ -2191,10 +2408,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max-local-bytes",
         type=int,
-        default=64,
-        help="Maximum allowed LOCAL memory bytes per Humming kernel during audit (default: 64, matching Tier 0 gate).",
+        default=0,
+        help="Maximum allowed LOCAL memory bytes per Humming kernel during audit (default: 0, matching Tier 0 gate).",
     )
     p.add_argument("--no-strict-lmem", action="store_true", help="Allow arbitrary LOCAL > 0 B during audit (debug only).")
+    p.add_argument(
+        "--allow-skips",
+        action="store_true",
+        help="Allow skipped specs without failing codegen (debug only; default fails closed).",
+    )
     return p.parse_args(argv)
 
 
@@ -2254,7 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import humming
 
-    install_offline_sm75_device_stub(sm_count=args.sm_count)
+    cuda_major, cuda_minor = install_offline_sm75_device_stub(sm_count=args.sm_count)
     humming_inc = Path(humming.__file__).resolve().parent / "include"
     if not (humming_inc / "humming/kernel/humming.cuh").is_file():
         raise FileNotFoundError(f"Humming header not found under {humming_inc}")
@@ -2279,14 +2501,13 @@ def main(argv: list[str] | None = None) -> int:
         cu_path.write_text(tu_src, encoding="utf-8", newline="\n")
         generated.append((spec, cu_path, meta, candidates))
 
-    reg_inc_path = out_dir / "humming_generated_registry.inc"
-    reg_inc_src = render_registry_inc([(s, m) for s, _p, m, _c in generated])
-    reg_inc_path.write_text(reg_inc_src, encoding="utf-8", newline="\n")
-
     int8_gen_count = sum(1 for s, _p, _m, _c in generated if s.is_int8_group128)
     int8_sk1_count = sum(1 for s, _p, _m, _c in generated if s.is_int8_group128 and s.use_stream_k)
+    nvfp4_gen_count = sum(1 for s, _p, _m, _c in generated if s.weight_dtype == SM75_HUMMING_W_NVFP4_E2M1)
+    fp8_gen_count = sum(1 for s, _p, _m, _c in generated if s.weight_dtype == SM75_HUMMING_W_FP8_E4M3)
     fp_gen_count = len(generated) - int8_gen_count
     initial_smem_fallbacks = [m["c_symbol"] for _s, _p, m, _c in generated if m.get("smem_fallback_history")]
+    reg_inc_path = out_dir / "humming_generated_registry.inc"
     manifest: dict[str, Any] = {
         "humming_version": getattr(humming, "__version__", "unknown"),
         "humming_include": str(humming_inc),
@@ -2295,10 +2516,13 @@ def main(argv: list[str] | None = None) -> int:
         "humming_cuh_signature": cuh_sig,
         "sm_version": 75,
         "sm_count_stub": args.sm_count,
+        "offline_cuda_compiler_version": f"{cuda_major}.{cuda_minor}",
         "out_dir": str(out_dir),
         "registry_inc": str(reg_inc_path),
         "generated_count": len(generated),
         "generated_fp_count": fp_gen_count,
+        "generated_nvfp4_count": nvfp4_gen_count,
+        "generated_fp8_count": fp8_gen_count,
         "generated_int8_count": int8_gen_count,
         "generated_int8_sk1_count": int8_sk1_count,
         "smem_fallback_count": len(initial_smem_fallbacks),
@@ -2307,12 +2531,34 @@ def main(argv: list[str] | None = None) -> int:
         "generated": [m for _s, _p, m, _c in generated],
         "skipped": skipped,
     }
+    manifest_path = out_dir / "humming_aot_manifest.json"
+
+    if skipped and not args.allow_skips:
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(
+            f"[FATAL] Humming AOT codegen skipped {len(skipped)}/{len(specs)} spec(s) "
+            f"(generated_fp={fp_gen_count}, generated_int8={int8_gen_count}); "
+            f"refusing to build partial libhumming_sm75_aot.so (pass --allow-skips for debug only):",
+            file=sys.stderr,
+            flush=True,
+        )
+        for item in skipped[:10]:
+            print(
+                f"  - {item['c_symbol']}: {item.get('skip_reason', 'unknown')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
+
+    reg_inc_src = render_registry_inc([(s, m) for s, _p, m, _c in generated])
+    reg_inc_path.write_text(reg_inc_src, encoding="utf-8", newline="\n")
 
     print(
         f"[CODEGEN] Generated {len(generated)} SM75 Humming TU(s) "
-        f"({fp_gen_count} FP8/NVFP4, {int8_gen_count} INT8_G128 incl. {int8_sk1_count} sk=1), "
-        f"smem_fallbacks={len(initial_smem_fallbacks)}, skipped {len(skipped)}, "
-        f"registry: {reg_inc_path}",
+        f"({fp_gen_count} FP8/NVFP4 [NVFP4={nvfp4_gen_count}, FP8={fp8_gen_count}], "
+        f"{int8_gen_count} INT8_G128 incl. {int8_sk1_count} sk=1), "
+        f"cuda_stub={cuda_major}.{cuda_minor}, smem_fallbacks={len(initial_smem_fallbacks)}, "
+        f"skipped {len(skipped)}, registry: {reg_inc_path}",
         flush=True,
     )
 
@@ -2344,9 +2590,12 @@ def main(argv: list[str] | None = None) -> int:
                 obj_path, final_meta = fut.result()
                 objs.append(obj_path)
                 compiled_entries.append((spec, final_meta))
-                if any(
-                    "nvcc static_assert" in str(item.get("reason", ""))
-                    for item in (final_meta.get("smem_fallback_history") or [])
+                if (
+                    bool(final_meta.get("tile_fallback_history"))
+                    or any(
+                        "nvcc static_assert" in str(item.get("reason", ""))
+                        for item in (final_meta.get("smem_fallback_history") or [])
+                    )
                 ):
                     any_nvcc_fallback = True
                 print(f"  [OK] {spec.c_symbol}.o (block={final_meta['block_shape']})", flush=True)
@@ -2384,6 +2633,7 @@ def main(argv: list[str] | None = None) -> int:
                 "nvcc",
                 "-gencode=arch=compute_75,code=sm_75",
                 "--shared",
+                "-cudart", "shared",
                 "-Xcompiler", "-fPIC",
                 str(dispatch_obj),
                 *[str(o) for o in objs],
@@ -2393,21 +2643,30 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run(link_cmd, check=True)
 
             compiled_int8_count = sum(1 for s, _m in compiled_entries if s.is_int8_group128)
+            compiled_nvfp4_count = sum(
+                1 for s, _m in compiled_entries if s.weight_dtype == SM75_HUMMING_W_NVFP4_E2M1
+            )
+            compiled_fp8_count = sum(
+                1 for s, _m in compiled_entries if s.weight_dtype == SM75_HUMMING_W_FP8_E4M3
+            )
             audit = audit_shared_library(
                 so_path,
                 strict_zero_lmem=not args.no_strict_lmem,
                 max_local_bytes=args.max_local_bytes,
                 expected_int8_count=compiled_int8_count,
+                expected_nvfp4_count=compiled_nvfp4_count,
+                expected_fp8_count=compiled_fp8_count,
             )
             manifest["audit"] = audit
             print(
                 f"[AUDIT] {so_path} ({audit['size_bytes']} B), archs={audit['archs']}, "
-                f"{audit['kernel_count']} kernels, max_local={audit['max_local_bytes']} B, "
-                f"max_reg={audit['max_reg']}, 0 Torch/Python deps.",
+                f"{audit['kernel_count']} kernels "
+                f"(launchers: NVFP4={audit['nvfp4_launcher_count']}, FP8={audit['fp8_launcher_count']}, "
+                f"INT8={audit['int8_launcher_count']}), "
+                f"max_local={audit['max_local_bytes']} B, max_reg={audit['max_reg']}, 0 Torch/Python deps.",
                 flush=True,
             )
 
-    manifest_path = out_dir / "humming_aot_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     return 0
 

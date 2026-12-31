@@ -7,23 +7,35 @@ pub mod ffi;
 pub mod graph;
 pub mod nvml;
 pub mod p2p;
+pub mod peer_kv;
 pub mod pinned;
 pub mod runtime;
 
 pub use arena::{align_up, ArenaSlice, StaticArena, ARENA_ALIGNMENT};
 pub use ffi::{
-    CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+    nccl_status_fallback_str, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC, CUDA_HOST_ALLOC_PORTABLE,
+    CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL,
 };
 pub use graph::{
     assert_nccl_forbidden_during_capture, is_thread_local_capture_active,
     nccl_capture_rejection_count, CaptureGuard, ThreadLocalCudaGraph, DEFAULT_DECODE_BUCKETS,
 };
 pub use nvml::{format_pcie_samples_json, sample_all_pcie_throughput, GpuPcieSample};
-pub use p2p::P2pTopologyMatrix;
+pub use p2p::{
+    bind_current_thread_to_numa_node, compute_optimal_rank_order_from_topology,
+    has_pcie_switch_pairs, parse_linux_cpulist, select_prefill_ar_route_auto,
+    select_prefill_fp16_ar_route_v3, should_enable_c202_prefill_ar_v3, AbortableBarrier,
+    P2pTopologyMatrix,
+};
+pub use peer_kv::{
+    AsyncP2pPacer, AsyncPeerKvTransfer, P2pPacerSnapshot, P2pPacingConfig, P2pTransferStep,
+    PeerKvCopySlice, PeerKvDomain, PeerKvPolicy, PeerKvTransferHeader, PeerTransferCredit,
+};
 pub use pinned::{PinnedBuffer, PinnedRing};
 pub use runtime::{
-    BlockingSyncGuard, CublasHandle, CudaBackend, CudaEvent, CudaRuntime, CudaStream,
-    DeviceBuffer, DeviceInfo, NcclComm, DEFAULT_MOCK_T10_MEM_BYTES,
+    format_nccl_init_error_diagnostic, is_fatal_sticky_cuda_error, BlockingSyncGuard, CublasHandle,
+    CudaBackend, CudaDeviceProps, CudaEvent, CudaRuntime, CudaStream, DeviceBuffer, DeviceInfo,
+    NcclComm, DEFAULT_MOCK_T10_MEM_BYTES, PORTABLE_HOST_ALIGNMENT,
 };
 
 pub const SM75_REQUIRED_ARCH: (i32, i32) = (7, 5);

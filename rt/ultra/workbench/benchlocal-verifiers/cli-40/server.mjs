@@ -4,6 +4,51 @@ import { runScenario, verifyCanonical, verifyMultiRoundReplay, verifyOneShotSubm
 import { DEFAULT_PORT, VERIFIER_SERVICE_NAME } from "./manifest.mjs";
 
 let workspaceQueue = Promise.resolve();
+const activeScenarioControllers = new Map();
+
+function registerCliScenario(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  let set = activeScenarioControllers.get(key);
+  if (!set) {
+    set = new Set();
+    activeScenarioControllers.set(key, set);
+  }
+  set.add(controller);
+}
+
+function unregisterCliScenario(scenarioId, controller) {
+  const key = typeof scenarioId === "string" && scenarioId ? scenarioId : "__global__";
+  const set = activeScenarioControllers.get(key);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) activeScenarioControllers.delete(key);
+}
+
+function cancelActiveCliScenario(scenarioId = null) {
+  let cancelled = 0;
+  const targets = scenarioId
+    ? [[scenarioId, activeScenarioControllers.get(scenarioId)]]
+    : [...activeScenarioControllers.entries()];
+  for (const [key, controllers] of targets) {
+    if (!controllers) continue;
+    for (const controller of controllers) {
+      if (!controller.signal.aborted) {
+        controller.abort(Object.assign(new Error("CLI-40 scenario cancelled."), { name: "AbortError" }));
+        cancelled += 1;
+      }
+    }
+    if (!scenarioId) {
+      activeScenarioControllers.delete(key);
+    }
+  }
+  return { ok: true, cancelled, scenarioId: scenarioId ?? null };
+}
+
+if (process.platform !== "win32") {
+  process.on("SIGUSR2", () => {
+    cancelActiveCliScenario(null);
+  });
+}
 
 function sendJson(response, statusCode, payload) {
   response.writeHead(statusCode, {
@@ -54,6 +99,15 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === "POST" && request.url === "/cancel") {
+      const payload = await readJson(request);
+      const scenarioId = typeof payload.scenarioId === "string" && payload.scenarioId.trim()
+        ? payload.scenarioId.trim()
+        : null;
+      sendJson(response, 200, cancelActiveCliScenario(scenarioId));
+      return;
+    }
+
     if (request.method === "POST" && request.url === "/run-scenario") {
       const payload = await readJson(request);
       if (typeof payload.scenarioId !== "string" || !payload.model || typeof payload.model !== "object") {
@@ -61,13 +115,25 @@ const server = http.createServer(async (request, response) => {
         return;
       }
 
-      const result = await withWorkspaceLock(() => runScenario({
-        scenarioId: payload.scenarioId,
-        runId: typeof payload.runId === "string" && payload.runId ? payload.runId : "adhoc",
-        model: payload.model,
-        generation: payload.generation && typeof payload.generation === "object" ? payload.generation : {}
-      }));
-      sendJson(response, 200, result);
+      const controller = new AbortController();
+      registerCliScenario(payload.scenarioId, controller);
+      try {
+        const result = await withWorkspaceLock(() => {
+          if (controller.signal.aborted) {
+            throw controller.signal.reason || Object.assign(new Error("CLI-40 scenario cancelled."), { name: "AbortError" });
+          }
+          return runScenario({
+            scenarioId: payload.scenarioId,
+            runId: typeof payload.runId === "string" && payload.runId ? payload.runId : "adhoc",
+            model: payload.model,
+            generation: payload.generation && typeof payload.generation === "object" ? payload.generation : {},
+            signal: controller.signal
+          });
+        });
+        sendJson(response, 200, result);
+      } finally {
+        unregisterCliScenario(payload.scenarioId, controller);
+      }
       return;
     }
 

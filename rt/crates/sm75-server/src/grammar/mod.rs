@@ -317,7 +317,9 @@ pub fn resolve_request_constraints_for_parser(
         ToolGrammarPlan::Unconstrained => rf_spec,
     };
 
-    let single_tool_stop = parallel_tool_calls == Some(false) && !tools.is_empty();
+    let single_tool_stop = parallel_tool_calls == Some(false)
+        && !tools.is_empty()
+        && !matches!(tool_choice, ToolChoiceSpec::None);
 
     Ok(PreparedRequestConstraints {
         grammar_spec,
@@ -853,5 +855,42 @@ mod tests {
         assert!(muse_prep.grammar_spec.is_none());
         assert!(!muse_prep.single_tool_stop);
         assert!(!muse_prep.prompt_opened_think);
+
+        // tool_choice="none" MUST disable SingleToolStopMask even when parallel_tool_calls=false.
+        let none_prep = resolve_request_constraints_for_parser(
+            None,
+            &tools,
+            &ToolChoiceSpec::None,
+            Some(false),
+            false,
+            tok.vocab_size(),
+            ParserKind::Qwen4,
+        )
+        .unwrap();
+        assert!(!none_prep.single_tool_stop);
+
+        // Leading whitespace right after </think> before <tool_call> is permitted by XML tool grammar.
+        let forced = resolve_request_constraints_for_parser(
+            None,
+            &tools,
+            &ToolChoiceSpec::Function("read_file".to_string()),
+            Some(false),
+            true,
+            tok.vocab_size(),
+            ParserKind::Qwen4,
+        )
+        .unwrap();
+        let mut c = compiler.compile_prepared(&forced).unwrap().unwrap();
+        let sp = tok.special_tokens();
+        assert!(c.commit_token(sp.think_end, &tok).unwrap().bypassed_thinking);
+        for tid in tok.encode(
+            "\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call>",
+            true,
+        ) {
+            let mask = c.compute_mask().unwrap().expect("expected mask");
+            assert_ne!((mask[tid as usize / 32] >> (tid as usize % 32)) & 1, 0);
+            c.commit_token(tid, &tok).unwrap();
+        }
+        assert!(c.is_finished());
     }
 }

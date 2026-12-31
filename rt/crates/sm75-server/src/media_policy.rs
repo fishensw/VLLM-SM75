@@ -1192,6 +1192,34 @@ impl MediaDecodePool {
         Self::new(max_concurrent, SsrfPolicy::from_env())
     }
 
+    /// Construct a pool directly from `Sm75Config` (preferring `effective_tuning.image_decode_concurrency`
+    /// and `effective_tuning.image_allowed_hosts` before falling back to process env vars).
+    pub fn from_config(cfg: &sm75_core::Sm75Config) -> Self {
+        let max_concurrent = if let Some(eff) = cfg.effective_tuning.as_ref() {
+            eff.image_decode_concurrency.max(1)
+        } else if cfg.tuning.image_decode_concurrency != DEFAULT_MAX_CONCURRENT_IMAGE_DECODES {
+            cfg.tuning.image_decode_concurrency.max(1)
+        } else if cfg.image_decode_concurrency != DEFAULT_MAX_CONCURRENT_IMAGE_DECODES {
+            cfg.image_decode_concurrency.max(1)
+        } else {
+            std::env::var(ENV_IMAGE_DECODE_CONCURRENCY)
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(DEFAULT_MAX_CONCURRENT_IMAGE_DECODES)
+        };
+        let ssrf_policy = cfg
+            .effective_tuning
+            .as_ref()
+            .and_then(|e| e.image_allowed_hosts.as_deref())
+            .or(cfg.tuning.image_allowed_hosts.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SsrfPolicy::from_allowlist_str)
+            .unwrap_or_else(SsrfPolicy::from_env);
+        Self::new(max_concurrent, ssrf_policy)
+    }
+
     pub fn max_concurrent(&self) -> usize {
         self.max_concurrent
     }

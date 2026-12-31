@@ -111,6 +111,425 @@ pub const MAX_CONFIG_AUDIOS_PER_PROMPT: u32 = 8;
 /// Default 12K prefill chunking mode.
 pub const DEFAULT_PREFILL_CHUNK_12K_MODE: &str = "auto";
 
+/// Default adaptive speculative decoding switch (`SM75_SPEC_ADAPTIVE`, Contract C-508).
+pub const DEFAULT_SPEC_ADAPTIVE: bool = true;
+
+/// Default prefix caching enablement (`SM75_ENABLE_PREFIX_CACHING`, Contract C-508).
+pub const DEFAULT_ENABLE_PREFIX_CACHING: bool = true;
+
+/// Default Vision/ViT residency mode (`SM75_VISION`, Contract C-508).
+pub const DEFAULT_VISION_MODE: &str = "ephemeral";
+
+/// Default multimodal image decode worker concurrency (`SM75_IMAGE_DECODE_CONCURRENCY`, Contract C-508).
+pub const DEFAULT_IMAGE_DECODE_CONCURRENCY: usize = 8;
+
+/// Default `.sm75pack` v2 cache mode (`SM75_PACK_CACHE`, Contract C-508).
+pub const DEFAULT_PACK_CACHE_MODE: &str = "auto";
+
+/// Default `.sm75pack` cache disk quota in GiB (`SM75_PACK_CACHE_MAX_GB`, `0` = unlimited).
+pub const DEFAULT_PACK_CACHE_MAX_GB: u32 = 0;
+
+/// Maximum automatic `.sm75pack` disk quota cap (`80 GiB`) for [`PackCacheQuotaMode::Auto`].
+pub const DEFAULT_AUTO_PACK_CACHE_MAX_BYTES: u64 = 80 * 1024 * 1024 * 1024;
+
+/// Fixed OS host RAM safety reserve (`6 GiB`) subtracted by [`resolve_auto_kv_offload_gib`].
+pub const AUTO_KV_OS_RESERVE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Fixed collectives/CUDA-pinned host RAM reserve (`1.5 GiB`) subtracted by [`resolve_auto_kv_offload_gib`].
+pub const AUTO_KV_COLLECTIVES_RESERVE_BYTES: u64 = (3 * 1024 * 1024 * 1024) / 2;
+
+/// Unified Tier-2 pinned-host KV offload sizing mode (`auto`, `off`, or explicit GiB).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum KvOffloadMode {
+    #[default]
+    Auto,
+    Off,
+    ManualGib(f64),
+}
+
+impl KvOffloadMode {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "off" | "none" | "false" | "disabled" | "0" | "0.0" => Ok(Self::Off),
+            _ => {
+                let v = norm.parse::<f64>().map_err(|_| {
+                    Sm75Error::InvalidConfig(format!(
+                        "invalid kv_offload_mode '{raw}': expected auto, off, or GiB number in [0, 512]"
+                    ))
+                })?;
+                if !v.is_finite() || !(0.0..=512.0).contains(&v) {
+                    return Err(Sm75Error::InvalidConfig(format!(
+                        "kv_offload_mode '{raw}' out of valid range [0, 512] GiB"
+                    )));
+                }
+                if v <= 0.0 {
+                    Ok(Self::Off)
+                } else {
+                    Ok(Self::ManualGib(v))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn mode_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::ManualGib(_) => "manual",
+        }
+    }
+
+    pub fn as_cli_value(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Off => "0".to_string(),
+            Self::ManualGib(gb) => {
+                if (gb - gb.round()).abs() < 1e-6 {
+                    format!("{:.0}", gb.round())
+                } else {
+                    format!("{gb:.1}")
+                }
+            }
+        }
+    }
+
+    /// Lossless migration helper from legacy SQLite/JSON `(kv_cpu_offload_gb, Option<kv_offload_mode>)`.
+    /// When `mode_hint` is absent (`None`), preserves legacy semantics (`<= 0.0` => `Off`, `> 0.0` => `ManualGib`).
+    pub fn from_legacy_gb(gb: f64, mode_hint: Option<&str>) -> Self {
+        let clean_gb = if gb.is_finite() {
+            gb.clamp(0.0, 512.0)
+        } else {
+            0.0
+        };
+        match mode_hint.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("auto") => Self::Auto,
+            Some("off" | "disabled" | "none") => Self::Off,
+            Some("manual") => {
+                if clean_gb <= 0.0 {
+                    Self::Off
+                } else {
+                    Self::ManualGib(clean_gb)
+                }
+            }
+            Some(other) => Self::parse_str(other).unwrap_or_else(|_| {
+                if clean_gb <= 0.0 {
+                    Self::Off
+                } else {
+                    Self::ManualGib(clean_gb)
+                }
+            }),
+            None => {
+                if clean_gb <= 0.0 {
+                    Self::Off
+                } else {
+                    Self::ManualGib(clean_gb)
+                }
+            }
+        }
+    }
+
+    /// Resolve effective Tier-2 pinned host KV capacity in GiB using anti-inversion guardrails.
+    pub fn resolve_gib(
+        self,
+        host_ram_bytes: u64,
+        ple_ram_bytes: u64,
+        gpu_kv_total_bytes: u64,
+        l2_state_reserve_bytes: u64,
+    ) -> f64 {
+        match self {
+            Self::Auto => resolve_auto_kv_offload_gib(
+                host_ram_bytes,
+                ple_ram_bytes,
+                gpu_kv_total_bytes,
+                l2_state_reserve_bytes,
+            ),
+            Self::Off => 0.0,
+            Self::ManualGib(v) => {
+                if v.is_finite() {
+                    v.clamp(0.0, 512.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for KvOffloadMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_cli_value())
+    }
+}
+
+impl std::str::FromStr for KvOffloadMode {
+    type Err = Sm75Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+impl Serialize for KvOffloadMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_cli_value())
+    }
+}
+
+impl<'de> Deserialize<'de> for KvOffloadMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(deserializer)?;
+        match v {
+            serde_json::Value::String(s) => {
+                Self::parse_str(&s).map_err(serde::de::Error::custom)
+            }
+            serde_json::Value::Number(n) => {
+                let gb = n
+                    .as_f64()
+                    .ok_or_else(|| serde::de::Error::custom("invalid numeric kv_offload_mode"))?;
+                if !gb.is_finite() || !(0.0..=512.0).contains(&gb) {
+                    return Err(serde::de::Error::custom(format!(
+                        "kv_offload_mode {gb} out of range [0, 512]"
+                    )));
+                }
+                Ok(if gb <= 0.0 {
+                    Self::Off
+                } else {
+                    Self::ManualGib(gb)
+                })
+            }
+            serde_json::Value::Null => Ok(Self::Auto),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid kv_offload_mode value: {other}"
+            ))),
+        }
+    }
+}
+
+/// Anti-inversion Tier-2 pinned CPU KV offload auto-sizing helper:
+/// - `safe_ram = host_ram - os_reserve(6 GiB) - ple_ram - collectives(1.5 GiB) - l2_state_reserve`
+/// - If `gpu_kv_total_bytes == 0` or `safe_ram < 1.10 * gpu_kv_total_bytes`, returns `0.0`
+///   (auto-off with zero capacity-inversion alarm).
+/// - Otherwise returns `floor(min(safe_ram * 0.65, gpu_kv_total_bytes * 2.0) / GiB)` in GiB.
+pub fn resolve_auto_kv_offload_gib(
+    host_ram_bytes: u64,
+    ple_ram_bytes: u64,
+    gpu_kv_total_bytes: u64,
+    l2_state_reserve_bytes: u64,
+) -> f64 {
+    const GIB_F64: f64 = (1024u64 * 1024 * 1024) as f64;
+    let safe_ram = host_ram_bytes
+        .saturating_sub(AUTO_KV_OS_RESERVE_BYTES)
+        .saturating_sub(ple_ram_bytes)
+        .saturating_sub(AUTO_KV_COLLECTIVES_RESERVE_BYTES)
+        .saturating_sub(l2_state_reserve_bytes);
+    if gpu_kv_total_bytes == 0 || (safe_ram as f64) < 1.10 * (gpu_kv_total_bytes as f64) {
+        return 0.0;
+    }
+    let target_bytes = ((safe_ram as f64) * 0.65).min((gpu_kv_total_bytes as f64) * 2.0);
+    (target_bytes / GIB_F64).floor().max(0.0)
+}
+
+/// Cross-DP `L1.5` GPU-to-GPU KV peer transfer policy (`auto` | `off` | `on`).
+///
+/// Under `Auto`, activates ONLY when `dp > 1` on single-switch PIX hardware (stays `Off` on
+/// X299 / dual-socket SYS where Shared L2 Host RAM strictly dominates peer P2P).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DpKvP2pMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+
+impl DpKvP2pMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "off" | "0" | "false" | "no" | "disabled" => Ok(Self::Off),
+            "on" | "1" | "true" | "yes" | "enabled" => Ok(Self::On),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid dp_kv_p2p mode '{other}': expected auto, off, or on"
+            ))),
+        }
+    }
+
+    /// Returns `true` iff cross-DP L1.5 GPU P2P should activate for `dp` islands under single-switch PIX.
+    #[inline]
+    pub const fn is_active(self, dp: u32, is_single_switch_pix: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto | Self::On => dp > 1 && is_single_switch_pix,
+        }
+    }
+
+    /// Topology-aware helper allowing `On` when explicit peer access is available (`p2p_capable`),
+    /// while restricting `Auto` strictly to single-switch PIX (`is_single_switch_pix`).
+    #[inline]
+    pub const fn is_enabled_for_topology(
+        self,
+        dp: u32,
+        is_single_switch_pix: bool,
+        p2p_capable: bool,
+    ) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto => dp > 1 && is_single_switch_pix,
+            Self::On => dp > 1 && p2p_capable,
+        }
+    }
+}
+
+impl std::fmt::Display for DpKvP2pMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DpKvP2pMode {
+    type Err = Sm75Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+/// `.sm75pack` weight cache disk quota governance mode (`auto` | `manual` | `unlimited`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackCacheQuotaMode {
+    #[default]
+    Auto,
+    Manual,
+    Unlimited,
+}
+
+impl PackCacheQuotaMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Unlimited => "unlimited",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "manual" | "fixed" => Ok(Self::Manual),
+            "unlimited" | "off" | "none" | "0" => Ok(Self::Unlimited),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid pack_cache_quota_mode '{other}': expected auto, manual, or unlimited"
+            ))),
+        }
+    }
+
+    /// Lossless migration helper from legacy `(pack_cache_max_gb, Option<pack_cache_quota_mode>)`.
+    pub fn from_legacy_gb(manual_gb: u32, mode_hint: Option<&str>) -> Self {
+        match mode_hint {
+            Some(s) if !s.trim().is_empty() => Self::parse_str(s).unwrap_or(Self::Auto),
+            _ => {
+                if manual_gb > 0 {
+                    Self::Manual
+                } else {
+                    Self::Auto
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for PackCacheQuotaMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PackCacheQuotaMode {
+    type Err = Sm75Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+/// Deadlock-free `.sm75pack` disk quota resolver (`0` = unlimited):
+/// - `Auto` => `min(80 GiB, floor((mount_free_bytes + existing_pack_bytes) * 0.55))`
+/// - `Manual` => `manual_gb * 1 GiB`
+/// - `Unlimited` => `0`
+pub fn resolve_pack_cache_quota_bytes(
+    mode: PackCacheQuotaMode,
+    manual_gb: u32,
+    mount_free_bytes: u64,
+    existing_pack_bytes: u64,
+) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match mode {
+        PackCacheQuotaMode::Auto => {
+            let total_pool = mount_free_bytes.saturating_add(existing_pack_bytes);
+            let pct55 = ((total_pool as f64) * 0.55).floor() as u64;
+            DEFAULT_AUTO_PACK_CACHE_MAX_BYTES.min(pct55)
+        }
+        PackCacheQuotaMode::Manual => u64::from(manual_gb).saturating_mul(GIB),
+        PackCacheQuotaMode::Unlimited => 0,
+    }
+}
+
+/// Default asynchronous `.sm75pack` cold-load commit switch (`SM75_PACK_ASYNC_COMMIT`, Contract C-502/C-508).
+pub const DEFAULT_PACK_ASYNC_COMMIT: bool = true;
+
+/// Default bounded streaming raw-layer prefetch RAM cap in GiB (`SM75_LOAD_PREFETCH_BUDGET_GB`, Contract C-502/C-508).
+pub const DEFAULT_LOAD_PREFETCH_BUDGET_GB: f32 = 4.0;
+
+/// Default Qwen4 PLE/Engram RAM residency mode (`SM75_PLE_RAM_MODE`, Contract C-508).
+pub const DEFAULT_PLE_RAM_MODE: &str = "auto";
+
+/// Default periodic glibc `malloc_trim(0)` interval in seconds (`0` = trim once post-load only).
+pub const DEFAULT_HOST_MALLOC_TRIM_SECS: u64 = 0;
+
+/// Default prefill `StaticArena` workspace MiB policy (`SM75_PREFILL_WS_MB`, Contract C-508).
+pub const DEFAULT_PREFILL_WS_MB: &str = "auto";
+
+/// Default persistent Dual-FP16 dense cache policy (`SM75_DUAL_FP16_CACHE`, Contract C-508).
+pub const DEFAULT_DUAL_FP16_CACHE: &str = "auto";
+
+/// Default 4-slot LRU FP8->FP16 half-precision weight ring policy (`SM75_FP8_HALF_RING`, v0.2.2-beta9).
+pub const DEFAULT_FP8_HALF_RING: &str = "auto";
+
+/// Default CUDA Graph disable flag (`false` = CUDA Graph enabled, Contract C-508).
+pub const DEFAULT_DISABLE_CUDA_GRAPH: bool = false;
+
+/// Default lossless FP16 P2P DMA collective mode (`SM75_ENABLE_P2P_DMA`, Contract C-508).
+pub const DEFAULT_P2P_DMA_MODE: &str = "auto";
+
+/// Default lossless FP16 Prefill AllReduce route (`SM75_PREFILL_AR_ROUTE`, Contract C-508).
+pub const DEFAULT_PREFILL_AR_ROUTE: &str = "auto";
+
+/// Default lossless Prefill Hyper-Connection SP4 policy (`SM75_PREFILL_HC_SP`, Contract C-508).
+pub const DEFAULT_PREFILL_HC_SP: &str = "auto";
+
+/// Default per-request HTTP timeout in seconds (`0` = disabled for 1M long prefills, Contract C-508).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 0;
+
+/// Default HTTP request max body size in bytes (`256 MiB`, Contract C-508).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum allowed HTTP request max body size in bytes (`1 MiB`, Contract C-508).
+pub const MIN_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Default GPU worker tail-spin pacer duration in microseconds (`50 us`, P8 safe, Contract C-508).
+pub const DEFAULT_WORKER_SPIN_US: u64 = 50;
+
 /// Physical SWA ring buffer slots per sequence for Muse-Glimmer (`2048 + 16`, aligned to 16).
 /// Reserves 16 headroom slots beyond `sliding_window = 2048` (`window_left = 2047`) so max
 /// DFlash2-15 (16-token verify) rollback at `context_len >= 2048` never overwrites live tokens.
@@ -118,6 +537,12 @@ pub const MUSE_SWA_RING_CAP: u32 = 2064;
 
 /// Maximum per-rank Pool 1A SWA ring sequence slots matching the GPU Runner limit.
 pub const MAX_MUSE_SWA_RING_SLOTS: u32 = 64;
+
+/// Default opt-in Muse-Glimmer same-island Radix SWA snapshot slots (`0` = disabled by default, PR #23).
+pub const DEFAULT_MUSE_RADIX_SLOTS: u32 = 0;
+
+/// Maximum permitted Muse-Glimmer same-island Radix SWA snapshot slots (`16` slots/island, PR #23).
+pub const MAX_MUSE_RADIX_SLOTS: u32 = 16;
 
 fn default_int8_sqnr_min_db() -> f32 {
     DEFAULT_INT8_SQNR_MIN_DB
@@ -177,6 +602,207 @@ fn default_image_embed_cache_mb() -> usize {
 
 fn default_prefill_chunk_12k_mode() -> String {
     DEFAULT_PREFILL_CHUNK_12K_MODE.to_string()
+}
+
+fn default_spec_adaptive() -> bool {
+    DEFAULT_SPEC_ADAPTIVE
+}
+
+fn default_enable_prefix_caching() -> bool {
+    DEFAULT_ENABLE_PREFIX_CACHING
+}
+
+fn default_vision_mode() -> String {
+    DEFAULT_VISION_MODE.to_string()
+}
+
+fn default_image_decode_concurrency() -> usize {
+    DEFAULT_IMAGE_DECODE_CONCURRENCY
+}
+
+fn default_pack_cache_mode() -> String {
+    DEFAULT_PACK_CACHE_MODE.to_string()
+}
+
+fn default_pack_async_commit() -> bool {
+    DEFAULT_PACK_ASYNC_COMMIT
+}
+
+fn default_load_prefetch_budget_gb() -> f32 {
+    DEFAULT_LOAD_PREFETCH_BUDGET_GB
+}
+
+fn default_ple_ram_mode() -> String {
+    DEFAULT_PLE_RAM_MODE.to_string()
+}
+
+fn default_prefill_ws_mb() -> String {
+    DEFAULT_PREFILL_WS_MB.to_string()
+}
+
+fn default_dual_fp16_cache() -> String {
+    DEFAULT_DUAL_FP16_CACHE.to_string()
+}
+
+fn default_fp8_half_ring() -> String {
+    DEFAULT_FP8_HALF_RING.to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_p2p_dma_mode() -> String {
+    DEFAULT_P2P_DMA_MODE.to_string()
+}
+
+fn default_prefill_ar_route() -> String {
+    DEFAULT_PREFILL_AR_ROUTE.to_string()
+}
+
+fn default_prefill_hc_sp() -> String {
+    DEFAULT_PREFILL_HC_SP.to_string()
+}
+
+fn default_max_body_bytes() -> usize {
+    DEFAULT_MAX_BODY_BYTES
+}
+
+fn default_worker_spin_us() -> u64 {
+    DEFAULT_WORKER_SPIN_US
+}
+
+/// Normalize a Vision mode string (`ephemeral|resident|off`; accepts legacy `auto|1|true|eager|0|false|disabled`).
+pub fn normalize_vision_mode(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "ephemeral" | "1" | "true" | "on" | "yes" => Ok("ephemeral".to_string()),
+        "resident" | "eager" => Ok("resident".to_string()),
+        "off" | "disabled" | "0" | "false" | "no" => Ok("off".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid vision_mode '{other}': expected ephemeral, resident, or off"
+        ))),
+    }
+}
+
+/// Normalize `.sm75pack` cache mode (`auto|off|readonly|rebuild`).
+pub fn normalize_pack_cache_mode(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "1" | "true" | "on" | "yes" => Ok("auto".to_string()),
+        "off" | "0" | "false" | "no" | "disabled" => Ok("off".to_string()),
+        "readonly" | "read_only" | "read-only" | "ro" => Ok("readonly".to_string()),
+        "rebuild" | "force" | "overwrite" => Ok("rebuild".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid pack_cache_mode '{other}': expected auto, off, readonly, or rebuild"
+        ))),
+    }
+}
+
+/// Normalize PLE RAM mode (`auto|ram|mmap`; accepts `disk` alias for `mmap`).
+pub fn normalize_ple_ram_mode(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "ram" | "1" | "true" | "on" => Ok("ram".to_string()),
+        "mmap" | "disk" | "0" | "false" | "off" => Ok("mmap".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid ple_ram_mode '{other}': expected auto, ram, or mmap"
+        ))),
+    }
+}
+
+/// Normalize Dual-FP16 persistent weight cache mode (`auto|on|off`; accepts `1`/`0`).
+pub fn normalize_dual_fp16_cache(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "1" | "on" | "true" | "yes" | "enabled" => Ok("on".to_string()),
+        "0" | "off" | "false" | "no" | "disabled" => Ok("off".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid dual_fp16_cache '{other}': expected auto, on, or off"
+        ))),
+    }
+}
+
+/// Normalize 4-slot LRU FP8->FP16 dense weight half-precision ring mode (`auto|on|off`; accepts `1`/`0`).
+pub fn normalize_fp8_half_ring(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "1" | "on" | "true" | "yes" | "enabled" => Ok("on".to_string()),
+        "0" | "off" | "false" | "no" | "disabled" => Ok("off".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid fp8_half_ring '{other}': expected auto, on, or off"
+        ))),
+    }
+}
+
+/// Normalize lossless FP16 P2P DMA collective mode (`auto|on|off|pinned|direct`).
+/// Rejects any lossy compression mode.
+pub fn normalize_p2p_dma_mode(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "1" | "on" | "true" | "yes" | "enabled" => Ok("on".to_string()),
+        "0" | "off" | "false" | "no" | "disabled" => Ok("off".to_string()),
+        "pinned" | "host_pinned" | "host-pinned" => Ok("pinned".to_string()),
+        "direct" => Ok("direct".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid p2p_dma_mode '{other}': expected lossless auto, on, off, pinned, or direct"
+        ))),
+    }
+}
+
+/// Normalize lossless FP16 Prefill AllReduce route
+/// (`auto|nccl|direct_p2p|hier_p2p|host_pinned_async|host_pinned_pipelined|none`;
+/// accepts lossless aliases `p2p`/`host`/`pipelined`).
+/// Strictly rejects any lossy compression route.
+pub fn normalize_prefill_ar_route(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "nccl" => Ok("nccl".to_string()),
+        "none" => Ok("none".to_string()),
+        "p2p" | "direct_p2p" | "direct-p2p" | "direct" | "butterfly" | "ce_butterfly" => {
+            Ok("direct_p2p".to_string())
+        }
+        "hier_p2p" | "hier-p2p" | "hier" | "pair_p2p" | "pair-p2p" => Ok("hier_p2p".to_string()),
+        "host" | "host_pinned_async" | "host-pinned-async" | "async_coarse" | "host_pinned" => {
+            Ok("host_pinned_async".to_string())
+        }
+        "host_pinned_pipelined"
+        | "host-pinned-pipelined"
+        | "host_pinned_pipe"
+        | "pipelined" => Ok("host_pinned_pipelined".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid prefill_ar_route '{other}': expected lossless auto, nccl, p2p/direct_p2p, hier_p2p, host/host_pinned_async, or host_pinned_pipelined"
+        ))),
+    }
+}
+
+/// Normalize Prefill HC-SP4 policy (`auto|on|off`).
+pub fn normalize_prefill_hc_sp(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto".to_string()),
+        "1" | "on" | "true" | "yes" | "enabled" => Ok("on".to_string()),
+        "0" | "off" | "false" | "no" | "disabled" => Ok("off".to_string()),
+        other => Err(Sm75Error::InvalidConfig(format!(
+            "invalid prefill_hc_sp '{other}': expected auto, on, or off"
+        ))),
+    }
+}
+
+/// Validate `prefill_ws_mb` (`"auto"`, `"0"` -> `"auto"`, or integer MiB in `[128, 4096]`).
+pub fn normalize_prefill_ws_mb(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+        return Ok("auto".to_string());
+    }
+    let mb = trimmed.parse::<usize>().map_err(|_| {
+        Sm75Error::InvalidConfig(format!(
+            "invalid prefill_ws_mb '{raw}': expected 'auto' or integer MiB in [128, 4096]"
+        ))
+    })?;
+    if !(128..=4096).contains(&mb) {
+        return Err(Sm75Error::InvalidConfig(format!(
+            "prefill_ws_mb={mb} out of range [128, 4096]"
+        )));
+    }
+    Ok(mb.to_string())
 }
 
 fn default_max_videos_per_prompt() -> u32 {
@@ -298,14 +924,23 @@ pub fn parse_vision_env() -> bool {
     parse_vision_env_value(std::env::var("SM75_VISION").ok().as_deref())
 }
 
-/// Pure helper checking whether `config.vision_enabled` and a `SM75_VISION` value request
-/// resident ViT VRAM (`"resident"` / `"eager"` -> `true`; unset / `"ephemeral"` / off -> `false`).
+/// Pure helper checking whether `config.vision_enabled` and `config.vision_mode` or `SM75_VISION`
+/// request resident ViT VRAM (`"resident"` / `"eager"` -> `true`; unset / `"ephemeral"` / off -> `false`).
 pub fn vision_residency_is_resident_value(config: &Sm75Config, raw: Option<&str>) -> bool {
-    config.vision_enabled
-        && matches!(
-            raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-            Some("resident" | "eager")
-        )
+    if !config.vision_enabled {
+        return false;
+    }
+    let mode_lower = config.vision_mode.trim().to_ascii_lowercase();
+    if matches!(mode_lower.as_str(), "off" | "disabled" | "0" | "false" | "no") {
+        return false;
+    }
+    if matches!(mode_lower.as_str(), "resident" | "eager") {
+        return true;
+    }
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("resident" | "eager")
+    )
 }
 
 /// Returns `true` iff Vision is enabled and `SM75_VISION` selects resident VRAM (`"resident"` / `"eager"`).
@@ -321,19 +956,70 @@ pub fn parse_lm_head_certify_env_value(raw: Option<&str>) -> bool {
     )
 }
 
-/// Parse `SM75_LM_HEAD_CERTIFY` environment variable (defaults to `false`; keeps `W8A16` default).
+/// Parse `SM75_LM_HEAD_CERTIFY` environment variable (defaults to `false`; keeps `Fp16` default).
 pub fn parse_lm_head_certify_env() -> bool {
     parse_lm_head_certify_env_value(std::env::var("SM75_LM_HEAD_CERTIFY").ok().as_deref())
 }
 
-/// Dense projection quantization mode (`--dense-quant`).
+/// Default unified weight precision mode (`--precision-mode`, `SM75_PRECISION_MODE`).
+pub const DEFAULT_PRECISION_MODE: &str = "fp16_quality";
+
+/// Unified user-facing weight precision mode (`--precision-mode`, `SM75_PRECISION_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecisionMode {
+    #[default]
+    Fp16Quality,
+    Int8Speed,
+    Custom,
+}
+
+impl PrecisionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp16Quality => "fp16_quality",
+            Self::Int8Speed => "int8_speed",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "" | "fp16_quality" | "fp16" | "quality" | "default" | "lossless" => {
+                Ok(Self::Fp16Quality)
+            }
+            "int8_speed" | "int8" | "speed" | "turbo" | "int8_turbo" | "fast" | "sm75" => {
+                Ok(Self::Int8Speed)
+            }
+            "custom" => Ok(Self::Custom),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid precision_mode '{other}': expected fp16_quality, int8_speed, or custom"
+            ))),
+        }
+    }
+}
+
+impl std::str::FromStr for PrecisionMode {
+    type Err = Sm75Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+/// Dense projection quantization mode (`--dense-quant`, defaults to `fp16`; `int8-group128` / `w8a16` optional).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DenseQuantMode {
-    #[default]
     #[serde(rename = "int8-group128")]
     Int8Group128,
     #[serde(rename = "w8a16")]
     W8A16,
+    #[default]
     #[serde(rename = "fp16")]
     Fp16,
 }
@@ -348,12 +1034,12 @@ impl DenseQuantMode {
     }
 }
 
-/// `lm_head` quantization mode (`--lm-head-quant`, strictly defaults to `w8a16`).
+/// `lm_head` quantization mode (`--lm-head-quant`, defaults to `fp16`; `w8a16` / `int8-group128` optional).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum LmHeadQuantMode {
-    #[default]
     #[serde(rename = "w8a16")]
     W8A16,
+    #[default]
     #[serde(rename = "fp16")]
     Fp16,
     #[serde(rename = "int8-group128")]
@@ -367,6 +1053,186 @@ impl LmHeadQuantMode {
             Self::Fp16 => "fp16",
             Self::Int8Group128 => "int8-group128",
         }
+    }
+}
+
+/// Prefill AllReduce wire precision (`--prefill-ar-dtype`, `SM75_PREFILL_AR_DTYPE`).
+/// Orthogonal to transport topology (`prefill_ar_route`). Default `Fp16` (100% lossless).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PrefillArDType {
+    #[default]
+    #[serde(rename = "fp16")]
+    Fp16,
+    #[serde(rename = "int8", alias = "int8_g128", alias = "int8-g128")]
+    Int8,
+}
+
+impl PrefillArDType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Int8 => "int8",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "" | "fp16" | "lossless" | "default" => Ok(Self::Fp16),
+            "int8" | "int8_g128" | "i8" => Ok(Self::Int8),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid prefill_ar_dtype '{other}': expected fp16 or int8"
+            ))),
+        }
+    }
+}
+
+impl std::str::FromStr for PrefillArDType {
+    type Err = Sm75Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+/// QSA10 Indexer Pool-2 compressed-K cache dtype (`--qsa-indexer-dtype`, `SM75_QSA_INDEXER_DTYPE`).
+/// Default `Fp16` (256 B/block lossless). `Int8` uses Page-Local SoA (`132 B/block`, 16B aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum QsaIndexerDType {
+    #[default]
+    #[serde(rename = "fp16")]
+    Fp16,
+    #[serde(
+        rename = "int8",
+        alias = "int8_soa",
+        alias = "int8-soa",
+        alias = "int8_soa132"
+    )]
+    Int8,
+}
+
+impl QsaIndexerDType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Int8 => "int8",
+        }
+    }
+
+    /// Stable C-ABI / storage format tag (`0 = FP16`, `1 = Int8Per128SoA`).
+    pub const fn format_tag(self) -> u8 {
+        match self {
+            Self::Fp16 => 0,
+            Self::Int8 => 1,
+        }
+    }
+
+    /// Self-describing V5 SSD manifest tag (`"fp16"` | `"int8_soa132"`).
+    pub const fn manifest_tag(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Int8 => "int8_soa132",
+        }
+    }
+
+    /// Single-SSOT physical byte size for one Pool-2 compressed-K page (`comp_page_size` blocks).
+    /// - `Fp16`: `comp_page_size * idx_dim * 2` (`1,024 / 2,048 / 4,096 B` for DCP 1/2/4 @ `idx_dim=128`).
+    /// - `Int8`: Page-Local SoA `[comp_page_size, idx_dim] i8` + `[comp_page_size] f32` scale
+    ///   (`528 / 1,056 / 2,112 B` for DCP 1/2/4 @ `idx_dim=128`, 0 B padding, 100% 16B aligned).
+    pub const fn bytes_per_compressed_page(self, comp_page_size: u64, idx_dim: u64) -> u64 {
+        if comp_page_size == 0 || idx_dim == 0 {
+            return 0;
+        }
+        match self {
+            Self::Fp16 => comp_page_size * idx_dim * 2,
+            Self::Int8 => {
+                let raw = comp_page_size * (idx_dim + 4);
+                ((raw + 15) / 16) * 16
+            }
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "" | "fp16" | "lossless" | "default" => Ok(Self::Fp16),
+            "int8" | "int8_soa" | "int8_soa132" | "i8" => Ok(Self::Int8),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid qsa_indexer_dtype '{other}': expected fp16 or int8"
+            ))),
+        }
+    }
+}
+
+impl std::str::FromStr for QsaIndexerDType {
+    type Err = Sm75Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+/// Qwen4 Fused MoE Prefill inner accumulator policy (`--moe-prefill-accum`, `SM75_MOE_PREFILL_ACCUM`).
+/// `Auto` resolves to `Fp16Prescaled` ONLY for Qwen4-FP8 under `PrecisionMode::Int8Speed`,
+/// and strictly `Fp32` for `Fp16Quality`, Qwen4-NVFP4, Qwen3.8, and Muse-Glimmer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MoePrefillAccumMode {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "fp32", alias = "fp32_exact")]
+    Fp32,
+    #[serde(rename = "fp16_prescaled", alias = "fp16-prescaled", alias = "fp16")]
+    Fp16Prescaled,
+}
+
+impl MoePrefillAccumMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fp32 => "fp32",
+            Self::Fp16Prescaled => "fp16_prescaled",
+        }
+    }
+
+    /// Map resolved mode to `SM75_MOE_PREFILL_ACCUM_*` AOT ABI integer (`0 = FP32_EXACT`, `1 = FP16_PRESCALED`).
+    pub const fn to_aot_abi_mode(self) -> i32 {
+        match self {
+            Self::Fp16Prescaled => 1,
+            Self::Auto | Self::Fp32 => 0,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "" | "auto" => Ok(Self::Auto),
+            "fp32" | "fp32_exact" | "exact" | "0" => Ok(Self::Fp32),
+            "fp16_prescaled" | "fp16" | "1" => Ok(Self::Fp16Prescaled),
+            other => Err(Sm75Error::InvalidConfig(format!(
+                "invalid moe_prefill_accum '{other}': expected auto, fp32, or fp16_prescaled"
+            ))),
+        }
+    }
+}
+
+impl std::str::FromStr for MoePrefillAccumMode {
+    type Err = Sm75Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
     }
 }
 
@@ -1239,15 +2105,31 @@ pub struct Sm75Config {
     pub served_model_name: String,
     pub arch: ModelArch,
     pub quant: QuantScheme,
-    /// Dense BF16/FP16/FP8 projection quantization mode (`--dense-quant`, default `int8-group128`).
+    /// Unified user-facing weight precision mode (`--precision-mode`, default `fp16_quality`).
+    #[serde(default)]
+    pub precision_mode: PrecisionMode,
+    /// Dense BF16/FP16/FP8 projection quantization mode (`--dense-quant`, default `fp16`; `int8-group128`/`w8a16` optional).
     #[serde(default)]
     pub dense_quant: DenseQuantMode,
-    /// `lm_head` quantization mode (`--lm-head-quant`, strictly defaults to `w8a16`).
+    /// `lm_head` quantization mode (`--lm-head-quant`, default `fp16`; `w8a16`/`int8-group128` optional).
     #[serde(default)]
     pub lm_head_quant: LmHeadQuantMode,
+    /// Prefill AllReduce wire precision (`--prefill-ar-dtype`, default `fp16` lossless).
+    #[serde(default)]
+    pub prefill_ar_dtype: PrefillArDType,
+    /// QSA10 Indexer Pool-2 compressed-K cache dtype (`--qsa-indexer-dtype`, default `fp16` lossless).
+    #[serde(default)]
+    pub qsa_indexer_dtype: QsaIndexerDType,
+    /// Qwen4 MoE Prefill inner accumulator policy (`--moe-prefill-accum`, default `auto`).
+    #[serde(default)]
+    pub moe_prefill_accum: MoePrefillAccumMode,
+    /// Debug/rollback one-way D2H INT8 AR mode (`SM75_PREFILL_AR_ONEWAY_D2H=1`, default `false`).
+    #[serde(default)]
+    pub prefill_ar_oneway_d2h: bool,
     /// Minimum per-tensor SQNR (dB) before automatic fallback from INT8 (`--int8-sqnr-min-db`).
     #[serde(default = "default_int8_sqnr_min_db")]
     pub int8_sqnr_min_db: f32,
+    #[serde(alias = "kv_cache_dtype")]
     pub kv_dtype: KvCacheDType,
     /// `-1` enables auto-max GPU KV allocation across all SpecModes (Off / MTP / DFlash2 / DSpark).
     pub max_model_len: i64,
@@ -1255,6 +2137,7 @@ pub struct Sm75Config {
     pub max_num_batched_tokens: u32,
     pub long_prefill_token_threshold: u32,
     pub gpu_memory_utilization: f32,
+    #[serde(alias = "kv_cpu_offload_gb")]
     pub cpu_kv_offload_gib: f32,
     pub moe_top_k: Option<u32>,
     pub moe_norm_calibration: bool,
@@ -1279,7 +2162,7 @@ pub struct Sm75Config {
     #[serde(default = "default_vision_enabled")]
     pub vision_enabled: bool,
     /// Enable experimental certified INT4 `lm_head` QPN4 path (`SM75_LM_HEAD_CERTIFY=1|true|on`, default `false`).
-    /// Tracked separately from `LmHeadQuantMode` to keep `W8A16` default and preserve exhaustive matches.
+    /// Tracked separately from `LmHeadQuantMode` to keep `Fp16` default and preserve exhaustive matches.
     #[serde(default = "default_lm_head_certify_qpn4")]
     pub lm_head_certify_qpn4: bool,
     /// Maximum decode stall budget (ms) permitted during chunked prefill scheduling (default `150`).
@@ -1295,8 +2178,99 @@ pub struct Sm75Config {
     #[serde(default = "default_image_embed_cache_mb")]
     pub image_embed_cache_mb: usize,
     /// 12K prefill chunking mode (default `"auto"`).
-    #[serde(default = "default_prefill_chunk_12k_mode")]
+    #[serde(default = "default_prefill_chunk_12k_mode", alias = "prefill_chunk_12k")]
     pub prefill_chunk_12k_mode: String,
+    /// Optional `CUDA_VISIBLE_DEVICES` mask (Contract C-508).
+    #[serde(default)]
+    pub cuda_visible_devices: Option<String>,
+    /// Adaptive speculative drafting switch (`SM75_SPEC_ADAPTIVE`, default `true`, Contract C-508).
+    #[serde(default = "default_spec_adaptive")]
+    pub spec_adaptive: bool,
+    /// Prefix caching enablement (`SM75_ENABLE_PREFIX_CACHING`, default `true`, Contract C-508).
+    #[serde(default = "default_enable_prefix_caching")]
+    pub enable_prefix_caching: bool,
+    /// Opt-in Muse-Glimmer same-island Radix SWA snapshot slots (`0` = off, `1..=16`, PR #23).
+    #[serde(default)]
+    pub muse_radix_slots: u32,
+    /// Vision/ViT residency mode (`ephemeral`, `resident`, or `off`, Contract C-508).
+    #[serde(default = "default_vision_mode")]
+    pub vision_mode: String,
+    /// Multimodal image decode concurrency (`SM75_IMAGE_DECODE_CONCURRENCY`, default `8`, Contract C-508).
+    #[serde(default = "default_image_decode_concurrency")]
+    pub image_decode_concurrency: usize,
+    /// `.sm75pack` v2 cache mode (`auto`, `off`, `readonly`, or `rebuild`, Contract C-508).
+    #[serde(default = "default_pack_cache_mode")]
+    pub pack_cache_mode: String,
+    /// Optional `.sm75pack` cache directory override (`SM75_PACK_CACHE_DIR`, Contract C-508).
+    #[serde(default)]
+    pub pack_cache_dir: Option<String>,
+    /// Optional `.sm75pack` cache disk quota in GiB (`SM75_PACK_CACHE_MAX_GB`, default `0` = unlimited).
+    #[serde(default)]
+    pub pack_cache_max_gb: u32,
+    /// Optional parallel `pread` thread count for `.sm75pack` hydration (`SM75_PACK_READ_THREADS`, Contract C-508).
+    #[serde(default)]
+    pub pack_read_threads: Option<usize>,
+    /// Commit cold-loaded `.sm75pack` caches asynchronously post-ready (`SM75_PACK_ASYNC_COMMIT`, default `true`).
+    #[serde(default = "default_pack_async_commit")]
+    pub pack_async_commit: bool,
+    /// Bounded streaming raw-layer prefetch RAM budget in GiB (`SM75_LOAD_PREFETCH_BUDGET_GB`, default `4.0`).
+    #[serde(default = "default_load_prefetch_budget_gb")]
+    pub load_prefetch_budget_gb: f32,
+    /// Qwen4 PLE/Engram host RAM mode (`auto`, `ram`, or `mmap`, Contract C-508).
+    #[serde(default = "default_ple_ram_mode")]
+    pub ple_ram_mode: String,
+    /// Optional periodic glibc `malloc_trim(0)` interval in seconds (`0` = trim once post-load only).
+    #[serde(default)]
+    pub host_malloc_trim_secs: u64,
+    /// Prefill `StaticArena` workspace MiB policy (`auto` or `[128, 4096]`, Contract C-508).
+    #[serde(default = "default_prefill_ws_mb")]
+    pub prefill_ws_mb: String,
+    /// Persistent Dual-FP16 dense cache policy (`auto`, `on`, or `off`, Contract C-508).
+    #[serde(default = "default_dual_fp16_cache")]
+    pub dual_fp16_cache: String,
+    /// 4-slot LRU FP8->FP16 half-precision dense weight ring policy (`auto`, `on`, or `off`, beta9).
+    #[serde(default = "default_fp8_half_ring")]
+    pub fp8_half_ring: String,
+    /// Resolved beta9 lossless prefill fast-path enablement flags (propagated from `EffectiveRuntimeConfig`).
+    #[serde(default = "default_true_bool")]
+    pub beta9_hc_fp16_fused: bool,
+    #[serde(default = "default_true_bool")]
+    pub beta9_qsa_rev32k: bool,
+    #[serde(default = "default_true_bool")]
+    pub beta9_split_index_qk: bool,
+    #[serde(default = "default_true_bool")]
+    pub beta9_moe_gdn_strided: bool,
+    #[serde(default = "default_true_bool")]
+    pub beta9_async_ag_i32: bool,
+    #[serde(default = "default_true_bool")]
+    pub beta9_sp4_l0_ple: bool,
+    /// Disable decode CUDA Graph capture/replay (inverse of `enable_cuda_graph`, Contract C-508).
+    #[serde(default)]
+    pub disable_cuda_graph: bool,
+    /// Lossless FP16 P2P DMA collective mode (`auto`, `on`, `off`, `pinned`, or `direct`, Contract C-508).
+    #[serde(default = "default_p2p_dma_mode")]
+    pub p2p_dma_mode: String,
+    /// Lossless FP16 Prefill AllReduce route (`auto`, `direct_p2p`, `hier_p2p`, or `host_pinned_async`, Contract C-508).
+    #[serde(default = "default_prefill_ar_route")]
+    pub prefill_ar_route: String,
+    /// Lossless Prefill Hyper-Connection SP4 mode (`auto`, `on`, or `off`, Contract C-508).
+    #[serde(default = "default_prefill_hc_sp")]
+    pub prefill_hc_sp: String,
+    /// Optional per-request HTTP timeout in seconds (`0` = disabled, Contract C-508).
+    #[serde(default)]
+    pub request_timeout_secs: u64,
+    /// Maximum HTTP request body size in bytes (`256 MiB` default, Contract C-508).
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// GPU worker tail-spin pacer duration in microseconds (`50 us` default, P8 safe, Contract C-508).
+    #[serde(default = "default_worker_spin_us")]
+    pub worker_spin_us: u64,
+    /// Full requested C-701 runtime tuning configuration (Single Source of Truth).
+    #[serde(default)]
+    pub tuning: crate::tuning::RtTuningConfig,
+    /// Fully resolved effective runtime tuning configuration (populated after hardware detection).
+    #[serde(default)]
+    pub effective_tuning: Option<crate::tuning::EffectiveRuntimeConfig>,
     pub host: String,
     pub port: u16,
     pub api_key: Option<String>,
@@ -1309,8 +2283,13 @@ impl Default for Sm75Config {
             served_model_name: "Qwen4-35B-A3B-NVFP4".to_string(),
             arch: ModelArch::Qwen4Moe35BA3B,
             quant: QuantScheme::Nvfp4Mixed,
-            dense_quant: DenseQuantMode::Int8Group128,
-            lm_head_quant: LmHeadQuantMode::W8A16,
+            precision_mode: PrecisionMode::Fp16Quality,
+            dense_quant: DenseQuantMode::Fp16,
+            lm_head_quant: LmHeadQuantMode::Fp16,
+            prefill_ar_dtype: PrefillArDType::Fp16,
+            qsa_indexer_dtype: QsaIndexerDType::Fp16,
+            moe_prefill_accum: MoePrefillAccumMode::Auto,
+            prefill_ar_oneway_d2h: false,
             int8_sqnr_min_db: DEFAULT_INT8_SQNR_MIN_DB,
             kv_dtype: KvCacheDType::Fp8,
             max_model_len: -1,
@@ -1339,6 +2318,38 @@ impl Default for Sm75Config {
             ssd_cache: SsdPrefixCacheConfig::default(),
             image_embed_cache_mb: DEFAULT_IMAGE_EMBED_CACHE_MB,
             prefill_chunk_12k_mode: DEFAULT_PREFILL_CHUNK_12K_MODE.to_string(),
+            cuda_visible_devices: None,
+            spec_adaptive: DEFAULT_SPEC_ADAPTIVE,
+            enable_prefix_caching: DEFAULT_ENABLE_PREFIX_CACHING,
+            muse_radix_slots: DEFAULT_MUSE_RADIX_SLOTS,
+            vision_mode: DEFAULT_VISION_MODE.to_string(),
+            image_decode_concurrency: DEFAULT_IMAGE_DECODE_CONCURRENCY,
+            pack_cache_mode: DEFAULT_PACK_CACHE_MODE.to_string(),
+            pack_cache_dir: None,
+            pack_cache_max_gb: DEFAULT_PACK_CACHE_MAX_GB,
+            pack_read_threads: None,
+            pack_async_commit: DEFAULT_PACK_ASYNC_COMMIT,
+            load_prefetch_budget_gb: DEFAULT_LOAD_PREFETCH_BUDGET_GB,
+            ple_ram_mode: DEFAULT_PLE_RAM_MODE.to_string(),
+            host_malloc_trim_secs: DEFAULT_HOST_MALLOC_TRIM_SECS,
+            prefill_ws_mb: DEFAULT_PREFILL_WS_MB.to_string(),
+            dual_fp16_cache: DEFAULT_DUAL_FP16_CACHE.to_string(),
+            fp8_half_ring: DEFAULT_FP8_HALF_RING.to_string(),
+            beta9_hc_fp16_fused: true,
+            beta9_qsa_rev32k: true,
+            beta9_split_index_qk: true,
+            beta9_moe_gdn_strided: true,
+            beta9_async_ag_i32: true,
+            beta9_sp4_l0_ple: true,
+            disable_cuda_graph: DEFAULT_DISABLE_CUDA_GRAPH,
+            p2p_dma_mode: DEFAULT_P2P_DMA_MODE.to_string(),
+            prefill_ar_route: DEFAULT_PREFILL_AR_ROUTE.to_string(),
+            prefill_hc_sp: DEFAULT_PREFILL_HC_SP.to_string(),
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            worker_spin_us: DEFAULT_WORKER_SPIN_US,
+            tuning: crate::tuning::RtTuningConfig::default(),
+            effective_tuning: None,
             host: "0.0.0.0".to_string(),
             port: 8000,
             api_key: None,
@@ -1361,6 +2372,79 @@ impl Sm75Config {
             return 0;
         }
         self.moe_top_k.unwrap_or(g.k_train)
+    }
+
+    /// Resolve whether the 4-slot LRU FP8->FP16 half-precision dense weight ring is active.
+    pub fn effective_fp8_half_ring(&self) -> bool {
+        if let Some(ref eff) = self.effective_tuning {
+            return eff.fp8_half_ring;
+        }
+        match self.fp8_half_ring.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "yes" | "enabled" => true,
+            "off" | "0" | "false" | "no" | "disabled" => false,
+            _ => self.quant == QuantScheme::Fp8,
+        }
+    }
+
+    /// Effective Prefill AllReduce wire precision (honors `effective_tuning` & Muse lock).
+    pub fn effective_prefill_ar_dtype(&self) -> PrefillArDType {
+        if let Some(ref eff) = self.effective_tuning {
+            return eff.prefill_ar_dtype;
+        }
+        if self.arch == ModelArch::MuseGlimmer15_30B {
+            PrefillArDType::Fp16
+        } else {
+            self.prefill_ar_dtype
+        }
+    }
+
+    /// Effective QSA10 Indexer Pool-2 dtype (honors `effective_tuning` & Qwen4-only scope).
+    pub fn effective_qsa_indexer_dtype(&self) -> QsaIndexerDType {
+        if let Some(ref eff) = self.effective_tuning {
+            return eff.qsa_indexer_dtype;
+        }
+        if self.arch == ModelArch::Qwen4Moe35BA3B {
+            self.qsa_indexer_dtype
+        } else {
+            QsaIndexerDType::Fp16
+        }
+    }
+
+    /// Effective resolved Qwen4 MoE Prefill inner accumulator (`Fp32` or `Fp16Prescaled`).
+    pub fn effective_moe_prefill_accum(&self) -> MoePrefillAccumMode {
+        if let Some(ref eff) = self.effective_tuning {
+            return eff.moe_prefill_accum;
+        }
+        crate::tuning::resolve_moe_prefill_accum(
+            self.arch,
+            self.quant,
+            self.precision_mode,
+            self.moe_prefill_accum,
+        )
+    }
+
+    /// Consolidated active beta9/beta11 prefill fast-path flags for `sm75-models` runners
+    /// (zero `std::env::var` lookups on hot paths).
+    pub fn prefill_fast_path_flags(&self) -> crate::metrics::PrefillFastPathFlags {
+        if let Some(ref eff) = self.effective_tuning {
+            return eff.prefill_fast_path_flags();
+        }
+        crate::metrics::PrefillFastPathFlags {
+            hc_fp16_fused: self.beta9_hc_fp16_fused,
+            qsa_rev32k: self.beta9_qsa_rev32k,
+            split_index_qk: self.beta9_split_index_qk,
+            moe_gdn_strided: self.beta9_moe_gdn_strided,
+            async_ag_i32: self.beta9_async_ag_i32,
+            fp8_half_ring: self.effective_fp8_half_ring(),
+            sp4_l0_ple: self.beta9_sp4_l0_ple,
+            hc_int8_imma: self.arch == ModelArch::Qwen4Moe35BA3B
+                && self.dense_quant == DenseQuantMode::Int8Group128,
+            prefill_ar_i8: self.effective_prefill_ar_dtype() == PrefillArDType::Int8
+                && self.topology.tp > 1,
+            qsa_indexer_i8: self.effective_qsa_indexer_dtype() == QsaIndexerDType::Int8,
+            moe_fp16_prescaled: self.effective_moe_prefill_accum()
+                == MoePrefillAccumMode::Fp16Prescaled,
+        }
     }
 
     /// Enforce Watch Your Norms strong coupling and SM75 invariants.
@@ -1500,6 +2584,61 @@ impl Sm75Config {
                 self.int8_sqnr_min_db
             )));
         }
+        if self.arch == ModelArch::MuseGlimmer15_30B {
+            self.precision_mode = PrecisionMode::Fp16Quality;
+            self.dense_quant = DenseQuantMode::Fp16;
+            self.lm_head_quant = LmHeadQuantMode::Fp16;
+            self.prefill_ar_dtype = PrefillArDType::Fp16;
+            self.qsa_indexer_dtype = QsaIndexerDType::Fp16;
+            self.moe_prefill_accum = MoePrefillAccumMode::Fp32;
+        } else {
+            if self.arch == ModelArch::Qwen38Dense27B {
+                self.qsa_indexer_dtype = QsaIndexerDType::Fp16;
+                self.moe_prefill_accum = MoePrefillAccumMode::Fp32;
+            }
+            let all_fp16_sub = self.dense_quant == DenseQuantMode::Fp16
+                && self.lm_head_quant == LmHeadQuantMode::Fp16
+                && self.prefill_ar_dtype == PrefillArDType::Fp16
+                && self.qsa_indexer_dtype == QsaIndexerDType::Fp16;
+            if self.precision_mode == PrecisionMode::Fp16Quality
+                && all_fp16_sub
+                && self.moe_prefill_accum == MoePrefillAccumMode::Fp16Prescaled
+            {
+                return Err(Sm75Error::InvalidConfig(
+                    "fp16_quality 严格无损模式禁止启用 moe_prefill_accum=fp16_prescaled（请切换 int8_speed 或 custom）"
+                        .to_string(),
+                ));
+            }
+            if self.precision_mode == PrecisionMode::Int8Speed && all_fp16_sub {
+                let b = crate::tuning::expand_precision_mode_for_arch(
+                    self.arch,
+                    self.quant,
+                    PrecisionMode::Int8Speed,
+                    self.dense_quant,
+                    self.lm_head_quant,
+                    self.prefill_ar_dtype,
+                    self.qsa_indexer_dtype,
+                    self.moe_prefill_accum,
+                );
+                self.dense_quant = b.dense_quant;
+                self.lm_head_quant = b.lm_head_quant;
+                self.prefill_ar_dtype = b.prefill_ar_dtype;
+                self.qsa_indexer_dtype = b.qsa_indexer_dtype;
+                if self.moe_prefill_accum == MoePrefillAccumMode::Auto {
+                    // Keep Auto or let resolve_moe_prefill_accum resolve per quant.
+                    self.moe_prefill_accum = MoePrefillAccumMode::Auto;
+                }
+            }
+            self.precision_mode = crate::tuning::infer_precision_mode_for_arch(
+                self.arch,
+                self.quant,
+                self.dense_quant,
+                self.lm_head_quant,
+                self.prefill_ar_dtype,
+                self.qsa_indexer_dtype,
+                self.moe_prefill_accum,
+            );
+        }
         if self.ssd_cache.ssd_cache_read_threads == 0
             || self.ssd_cache.ssd_cache_read_threads > 64
         {
@@ -1526,9 +2665,124 @@ impl Sm75Config {
                 "ssd_cache_max_gb must be > 0 when ssd_cache_dir is set".to_string(),
             ));
         }
+        // Contract C-508 standardized runtime parameter normalization & bounds checks.
+        self.vision_mode = normalize_vision_mode(&self.vision_mode)?;
+        if !self.vision_enabled {
+            self.vision_mode = "off".to_string();
+        } else if self.vision_mode == "off" {
+            self.vision_enabled = false;
+        }
+        if self.image_decode_concurrency == 0 || self.image_decode_concurrency > 64 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "image_decode_concurrency={} out of range [1, 64]",
+                self.image_decode_concurrency
+            )));
+        }
+        self.pack_cache_mode = normalize_pack_cache_mode(&self.pack_cache_mode)?;
+        if self.pack_cache_max_gb > 16_384 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "pack_cache_max_gb={} out of range [0, 16384]",
+                self.pack_cache_max_gb
+            )));
+        }
+        if let Some(n) = self.pack_read_threads {
+            if n == 0 || n > 32 {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "pack_read_threads={n} out of range [1, 32]"
+                )));
+            }
+        }
+        if !self.load_prefetch_budget_gb.is_finite()
+            || !(0.0..=256.0).contains(&self.load_prefetch_budget_gb)
+        {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "load_prefetch_budget_gb={} must be finite and in [0.0, 256.0]",
+                self.load_prefetch_budget_gb
+            )));
+        }
+        self.ple_ram_mode = normalize_ple_ram_mode(&self.ple_ram_mode)?;
+        if self.host_malloc_trim_secs > 86_400 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "host_malloc_trim_secs={} out of range [0, 86400]",
+                self.host_malloc_trim_secs
+            )));
+        }
+        self.prefill_ws_mb = normalize_prefill_ws_mb(&self.prefill_ws_mb)?;
+        self.dual_fp16_cache = normalize_dual_fp16_cache(&self.dual_fp16_cache)?;
+        self.fp8_half_ring = normalize_fp8_half_ring(&self.fp8_half_ring)?;
+        if self.disable_cuda_graph {
+            self.enable_cuda_graph = false;
+        } else if !self.enable_cuda_graph {
+            self.disable_cuda_graph = true;
+        }
+        self.p2p_dma_mode = normalize_p2p_dma_mode(&self.p2p_dma_mode)?;
+        self.prefill_ar_route = normalize_prefill_ar_route(&self.prefill_ar_route)?;
+        self.prefill_hc_sp = normalize_prefill_hc_sp(&self.prefill_hc_sp)?;
+        if self.request_timeout_secs > 86_400 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "request_timeout_secs={} out of range [0, 86400]",
+                self.request_timeout_secs
+            )));
+        }
+        if self.max_body_bytes < MIN_MAX_BODY_BYTES {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "max_body_bytes={} must be >= {MIN_MAX_BODY_BYTES}",
+                self.max_body_bytes
+            )));
+        }
+        if self.worker_spin_us > 100_000 {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "worker_spin_us={} out of range [0, 100000]",
+                self.worker_spin_us
+            )));
+        }
+        if self.muse_radix_slots > MAX_MUSE_RADIX_SLOTS {
+            return Err(Sm75Error::InvalidConfig(format!(
+                "muse_radix_slots={} out of range [0, {MAX_MUSE_RADIX_SLOTS}]",
+                self.muse_radix_slots
+            )));
+        }
         // Notice: NO artificial restriction between weight quant x spec mode x KV format!
         Ok(())
     }
+}
+
+/// Canonical schema descriptor for one standardized user-tunable runtime parameter (Contract C-508).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamSchemaEntry {
+    pub key: String,
+    pub tier: u8,
+    pub group: String,
+    pub cli_flag: String,
+    pub env_var: String,
+    #[serde(rename = "type")]
+    pub value_type: String,
+    pub default: serde_json::Value,
+    pub min: Option<serde_json::Value>,
+    pub max: Option<serde_json::Value>,
+    pub enum_values: Option<Vec<String>>,
+    pub models: Vec<String>,
+    pub description_zh: String,
+    pub restart_required: bool,
+}
+
+/// Build the canonical parameter schema list for `sm75-rt --print-schema` (Contract C-508/C-701).
+/// Delegates directly to `crate::tuning::canonical_tuning_descriptors()` (Single Source of Truth).
+/// Strictly lossless: zero lossy AllReduce compression flags or env vars are ever exposed.
+pub fn canonical_param_schema() -> Vec<ParamSchemaEntry> {
+    crate::tuning::canonical_tuning_descriptors()
+}
+
+/// Render the canonical C-701 JSON schema envelope printed by `sm75-rt --print-schema`.
+pub fn canonical_param_schema_json() -> serde_json::Value {
+    let params = canonical_param_schema();
+    serde_json::json!({
+        "schema_version": crate::tuning::TUNING_SCHEMA_VERSION,
+        "schema_hash": crate::tuning::SCHEMA_HASH,
+        "engine_runtime": "sm75-rt",
+        "parameter_count": params.len(),
+        "parameters": params,
+    })
 }
 
 #[cfg(test)]
@@ -1545,34 +2799,36 @@ mod tests {
     #[test]
     fn default_quant_modes_and_sqnr_threshold() {
         let mut cfg = Sm75Config::default();
-        assert_eq!(cfg.dense_quant, DenseQuantMode::Int8Group128);
-        assert_eq!(cfg.lm_head_quant, LmHeadQuantMode::W8A16);
+        assert_eq!(cfg.dense_quant, DenseQuantMode::Fp16);
+        assert_eq!(cfg.lm_head_quant, LmHeadQuantMode::Fp16);
         assert_eq!(cfg.int8_sqnr_min_db, 35.0);
-        assert_eq!(cfg.dense_quant.as_str(), "int8-group128");
-        assert_eq!(cfg.lm_head_quant.as_str(), "w8a16");
+        assert_eq!(cfg.dense_quant.as_str(), "fp16");
+        assert_eq!(cfg.lm_head_quant.as_str(), "fp16");
         cfg.normalize_and_validate().unwrap();
 
         let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"dense_quant\":\"int8-group128\""));
-        assert!(json.contains("\"lm_head_quant\":\"w8a16\""));
+        assert!(json.contains("\"dense_quant\":\"fp16\""));
+        assert!(json.contains("\"lm_head_quant\":\"fp16\""));
         assert!(json.contains("\"int8_sqnr_min_db\":35.0"));
 
         let decoded: Sm75Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.dense_quant, DenseQuantMode::Int8Group128);
-        assert_eq!(decoded.lm_head_quant, LmHeadQuantMode::W8A16);
+        assert_eq!(decoded.dense_quant, DenseQuantMode::Fp16);
+        assert_eq!(decoded.lm_head_quant, LmHeadQuantMode::Fp16);
         assert_eq!(decoded.int8_sqnr_min_db, 35.0);
     }
 
     #[test]
     fn free_dense_and_lm_head_quant_matrix() {
+        assert_eq!(DenseQuantMode::default(), DenseQuantMode::Fp16);
+        assert_eq!(LmHeadQuantMode::default(), LmHeadQuantMode::Fp16);
         for dense in [
+            DenseQuantMode::Fp16,
             DenseQuantMode::Int8Group128,
             DenseQuantMode::W8A16,
-            DenseQuantMode::Fp16,
         ] {
             for lm_head in [
-                LmHeadQuantMode::W8A16,
                 LmHeadQuantMode::Fp16,
+                LmHeadQuantMode::W8A16,
                 LmHeadQuantMode::Int8Group128,
             ] {
                 for kv in [KvCacheDType::Fp16, KvCacheDType::Fp8, KvCacheDType::Nvfp4] {
@@ -1612,8 +2868,8 @@ mod tests {
         obj.remove("lm_head_quant");
         obj.remove("int8_sqnr_min_db");
         let parsed: Sm75Config = serde_json::from_value(val).unwrap();
-        assert_eq!(parsed.dense_quant, DenseQuantMode::Int8Group128);
-        assert_eq!(parsed.lm_head_quant, LmHeadQuantMode::W8A16);
+        assert_eq!(parsed.dense_quant, DenseQuantMode::Fp16);
+        assert_eq!(parsed.lm_head_quant, LmHeadQuantMode::Fp16);
         assert_eq!(parsed.int8_sqnr_min_db, 35.0);
     }
 
@@ -2118,5 +3374,349 @@ mod tests {
         assert_eq!(lv.video_token_id, Some(151_656));
         assert_eq!(lv.video_min_pixels, 8192);
         assert_eq!(lv.video_max_pixels, 12_582_912);
+    }
+
+    #[test]
+    fn c508_standardized_config_defaults_validation_and_schema() {
+        let mut cfg = Sm75Config::default();
+        assert!(cfg.spec_adaptive);
+        assert!(cfg.enable_prefix_caching);
+        assert_eq!(cfg.vision_mode, "ephemeral");
+        assert_eq!(cfg.image_decode_concurrency, 8);
+        assert_eq!(cfg.pack_cache_mode, "auto");
+        assert_eq!(cfg.pack_cache_max_gb, 0);
+        assert!(cfg.pack_async_commit);
+        assert_eq!(cfg.load_prefetch_budget_gb, 4.0);
+        assert_eq!(cfg.ple_ram_mode, "auto");
+        assert_eq!(cfg.host_malloc_trim_secs, 0);
+        assert_eq!(cfg.prefill_ws_mb, "auto");
+        assert_eq!(cfg.dual_fp16_cache, "auto");
+        assert!(!cfg.disable_cuda_graph);
+        assert_eq!(cfg.p2p_dma_mode, "auto");
+        assert_eq!(cfg.prefill_ar_route, "auto");
+        assert_eq!(cfg.prefill_hc_sp, "auto");
+        assert_eq!(cfg.request_timeout_secs, 0);
+        assert_eq!(cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(cfg.worker_spin_us, 50);
+        cfg.normalize_and_validate().unwrap();
+
+        // Backward compat: JSON missing all C-508 fields deserializes cleanly.
+        let mut val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        for k in [
+            "cuda_visible_devices",
+            "spec_adaptive",
+            "enable_prefix_caching",
+            "vision_mode",
+            "image_decode_concurrency",
+            "pack_cache_mode",
+            "pack_cache_dir",
+            "pack_cache_max_gb",
+            "pack_read_threads",
+            "pack_async_commit",
+            "load_prefetch_budget_gb",
+            "ple_ram_mode",
+            "host_malloc_trim_secs",
+            "prefill_ws_mb",
+            "dual_fp16_cache",
+            "disable_cuda_graph",
+            "p2p_dma_mode",
+            "prefill_ar_route",
+            "prefill_hc_sp",
+            "request_timeout_secs",
+            "max_body_bytes",
+            "worker_spin_us",
+        ] {
+            obj.remove(k);
+        }
+        let decoded: Sm75Config = serde_json::from_value(val).unwrap();
+        assert!(decoded.pack_async_commit);
+        assert_eq!(decoded.pack_cache_max_gb, 0);
+        assert_eq!(decoded.load_prefetch_budget_gb, 4.0);
+        assert_eq!(decoded.worker_spin_us, 50);
+
+        let mut ok_quota = Sm75Config {
+            pack_cache_max_gb: 16_384,
+            ..Default::default()
+        };
+        ok_quota.normalize_and_validate().unwrap();
+        let mut bad_quota = Sm75Config {
+            pack_cache_max_gb: 16_385,
+            ..Default::default()
+        };
+        assert!(bad_quota.normalize_and_validate().is_err());
+
+        // Lossy AR modes MUST be rejected.
+        for bad_route in ["int8", "fp8", "lossy_int8", "compress"] {
+            let mut bad = Sm75Config {
+                prefill_ar_route: bad_route.to_string(),
+                ..Default::default()
+            };
+            assert!(bad.normalize_and_validate().is_err());
+        }
+
+        // Canonical schema covers all tiers cleanly and contains zero lossy AR parameters.
+        let schema = canonical_param_schema();
+        assert!(schema.len() >= 70);
+        for p in &schema {
+            assert!(!p.key.contains("lossy"));
+            assert!(!p.env_var.contains("LOSSY"));
+            assert!((1..=3).contains(&p.tier));
+            assert!(!p.description_zh.is_empty());
+        }
+        let env_json = canonical_param_schema_json();
+        assert_eq!(env_json["parameter_count"], schema.len());
+        assert_eq!(env_json["schema_hash"], crate::tuning::SCHEMA_HASH);
+        assert_eq!(
+            normalize_prefill_ar_route("host_pinned_pipelined").unwrap(),
+            "host_pinned_pipelined"
+        );
+        assert_eq!(normalize_prefill_ar_route("nccl").unwrap(), "nccl");
+    }
+
+    #[test]
+    fn muse_radix_slots_bounds_and_default_zero() {
+        let mut cfg = Sm75Config::default();
+        assert_eq!(cfg.muse_radix_slots, 0);
+        cfg.normalize_and_validate().unwrap();
+
+        for valid in [0u32, 1, 4, 8, 16] {
+            let mut c = Sm75Config {
+                arch: ModelArch::MuseGlimmer15_30B,
+                muse_radix_slots: valid,
+                ..Default::default()
+            };
+            c.topology.dcp = 1;
+            c.normalize_and_validate().unwrap();
+        }
+        for invalid in [17u32, 32, 100] {
+            let mut c = Sm75Config {
+                arch: ModelArch::MuseGlimmer15_30B,
+                muse_radix_slots: invalid,
+                ..Default::default()
+            };
+            c.topology.dcp = 1;
+            assert!(
+                c.normalize_and_validate().is_err(),
+                "muse_radix_slots={invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn beta9_fp8_half_ring_and_fast_path_flags_defaults_and_validation() {
+        let mut cfg = Sm75Config::default();
+        assert_eq!(cfg.fp8_half_ring, "auto");
+        assert!(!cfg.effective_fp8_half_ring());
+        assert!(cfg.beta9_hc_fp16_fused);
+        assert!(cfg.beta9_qsa_rev32k);
+        assert!(cfg.beta9_split_index_qk);
+        assert!(cfg.beta9_moe_gdn_strided);
+        assert!(cfg.beta9_async_ag_i32);
+        assert!(cfg.beta9_sp4_l0_ple);
+        cfg.normalize_and_validate().unwrap();
+
+        let mut fp8_cfg = Sm75Config {
+            quant: QuantScheme::Fp8,
+            ..Default::default()
+        };
+        assert!(fp8_cfg.effective_fp8_half_ring());
+        fp8_cfg.fp8_half_ring = "off".to_string();
+        fp8_cfg.normalize_and_validate().unwrap();
+        assert!(!fp8_cfg.effective_fp8_half_ring());
+
+        let mut bad_ring = Sm75Config {
+            fp8_half_ring: "invalid".to_string(),
+            ..Default::default()
+        };
+        assert!(bad_ring.normalize_and_validate().is_err());
+
+        // Serde backward compat when beta9 fields are absent from JSON.
+        let mut val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        for k in [
+            "fp8_half_ring",
+            "beta9_hc_fp16_fused",
+            "beta9_qsa_rev32k",
+            "beta9_split_index_qk",
+            "beta9_moe_gdn_strided",
+            "beta9_async_ag_i32",
+            "beta9_sp4_l0_ple",
+        ] {
+            obj.remove(k);
+        }
+        let decoded: Sm75Config = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.fp8_half_ring, "auto");
+        assert!(decoded.beta9_hc_fp16_fused);
+        assert!(decoded.beta9_sp4_l0_ple);
+    }
+
+    #[test]
+    fn beta10_precision_mode_aliases_serde_and_muse_lock() {
+        assert_eq!(PrecisionMode::default(), PrecisionMode::Fp16Quality);
+        assert_eq!(PrecisionMode::Fp16Quality.as_str(), "fp16_quality");
+        assert_eq!(PrecisionMode::Int8Speed.as_str(), "int8_speed");
+        assert_eq!(PrecisionMode::Custom.as_str(), "custom");
+
+        for alias in [
+            "",
+            "fp16_quality",
+            "fp16-quality",
+            "fp16",
+            "quality",
+            "default",
+            "lossless",
+            "FP16_QUALITY",
+        ] {
+            assert_eq!(
+                PrecisionMode::parse_str(alias).unwrap(),
+                PrecisionMode::Fp16Quality,
+                "alias={alias}"
+            );
+        }
+        for alias in [
+            "int8_speed",
+            "int8-speed",
+            "int8",
+            "speed",
+            "turbo",
+            "int8_turbo",
+            "int8-turbo",
+            "fast",
+            "sm75",
+            "SM75",
+        ] {
+            assert_eq!(
+                PrecisionMode::parse_str(alias).unwrap(),
+                PrecisionMode::Int8Speed,
+                "alias={alias}"
+            );
+        }
+        assert_eq!(
+            PrecisionMode::parse_str("custom").unwrap(),
+            PrecisionMode::Custom
+        );
+        assert!(PrecisionMode::parse_str("fp4_lossy").is_err());
+
+        // Serde snake_case round-trip and backward compatibility when absent from JSON.
+        assert_eq!(
+            serde_json::to_string(&PrecisionMode::Fp16Quality).unwrap(),
+            "\"fp16_quality\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PrecisionMode::Int8Speed).unwrap(),
+            "\"int8_speed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PrecisionMode::Custom).unwrap(),
+            "\"custom\""
+        );
+
+        let mut cfg = Sm75Config {
+            precision_mode: PrecisionMode::Int8Speed,
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        assert_eq!(cfg.precision_mode, PrecisionMode::Int8Speed);
+        assert_eq!(cfg.dense_quant, DenseQuantMode::Int8Group128);
+        assert_eq!(cfg.lm_head_quant, LmHeadQuantMode::W8A16);
+
+        // Muse-Glimmer locks precision_mode to Fp16Quality / Fp16 / Fp16.
+        let mut muse = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            precision_mode: PrecisionMode::Int8Speed,
+            dense_quant: DenseQuantMode::Int8Group128,
+            lm_head_quant: LmHeadQuantMode::W8A16,
+            ..Default::default()
+        };
+        muse.topology.dcp = 1;
+        muse.normalize_and_validate().unwrap();
+        assert_eq!(muse.precision_mode, PrecisionMode::Fp16Quality);
+        assert_eq!(muse.dense_quant, DenseQuantMode::Fp16);
+        assert_eq!(muse.lm_head_quant, LmHeadQuantMode::Fp16);
+
+        let mut val: serde_json::Value = serde_json::to_value(Sm75Config::default()).unwrap();
+        val.as_object_mut().unwrap().remove("precision_mode");
+        let parsed: Sm75Config = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.precision_mode, PrecisionMode::Fp16Quality);
+    }
+
+    #[test]
+    fn kv_offload_mode_and_anti_inversion_auto_sizing() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(KvOffloadMode::parse_str("auto").unwrap(), KvOffloadMode::Auto);
+        assert_eq!(KvOffloadMode::parse_str("off").unwrap(), KvOffloadMode::Off);
+        assert_eq!(KvOffloadMode::parse_str("0").unwrap(), KvOffloadMode::Off);
+        assert_eq!(
+            KvOffloadMode::parse_str("24.5").unwrap(),
+            KvOffloadMode::ManualGib(24.5)
+        );
+        assert!(KvOffloadMode::parse_str("-1").is_err());
+        assert!(KvOffloadMode::parse_str("999").is_err());
+
+        // Tight 32 GiB host with 19.1 GiB PLE and 12 GiB GPU KV -> safe_ram < 1.10 * gpu_kv -> 0.0 (auto-off!)
+        let tight = resolve_auto_kv_offload_gib(
+            32 * GIB,
+            (191 * GIB) / 10,
+            12 * GIB,
+            2 * GIB,
+        );
+        assert_eq!(tight, 0.0);
+
+        // 94 GiB host, 19.1 GiB PLE, 28 GiB GPU KV, 2 GiB L2 state -> safe=65.4 GiB >= 30.8 -> floor(min(42.51, 56)) = 42.0 GiB
+        let big = resolve_auto_kv_offload_gib(
+            94 * GIB,
+            (191 * GIB) / 10,
+            28 * GIB,
+            2 * GIB,
+        );
+        assert_eq!(big, 42.0);
+
+        // Large 256 GiB host, 12 GiB GPU KV -> capped at 2.0 * gpu_kv = 24.0 GiB
+        let capped = resolve_auto_kv_offload_gib(256 * GIB, 0, 12 * GIB, 2 * GIB);
+        assert_eq!(capped, 24.0);
+
+        // Lossless SQLite migration helper
+        assert_eq!(KvOffloadMode::from_legacy_gb(0.0, None), KvOffloadMode::Off);
+        assert_eq!(
+            KvOffloadMode::from_legacy_gb(16.0, None),
+            KvOffloadMode::ManualGib(16.0)
+        );
+        assert_eq!(
+            KvOffloadMode::from_legacy_gb(16.0, Some("auto")),
+            KvOffloadMode::Auto
+        );
+    }
+
+    #[test]
+    fn dp_kv_p2p_mode_and_pack_cache_quota_resolver() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(DpKvP2pMode::default(), DpKvP2pMode::Auto);
+        assert!(!DpKvP2pMode::Auto.is_active(1, true));
+        assert!(!DpKvP2pMode::Auto.is_active(2, false)); // X299/SYS -> Off
+        assert!(DpKvP2pMode::Auto.is_active(2, true)); // single-switch PIX -> On
+        assert!(!DpKvP2pMode::Off.is_active(2, true));
+        assert!(DpKvP2pMode::On.is_enabled_for_topology(2, false, true));
+
+        assert_eq!(PackCacheQuotaMode::default(), PackCacheQuotaMode::Auto);
+        // 500 GiB free NVMe -> capped at 80 GiB
+        assert_eq!(
+            resolve_pack_cache_quota_bytes(PackCacheQuotaMode::Auto, 0, 500 * GIB, 0),
+            80 * GIB
+        );
+        // Small 60 GiB mount (40 GiB free + 0 existing) -> 22 GiB (deadlock-free, never exceeds free!)
+        assert_eq!(
+            resolve_pack_cache_quota_bytes(PackCacheQuotaMode::Auto, 0, 40 * GIB, 0),
+            22 * GIB
+        );
+        // Manual 120 GiB and Unlimited 0
+        assert_eq!(
+            resolve_pack_cache_quota_bytes(PackCacheQuotaMode::Manual, 120, 40 * GIB, 0),
+            120 * GIB
+        );
+        assert_eq!(
+            resolve_pack_cache_quota_bytes(PackCacheQuotaMode::Unlimited, 120, 500 * GIB, 0),
+            0
+        );
     }
 }

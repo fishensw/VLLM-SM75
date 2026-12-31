@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sm75_core::{ModelArch, SpecDecodeSnapshot};
+use sm75_core::ModelArch;
 use sm75_tokenizer::ToolDefinition;
 use std::path::Path;
 
@@ -136,6 +136,8 @@ pub struct HealthResponse {
     pub prefix_cache_queries_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssd_cache_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timings: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,26 +173,6 @@ pub struct ModelCard {
 pub struct ModelsListResponse {
     pub object: String,
     pub data: Vec<ModelCard>,
-}
-
-/// Response for `GET /monitor/spec_decode` and `POST /monitor/spec_decode`.
-///
-/// Flattens `SpecDecodeSnapshot` so both strict `SpecDecodeSnapshot` deserializers
-/// and Ultra console's Monitor dashboard (`enabled`, `desired_enabled`, `pending`,
-/// `auth_required`) work seamlessly.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpecDecodeResponse {
-    #[serde(flatten)]
-    pub snapshot: SpecDecodeSnapshot,
-    pub enabled: bool,
-    pub desired_enabled: bool,
-    pub pending: bool,
-    pub auth_required: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SpecDecodeToggleRequest {
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

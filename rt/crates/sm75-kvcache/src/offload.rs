@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub const OFFLOAD_QOS_STREAMS: usize = 3;
+/// Maximum lazy pinned chunk size inside `CpuKvOffloadStore` (`128 MiB`, `0 B` pinned at boot).
+pub const OFFLOAD_LAZY_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Host-slab deduplication descriptor for replicated KV heads (`DCP == 1 && kv_heads < tp`).
 ///
@@ -201,14 +203,88 @@ struct BatchDmaChannel {
 }
 
 struct OffloadState {
-    pinned_slab: PinnedBuffer,
+    runtime: Arc<CudaRuntime>,
+    slot_bytes: usize,
+    max_slots: usize,
+    slots_per_chunk: usize,
+    chunks: Vec<Option<PinnedBuffer>>,
+    next_unallocated_chunk: usize,
+    allocated_pinned_bytes: usize,
     entries: AHashMap<BlockHash, SlotRecord>,
     lru_order: BTreeSet<(u64, BlockHash)>,
+    /// Subset of `lru_order` containing ONLY entries with `in_flight_refs == 0`, guaranteeing
+    /// strict O(log N) eviction without linear scans over active DMA slots.
+    evictable_lru: BTreeSet<(u64, BlockHash)>,
     free_slots: VecDeque<usize>,
     tick: u64,
 }
 
 impl OffloadState {
+    #[inline]
+    fn allocated_slots(&self) -> usize {
+        self.next_unallocated_chunk
+            .saturating_mul(self.slots_per_chunk)
+            .min(self.max_slots)
+    }
+
+    #[inline]
+    fn remaining_unallocated_slots(&self) -> usize {
+        self.max_slots.saturating_sub(self.allocated_slots())
+    }
+
+    fn ensure_next_chunk(&mut self) -> Result<bool> {
+        if self.next_unallocated_chunk >= self.chunks.len() {
+            return Ok(false);
+        }
+        let chunk_idx = self.next_unallocated_chunk;
+        let start_slot = chunk_idx * self.slots_per_chunk;
+        let end_slot = (start_slot + self.slots_per_chunk).min(self.max_slots);
+        let chunk_slots = end_slot - start_slot;
+        let chunk_bytes = chunk_slots.checked_mul(self.slot_bytes).ok_or_else(|| {
+            Sm75Error::InvalidConfig("CpuKvOffloadStore lazy chunk overflow".to_string())
+        })?;
+        let buf = self.runtime.alloc_pinned(chunk_bytes)?;
+        self.chunks[chunk_idx] = Some(buf);
+        self.next_unallocated_chunk += 1;
+        self.allocated_pinned_bytes = self.allocated_pinned_bytes.saturating_add(chunk_bytes);
+        for s in start_slot..end_slot {
+            self.free_slots.push_back(s);
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn slot_ptr_addr(&self, slot_idx: usize) -> usize {
+        let chunk_idx = slot_idx / self.slots_per_chunk;
+        let local_idx = slot_idx % self.slots_per_chunk;
+        let Some(Some(buf)) = self.chunks.get(chunk_idx) else {
+            return 0;
+        };
+        (buf.as_ptr() as usize) + local_idx * self.slot_bytes
+    }
+
+    #[inline]
+    fn slot_slice(&self, slot_idx: usize, len: usize) -> &[u8] {
+        let chunk_idx = slot_idx / self.slots_per_chunk;
+        let local_idx = slot_idx % self.slots_per_chunk;
+        let buf = self.chunks[chunk_idx]
+            .as_ref()
+            .expect("CpuKvOffloadStore chunk must be allocated");
+        let off = local_idx * self.slot_bytes;
+        &buf.as_slice()[off..off + len]
+    }
+
+    #[inline]
+    fn slot_slice_mut(&mut self, slot_idx: usize, len: usize) -> &mut [u8] {
+        let chunk_idx = slot_idx / self.slots_per_chunk;
+        let local_idx = slot_idx % self.slots_per_chunk;
+        let buf = self.chunks[chunk_idx]
+            .as_mut()
+            .expect("CpuKvOffloadStore chunk must be allocated");
+        let off = local_idx * self.slot_bytes;
+        &mut buf.as_mut_slice()[off..off + len]
+    }
+
     fn alloc_or_reuse_slot(
         &mut self,
         hash: BlockHash,
@@ -227,11 +303,17 @@ impl OffloadState {
             }
             let old_tick = existing.last_tick;
             self.lru_order.remove(&(old_tick, hash));
+            self.evictable_lru.remove(&(old_tick, hash));
             existing.payload_len = payload_len;
             existing.last_tick = now;
             existing.data_ready = data_ready;
             self.lru_order.insert((now, hash));
+            self.evictable_lru.insert((now, hash));
             return Ok((existing.slot_idx, None));
+        }
+
+        if self.free_slots.is_empty() {
+            let _ = self.ensure_next_chunk()?;
         }
 
         if let Some(free) = self.free_slots.pop_front() {
@@ -246,16 +328,12 @@ impl OffloadState {
                 },
             );
             self.lru_order.insert((now, hash));
+            self.evictable_lru.insert((now, hash));
             return Ok((free, None));
         }
 
-        // O(log N) LRU eviction inside CPU offload store, skipping any slot with in-flight DMA.
-        let candidate = self
-            .lru_order
-            .iter()
-            .copied()
-            .find(|(_, h)| self.entries.get(h).is_some_and(|r| r.in_flight_refs == 0));
-        let (old_tick, lru_hash) = candidate.ok_or_else(|| {
+        // Strict O(log N) LRU eviction inside CPU offload store, skipping in-flight DMA slots.
+        let (old_tick, lru_hash) = self.evictable_lru.pop_first().ok_or_else(|| {
             Sm75Error::Internal(
                 "CpuKvOffloadStore has no non-in-flight slot for LRU eviction".to_string(),
             )
@@ -276,6 +354,7 @@ impl OffloadState {
             },
         );
         self.lru_order.insert((now, hash));
+        self.evictable_lru.insert((now, hash));
         Ok((removed.slot_idx, Some(lru_hash)))
     }
 
@@ -285,15 +364,43 @@ impl OffloadState {
         let rec = self.entries.get_mut(&hash)?;
         let old_tick = rec.last_tick;
         self.lru_order.remove(&(old_tick, hash));
+        if rec.in_flight_refs == 0 {
+            self.evictable_lru.remove(&(old_tick, hash));
+        }
         rec.last_tick = now;
         self.lru_order.insert((now, hash));
+        if rec.in_flight_refs == 0 {
+            self.evictable_lru.insert((now, hash));
+        }
         Some((rec.slot_idx, rec.payload_len, rec.data_ready))
+    }
+
+    fn add_in_flight(&mut self, hash: BlockHash) {
+        if let Some(rec) = self.entries.get_mut(&hash) {
+            if rec.in_flight_refs == 0 {
+                self.evictable_lru.remove(&(rec.last_tick, hash));
+            }
+            rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
+        }
     }
 
     fn clear_in_flight(&mut self, hash: BlockHash) {
         if let Some(rec) = self.entries.get_mut(&hash) {
+            let was_in_flight = rec.in_flight_refs > 0;
             rec.in_flight_refs = rec.in_flight_refs.saturating_sub(1);
+            if was_in_flight && rec.in_flight_refs == 0 {
+                self.evictable_lru.insert((rec.last_tick, hash));
+            }
         }
+    }
+
+    fn remove_entry(&mut self, hash: BlockHash) -> Option<SlotRecord> {
+        let removed = self.entries.remove(&hash)?;
+        self.lru_order.remove(&(removed.last_tick, hash));
+        if removed.in_flight_refs == 0 {
+            self.evictable_lru.remove(&(removed.last_tick, hash));
+        }
+        Some(removed)
     }
 }
 
@@ -303,7 +410,6 @@ pub struct CpuKvOffloadStore {
     runtime: Arc<CudaRuntime>,
     slot_bytes: usize,
     max_slots: usize,
-    pinned_base_addr: usize,
     is_cuda_pinned: bool,
     transfer_streams: [CudaStream; OFFLOAD_QOS_STREAMS],
     batch_dma: Mutex<BatchDmaChannel>,
@@ -350,9 +456,11 @@ impl CpuKvOffloadStore {
             )));
         }
         let slab_bytes = max_slots * slot_bytes;
-        let pinned_slab = runtime.alloc_pinned(slab_bytes)?;
-        let pinned_base_addr = pinned_slab.as_ptr() as usize;
-        let is_cuda_pinned = pinned_slab.is_cuda_pinned();
+        let slots_per_chunk = (OFFLOAD_LAZY_CHUNK_BYTES / slot_bytes).max(1).min(max_slots);
+        let num_chunks = max_slots.div_ceil(slots_per_chunk);
+        let mut chunks = Vec::with_capacity(num_chunks);
+        chunks.resize_with(num_chunks, || None);
+        let is_cuda_pinned = runtime.backend() == sm75_cuda::CudaBackend::RealCuda;
         let s0 = runtime.create_stream()?;
         let s1 = runtime.create_stream()?;
         let s2 = runtime.create_stream()?;
@@ -363,16 +471,17 @@ impl CpuKvOffloadStore {
             max_slots,
             slot_bytes,
             capacity_mib = slab_bytes as f64 / (1024.0 * 1024.0),
+            lazy_chunks = num_chunks,
+            slots_per_chunk,
             cuda_pinned = is_cuda_pinned,
             streams = OFFLOAD_QOS_STREAMS,
-            "initialized /dev/shm-free pinned CpuKvOffloadStore"
+            "initialized lazy /dev/shm-free portable-pinned CpuKvOffloadStore (0 B pinned at startup)"
         );
 
         Ok(Self {
             runtime: Arc::clone(runtime),
             slot_bytes,
             max_slots,
-            pinned_base_addr,
             is_cuda_pinned,
             transfer_streams: [s0, s1, s2],
             batch_dma: Mutex::new(BatchDmaChannel {
@@ -382,10 +491,17 @@ impl CpuKvOffloadStore {
             next_stream: AtomicUsize::new(0),
             replica_group: None,
             state: Mutex::new(OffloadState {
-                pinned_slab,
-                entries: AHashMap::with_capacity(max_slots),
+                runtime: Arc::clone(runtime),
+                slot_bytes,
+                max_slots,
+                slots_per_chunk,
+                chunks,
+                next_unallocated_chunk: 0,
+                allocated_pinned_bytes: 0,
+                entries: AHashMap::with_capacity(max_slots.min(4096)),
                 lru_order: BTreeSet::new(),
-                free_slots: (0..max_slots).collect(),
+                evictable_lru: BTreeSet::new(),
+                free_slots: VecDeque::new(),
                 tick: 0,
             }),
             gpu_to_cpu_bytes: AtomicU64::new(0),
@@ -455,7 +571,12 @@ impl CpuKvOffloadStore {
     }
 
     pub fn pinned_base_addr(&self) -> usize {
-        self.pinned_base_addr
+        self.state.lock().slot_ptr_addr(0)
+    }
+
+    /// Currently allocated pinned host bytes across lazy chunks (`0 B` at startup!).
+    pub fn allocated_pinned_bytes(&self) -> usize {
+        self.state.lock().allocated_pinned_bytes
     }
 
     pub fn is_cuda_pinned(&self) -> bool {
@@ -494,10 +615,11 @@ impl CpuKvOffloadStore {
         let inner = self.state.lock();
         let rec = inner.entries.get(&hash)?;
         let stream_idx = rec.slot_idx % OFFLOAD_QOS_STREAMS;
+        let host_ptr_addr = inner.slot_ptr_addr(rec.slot_idx);
         Some(CpuOffloadSlotRef {
             block_hash: hash,
             cpu_slot_idx: rec.slot_idx,
-            host_ptr_addr: self.pinned_base_addr + rec.slot_idx * self.slot_bytes,
+            host_ptr_addr,
             byte_len: rec.payload_len,
             stream_idx,
         })
@@ -521,14 +643,13 @@ impl CpuKvOffloadStore {
         let mut inner = self.state.lock();
         let (slot_idx, evicted_hash) =
             inner.alloc_or_reuse_slot(hash, payload_len, false, &self.evicted_blocks_total)?;
-        if let Some(rec) = inner.entries.get_mut(&hash) {
-            rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-        }
+        inner.add_in_flight(hash);
+        let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
         Ok((
             CpuOffloadSlotRef {
                 block_hash: hash,
                 cpu_slot_idx: slot_idx,
-                host_ptr_addr: self.pinned_base_addr + slot_idx * self.slot_bytes,
+                host_ptr_addr,
                 byte_len: payload_len,
                 stream_idx,
             },
@@ -546,8 +667,7 @@ impl CpuKvOffloadStore {
             .get(&hash)
             .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0);
         if reclaim {
-            if let Some(removed) = inner.entries.remove(&hash) {
-                inner.lru_order.remove(&(removed.last_tick, hash));
+            if let Some(removed) = inner.remove_entry(hash) {
                 inner.free_slots.push_back(removed.slot_idx);
                 return true;
             }
@@ -565,8 +685,7 @@ impl CpuKvOffloadStore {
                 .get(&hash)
                 .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0);
             if reclaim {
-                if let Some(removed) = inner.entries.remove(&hash) {
-                    inner.lru_order.remove(&(removed.last_tick, hash));
+                if let Some(removed) = inner.remove_entry(hash) {
                     inner.free_slots.push_back(removed.slot_idx);
                 }
             }
@@ -576,19 +695,24 @@ impl CpuKvOffloadStore {
             )));
         }
         let mut inner = self.state.lock();
-        let rec = inner.entries.get_mut(&hash).ok_or_else(|| {
-            Sm75Error::Internal(format!(
+        if !inner.entries.contains_key(&hash) {
+            return Err(Sm75Error::Internal(format!(
                 "CpuKvOffloadStore commit_saved_slot missing reserved hash {hash}"
-            ))
-        })?;
-        rec.in_flight_refs = rec.in_flight_refs.saturating_sub(1);
-        rec.payload_len = copied_bytes;
-        rec.data_ready = copied_bytes > 0;
-        let should_reclaim = !rec.data_ready && rec.in_flight_refs == 0;
+            )));
+        }
+        inner.clear_in_flight(hash);
+        let should_reclaim = {
+            let rec = inner.entries.get_mut(&hash).ok_or_else(|| {
+                Sm75Error::Internal(format!(
+                    "CpuKvOffloadStore commit_saved_slot missing reserved hash {hash}"
+                ))
+            })?;
+            rec.payload_len = copied_bytes;
+            rec.data_ready = copied_bytes > 0;
+            !rec.data_ready && rec.in_flight_refs == 0
+        };
         if should_reclaim {
-            let removed = inner.entries.remove(&hash);
-            if let Some(removed) = removed {
-                inner.lru_order.remove(&(removed.last_tick, hash));
+            if let Some(removed) = inner.remove_entry(hash) {
                 inner.free_slots.push_back(removed.slot_idx);
             }
         }
@@ -651,8 +775,8 @@ impl CpuKvOffloadStore {
         let (slot_idx, evicted_hash) =
             inner.alloc_or_reuse_slot(hash, src.len(), true, &self.evicted_blocks_total)?;
 
-        let off = slot_idx * self.slot_bytes;
-        inner.pinned_slab.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+        inner.slot_slice_mut(slot_idx, src.len()).copy_from_slice(src);
+        let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
         self.gpu_to_cpu_bytes
             .fetch_add(src.len() as u64, Ordering::Relaxed);
         self.saved_blocks_total.fetch_add(1, Ordering::Relaxed);
@@ -660,7 +784,7 @@ impl CpuKvOffloadStore {
             CpuOffloadSlotRef {
                 block_hash: hash,
                 cpu_slot_idx: slot_idx,
-                host_ptr_addr: self.pinned_base_addr + off,
+                host_ptr_addr,
                 byte_len: src.len(),
                 stream_idx,
             },
@@ -719,20 +843,18 @@ impl CpuKvOffloadStore {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let stream = &self.transfer_streams[stream_idx];
 
-        let (slot_idx, evicted_hash, off, first_err) = {
+        let (slot_idx, evicted_hash, host_ptr_addr, first_err) = {
             let mut inner = self.state.lock();
             let (slot_idx, evicted_hash) =
                 inner.alloc_or_reuse_slot(hash, total_bytes, false, &self.evicted_blocks_total)?;
-            if let Some(rec) = inner.entries.get_mut(&hash) {
-                rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-            }
+            inner.add_in_flight(hash);
 
-            let off = slot_idx * self.slot_bytes;
-            let slab = inner.pinned_slab.as_mut_slice();
+            let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
+            let slot_buf = inner.slot_slice_mut(slot_idx, total_bytes);
             let mut err_opt = None;
             if main_bytes > 0 {
                 if let Err(e) = self.runtime.memcpy_d2h_async(
-                    &mut slab[off..off + main_bytes],
+                    &mut slot_buf[..main_bytes],
                     main_gpu_src,
                     stream,
                 ) {
@@ -743,7 +865,7 @@ impl CpuKvOffloadStore {
                 if let Some(idx_src) = indexer_gpu_src {
                     if idx_len > 0 {
                         if let Err(e) = self.runtime.memcpy_d2h_async(
-                            &mut slab[off + main_bytes..off + total_bytes],
+                            &mut slot_buf[main_bytes..total_bytes],
                             idx_src,
                             stream,
                         ) {
@@ -752,7 +874,7 @@ impl CpuKvOffloadStore {
                     }
                 }
             }
-            (slot_idx, evicted_hash, off, err_opt)
+            (slot_idx, evicted_hash, host_ptr_addr, err_opt)
         };
         // Release `state.lock()` BEFORE synchronizing DMA so all 3 QoS streams overlap freely!
         let sync_res = stream.synchronize();
@@ -764,12 +886,13 @@ impl CpuKvOffloadStore {
                 if let Some(rec) = inner.entries.get_mut(&hash) {
                     rec.data_ready = true;
                 }
-            } else if let Some(removed) = inner.entries.remove(&hash) {
-                if !removed.data_ready && removed.in_flight_refs == 0 {
-                    inner.lru_order.remove(&(removed.last_tick, hash));
+            } else if inner
+                .entries
+                .get(&hash)
+                .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0)
+            {
+                if let Some(removed) = inner.remove_entry(hash) {
                     inner.free_slots.push_back(removed.slot_idx);
-                } else {
-                    inner.entries.insert(hash, removed);
                 }
             }
         }
@@ -785,7 +908,7 @@ impl CpuKvOffloadStore {
             CpuOffloadSlotRef {
                 block_hash: hash,
                 cpu_slot_idx: slot_idx,
-                host_ptr_addr: self.pinned_base_addr + off,
+                host_ptr_addr,
                 byte_len: total_bytes,
                 stream_idx,
             },
@@ -842,16 +965,21 @@ impl CpuKvOffloadStore {
         let dma = self.batch_dma.lock();
         let (allocated, enqueued_ops, first_err, record_err) = {
             let mut inner = self.state.lock();
-            let reusable_capacity = inner.free_slots.len()
-                + inner
+            for item in items {
+                if inner
                     .entries
-                    .iter()
-                    .filter(|(h, r)| r.in_flight_refs == 0 && !seen.contains(h))
-                    .count()
-                + items
-                    .iter()
-                    .filter(|it| inner.entries.get(&it.hash).is_some_and(|r| r.in_flight_refs == 0))
-                    .count();
+                    .get(&item.hash)
+                    .is_some_and(|r| r.in_flight_refs > 0)
+                {
+                    return Err(Sm75Error::Internal(format!(
+                        "CpuKvOffloadStore slot for hash {} is currently in flight",
+                        item.hash
+                    )));
+                }
+            }
+            let reusable_capacity = inner.remaining_unallocated_slots()
+                + inner.free_slots.len()
+                + inner.evictable_lru.len();
             if reusable_capacity < items.len() {
                 return Err(Sm75Error::Internal(format!(
                     "CpuKvOffloadStore insufficient non-in-flight slots ({reusable_capacity} < {})",
@@ -868,47 +996,43 @@ impl CpuKvOffloadStore {
                     false,
                     &self.evicted_blocks_total,
                 )?;
-                if let Some(rec) = inner.entries.get_mut(&item.hash) {
-                    rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-                }
-                let off = slot_idx * self.slot_bytes;
-                allocated.push((item.hash, slot_idx, total_bytes, evicted_hash, off));
+                inner.add_in_flight(item.hash);
+                let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
+                allocated.push((item.hash, slot_idx, total_bytes, evicted_hash, host_ptr_addr));
             }
 
             let mut enqueued_ops = 0usize;
             let mut first_err: Option<Sm75Error> = None;
+            for ((item, &(_, idx_len)), &(_, slot_idx, total_bytes, _, _)) in items
+                .iter()
+                .zip(item_totals.iter())
+                .zip(allocated.iter())
             {
-                let slab = inner.pinned_slab.as_mut_slice();
-                for ((item, &(_, idx_len)), &(_, _, total_bytes, _, off)) in items
-                    .iter()
-                    .zip(item_totals.iter())
-                    .zip(allocated.iter())
-                {
-                    if item.main_bytes > 0 {
+                let slot_buf = inner.slot_slice_mut(slot_idx, total_bytes);
+                if item.main_bytes > 0 {
+                    if let Err(e) = self.runtime.memcpy_d2h_async(
+                        &mut slot_buf[..item.main_bytes],
+                        item.main_gpu_ptr,
+                        &dma.stream,
+                    ) {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(idx_src) = item.indexer_gpu_ptr {
+                    if idx_len > 0 {
                         if let Err(e) = self.runtime.memcpy_d2h_async(
-                            &mut slab[off..off + item.main_bytes],
-                            item.main_gpu_ptr,
+                            &mut slot_buf[item.main_bytes..total_bytes],
+                            idx_src,
                             &dma.stream,
                         ) {
                             first_err = Some(e);
                             break;
                         }
                     }
-                    if let Some(idx_src) = item.indexer_gpu_ptr {
-                        if idx_len > 0 {
-                            if let Err(e) = self.runtime.memcpy_d2h_async(
-                                &mut slab[off + item.main_bytes..off + total_bytes],
-                                idx_src,
-                                &dma.stream,
-                            ) {
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if total_bytes > 0 {
-                        enqueued_ops += 1;
-                    }
+                }
+                if total_bytes > 0 {
+                    enqueued_ops += 1;
                 }
             }
 
@@ -940,12 +1064,13 @@ impl CpuKvOffloadStore {
                     if let Some(rec) = inner.entries.get_mut(&hash) {
                         rec.data_ready = true;
                     }
-                } else if let Some(removed) = inner.entries.remove(&hash) {
-                    if !removed.data_ready && removed.in_flight_refs == 0 {
-                        inner.lru_order.remove(&(removed.last_tick, hash));
+                } else if inner
+                    .entries
+                    .get(&hash)
+                    .is_some_and(|r| !r.data_ready && r.in_flight_refs == 0)
+                {
+                    if let Some(removed) = inner.remove_entry(hash) {
                         inner.free_slots.push_back(removed.slot_idx);
-                    } else {
-                        inner.entries.insert(hash, removed);
                     }
                 }
             }
@@ -962,13 +1087,13 @@ impl CpuKvOffloadStore {
 
         let mut total_bytes_all = 0u64;
         let mut offloaded = Vec::with_capacity(allocated.len());
-        for (hash, slot_idx, total_bytes, evicted_hash, off) in allocated {
+        for (hash, slot_idx, total_bytes, evicted_hash, host_ptr_addr) in allocated {
             total_bytes_all += total_bytes as u64;
             offloaded.push(KvOffloadBatchEntry {
                 slot_ref: CpuOffloadSlotRef {
                     block_hash: hash,
                     cpu_slot_idx: slot_idx,
-                    host_ptr_addr: self.pinned_base_addr + off,
+                    host_ptr_addr,
                     byte_len: total_bytes,
                     stream_idx: 0,
                 },
@@ -1034,12 +1159,12 @@ impl CpuKvOffloadStore {
                 dst.len()
             )));
         }
-        let off = slot_idx * self.slot_bytes;
-        dst[..payload_len].copy_from_slice(&inner.pinned_slab.as_slice()[off..off + payload_len]);
+        let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
+        dst[..payload_len].copy_from_slice(inner.slot_slice(slot_idx, payload_len));
         Ok(Some(CpuOffloadSlotRef {
             block_hash: hash,
             cpu_slot_idx: slot_idx,
-            host_ptr_addr: self.pinned_base_addr + off,
+            host_ptr_addr,
             byte_len: payload_len,
             stream_idx,
         }))
@@ -1116,7 +1241,7 @@ impl CpuKvOffloadStore {
         let stream_idx = self.next_stream.fetch_add(1, Ordering::Relaxed) % OFFLOAD_QOS_STREAMS;
         let stream = &self.transfer_streams[stream_idx];
 
-        let (slot_idx, off, total_copied, first_err) = {
+        let (slot_idx, host_ptr_addr, total_copied, first_err) = {
             let mut inner = self.state.lock();
             let Some((slot_idx, payload_len, data_ready)) = inner.touch_existing(hash) else {
                 return Ok(None);
@@ -1124,9 +1249,7 @@ impl CpuKvOffloadStore {
             if !data_ready {
                 return Ok(None);
             }
-            if let Some(rec) = inner.entries.get_mut(&hash) {
-                rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-            }
+            inner.add_in_flight(hash);
 
             let main_copy = main_bytes.min(payload_len);
             let idx_copy = if indexer_gpu_dst.is_some() {
@@ -1136,13 +1259,13 @@ impl CpuKvOffloadStore {
             };
             let total_copied = main_copy + idx_copy;
 
-            let off = slot_idx * self.slot_bytes;
-            let slab = inner.pinned_slab.as_slice();
+            let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
+            let slot_buf = inner.slot_slice(slot_idx, total_copied);
             let mut err_opt = None;
             if main_copy > 0 {
                 if let Err(e) = self.runtime.memcpy_h2d_async(
                     main_gpu_dst,
-                    &slab[off..off + main_copy],
+                    &slot_buf[..main_copy],
                     stream,
                 ) {
                     err_opt = Some(e);
@@ -1153,7 +1276,7 @@ impl CpuKvOffloadStore {
                     if idx_copy > 0 {
                         if let Err(e) = self.runtime.memcpy_h2d_async(
                             idx_dst,
-                            &slab[off + main_copy..off + total_copied],
+                            &slot_buf[main_copy..total_copied],
                             stream,
                         ) {
                             err_opt = Some(e);
@@ -1161,7 +1284,7 @@ impl CpuKvOffloadStore {
                     }
                 }
             }
-            (slot_idx, off, total_copied, err_opt)
+            (slot_idx, host_ptr_addr, total_copied, err_opt)
         };
         // Release `state.lock()` BEFORE synchronizing DMA so all 3 QoS streams overlap freely!
         let sync_res = stream.synchronize();
@@ -1180,7 +1303,7 @@ impl CpuKvOffloadStore {
         Ok(Some(CpuOffloadSlotRef {
             block_hash: hash,
             cpu_slot_idx: slot_idx,
-            host_ptr_addr: self.pinned_base_addr + off,
+            host_ptr_addr,
             byte_len: total_copied,
             stream_idx,
         }))
@@ -1217,9 +1340,7 @@ impl CpuKvOffloadStore {
                     planned.push(None);
                     continue;
                 }
-                if let Some(rec) = inner.entries.get_mut(&item.hash) {
-                    rec.in_flight_refs = rec.in_flight_refs.saturating_add(1);
-                }
+                inner.add_in_flight(item.hash);
                 in_flight_hashes.push(item.hash);
                 let main_copy = item.main_bytes.min(payload_len);
                 let idx_copy = if item.indexer_gpu_ptr.is_some() {
@@ -1227,44 +1348,49 @@ impl CpuKvOffloadStore {
                 } else {
                     0
                 };
-                let off = slot_idx * self.slot_bytes;
-                planned.push(Some((item.hash, slot_idx, off, main_copy, idx_copy, main_copy + idx_copy)));
+                let host_ptr_addr = inner.slot_ptr_addr(slot_idx);
+                planned.push(Some((
+                    item.hash,
+                    slot_idx,
+                    host_ptr_addr,
+                    main_copy,
+                    idx_copy,
+                    main_copy + idx_copy,
+                )));
             }
 
             let mut enqueued_ops = 0usize;
             let mut first_err: Option<Sm75Error> = None;
-            {
-                let slab = inner.pinned_slab.as_slice();
-                for (item, entry_opt) in items.iter().zip(planned.iter()) {
-                    let Some(&(_, _, off, main_copy, idx_copy, total_copied)) = entry_opt.as_ref()
-                    else {
-                        continue;
-                    };
-                    if main_copy > 0 {
+            for (item, entry_opt) in items.iter().zip(planned.iter()) {
+                let Some(&(_, slot_idx, _, main_copy, idx_copy, total_copied)) = entry_opt.as_ref()
+                else {
+                    continue;
+                };
+                let slot_buf = inner.slot_slice(slot_idx, total_copied);
+                if main_copy > 0 {
+                    if let Err(e) = self.runtime.memcpy_h2d_async(
+                        item.main_gpu_ptr,
+                        &slot_buf[..main_copy],
+                        &dma.stream,
+                    ) {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(idx_dst) = item.indexer_gpu_ptr {
+                    if idx_copy > 0 {
                         if let Err(e) = self.runtime.memcpy_h2d_async(
-                            item.main_gpu_ptr,
-                            &slab[off..off + main_copy],
+                            idx_dst,
+                            &slot_buf[main_copy..total_copied],
                             &dma.stream,
                         ) {
                             first_err = Some(e);
                             break;
                         }
                     }
-                    if let Some(idx_dst) = item.indexer_gpu_ptr {
-                        if idx_copy > 0 {
-                            if let Err(e) = self.runtime.memcpy_h2d_async(
-                                idx_dst,
-                                &slab[off + main_copy..off + total_copied],
-                                &dma.stream,
-                            ) {
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if total_copied > 0 {
-                        enqueued_ops += 1;
-                    }
+                }
+                if total_copied > 0 {
+                    enqueued_ops += 1;
                 }
             }
 
@@ -1308,13 +1434,13 @@ impl CpuKvOffloadStore {
         let mut restored = Vec::with_capacity(planned.len());
         for entry in planned {
             match entry {
-                Some((hash, slot_idx, off, _, _, total_copied)) => {
+                Some((hash, slot_idx, host_ptr_addr, _, _, total_copied)) => {
                     total_bytes_all += total_copied as u64;
                     completed_ops += 1;
                     restored.push(Some(CpuOffloadSlotRef {
                         block_hash: hash,
                         cpu_slot_idx: slot_idx,
-                        host_ptr_addr: self.pinned_base_addr + off,
+                        host_ptr_addr,
                         byte_len: total_copied,
                         stream_idx: 0,
                     }));
@@ -1351,8 +1477,7 @@ impl CpuKvOffloadStore {
         {
             return false;
         }
-        if let Some(removed) = inner.entries.remove(&hash) {
-            inner.lru_order.remove(&(removed.last_tick, hash));
+        if let Some(removed) = inner.remove_entry(hash) {
             inner.free_slots.push_back(removed.slot_idx);
             true
         } else {
@@ -1413,4 +1538,37 @@ pub fn build_replica_group_offload_stores(
         out.push((group, store));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evictable_lru_skips_in_flight_slots_and_restores_evictability() {
+        let store = CpuKvOffloadStore::new_mock_cpu(256, 64).unwrap();
+        assert_eq!(store.max_slots(), 4);
+
+        // Fill 4 slots: h1 (oldest, reserved/in-flight), h2, h3, h4.
+        let (_r1, ev1) = store.reserve_slot(1, 32).unwrap();
+        assert_eq!(ev1, None);
+        assert_eq!(store.save_block_bytes(2, &[2u8; 32]).unwrap(), None);
+        assert_eq!(store.save_block_bytes(3, &[3u8; 32]).unwrap(), None);
+        assert_eq!(store.save_block_bytes(4, &[4u8; 32]).unwrap(), None);
+
+        // Saving h5 must skip in-flight h1 in O(log N) and evict h2 instead.
+        let ev5 = store.save_block_bytes(5, &[5u8; 32]).unwrap();
+        assert_eq!(ev5, Some(2));
+        assert!(store.contains(1));
+        assert!(!store.contains(2));
+        assert!(store.contains(5));
+
+        // Commit h1 so its in_flight_refs returns to 0 and it re-enters evictable_lru
+        // as the oldest slot (tick 1 < h3/h4/h5).
+        store.commit_saved_slot(1, 32).unwrap();
+        let ev6 = store.save_block_bytes(6, &[6u8; 32]).unwrap();
+        assert_eq!(ev6, Some(1));
+        assert!(!store.contains(1));
+        assert!(store.contains(6));
+    }
 }

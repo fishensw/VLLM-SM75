@@ -1,6 +1,6 @@
 {
   "name": "sm75-workbench",
-  "version": "0.1.7-beta2",
+  "version": "0.2.2",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

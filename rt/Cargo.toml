@@ -13,10 +13,11 @@ members = [
     "crates/sm75-tokenizer",
     "crates/sm75-server",
     "crates/sm75-rt",
+    "crates/sm75-console",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -34,7 +35,7 @@ sm75-tokenizer = { path = "crates/sm75-tokenizer" }
 sm75-server = { path = "crates/sm75-server" }
 
 ahash = "0.8"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 bytemuck = { version = "1.21", features = ["derive"] }
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -53,7 +54,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tokio-stream = "0.1"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "compression-br", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.12", features = ["v4"] }

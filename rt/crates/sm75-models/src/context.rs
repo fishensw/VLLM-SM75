@@ -28,6 +28,160 @@ pub fn env_enable_p2p_dma() -> bool {
     P2pDmaMode::from_env().is_enabled_or_auto()
 }
 
+/// Resolve effective `P2pDmaMode` from `Sm75Config` (preferring `effective_tuning`
+/// and `config.tuning.p2p_dma_mode` before falling back to `SM75_ENABLE_P2P_DMA` env).
+#[inline]
+pub fn resolve_p2p_dma_mode_for_config(config: &Sm75Config) -> P2pDmaMode {
+    if let Some(eff) = config.effective_tuning.as_ref() {
+        return P2pDmaMode::from_tuning_str(eff.p2p_dma_mode.as_str());
+    }
+    if config.tuning.p2p_dma_mode != sm75_core::P2pDmaModePolicy::Auto {
+        return P2pDmaMode::from_tuning_str(config.tuning.p2p_dma_mode.as_str());
+    }
+    P2pDmaMode::from_env()
+}
+
+/// Return `true` when prefill Copy-Engine DMA staging should be enabled for `config`.
+#[inline]
+pub fn p2p_dma_enabled_for_config(config: &Sm75Config) -> bool {
+    resolve_p2p_dma_mode_for_config(config).is_enabled_or_auto()
+}
+
+/// Pure helper parsing `SM75_DISABLE_CUDA_GRAPH` (`1|true|yes|on` -> `true`).
+#[inline]
+pub fn env_disable_cuda_graph() -> bool {
+    std::env::var("SM75_DISABLE_CUDA_GRAPH")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Single authoritative CUDA Graph enable check shared by target runners AND speculative drafters
+/// (DFlash-2, Qwen4 MTP4, Qwen3.8 MTP): returns `false` whenever `config.effective_tuning`,
+/// `config.disable_cuda_graph`, `!config.enable_cuda_graph`, or `SM75_DISABLE_CUDA_GRAPH=1` disables graphs.
+#[inline]
+pub fn cuda_graph_enabled_for_config(config: &Sm75Config) -> bool {
+    if config.disable_cuda_graph || !config.enable_cuda_graph || config.tuning.disable_cuda_graph {
+        return false;
+    }
+    if let Some(eff) = config.effective_tuning.as_ref() {
+        if eff.disable_cuda_graph {
+            return false;
+        }
+    }
+    !env_disable_cuda_graph()
+}
+
+/// Single authoritative adaptive speculative drafting check honoring `config.effective_tuning.spec_adaptive`
+/// and `config.spec_adaptive` (default `true`; never silently ignored when `false`).
+#[inline]
+pub fn spec_adaptive_enabled_for_config(config: &Sm75Config) -> bool {
+    if let Some(eff) = config.effective_tuning.as_ref() {
+        return eff.spec_adaptive;
+    }
+    if !config.spec_adaptive || !config.tuning.spec_adaptive {
+        return false;
+    }
+    for var in ["SM75_SPEC_ADAPTIVE", "SM75_DFLASH_ADAPTIVE"] {
+        if let Ok(raw) = std::env::var(var) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => return false,
+                "1" | "true" | "on" | "yes" => return true,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Canonical string identifier for `ModelArch` shared across runners, worker pool, and server.
+#[inline]
+pub fn model_arch_label(arch: ModelArch) -> &'static str {
+    match arch {
+        ModelArch::Qwen4Moe35BA3B => "qwen4_moe_35b_a3b",
+        ModelArch::Qwen38Dense27B => "qwen38_dense_27b",
+        ModelArch::MuseGlimmer15_30B => "muse_glimmer_1_5_30b",
+    }
+}
+
+/// Post-probe live GPU runtime facts recorded by model runners & worker pools so
+/// `GET /v1/runtime/config`, `GET /health`, and `sm75_runtime_config_info` reflect real live GPU decisions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveRuntimeFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_ar_route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_full_mesh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arena_mib: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_fp16_cache: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skinny_moe_nvfp4: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_blocks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pix_group_size: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub device_ids: Vec<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_gpu_vram_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_sms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_pairs_p2p: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intra_pair_p2p: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_nccl: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_hc_sp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muse_split_kv_waves: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_auto_decode_graph_ctx: Option<usize>,
+}
+
+static LIVE_RUNTIME_FACTS: OnceLock<Mutex<Option<LiveRuntimeFacts>>> = OnceLock::new();
+
+fn live_runtime_facts_cell() -> &'static Mutex<Option<LiveRuntimeFacts>> {
+    LIVE_RUNTIME_FACTS.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear any previously recorded live GPU runtime facts (called at engine startup).
+pub fn reset_live_runtime_facts() {
+    if let Ok(mut guard) = live_runtime_facts_cell().lock() {
+        *guard = None;
+    }
+}
+
+/// Update/merge post-probe live GPU runtime facts in place.
+pub fn update_live_runtime_facts<F>(f: F)
+where
+    F: FnOnce(&mut LiveRuntimeFacts),
+{
+    if let Ok(mut guard) = live_runtime_facts_cell().lock() {
+        let entry = guard.get_or_insert_with(LiveRuntimeFacts::default);
+        f(entry);
+    }
+}
+
+/// Read the latest recorded post-probe live GPU runtime facts snapshot.
+pub fn last_live_runtime_facts() -> Option<LiveRuntimeFacts> {
+    live_runtime_facts_cell()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 /// Minimum batch size `M` for `transposed_tc_gemm_int8_g128_m2_8` when `decode_w8a8 == false`
 /// (F07: defaults to `4` so `M=2..3` stays on zero-quant W8A16 GEMV; configurable via
 /// `SM75_RT_TRANSPOSED_TC_MIN_M`).
@@ -53,21 +207,35 @@ pub(crate) fn transposed_tc_int8_min_m(decode_w8a8: bool) -> usize {
     }
 }
 
-/// Opt-in gate `SM75_INT8_CUBLASLT_PREFILL=1` (F08, default `false` until 4xT10 A/B certified)
-/// enabling cuBLASLt per-tensor/per-channel INT8 Tensor Core GEMM on smooth `M >= 256` projections.
+/// Unified parser for `SM75_INT8_CUBLASLT_PREFILL` eliminating polarity ambiguity across
+/// `context.rs` (Qwen3.8/DFlash2, opt-in default `false`) and `qwen4_full.rs` (Qwen4, default `true`):
+/// - `"1"|"true"|"yes"|"on"` -> `Some(true)`
+/// - `"0"|"false"|"no"|"off"` -> `Some(false)`
+/// - unset or unrecognized -> `None` (caller applies architecture default).
+#[inline]
+pub fn parse_int8_cublaslt_prefill_override_str(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => Some(true),
+        Some("0" | "false" | "no" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Read explicit `SM75_INT8_CUBLASLT_PREFILL` override (`Some(true)` / `Some(false)` / `None`).
+#[inline]
+pub fn env_int8_cublaslt_prefill_override() -> Option<bool> {
+    parse_int8_cublaslt_prefill_override_str(
+        std::env::var("SM75_INT8_CUBLASLT_PREFILL").ok().as_deref(),
+    )
+}
+
+/// Opt-in gate `SM75_INT8_CUBLASLT_PREFILL=1` (F08, default `false` for Qwen3.8/DFlash2 until
+/// 4xT10 A/B certified) enabling cuBLASLt per-tensor/per-channel INT8 Tensor Core GEMM on smooth
+/// `M >= 256` projections.
 #[inline]
 pub(crate) fn env_int8_cublaslt_prefill() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("SM75_INT8_CUBLASLT_PREFILL")
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
-    })
+    *ENABLED.get_or_init(|| env_int8_cublaslt_prefill_override().unwrap_or(false))
 }
 
 /// Default GPU `StaticArena` scratch size on real Tesla T10 hardware (64 MiB).
@@ -81,9 +249,22 @@ pub const P2P_MAX_DECODE_TOKENS: usize = 1024;
 /// Lockstep with `rt/csrc/kernels/p2p_collectives.cu` (`kPerTokMaxTokens = 64LL`, P1-03):
 /// covers `C=4` MTP4 (20 tok) and `C=4` DFlash2-7 (32 tok) directly inside CUDA Graphs!
 pub const P2P_PER_TOK_MAX_TOKENS: usize = 64;
-/// Disjoint per-rank FP16 slot capacity for the per-token + reserved f32-scales arena
-/// (`64 * 2048` token slices + `64` FP16 tail for `dflash2_p2p_allgather_f32_scales`, 16B aligned).
-pub const P2P_PER_TOK_ARENA_SLOT_ELEMS: usize = P2P_PER_TOK_MAX_TOKENS * 2048 + 64;
+/// Dynamic `H`-scaled per-rank FP16 slot capacity for the per-token + reserved f32-scales arena
+/// (`(64 * hidden_size + 64)` aligned up to 8 FP16 = 16 B).
+///
+/// For Qwen4 (`hidden_size == 2048`), returns `64 * 2048 + 64 = 131_136`, bit-identical to
+/// `P2P_PER_TOK_ARENA_SLOT_ELEMS` and `kPerTokArenaSlotFp16` in `p2p_collectives.cu`; for
+/// wider architectures (Qwen3.8 `H=5120`, Muse `H=6656`), scales proportionally without
+/// under-allocating staging memory.
+#[inline]
+pub const fn p2p_per_tok_arena_slot_elems(hidden_size: usize) -> usize {
+    let h = if hidden_size == 0 { 2048 } else { hidden_size };
+    let raw = P2P_PER_TOK_MAX_TOKENS.saturating_mul(h).saturating_add(64);
+    (raw + 7) & !7usize
+}
+/// Qwen4 (`H = 2048`) per-rank FP16 slot capacity (`64 * 2048 + 64 = 131_136`, 16B aligned).
+/// Prefer [`p2p_per_tok_arena_slot_elems`] for architecture-agnostic hidden sizes.
+pub const P2P_PER_TOK_ARENA_SLOT_ELEMS: usize = p2p_per_tok_arena_slot_elems(2048);
 /// Number of `u64` epoch slots in `P2pScratchBuffers::epoch`:
 /// `[0]=legacy_epoch, [1]=stage_cap|per_tok_bit, [2..2+64]=per_tok_epochs, [66]=f32_scales_epoch`.
 pub const P2P_EPOCH_SLOTS: usize = 2 + P2P_PER_TOK_MAX_TOKENS + 1;
@@ -752,14 +933,56 @@ impl P2pScratchBuffers {
         pix_group_size: u32,
         max_elems: usize,
     ) -> Result<Self> {
+        Self::allocate_with_prefill_dma(
+            runtime,
+            world_size,
+            rank,
+            pix_group_size,
+            max_elems,
+            env_enable_p2p_dma(),
+        )
+    }
+
+    pub fn allocate_with_prefill_dma(
+        runtime: &Arc<CudaRuntime>,
+        world_size: u32,
+        rank: u32,
+        pix_group_size: u32,
+        max_elems: usize,
+        enable_prefill_dma: bool,
+    ) -> Result<Self> {
+        Self::allocate_with_prefill_dma_and_hidden(
+            runtime,
+            world_size,
+            rank,
+            pix_group_size,
+            max_elems,
+            enable_prefill_dma,
+            2048,
+        )
+    }
+
+    /// Allocate Direct UVA P2P staging buffers with dynamic `hidden_size`-scaled per-token arena
+    /// capacity (`p2p_per_tok_arena_slot_elems(hidden_size)`). For Qwen4 (`hidden_size = 2048`),
+    /// produces bit-identical staging sizes to [`Self::allocate_with_prefill_dma`].
+    pub fn allocate_with_prefill_dma_and_hidden(
+        runtime: &Arc<CudaRuntime>,
+        world_size: u32,
+        rank: u32,
+        pix_group_size: u32,
+        max_elems: usize,
+        enable_prefill_dma: bool,
+        hidden_size: usize,
+    ) -> Result<Self> {
         let ws = world_size.max(1) as usize;
         let elems = max_elems.max(256);
         // Align staging slot stride to 8 FP16 (16 B = 4 FP32) so every parity half and rank slot
         // stays 16B aligned for uint4 / float4 vectorization across all variable-size P2P calls.
         let stage_elems = (elems + 7) & !7usize;
-        let enable_per_tok = stage_elems >= P2P_PER_TOK_ARENA_SLOT_ELEMS;
+        let per_tok_slot_elems = p2p_per_tok_arena_slot_elems(hidden_size);
+        let enable_per_tok = stage_elems >= per_tok_slot_elems;
         let total_stage_elems = if enable_per_tok {
-            stage_elems + P2P_PER_TOK_ARENA_SLOT_ELEMS
+            stage_elems + per_tok_slot_elems
         } else {
             stage_elems
         };
@@ -786,9 +1009,9 @@ impl P2pScratchBuffers {
         peer_buf_ptrs.copy_from_host(bytemuck::cast_slice(&zero_ptrs))?;
         peer_flag_ptrs.copy_from_host(bytemuck::cast_slice(&zero_ptrs))?;
 
-        // Dedicated 40 MiB/GPU double-buffered prefill DMA staging follows `P2pDmaMode::from_env()`
-        // (`auto` default & `1` allocate on multi-GPU TP; explicit `0`/`off`/`false` keeps 16B dummy).
-        let (prefill_staging, prefill_slot_elems) = if ws > 1 && env_enable_p2p_dma() {
+        // Dedicated 40 MiB/GPU double-buffered prefill DMA staging follows `enable_prefill_dma`
+        // (`auto` default & `on` allocate on multi-GPU TP; explicit `off` keeps 16B dummy).
+        let (prefill_staging, prefill_slot_elems) = if ws > 1 && enable_prefill_dma {
             let prefill_target_bytes = 40 * 1024 * 1024usize;
             let prefill_cap_slot = (prefill_target_bytes / (2 * ws * 2)) & !7usize;
             let slot_elems = if elems >= 65_536 {
@@ -1156,6 +1379,10 @@ pub struct ModelExecutionContext {
     pub config: Sm75Config,
     pub rank: u32,
     pub device_id: i32,
+    /// Ordered physical CUDA device IDs participating in this TP domain (populated by `worker.rs`
+    /// from the resolved `DeviceTopology`, avoiding unsafe `(device_id - rank)..(+tp)` reconstruction
+    /// under sparse `CUDA_VISIBLE_DEVICES` masks like `0,2,4,6`).
+    pub device_ids: Vec<i32>,
     pub runtime: Arc<CudaRuntime>,
     pub aot: Option<Arc<Sm75AotLibrary>>,
     pub engram_table: Option<Arc<PinnedEngramTable>>,
@@ -1230,30 +1457,40 @@ impl ModelExecutionContext {
         };
         let arena = StaticArena::new(&runtime, arena_bytes)?;
         let tp = config.topology.tp.max(1);
-        let pix_group_size = if tp == 8 {
-            4
-        } else if tp >= 4 && tp % 2 == 0 {
-            2
-        } else {
-            tp
-        };
+        let pix_group_size = config
+            .effective_tuning
+            .as_ref()
+            .map(|e| e.pix_group_size)
+            .filter(|&g| g >= 1)
+            .unwrap_or_else(|| {
+                if tp == 8 {
+                    4
+                } else if tp >= 4 && tp % 2 == 0 {
+                    2
+                } else {
+                    tp
+                }
+            });
+        let enable_prefill_dma = p2p_dma_enabled_for_config(&config);
         let p2p_buffers = if tp > 1 && p2p_all_pairs_ok {
+            let hidden = (config.geometry().hidden_size as usize).max(1);
             let max_elems = if runtime.backend() == CudaBackend::RealCuda {
                 // 32 MiB/card on Qwen4 TP4 (`1024 * 2048 * 2B * 2 * 4`); cap at 64 MiB/card for
                 // wider TP8/H=5120 configs while always guaranteeing >= 128 tokens for decode graphs.
-                let hidden = (config.geometry().hidden_size as usize).max(1);
                 let vram_cap_elems = (64 * 1024 * 1024) / (2 * (tp as usize) * 2);
                 let cap_toks = (vram_cap_elems / hidden).max(128);
                 P2P_MAX_DECODE_TOKENS.min(cap_toks) * hidden
             } else {
                 256
             };
-            Some(P2pScratchBuffers::allocate(
+            Some(P2pScratchBuffers::allocate_with_prefill_dma_and_hidden(
                 &runtime,
                 tp,
                 rank,
                 pix_group_size,
                 max_elems,
+                enable_prefill_dma,
+                hidden,
             )?)
         } else {
             None
@@ -1263,6 +1500,7 @@ impl ModelExecutionContext {
             config,
             rank,
             device_id,
+            device_ids: vec![device_id],
             runtime,
             aot,
             engram_table: None,
@@ -1282,6 +1520,13 @@ impl ModelExecutionContext {
             dcp_group_id: 0,
             dcp_rank: 0,
         })
+    }
+
+    pub fn with_device_ids(mut self, device_ids: Vec<i32>) -> Self {
+        if !device_ids.is_empty() {
+            self.device_ids = device_ids;
+        }
+        self
     }
 
     pub fn with_engram_table(mut self, engram: Arc<PinnedEngramTable>) -> Self {
@@ -1440,6 +1685,21 @@ impl ModelExecutionContext {
         self.runtime.backend() == CudaBackend::RealCuda
             && self.aot.is_some()
             && !self.weights.is_empty()
+    }
+
+    /// Query the real GPU SM count (`multi_processor_count`) for this rank via
+    /// [`CudaRuntime::query_device_props`], eliminating any hardcoded `56`-SM T10 assumption.
+    #[inline]
+    pub fn device_sm_count(&self) -> u32 {
+        self.runtime
+            .query_device_props(self.device_id)
+            .map(|p| p.multi_processor_count.max(1))
+            .unwrap_or_else(|_| {
+                self.runtime
+                    .device_info(self.device_id)
+                    .map(|d| d.multi_processor_count.max(1) as u32)
+                    .unwrap_or(1)
+            })
     }
 
     #[inline]
@@ -1995,5 +2255,35 @@ mod tests {
             p2p_64.local_staging.len(),
             2 * 4 * (128 * 2048 + P2P_PER_TOK_ARENA_SLOT_ELEMS) * 2
         );
+
+        // Verify dynamic H-scaled per-token arena helper matches Qwen4 bit-for-bit and scales
+        // cleanly for Qwen3.8 (H=5120) and Muse (H=6656).
+        assert_eq!(p2p_per_tok_arena_slot_elems(2048), P2P_PER_TOK_ARENA_SLOT_ELEMS);
+        assert_eq!(p2p_per_tok_arena_slot_elems(5120), 64 * 5120 + 64);
+        assert_eq!(p2p_per_tok_arena_slot_elems(6656), 64 * 6656 + 64);
+        let p2p_q38 = P2pScratchBuffers::allocate_with_prefill_dma_and_hidden(
+            &rt,
+            4,
+            0,
+            2,
+            128 * 5120,
+            false,
+            5120,
+        )
+        .unwrap();
+        assert_eq!(
+            p2p_q38.local_staging.len(),
+            2 * 4 * (128 * 5120 + p2p_per_tok_arena_slot_elems(5120)) * 2
+        );
+
+        // Verify ModelExecutionContext::device_sm_count queries live runtime props (non-56 GPUs!).
+        let rt_t4 = CudaRuntime::new_mock_with_sm_count(
+            2,
+            sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES,
+            40,
+            "Mock NVIDIA Tesla T4",
+        );
+        let ctx_t4 = ModelExecutionContext::new(Sm75Config::default(), 0, 0, rt_t4, None).unwrap();
+        assert_eq!(ctx_t4.device_sm_count(), 40);
     }
 }

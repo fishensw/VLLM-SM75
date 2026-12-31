@@ -185,13 +185,43 @@ impl MuseVisionMode {
     pub fn is_enabled(self) -> bool {
         !matches!(self, Self::Disabled)
     }
+
+    /// Convert from typed `sm75_core::VisionMode`.
+    pub fn from_vision_mode(mode: sm75_core::VisionMode) -> Self {
+        match mode {
+            sm75_core::VisionMode::Ephemeral => Self::Ephemeral,
+            sm75_core::VisionMode::Resident => Self::Resident,
+            sm75_core::VisionMode::Off => Self::Disabled,
+        }
+    }
+
+    /// Resolve vision residency mode from `Sm75Config` (preferring `effective_tuning`
+    /// and typed `config.tuning.vision_mode` before falling back to `SM75_VISION` env).
+    pub fn resolve_from_config(cfg: &sm75_core::Sm75Config) -> Self {
+        if let Some(eff) = cfg.effective_tuning.as_ref() {
+            return Self::from_vision_mode(eff.vision_mode);
+        }
+        if cfg.tuning.vision_mode != sm75_core::VisionMode::Ephemeral {
+            return Self::from_vision_mode(cfg.tuning.vision_mode);
+        }
+        let trimmed = cfg.vision_mode.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ephemeral") {
+            return parse_muse_vision_mode(Some(trimmed));
+        }
+        if let Ok(env_val) = std::env::var("SM75_VISION") {
+            if !env_val.trim().is_empty() {
+                return parse_muse_vision_mode(Some(&env_val));
+            }
+        }
+        parse_muse_vision_mode(Some(trimmed))
+    }
 }
 
-/// Pure helper parsing `SM75_VISION` (`ephemeral` default, `resident`, `0|off|false|no|disabled`).
+/// Pure helper parsing `SM75_VISION` (`ephemeral` default, `resident|eager`, `0|off|false|no|disabled`).
 pub fn parse_muse_vision_mode(raw: Option<&str>) -> MuseVisionMode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no" | "disabled") => MuseVisionMode::Disabled,
-        Some("resident") => MuseVisionMode::Resident,
+        Some("resident" | "eager") => MuseVisionMode::Resident,
         Some("ephemeral" | "auto" | "1" | "true" | "on" | "") | None => MuseVisionMode::Ephemeral,
         Some(_) => MuseVisionMode::Ephemeral,
     }

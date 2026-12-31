@@ -2,7 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.verifyAnswerInSandbox = verifyAnswerInSandbox;
 const DEFAULT_SANDBOX_URL = "http://127.0.0.1:4010";
-const DEFAULT_SANDBOX_TIMEOUT_MS = 20_000;
+const DEFAULT_SANDBOX_TIMEOUT_MS = 90_000;
 function resolveSandboxUrl(options) {
     const raw = options?.sandboxUrl?.trim() || process.env.BUGFIND_SANDBOX_URL?.trim() || DEFAULT_SANDBOX_URL;
     return raw.replace(/\/+$/, "");

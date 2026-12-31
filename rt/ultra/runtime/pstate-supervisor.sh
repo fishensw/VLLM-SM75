@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pure-RT Ultra in-container P-State supervisor (POWER_MODE=pstate):
 #   - Active GPU load or recent inference traffic -> driver auto (PSTATE_HIGH=16).
-#   - Low GPU util and no new traffic for PSTATE_IDLE_TIMEOUT seconds (default 5s) -> P8 (~10 W).
+#   - Low GPU util and no new traffic for PSTATE_IDLE_TIMEOUT seconds (default 30s) -> P8 (~10 W).
 # Pure bash: depends only on nvidia-pstated and nvidia-smi (uses /dev/tcp for /metrics; zero Python/curl required).
 set -uo pipefail
 
@@ -33,7 +33,7 @@ if [[ -z "${GPU_IDS:-}" ]]; then
 fi
 PSTATE_HIGH="${PSTATE_HIGH:-16}"
 PSTATE_LOW="${PSTATE_LOW:-8}"
-IDLE_TIMEOUT="${PSTATE_IDLE_TIMEOUT:-1}"
+IDLE_TIMEOUT="${PSTATE_IDLE_TIMEOUT:-30}"
 UTIL_THRESHOLD="${PSTATE_UTIL:-5}"
 CONFIRM="${PSTATE_CONFIRM:-0}"
 POLL="${PSTATE_POLL:-5}"
@@ -77,19 +77,22 @@ idle_since=0
 ready=0
 warned_metrics=0
 warned_util=0
-STATE_FILE=/tmp/pstate-state.json
+STATE_FILE="${SM75_PSTATE_STATE_PATH:-/tmp/pstate-state.json}"
 
 stop_pstated() {
-  if [[ -n "$pstate_pid" ]] && kill -0 "$pstate_pid" 2>/dev/null; then
-    kill -INT "$pstate_pid" 2>/dev/null || true
-    for _ in $(seq 1 20); do kill -0 "$pstate_pid" 2>/dev/null || break; sleep 0.1; done
+  if [[ -n "$pstate_pid" ]]; then
     if kill -0 "$pstate_pid" 2>/dev/null; then
-      kill -TERM "$pstate_pid" 2>/dev/null || true
-      for _ in $(seq 1 5); do kill -0 "$pstate_pid" 2>/dev/null || break; sleep 0.1; done
+      kill -INT "$pstate_pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do kill -0 "$pstate_pid" 2>/dev/null || break; sleep 0.1; done
+      if kill -0 "$pstate_pid" 2>/dev/null; then
+        kill -TERM "$pstate_pid" 2>/dev/null || true
+        for _ in $(seq 1 5); do kill -0 "$pstate_pid" 2>/dev/null || break; sleep 0.1; done
+      fi
+      if kill -0 "$pstate_pid" 2>/dev/null; then
+        kill -KILL "$pstate_pid" 2>/dev/null || true
+      fi
     fi
-    if kill -0 "$pstate_pid" 2>/dev/null; then
-      kill -KILL "$pstate_pid" 2>/dev/null || true
-    fi
+    wait "$pstate_pid" 2>/dev/null || true
   fi
   pstate_pid=""
 }
@@ -171,14 +174,31 @@ write_state() {
 }
 
 stop_requested=0
-trap 'stop_requested=1; stop_pstated; rm -f /tmp/pstate-supervisor.pid /tmp/pstate-state.json "$PSTATE_ERR_LOG"' TERM INT
+sleep_pid=""
+on_terminate() {
+  trap '' TERM INT
+  stop_requested=1
+  if [[ -n "$sleep_pid" ]]; then
+    kill "$sleep_pid" 2>/dev/null || true
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  fi
+  stop_pstated
+  rm -f /tmp/pstate-supervisor.pid "$STATE_FILE" "$PSTATE_ERR_LOG"
+  exit 0
+}
+trap 'on_terminate' TERM INT
 
 echo "[pstate] pure-rt supervisor start: gpus=${GPU_IDS} idle_timeout=${IDLE_TIMEOUT}s util<${UTIL_THRESHOLD}% confirm=${CONFIRM}s poll=${POLL}s metrics=${METRICS_URL}"
 start_pstated active
 last_total=""
 last_err=""
 while [[ "$stop_requested" == 0 ]]; do
-  sleep "$POLL"
+  sleep "$POLL" &
+  sleep_pid=$!
+  wait "$sleep_pid" 2>/dev/null || true
+  sleep_pid=""
+  [[ "$stop_requested" == 0 ]] || break
   now=$(date +%s)
 
   if [[ -n "$pstate_pid" ]] && ! kill -0 "$pstate_pid" 2>/dev/null; then

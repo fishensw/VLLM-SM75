@@ -2,45 +2,67 @@
 //! unified Radix Prefix Tree (GDS + Leaf-Last + GDN checkpoints + DFlash window lookup),
 //! and `/dev/shm`-free 16 GiB pinned CPU KV offload store.
 
+pub mod admission;
 pub mod capacity;
 pub mod disk_v5;
 pub mod disk_v5_coord;
+pub mod l2_pool;
 pub mod manager;
+pub mod mm_key;
 pub mod offload;
 pub mod pools;
 pub mod radix;
+pub mod ssd_tier;
 pub mod state_tier;
 
+pub use admission::{
+    AdmissionPolicy, AdmissionStats, TinyLfuAdmissionFilter, DEFAULT_TINYLFU_RESET_THRESHOLD,
+    TINYLFU_COUNTERS_PER_ROW, TINYLFU_SKETCH_BYTES, TINYLFU_SKETCH_ROWS,
+};
+
 pub use capacity::{
-    compute_auto_capacity, estimate_available_kv_bytes_per_rank, KvCapacityPlan, KvPoolLayout,
-    DEFAULT_PAGE_SIZE, VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16,
-    VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
+    compute_auto_capacity, compute_muse_swa_ckpt_gpu_slots_for_budget,
+    estimate_available_kv_bytes_per_rank, resolve_muse_swa_ckpt_max_slots,
+    resolve_muse_swa_ckpt_max_slots_from_str, KvCapacityPlan, KvPoolLayout,
+    DEFAULT_MUSE_SWA_CKPT_MAX_SLOTS, DEFAULT_PAGE_SIZE, MAX_MUSE_SWA_CKPT_SLOTS,
+    VLLM_UNIFORM_QSA_INDEXER_PAGE_FP16, VLLM_UNIFORM_QSA_INDEXER_PAGE_NVFP4_FP8,
 };
 pub use disk_v5::{
     crc32c_hw, crc32c_soft, sha256_hex, AlignedBuf, BlobReadRequest, BlobRef, CommitOutcome,
-    DiskCheckpointManifest, ModelPayloadManifest, MuseGlimmerPayloadManifest, OwnedBlobRead,
-    Qwen4PayloadManifest, StreamBatchTelemetry, V5CheckpointRow, V5DiskPrefixStore, V5Pin,
-    V5StoreProfile, V5StreamSession, K_BLOCK, K_CHUNK_MAGIC, K_FORMAT_TEXT, K_FORMAT_VERSION,
-    K_HEADER_BYTES, K_HEADER_MAGIC, K_SLOT_BASE,
+    DiskCheckpointManifest, HybridTierPayloadManifest, ModelPayloadManifest,
+    MuseGlimmerPayloadManifest, OwnedBlobRead, Qwen4PayloadManifest, StreamBatchTelemetry,
+    V5CheckpointRow, V5DiskPrefixStore, V5Pin, V5StoreProfile, V5StreamSession, K_BLOCK,
+    K_CHUNK_MAGIC, K_FORMAT_TEXT, K_FORMAT_VERSION, K_HEADER_BYTES, K_HEADER_MAGIC, K_SLOT_BASE,
 };
 pub use disk_v5_coord::{
-    default_ssd_staging_budget_bytes, may_consume, AdmitOutcome, BudgetLedger, D2Stream,
-    D2StreamStats, DedupRegistration, DedupRegistry, HashPackPool, HashedChunk, PinnedSlotPool,
-    SsdKvMetrics, SsdKvMetricsSnapshot, Terminal, TicketId, TicketState, V5WriteCoordinator,
-    DEFAULT_BASE_WINDOW_BYTES, DEFAULT_DEFER_WAIT_MS, DEFAULT_HASH_WORKERS,
+    default_ssd_staging_budget_bytes, may_consume, AdmitOutcome, BudgetLedger, ChunkPayload,
+    D2Stream, D2StreamStats, DedupRegistration, DedupRegistry, HashPackPool, HashedChunk,
+    PinnedSlotPool, SsdKvMetrics, SsdKvMetricsSnapshot, Terminal, TicketId, TicketState,
+    V5WriteCoordinator, DEFAULT_BASE_WINDOW_BYTES, DEFAULT_DEFER_WAIT_MS, DEFAULT_HASH_WORKERS,
     DEFAULT_LATENCY_HIGH_WATERMARK_US_PER_MIB, DEFAULT_MAX_SUBMIT_DEFERS,
     DEFAULT_MAX_TERMINAL_RECORDS, DEFAULT_PINNED_SLOTS, DEFAULT_SLOT_BYTES,
 };
+pub use l2_pool::{
+    round_up_4k, ClassAReservation, HostL2Budget, L2HostPoolConfig, L2HostSlabPool, L2KvBlockKey,
+    L2KvBlockLease, L2PoolStatsSnapshot, L2SlabClass, L2StagingLease, L2StateKey, L2StateKind,
+    StateLeaseGuard, StateReservation, L2_POOL_CHUNK_BYTES,
+};
 pub use manager::{KvCacheManager, PrefixRestoreResult};
+pub use mm_key::{
+    build_mm_block_extra_keys_v2, compute_block_hashes_v2, mm_extra_keys_to_block_salts,
+    spans_from_vision_positions, KvIdentityFingerprint, MediaKind, MmBlockExtraKey, MmMediaSpan,
+    MEDIA_HASH_VERSION_V2,
+};
 pub use offload::{
     build_replica_group_offload_stores, BatchDmaResult, CpuKvOffloadStore, CpuOffloadSlotRef,
     CpuOffloadStats, KvBlockTransferOp, KvOffloadBatchEntry, KvOffloadBatchItem, KvReplicaGroup,
-    KvRestoreBatchItem, KvTransferDirection, OFFLOAD_QOS_STREAMS,
+    KvRestoreBatchItem, KvTransferDirection, OFFLOAD_LAZY_CHUNK_BYTES, OFFLOAD_QOS_STREAMS,
 };
 pub use pools::{
-    periodic_reserve_quota, BlockId, DecoupledKvAllocator, KvBlockDeviceSlice,
-    Pool3BlockCheckpoint, Pool3CheckpointKey, Pool3CheckpointOp, Pool3CheckpointStore,
-    Pool3LayerCheckpoint, Pool3StateKind, Pool3WindowMatch, DEFAULT_SESSION_SOFT_PROTECT_TURNS,
+    is_swa_ring_snapshot_exact_for_offset, periodic_reserve_quota, BlockId, DecoupledKvAllocator,
+    KvBlockDeviceSlice, Pool3BlockCheckpoint, Pool3CheckpointKey, Pool3CheckpointOp,
+    Pool3CheckpointStore, Pool3LayerCheckpoint, Pool3StateKind, Pool3WindowMatch,
+    SwaCheckpointOp, SwaCheckpointPool, SwaCheckpointRecord, DEFAULT_SESSION_SOFT_PROTECT_TURNS,
     POOL3_PERIODIC_RESERVE_DENOMINATOR, POOL3_PERIODIC_RESERVE_MIN_CAPACITY,
     POOL3_PERIODIC_RESERVE_NUMERATOR,
 };
@@ -50,11 +72,17 @@ pub use radix::{
     DEFAULT_LEAF_IDLE_SECONDS, DEFAULT_PREFILL_COST_PER_TOKEN,
     DEFAULT_PREFILL_COST_PER_TOKEN_PER_100K,
 };
+pub use ssd_tier::{
+    coalesce_contiguous_valid_block_runs, v5_rank_scoped_keys, validate_v5_manifest_for_layout,
+    KvTierLayout, RestoredSsdCheckpoint, StagedV5ExportPayloads, V5SsdTierAdapter,
+    V5_SUPER_BLOB_BLOCKS,
+};
 pub use state_tier::{
     compute_host_state_budget_bytes, default_host_state_budget_bytes, os_reserve_bytes,
     DemoteL1Result, HostStateSlab, PremixStateTierManager, StateBackingTier, StateL2DemoteOp,
-    StateL2EvictOutcome, StateL2PromoteOp, StateTierEntry, HOST_STATE_SLAB_MAX_CHUNK_BYTES,
-    OS_RAM_RESERVE_MAX_BYTES, OS_RAM_RESERVE_MIN_BYTES, PLE_RAM_RESERVE_BYTES,
+    StateL2EvictOutcome, StateL2PromoteOp, StateTierEntry, StateTierIndex,
+    HOST_STATE_SLAB_MAX_CHUNK_BYTES, OS_RAM_RESERVE_MAX_BYTES, OS_RAM_RESERVE_MIN_BYTES,
+    PLE_RAM_RESERVE_BYTES,
 };
 
 #[cfg(test)]

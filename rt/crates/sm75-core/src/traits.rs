@@ -109,6 +109,12 @@ pub trait ModelForward: Send + Sync {
         None
     }
 
+    /// Take the latest per-stage prefill timing snapshot recorded during the previous prefill
+    /// step on this rank (returns `None` on decode steps or when uninstrumented).
+    fn take_prefill_stage_timings(&mut self) -> Option<crate::metrics::PrefillStageSnapshot> {
+        None
+    }
+
     /// Attach a shared `(Arc<V5DiskPrefixStore>, Arc<V5WriteCoordinator>)` tuple (type-erased via
     /// `Any` so `sm75-core` stays a leaf crate without circular `sm75-kvcache` dependency) so all
     /// TP ranks share one V5 SSD store, coordinator, and `/metrics` ledger.
@@ -132,6 +138,17 @@ pub trait ModelForward: Send + Sync {
         _block_ids: &[i32],
         _state_slot: i32,
         _swa_ring_slot: i32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Transfer one rank's immutable SWA boundary. A short or unsupported transfer is a miss.
+    fn transfer_swa_boundary(
+        &mut self,
+        _slot: i32,
+        _tokens: usize,
+        _payload: &std::sync::OnceLock<Vec<u8>>,
+        _save: bool,
     ) -> Result<bool> {
         Ok(false)
     }

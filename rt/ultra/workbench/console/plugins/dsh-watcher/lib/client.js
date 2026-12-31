@@ -6199,12 +6199,14 @@ let react = require("react");
 		function apply(ctx) {
 			registerModelTraceDefinition(ctx);
 			ctx.inject(["remote", "remote.session"], (c) => {
-				c.slots.inject("sidebar.panellist", () => c.slots.register({
-                    name: "sidebar.panellist", id: "sm75-usage", order: 4.5, label: "使用统计"
-                }, () => react.createElement("span", null, "◷")));
-                c.slots.inject("main", () => c.slots.register({
-                    name: "main", key: "sm75-usage"
-                }, () => react.createElement(InsightsSettings, { remote: c.remote })));
+				if (!globalThis.__SM75_EMBEDDED__) {
+					c.slots.inject("sidebar.panellist", () => c.slots.register({
+						name: "sidebar.panellist", id: "sm75-usage", order: 4.5, label: "使用统计"
+					}, () => react.createElement("span", null, "◷")));
+				}
+				c.slots.inject("main", () => c.slots.register({
+					name: "main", key: "sm75-usage"
+				}, () => react.createElement(InsightsSettings, { remote: c.remote })));
 			});
 			ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({
 				name: "conversation.session.header.utilities",
@@ -6237,7 +6239,7 @@ let react = require("react");
 		// Tooling contract for the shipped client, checked against the pinned
 		// Harness public Session/Conversation and primitives exports.
 		exports.clientContract = Object.freeze({
-			harnessVersion: "0.2.2-rc.5",
+			harnessVersion: "0.4.0-rc.2",
 			standardHooks: Object.freeze(["useConversation", "useSession", "useSessionStatus", "useProjection"]),
 			primitives: Object.freeze(["StateDot", "writeClipboard", "IconCheckOutlineRegular", "IconCopyOutlineRegular", "TerminalBlock", "ReadBlock", "DiffBlock", "JsonTree", "MarkdownText", "IconChevronRightOutlineRegular", "Pill", "IconRefreshOutlineRegular"]),
 		});

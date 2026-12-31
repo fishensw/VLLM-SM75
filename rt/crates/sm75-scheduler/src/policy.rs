@@ -2,6 +2,7 @@
 //! calibrated stall-time prefill budget, decode-protecting `AdmissionWatermark`, and
 //! LPM + SJF fast-lane + Aging-SRPT waiting queue ordering (`W2-H2`).
 
+use sm75_core::tuning::{EffectiveRuntimeConfig, RtTuningConfig};
 use sm75_core::Sm75Config;
 use std::cmp::{Ordering, Reverse};
 
@@ -73,6 +74,45 @@ impl Default for PrefillCoalesceConfig {
 }
 
 impl PrefillCoalesceConfig {
+    /// Construct a typed `PrefillCoalesceConfig` directly without reading environment variables.
+    pub fn new(
+        wait_ms: u64,
+        min_active_decode: usize,
+        max_batch: usize,
+        max_tokens: usize,
+        min_prompt_len: usize,
+    ) -> Self {
+        Self {
+            wait_ms,
+            min_active_decode,
+            max_batch,
+            max_tokens,
+            min_prompt_len,
+        }
+    }
+
+    /// Construct from `sm75_core::tuning::RtTuningConfig` (zero env reads).
+    pub fn from_tuning(tuning: &RtTuningConfig) -> Self {
+        Self {
+            wait_ms: tuning.packed_prefill_wait_ms,
+            min_active_decode: tuning.packed_prefill_min_decode,
+            max_batch: tuning.packed_prefill_max_batch,
+            max_tokens: tuning.packed_prefill_max_tokens,
+            min_prompt_len: tuning.packed_prefill_min_len,
+        }
+    }
+
+    /// Construct from resolved `sm75_core::tuning::EffectiveRuntimeConfig` (zero env reads).
+    pub fn from_effective(eff: &EffectiveRuntimeConfig) -> Self {
+        Self {
+            wait_ms: eff.packed_prefill_wait_ms,
+            min_active_decode: eff.packed_prefill_min_decode,
+            max_batch: eff.packed_prefill_max_batch,
+            max_tokens: eff.packed_prefill_max_tokens,
+            min_prompt_len: eff.packed_prefill_min_len,
+        }
+    }
+
     /// Pure testable parser accepting optional raw env strings for all five knobs.
     pub fn parse_env_values(
         wait_ms: Option<&str>,
@@ -390,8 +430,19 @@ pub struct PhaseSchedulerPolicy {
 
 impl PhaseSchedulerPolicy {
     pub fn from_config(config: &Sm75Config) -> Self {
+        let coalesce = if let Some(ref eff) = config.effective_tuning {
+            PrefillCoalesceConfig::from_effective(eff)
+        } else {
+            PrefillCoalesceConfig::from_env()
+        };
         Self::new(config.pure_phase_interleave, config.prefill_stall_budget_ms)
-            .with_prefill_coalesce(PrefillCoalesceConfig::from_env())
+            .with_prefill_coalesce(coalesce)
+    }
+
+    /// Construct `PhaseSchedulerPolicy` strictly from typed `EffectiveRuntimeConfig` (zero env reads).
+    pub fn from_effective_tuning(config: &Sm75Config, eff: &EffectiveRuntimeConfig) -> Self {
+        Self::new(config.pure_phase_interleave, config.prefill_stall_budget_ms)
+            .with_prefill_coalesce(PrefillCoalesceConfig::from_effective(eff))
     }
 
     pub fn new(pure_phase_interleave: bool, prefill_stall_budget_ms: u32) -> Self {
@@ -852,5 +903,29 @@ mod tests {
                 budget_cap: 8192,
             }
         );
+
+        // Typed construction from EffectiveRuntimeConfig bypasses env cleanly.
+        let mut tuning = RtTuningConfig::default();
+        tuning.packed_prefill_wait_ms = 45;
+        tuning.packed_prefill_min_decode = 2;
+        tuning.packed_prefill_max_batch = 6;
+        tuning.packed_prefill_max_tokens = 12_288;
+        tuning.packed_prefill_min_len = 64;
+        let hw = sm75_core::tuning::HardwareTopologyProfile::reference_4xt10();
+        let eff = EffectiveRuntimeConfig::resolve_with_debug_overrides(
+            &tuning,
+            &hw,
+            sm75_core::ModelArch::Qwen4Moe35BA3B,
+            sm75_core::QuantScheme::Nvfp4Mixed,
+            Vec::new(),
+        );
+        let mut cfg = Sm75Config::default();
+        cfg.effective_tuning = Some(eff.clone());
+        let pol = PhaseSchedulerPolicy::from_config(&cfg);
+        assert_eq!(pol.prefill_coalesce().wait_ms, 45);
+        assert_eq!(pol.prefill_coalesce().min_active_decode, 2);
+        assert_eq!(pol.prefill_coalesce().max_batch, 6);
+        assert_eq!(pol.prefill_coalesce().max_tokens, 12_288);
+        assert_eq!(pol.prefill_coalesce().min_prompt_len, 64);
     }
 }

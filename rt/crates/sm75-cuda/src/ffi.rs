@@ -3,10 +3,18 @@
 
 use libc::{c_char, c_int, c_uint, c_void};
 use libloading::Library;
+use std::mem::ManuallyDrop;
 
 pub const CUDA_SUCCESS: c_int = 0;
+pub const CUDA_ERROR_DEVICES_UNAVAILABLE: c_int = 46;
+pub const CUDA_ERROR_NO_DEVICE: c_int = 100;
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
+pub const CUDA_ERROR_ILLEGAL_ADDRESS: c_int = 700;
 pub const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+pub const CUDA_ERROR_MISALIGNED_ADDRESS: c_int = 716;
+pub const CUDA_ERROR_LAUNCH_FAILURE: c_int = 719;
+pub const CUDA_ERROR_COMPAT_NOT_SUPPORTED: c_int = 804;
+pub const CUDA_ERROR_UNKNOWN: c_int = 999;
 pub const CUDA_ERROR_SET_ON_ACTIVE_PROCESS: c_int = 36;
 
 /// `cudaDeviceScheduleBlockingSync` (0x04) — allows idle Tesla T10 GPUs to drop to P8 (~10 W).
@@ -15,6 +23,8 @@ pub const CUDA_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CUDA_EVENT_DEFAULT: c_uint = 0x00;
 pub const CUDA_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const CUDA_HOST_ALLOC_DEFAULT: c_uint = 0x00;
+/// `cudaHostAllocPortable` (0x01) — pinned host memory visible across ALL CUDA device contexts & DP islands.
+pub const CUDA_HOST_ALLOC_PORTABLE: c_uint = 0x01;
 
 /// `cudaStreamCaptureModeThreadLocal` (2) — mandatory to prevent multi-thread capture lockups.
 pub const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 2;
@@ -25,6 +35,9 @@ pub const CUDA_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 pub const CUDA_MEMCPY_DEFAULT: c_int = 4;
 
 pub const CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CUDA_DEV_ATTR_PCI_BUS_ID: c_int = 33;
+pub const CUDA_DEV_ATTR_PCI_DEVICE_ID: c_int = 34;
+pub const CUDA_DEV_ATTR_PCI_DOMAIN_ID: c_int = 50;
 pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
@@ -129,8 +142,11 @@ pub struct CudartApi {
     pub set_device_flags: unsafe extern "C" fn(c_uint) -> c_int,
     pub device_synchronize: unsafe extern "C" fn() -> c_int,
     pub get_last_error: Option<unsafe extern "C" fn() -> c_int>,
+    pub peek_at_last_error: Option<unsafe extern "C" fn() -> c_int>,
     pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
     pub device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
+    pub get_device_properties: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
+    pub device_get_pci_bus_id: Option<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int>,
     pub malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     pub free: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
@@ -138,10 +154,16 @@ pub struct CudartApi {
     pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub memcpy_peer:
         Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize) -> c_int>,
+    pub memcpy_peer_async: Option<
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize, *mut c_void) -> c_int,
+    >,
     pub memcpy_async:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int,
     pub memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, *mut c_void) -> c_int,
     pub stream_create_with_flags: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+    pub device_get_stream_priority_range: Option<unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int>,
+    pub stream_create_with_priority:
+        Option<unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int>,
     pub stream_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub stream_synchronize: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub stream_wait_event: unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int,
@@ -164,7 +186,9 @@ pub struct CudartApi {
     pub graph_launch: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     pub graph_exec_destroy: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     pub graph_destroy: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    _lib: Library,
+    // Intentionally never dlclose()d: unloading CUDA/cuBLAS/NCCL DSOs while worker threads
+    // or CUDA atexit handlers are winding down triggers SIGSEGV (exit=139) on shutdown.
+    _lib: ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CudartApi {}
@@ -186,17 +210,27 @@ impl CudartApi {
             set_device_flags: get_sym(&lib, b"cudaSetDeviceFlags\0")?,
             device_synchronize: get_sym(&lib, b"cudaDeviceSynchronize\0")?,
             get_last_error: get_sym(&lib, b"cudaGetLastError\0"),
+            peek_at_last_error: get_sym(&lib, b"cudaPeekAtLastError\0"),
             mem_get_info: get_sym(&lib, b"cudaMemGetInfo\0")?,
             device_get_attribute: get_sym(&lib, b"cudaDeviceGetAttribute\0")?,
+            get_device_properties: get_sym(&lib, b"cudaGetDeviceProperties_v2\0")
+                .or_else(|| get_sym(&lib, b"cudaGetDeviceProperties\0")),
+            device_get_pci_bus_id: get_sym(&lib, b"cudaDeviceGetPCIBusId\0"),
             malloc: get_sym(&lib, b"cudaMalloc\0")?,
             free: get_sym(&lib, b"cudaFree\0")?,
             host_alloc: get_sym(&lib, b"cudaHostAlloc\0")?,
             free_host: get_sym(&lib, b"cudaFreeHost\0")?,
             memcpy: get_sym(&lib, b"cudaMemcpy\0")?,
             memcpy_peer: get_sym(&lib, b"cudaMemcpyPeer\0"),
+            memcpy_peer_async: get_sym(&lib, b"cudaMemcpyPeerAsync\0"),
             memcpy_async: get_sym(&lib, b"cudaMemcpyAsync\0")?,
             memset_async: get_sym(&lib, b"cudaMemsetAsync\0")?,
             stream_create_with_flags: get_sym(&lib, b"cudaStreamCreateWithFlags\0")?,
+            device_get_stream_priority_range: get_sym(
+                &lib,
+                b"cudaDeviceGetStreamPriorityRange\0",
+            ),
+            stream_create_with_priority: get_sym(&lib, b"cudaStreamCreateWithPriority\0"),
             stream_destroy: get_sym(&lib, b"cudaStreamDestroy\0")?,
             stream_synchronize: get_sym(&lib, b"cudaStreamSynchronize\0")?,
             stream_wait_event: get_sym(&lib, b"cudaStreamWaitEvent\0")?,
@@ -216,7 +250,7 @@ impl CudartApi {
             graph_launch: get_sym(&lib, b"cudaGraphLaunch\0"),
             graph_exec_destroy: get_sym(&lib, b"cudaGraphExecDestroy\0"),
             graph_destroy: get_sym(&lib, b"cudaGraphDestroy\0"),
-            _lib: lib,
+            _lib: ManuallyDrop::new(lib),
         })
     }
 
@@ -228,13 +262,23 @@ impl CudartApi {
             None => CUDA_SUCCESS,
         }
     }
+
+    /// Read the thread-local CUDA runtime error slot WITHOUT clearing it (`cudaPeekAtLastError()`).
+    #[inline]
+    pub fn peek_last_error(&self) -> c_int {
+        match self.peek_at_last_error {
+            Some(f) => unsafe { f() },
+            None => CUDA_SUCCESS,
+        }
+    }
 }
 
 pub struct CudaDriverApi {
     pub cu_init: unsafe extern "C" fn(c_uint) -> c_int,
     pub cu_driver_get_version: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     pub cu_device_get_name: Option<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int>,
-    _lib: Library,
+    pub cu_device_total_mem: Option<unsafe extern "C" fn(*mut usize, c_int) -> c_int>,
+    _lib: ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CudaDriverApi {}
@@ -247,7 +291,9 @@ impl CudaDriverApi {
             cu_init: get_sym(&lib, b"cuInit\0")?,
             cu_driver_get_version: get_sym(&lib, b"cuDriverGetVersion\0"),
             cu_device_get_name: get_sym(&lib, b"cuDeviceGetName\0"),
-            _lib: lib,
+            cu_device_total_mem: get_sym(&lib, b"cuDeviceTotalMem_v2\0")
+                .or_else(|| get_sym(&lib, b"cuDeviceTotalMem\0")),
+            _lib: ManuallyDrop::new(lib),
         })
     }
 }
@@ -280,7 +326,7 @@ pub struct CublasApi {
             c_int,
         ) -> c_int,
     >,
-    _lib: Library,
+    _lib: ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CublasApi {}
@@ -301,7 +347,7 @@ impl CublasApi {
             set_stream: get_sym(&lib, b"cublasSetStream_v2\0")?,
             set_math_mode: get_sym(&lib, b"cublasSetMathMode\0"),
             gemm_ex: get_sym(&lib, b"cublasGemmEx\0"),
-            _lib: lib,
+            _lib: ManuallyDrop::new(lib),
         })
     }
 }
@@ -349,7 +395,7 @@ pub struct CublasLtApi {
         usize,
         *mut c_void,
     ) -> c_int,
-    _lib: Library,
+    _lib: ManuallyDrop<Library>,
 }
 
 unsafe impl Send for CublasLtApi {}
@@ -382,13 +428,15 @@ impl CublasLtApi {
             )?,
             matmul_algo_get_heuristic: get_sym(&lib, b"cublasLtMatmulAlgoGetHeuristic\0")?,
             matmul: get_sym(&lib, b"cublasLtMatmul\0")?,
-            _lib: lib,
+            _lib: ManuallyDrop::new(lib),
         })
     }
 }
 
 pub struct NcclApi {
     pub get_version: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
+    pub get_error_string: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
+    pub get_last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
     pub comm_init_all: unsafe extern "C" fn(*mut *mut c_void, c_int, *const c_int) -> c_int,
     pub comm_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub all_reduce: unsafe extern "C" fn(
@@ -419,11 +467,26 @@ pub struct NcclApi {
     ) -> c_int,
     pub group_start: Option<unsafe extern "C" fn() -> c_int>,
     pub group_end: Option<unsafe extern "C" fn() -> c_int>,
-    _lib: Library,
+    _lib: ManuallyDrop<Library>,
 }
 
 unsafe impl Send for NcclApi {}
 unsafe impl Sync for NcclApi {}
+
+/// Canonical fallback description for NCCL result status codes when `ncclGetErrorString` is absent.
+pub fn nccl_status_fallback_str(code: c_int) -> &'static str {
+    match code {
+        0 => "ncclSuccess",
+        1 => "ncclUnhandledCudaError",
+        2 => "ncclSystemError (OS/syscall error: inspect /dev/shm size, NCCL_P2P_LEVEL, NCCL_SOCKET_IFNAME, RLIMIT_MEMLOCK)",
+        3 => "ncclInternalError",
+        4 => "ncclInvalidArgument",
+        5 => "ncclInvalidUsage",
+        6 => "ncclRemoteError",
+        7 => "ncclInProgress",
+        _ => "ncclUnknownError",
+    }
+}
 
 impl NcclApi {
     pub fn try_load() -> Option<Self> {
@@ -439,6 +502,8 @@ impl NcclApi {
         ])?;
         Some(Self {
             get_version: get_sym(&lib, b"ncclGetVersion\0"),
+            get_error_string: get_sym(&lib, b"ncclGetErrorString\0"),
+            get_last_error: get_sym(&lib, b"ncclGetLastError\0"),
             comm_init_all: get_sym(&lib, b"ncclCommInitAll\0")?,
             comm_destroy: get_sym(&lib, b"ncclCommDestroy\0")?,
             all_reduce: get_sym(&lib, b"ncclAllReduce\0")?,
@@ -446,8 +511,23 @@ impl NcclApi {
             reduce_scatter: get_sym(&lib, b"ncclReduceScatter\0")?,
             group_start: get_sym(&lib, b"ncclGroupStart\0"),
             group_end: get_sym(&lib, b"ncclGroupEnd\0"),
-            _lib: lib,
+            _lib: ManuallyDrop::new(lib),
         })
+    }
+
+    /// Resolve a human-readable NCCL error message via `ncclGetErrorString` (with fallback table).
+    pub fn error_string(&self, code: c_int) -> String {
+        if let Some(f) = self.get_error_string {
+            let ptr = unsafe { f(code) };
+            if !ptr.is_null() {
+                if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str() {
+                    if !s.is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+        }
+        nccl_status_fallback_str(code).to_string()
     }
 }
 

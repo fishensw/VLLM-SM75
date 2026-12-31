@@ -14,6 +14,7 @@ serde_json = { workspace = true }
 sm75-core = { workspace = true }
 sm75-cuda = { workspace = true }
 sm75-engine = { workspace = true }
+sm75-loader = { workspace = true }
 sm75-models = { workspace = true }
 sm75-server = { workspace = true }
 sm75-tokenizer = { workspace = true }

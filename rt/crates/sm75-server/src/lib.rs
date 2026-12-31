@@ -23,7 +23,7 @@ pub use anthropic::{
     AnthropicUsage, AnthropicVideoSource,
 };
 pub use anthropic_stream::{find_stop_cut_with_match, map_anthropic_stop_reason};
-pub use auth::{check_api_key_auth, check_bearer_auth, check_spec_monitor_auth, extract_x_api_key, sha256_hex};
+pub use auth::{check_api_key_auth, check_bearer_auth, extract_x_api_key, sha256_hex};
 pub use executor::{
     estimate_kv_stats, DpIslandMetric, DpTelemetrySummary, EchoMockExecutor, ExecutionRequest,
     RequestExecutor, VideoInputSource,
@@ -50,8 +50,8 @@ pub use protocol::{
     ApiContentPart, ApiErrorResponse, ApiImageUrl, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatLogprobs, ChatTokenLogprob, ChatTopLogprob, CompletionChunk,
     CompletionRequest, CompletionResponse, HealthResponse, JsonSchemaConfig, MmProcessorKwargs,
-    ModelCard, ModelsListResponse, OpenAiToolChoice, ResponseFormat, SpecDecodeResponse,
-    SpecDecodeToggleRequest, ToolChoiceFunctionName, UsageInfo, VideoPayload, VideoUrl,
+    ModelCard, ModelsListResponse, OpenAiToolChoice, ResponseFormat, ToolChoiceFunctionName,
+    UsageInfo, VideoPayload, VideoUrl,
 };
 pub use responses::{
     create_response_handler, delete_response_handler, get_response_handler, ResponsesInput,
@@ -62,7 +62,7 @@ pub use responses_store::{
     ResponsesStore, StoredResponse, DEFAULT_MAX_RESPONSES_BYTES, DEFAULT_MAX_RESPONSES_ENTRIES,
     DEFAULT_RESPONSES_TTL_SECS,
 };
-pub use routes::{build_router, serve, ServerState};
+pub use routes::{build_router, serve, serve_with_shutdown_hook, ServerState};
 
 // Re-export key tokenizer types so downstream binaries (e.g. `sm75-rt`) do not need a direct dep.
 pub use sm75_tokenizer::{
@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_models_metrics_and_spec_decode_auth() {
+    async fn health_models_metrics_and_auth() {
         let api_key = "sm75-ultra-secret-key";
         let mut cfg = Sm75Config::default();
         cfg.served_model_name = "Qwen4-35B-A3B-NVFP4".to_string();
@@ -214,47 +214,14 @@ mod tests {
         assert!(body_m.contains("vllm:kv_cache_usage_perc"));
         assert!(body_m.contains("vllm:spec_decode_num_accepted_tokens_per_pos_total"));
 
-        // 4. /monitor/spec_decode enforces x-api-key-hash (401 without / bad hash, 200 with exact SHA-256)
-        let (st_no_hdr, _, _) =
+        // 4. Runtime /monitor/spec_decode toggle route is removed (404), while /monitor/summary remains 200
+        let (st_removed, _, _) =
             send_raw_http(addr, "GET", "/monitor/spec_decode", &[], None).await;
-        assert_eq!(st_no_hdr, 401);
-
-        let (st_bad_hdr, _, _) = send_raw_http(
-            addr,
-            "GET",
-            "/monitor/spec_decode",
-            &[("x-api-key-hash", "deadbeef")],
-            None,
-        )
-        .await;
-        assert_eq!(st_bad_hdr, 401);
-
-        let key_hash = sha256_hex(api_key);
-        let (st_good_hdr, _, body_spec) = send_raw_http(
-            addr,
-            "GET",
-            "/monitor/spec_decode",
-            &[("x-api-key-hash", &key_hash)],
-            None,
-        )
-        .await;
-        assert_eq!(st_good_hdr, 200);
-        let spec: SpecDecodeResponse = serde_json::from_str(&body_spec).unwrap();
-        assert_eq!(spec.snapshot.engine_runtime, "sm75-rt");
-        assert_eq!(spec.snapshot.method, "dflash2");
-        assert_eq!(spec.snapshot.num_accepted_tokens, 5);
-        assert!(spec.enabled);
-
-        // Also accepts Authorization: Bearer <api_key> on /monitor/spec_decode
-        let (st_bearer_spec, _, _) = send_raw_http(
-            addr,
-            "GET",
-            "/monitor/spec_decode",
-            &[("Authorization", &auth_val)],
-            None,
-        )
-        .await;
-        assert_eq!(st_bearer_spec, 200);
+        assert_eq!(st_removed, 404);
+        let (st_sum, _, body_sum) =
+            send_raw_http(addr, "GET", "/monitor/summary", &[], None).await;
+        assert_eq!(st_sum, 200);
+        assert!(body_sum.contains("\"dflash2\""));
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ use crate::quant_int8::{
 };
 use crate::recipe::ModeloptMixedRecipe;
 use crate::safetensors::{SafeDType, SafetensorsShard, TensorMeta};
+use crate::streaming_budget::{PrefetchTensorRequest, PrefetchedLayerRaw};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sm75_core::{Result, Sm75Error};
@@ -101,8 +102,23 @@ pub fn f32_to_f16_bits_clamped(x: f32) -> u16 {
 }
 
 /// Convert raw little-endian BF16 bytes into IEEE-754 RNE finite-clamped FP16 bit patterns.
+/// Uses Rayon parallel conversion for tensors >= 65,536 elements (bit-exact identical output).
 pub fn bf16_bytes_to_f16_bits(raw: &[u8]) -> Vec<u16> {
     let n = raw.len() / 2;
+    if n >= 65_536 {
+        let mut out = vec![0u16; n];
+        out.par_chunks_mut(16_384)
+            .enumerate()
+            .for_each(|(chunk_idx, dst)| {
+                let start = chunk_idx * 16_384;
+                let src = &raw[start * 2..(start + dst.len()) * 2];
+                for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                    let bf16 = u16::from_le_bytes([c[0], c[1]]);
+                    *d = f32_to_f16_bits_clamped(bf16_bits_to_f32(bf16));
+                }
+            });
+        return out;
+    }
     let mut out = Vec::with_capacity(n);
     for chunk in raw.chunks_exact(2) {
         let bf16 = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -114,6 +130,20 @@ pub fn bf16_bytes_to_f16_bits(raw: &[u8]) -> Vec<u16> {
 /// Convert raw little-endian BF16 bytes into FP32 values.
 pub fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
     let n = raw.len() / 2;
+    if n >= 65_536 {
+        let mut out = vec![0.0f32; n];
+        out.par_chunks_mut(16_384)
+            .enumerate()
+            .for_each(|(chunk_idx, dst)| {
+                let start = chunk_idx * 16_384;
+                let src = &raw[start * 2..(start + dst.len()) * 2];
+                for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                    let bf16 = u16::from_le_bytes([c[0], c[1]]);
+                    *d = bf16_bits_to_f32(bf16);
+                }
+            });
+        return out;
+    }
     let mut out = Vec::with_capacity(n);
     for chunk in raw.chunks_exact(2) {
         let bf16 = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -125,6 +155,20 @@ pub fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
 /// Convert raw little-endian FP16 bytes into FP32 values.
 pub fn f16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
     let n = raw.len() / 2;
+    if n >= 65_536 {
+        let mut out = vec![0.0f32; n];
+        out.par_chunks_mut(16_384)
+            .enumerate()
+            .for_each(|(chunk_idx, dst)| {
+                let start = chunk_idx * 16_384;
+                let src = &raw[start * 2..(start + dst.len()) * 2];
+                for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                    let f16_bits = u16::from_le_bytes([c[0], c[1]]);
+                    *d = f16_bits_to_f32(f16_bits);
+                }
+            });
+        return out;
+    }
     let mut out = Vec::with_capacity(n);
     for chunk in raw.chunks_exact(2) {
         let f16_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -138,6 +182,7 @@ pub fn f16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
 /// transpose to `[num_groups_k, shape_n]` followed by the 8x8 block transpose
 /// (`perm_new[row8 * 8 + col8] = col8 * 8 + row8`) inside every 64-channel tile.
 /// Matches `humming.transform.transform_humming_weight_scale(w_scale)` bit-for-bit.
+/// Parallelized with Rayon across `num_groups_k` rows for tensors >= 16 KiB (Contract C-502).
 pub fn transform_humming_nvfp4_weight_scale(
     raw_scale: &[u8],
     shape_n: usize,
@@ -157,15 +202,32 @@ pub fn transform_humming_nvfp4_weight_scale(
     }
     let mut out = vec![0u8; expected];
     let tiles = shape_n / 64;
-    for g in 0..num_groups_k {
-        let dst_row = g * shape_n;
-        for tile in 0..tiles {
-            let n_base = tile * 64;
-            for row8 in 0..8 {
-                for col8 in 0..8 {
-                    let src_n = n_base + col8 * 8 + row8;
-                    let dst_n = n_base + row8 * 8 + col8;
-                    out[dst_row + dst_n] = raw_scale[src_n * num_groups_k + g];
+    if expected >= 16_384 && num_groups_k >= 4 {
+        out.par_chunks_mut(shape_n)
+            .enumerate()
+            .for_each(|(g, dst_row)| {
+                for tile in 0..tiles {
+                    let n_base = tile * 64;
+                    for row8 in 0..8 {
+                        for col8 in 0..8 {
+                            let src_n = n_base + col8 * 8 + row8;
+                            let dst_n = n_base + row8 * 8 + col8;
+                            dst_row[dst_n] = raw_scale[src_n * num_groups_k + g];
+                        }
+                    }
+                }
+            });
+    } else {
+        for g in 0..num_groups_k {
+            let dst_row = g * shape_n;
+            for tile in 0..tiles {
+                let n_base = tile * 64;
+                for row8 in 0..8 {
+                    for col8 in 0..8 {
+                        let src_n = n_base + col8 * 8 + row8;
+                        let dst_n = n_base + row8 * 8 + col8;
+                        out[dst_row + dst_n] = raw_scale[src_n * num_groups_k + g];
+                    }
                 }
             }
         }
@@ -580,6 +642,66 @@ impl RealCheckpointInspector {
         Ok((view.as_bytes(), view.meta.dtype))
     }
 
+    /// Resolve a tensor into a [`PrefetchTensorRequest`] for [`BoundedLayerRawPrefetch`].
+    pub fn resolve_prefetch_request(&self, name: &str) -> Result<PrefetchTensorRequest> {
+        let &file_idx = self.tensor_to_shard.get(name).ok_or_else(|| {
+            Sm75Error::Loader(format!("tensor '{name}' not found in checkpoint"))
+        })?;
+        let slot = &self.shards[file_idx];
+        let shard = slot.get_or_open()?;
+        let meta = shard.tensor_meta(name).ok_or_else(|| {
+            Sm75Error::Loader(format!("tensor '{name}' missing in shard '{}'", slot.file_name))
+        })?;
+        let (file_offset, byte_len, dtype) = shard.tensor_file_range(name)?;
+        Ok(PrefetchTensorRequest {
+            name: name.to_string(),
+            path: slot.path.clone(),
+            file_offset: file_offset as u64,
+            byte_len,
+            dtype,
+            shape: meta.shape.clone(),
+        })
+    }
+
+    /// Resolve all present tensors from `names` into [`PrefetchTensorRequest`]s (skipping absent
+    /// optional tensors without failing).
+    pub fn resolve_prefetch_requests_present(&self, names: &[String]) -> Vec<PrefetchTensorRequest> {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if self.has_tensor(name) {
+                if let Ok(req) = self.resolve_prefetch_request(name) {
+                    out.push(req);
+                }
+            }
+        }
+        out
+    }
+
+    /// Read tensor bytes from a [`PrefetchedLayerRaw`] payload in O(1) if present,
+    /// falling back transparently to `self.read_tensor_bytes(name)` when prefetch was denied or omitted.
+    pub fn read_tensor_bytes_with_prefetch<'a>(
+        &'a self,
+        name: &str,
+        prefetched: Option<&'a PrefetchedLayerRaw>,
+    ) -> Result<(&'a [u8], SafeDType, Vec<usize>)> {
+        if let Some(pf) = prefetched {
+            if let Some(t) = pf.get(name) {
+                return Ok((t.bytes.as_slice(), t.dtype, t.shape.clone()));
+            }
+        }
+        let (raw, meta) = self.read_tensor_bytes(name)?;
+        Ok((raw, meta.dtype, meta.shape))
+    }
+
+    /// Parallel batch conversion of multiple tensors to FP16 via Rayon (used by Vision ViT host loaders).
+    pub fn read_tensors_as_f16_parallel(&self, names: &[String]) -> Result<Vec<(Vec<u16>, Vec<usize>)>> {
+        let _ = self.prefetch_shards_for_tensors(names)?;
+        names
+            .par_iter()
+            .map(|name| self.read_tensor_as_f16(name))
+            .collect()
+    }
+
     /// Resolve a tensor once at startup into `(file_idx, file_byte_offset, byte_len, dtype)`,
     /// eagerly opening its owning shard so subsequent `shard_bytes_at(file_idx, offset, len)`
     /// calls perform zero HashMap lookups, zero `TensorMeta` clones, and zero heap allocations.
@@ -606,6 +728,12 @@ impl RealCheckpointInspector {
             Some(end) if end <= raw.len() => &raw[offset..end],
             _ => &[],
         }
+    }
+
+    /// Return the filesystem path of shard `file_idx` (for bounded positional `pread` loaders).
+    #[inline]
+    pub fn shard_file_path(&self, file_idx: usize) -> Option<&Path> {
+        self.shards.get(file_idx).map(|slot| slot.path.as_path())
     }
 
     /// Advise the OS kernel to drop cached pages for all currently-mmapped shards (after GPU load).
@@ -939,6 +1067,31 @@ impl RealCheckpointInspector {
         bs_humming_layout: bool,
         sqnr_min_db: f32,
     ) -> Result<QuantInt8ExpertBank> {
+        self.load_fp8_expert_bank_int8_g128_with_prefetch(
+            layer_experts_prefix,
+            proj_name,
+            expert_ids,
+            default_block,
+            bs_humming_layout,
+            sqnr_min_db,
+            None,
+        )
+    }
+
+    /// Prefetch-aware variant of [`Self::load_fp8_expert_bank_int8_g128`]: consumes raw FP8
+    /// weights & scales directly from `prefetched` (`BoundedLayerRawPrefetch`) when present,
+    /// transparently falling back to lazy mmap reads only for tensors not in `prefetched`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fp8_expert_bank_int8_g128_with_prefetch(
+        &self,
+        layer_experts_prefix: &str,
+        proj_name: &str,
+        expert_ids: &[usize],
+        default_block: (usize, usize),
+        bs_humming_layout: bool,
+        sqnr_min_db: f32,
+        prefetched: Option<&PrefetchedLayerRaw>,
+    ) -> Result<QuantInt8ExpertBank> {
         if expert_ids.is_empty() {
             return Err(Sm75Error::InvalidConfig(format!(
                 "load_fp8_expert_bank_int8_g128({layer_experts_prefix}.{proj_name}): empty expert_ids"
@@ -946,7 +1099,7 @@ impl RealCheckpointInspector {
         }
         let mut w_names = Vec::with_capacity(expert_ids.len());
         let mut s_names = Vec::with_capacity(expert_ids.len());
-        let mut all_names = Vec::with_capacity(expert_ids.len() * 2);
+        let mut missing_from_pf = Vec::new();
         for &eid in expert_ids {
             let wn = format!("{layer_experts_prefix}.{eid}.{proj_name}.weight");
             let sn = self.resolve_fp8_scale_name(&wn).ok_or_else(|| {
@@ -954,48 +1107,66 @@ impl RealCheckpointInspector {
                     "FP8 expert weight '{wn}' missing companion weight_scale_inv/weight_scale"
                 ))
             })?;
-            all_names.push(wn.clone());
-            all_names.push(sn.clone());
+            if !prefetched.is_some_and(|pf| pf.contains(&wn)) {
+                missing_from_pf.push(wn.clone());
+            }
+            if !prefetched.is_some_and(|pf| pf.contains(&sn)) {
+                missing_from_pf.push(sn.clone());
+            }
             w_names.push(wn);
             s_names.push(sn);
         }
-        // Pre-open all required shards sequentially/parallel once before zero-copy borrowing.
-        let _ = self.prefetch_shards_for_tensors(&all_names)?;
-
-        let first_meta = self.tensor_meta(&w_names[0]).ok_or_else(|| {
-            Sm75Error::Loader(format!("missing expert weight '{}'", w_names[0]))
-        })?;
-        if first_meta.shape.len() != 2 {
-            return Err(Sm75Error::InvalidConfig(format!(
-                "{}: expected 2D FP8 expert weight, got {:?}",
-                w_names[0], first_meta.shape
-            )));
+        // Only open mmap shards for tensors not already resident in `prefetched`.
+        if !missing_from_pf.is_empty() {
+            let _ = self.prefetch_shards_for_tensors(&missing_from_pf)?;
         }
-        let (n, k) = (first_meta.shape[0], first_meta.shape[1]);
+
+        let (n, k) = if let Some(t) = prefetched.and_then(|pf| pf.get(&w_names[0])) {
+            if t.shape.len() != 2 {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "{}: expected 2D FP8 expert weight, got {:?}",
+                    w_names[0], t.shape
+                )));
+            }
+            (t.shape[0], t.shape[1])
+        } else {
+            let first_meta = self.tensor_meta(&w_names[0]).ok_or_else(|| {
+                Sm75Error::Loader(format!("missing expert weight '{}'", w_names[0]))
+            })?;
+            if first_meta.shape.len() != 2 {
+                return Err(Sm75Error::InvalidConfig(format!(
+                    "{}: expected 2D FP8 expert weight, got {:?}",
+                    w_names[0], first_meta.shape
+                )));
+            }
+            (first_meta.shape[0], first_meta.shape[1])
+        };
 
         let mut sources_meta = Vec::with_capacity(expert_ids.len());
         for i in 0..expert_ids.len() {
-            let (wb, wm) = self.read_tensor_bytes(&w_names[i])?;
-            if wm.dtype != SafeDType::F8E4M3 {
+            let (wb, w_dtype, w_shape) =
+                self.read_tensor_bytes_with_prefetch(&w_names[i], prefetched)?;
+            if w_dtype != SafeDType::F8E4M3 {
                 return Err(Sm75Error::InvalidConfig(format!(
                     "{}: expected F8E4M3 expert weight, got {:?}",
-                    w_names[i], wm.dtype
+                    w_names[i], w_dtype
                 )));
             }
-            if wm.shape != vec![n, k] {
+            if w_shape.len() != 2 || w_shape[0] != n || w_shape[1] != k {
                 return Err(Sm75Error::InvalidConfig(format!(
                     "{}: inconsistent expert shape {:?} vs [{n}, {k}]",
-                    w_names[i], wm.shape
+                    w_names[i], w_shape
                 )));
             }
-            if should_never_quantize_fp8_expert(&w_names[i], wm.dtype, true, n, k) {
+            if should_never_quantize_fp8_expert(&w_names[i], w_dtype, true, n, k) {
                 return Err(Sm75Error::InvalidConfig(format!(
                     "{}: blocked by should_never_quantize_fp8_expert (shape=[{n}, {k}], dtype={:?})",
-                    w_names[i], wm.dtype
+                    w_names[i], w_dtype
                 )));
             }
-            let (sb, sm) = self.read_tensor_bytes(&s_names[i])?;
-            sources_meta.push((expert_ids[i], w_names[i].as_str(), wb, sb, sm.dtype, sm.shape));
+            let (sb, s_dtype, s_shape) =
+                self.read_tensor_bytes_with_prefetch(&s_names[i], prefetched)?;
+            sources_meta.push((expert_ids[i], w_names[i].as_str(), wb, sb, s_dtype, s_shape));
         }
 
         let sources: Vec<Fp8ExpertSource<'_>> = sources_meta

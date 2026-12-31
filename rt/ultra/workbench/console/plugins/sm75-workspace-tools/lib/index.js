@@ -32,8 +32,11 @@ export function apply(ctx) {
       }
     },
   }));
+  const globOrder = typeof ctx.systemPrompt.getSectionOrder === 'function'
+    ? ctx.systemPrompt.getSectionOrder('TOOL_GLOB')
+    : undefined;
   ctx.systemPrompt.section({
-    name: 'sm75:workspace-tools', order: ctx.systemPrompt.getSectionOrder('TOOL_GLOB') - 1,
+    name: 'sm75:workspace-tools', order: Number.isFinite(globOrder) ? globOrder - 1 : 99,
     text: ({scope}) => ctx.tools.get('list_directory', scope) === undefined ? '' :
       '工作区目录列表优先使用 list_directory；它包含空目录且不依赖命令行沙盒。文件查找使用 glob，内容搜索使用 grep，读取文件使用 read。' +
       '除非用户明确要求其他语言，回复、进度和错误说明均使用简体中文。' +

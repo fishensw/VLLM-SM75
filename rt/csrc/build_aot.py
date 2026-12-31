@@ -59,9 +59,16 @@ SOURCES = [
     "dense_int8_fused_sm75.cu",
     "qsa_sparse_bq2_sm75.cu",
     "moe_nvfp4_fp32_2cta_sm75.cu",
+    "hc_prefill_fp16_sm75.cu",
+    "qsa_indexer_rev32k_sm75.cu",
+    "beta9_moe_gdn_strided_sm75.cu",
+    "p2p_int8_ar_sm75.cu",
+    "qsa_pool2_int8_sm75.cu",
+    "qsa_indexer_rev32k_int8_sm75.cu",
 ]
 
 STRICT_IEEE_SOURCES = {
+    "sm75_aot_common.cu",
     "gdn_chunk.cu",
     "gdn_forward.cu",
     "topk_softmax_sm75.cu",
@@ -101,6 +108,12 @@ STRICT_IEEE_SOURCES = {
     "dense_int8_fused_sm75.cu",
     "qsa_sparse_bq2_sm75.cu",
     "moe_nvfp4_fp32_2cta_sm75.cu",
+    "hc_prefill_fp16_sm75.cu",
+    "qsa_indexer_rev32k_sm75.cu",
+    "beta9_moe_gdn_strided_sm75.cu",
+    "p2p_int8_ar_sm75.cu",
+    "qsa_pool2_int8_sm75.cu",
+    "qsa_indexer_rev32k_int8_sm75.cu",
 }
 
 
@@ -261,6 +274,7 @@ def main() -> int:
         "nvcc",
         "-gencode=arch=compute_75,code=sm_75",
         "--shared",
+        "-cudart", "shared",
         "-Xcompiler", "-fPIC",
         *[str(o) for o in objs],
         "-o", str(out_so),

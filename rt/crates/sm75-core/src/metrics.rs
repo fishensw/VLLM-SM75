@@ -1,9 +1,10 @@
 use crate::config::{KvCacheDType, ModelArch, QuantScheme, Sm75Config, SpecMode};
 use crate::kv::KvPoolStats;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Native Prometheus `/metrics` schema version consumed by Ultra Console (`sm75-native-metrics-v3`).
@@ -95,6 +96,242 @@ pub const PROMETHEUS_SSD_KV_METRIC_GROUPS: [&str; PROMETHEUS_SSD_KV_METRIC_GROUP
     "sm75_ssd_kv_skipped_quota_total",
     "sm75_ssd_kv_d2_defer_timeouts_total",
 ];
+
+/// Exact count of v0.2.2-beta9 universal prefill stage Prometheus extension families.
+///
+/// Emitted strictly as an additive extension block AFTER Group 54 only when at least one
+/// prefill stage snapshot has been recorded, preserving `PROMETHEUS_METRIC_GROUP_COUNT == 54`.
+pub const PROMETHEUS_PREFILL_STAGE_METRIC_GROUP_COUNT: usize = 3;
+
+/// Canonical 3-group v0.2.2-beta9 prefill stage telemetry extension families.
+pub const PROMETHEUS_PREFILL_STAGE_METRIC_GROUPS: [&str;
+    PROMETHEUS_PREFILL_STAGE_METRIC_GROUP_COUNT] = [
+    "sm75_prefill_stage_seconds_total",
+    "sm75_prefill_last_step_ms",
+    "sm75_prefill_last_step_info",
+];
+
+/// Fixed number of canonical prefill pipeline stages across Qwen4, Qwen3.8, and Muse-Glimmer.
+pub const PREFILL_STAGE_COUNT: usize = 9;
+
+/// Universal prefill execution stage taxonomy shared across Qwen4, Qwen3.8, and Muse-Glimmer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefillStageKind {
+    EmbedPle,
+    Hc,
+    Gdn,
+    QsaIndexer,
+    QsaAttn,
+    FullOrSwaAttn,
+    MoeOrMlp,
+    CommAr,
+    LmHead,
+}
+
+impl PrefillStageKind {
+    pub const ALL: [Self; PREFILL_STAGE_COUNT] = [
+        Self::EmbedPle,
+        Self::Hc,
+        Self::Gdn,
+        Self::QsaIndexer,
+        Self::QsaAttn,
+        Self::FullOrSwaAttn,
+        Self::MoeOrMlp,
+        Self::CommAr,
+        Self::LmHead,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::EmbedPle => 0,
+            Self::Hc => 1,
+            Self::Gdn => 2,
+            Self::QsaIndexer => 3,
+            Self::QsaAttn => 4,
+            Self::FullOrSwaAttn => 5,
+            Self::MoeOrMlp => 6,
+            Self::CommAr => 7,
+            Self::LmHead => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmbedPle => "embed_ple",
+            Self::Hc => "hc",
+            Self::Gdn => "gdn",
+            Self::QsaIndexer => "qsa_indexer",
+            Self::QsaAttn => "qsa_attn",
+            Self::FullOrSwaAttn => "full_or_swa_attn",
+            Self::MoeOrMlp => "moe_or_mlp",
+            Self::CommAr => "comm_ar",
+            Self::LmHead => "lm_head",
+        }
+    }
+
+    pub fn from_str_label(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "embed_ple" => Some(Self::EmbedPle),
+            "hc" => Some(Self::Hc),
+            "gdn" => Some(Self::Gdn),
+            "qsa_indexer" => Some(Self::QsaIndexer),
+            "qsa_attn" => Some(Self::QsaAttn),
+            "full_or_swa_attn" => Some(Self::FullOrSwaAttn),
+            "moe_or_mlp" => Some(Self::MoeOrMlp),
+            "comm_ar" => Some(Self::CommAr),
+            "lm_head" => Some(Self::LmHead),
+            _ => None,
+        }
+    }
+}
+
+/// Active v0.2.2-beta9/beta11 prefill fast-path flags reported in metrics and `/v1/runtime/config`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefillFastPathFlags {
+    pub hc_fp16_fused: bool,
+    pub qsa_rev32k: bool,
+    pub split_index_qk: bool,
+    pub moe_gdn_strided: bool,
+    pub async_ag_i32: bool,
+    pub fp8_half_ring: bool,
+    pub sp4_l0_ple: bool,
+    #[serde(default)]
+    pub hc_int8_imma: bool,
+    #[serde(default)]
+    pub prefill_ar_i8: bool,
+    #[serde(default)]
+    pub qsa_indexer_i8: bool,
+    #[serde(default)]
+    pub moe_fp16_prescaled: bool,
+}
+
+impl PrefillFastPathFlags {
+    #[inline]
+    pub const fn to_bitmask(self) -> u64 {
+        (self.hc_fp16_fused as u64)
+            | ((self.qsa_rev32k as u64) << 1)
+            | ((self.split_index_qk as u64) << 2)
+            | ((self.moe_gdn_strided as u64) << 3)
+            | ((self.async_ag_i32 as u64) << 4)
+            | ((self.fp8_half_ring as u64) << 5)
+            | ((self.sp4_l0_ple as u64) << 6)
+            | ((self.hc_int8_imma as u64) << 7)
+            | ((self.prefill_ar_i8 as u64) << 8)
+            | ((self.qsa_indexer_i8 as u64) << 9)
+            | ((self.moe_fp16_prescaled as u64) << 10)
+    }
+
+    #[inline]
+    pub const fn from_bitmask(mask: u64) -> Self {
+        Self {
+            hc_fp16_fused: (mask & (1 << 0)) != 0,
+            qsa_rev32k: (mask & (1 << 1)) != 0,
+            split_index_qk: (mask & (1 << 2)) != 0,
+            moe_gdn_strided: (mask & (1 << 3)) != 0,
+            async_ag_i32: (mask & (1 << 4)) != 0,
+            fp8_half_ring: (mask & (1 << 5)) != 0,
+            sp4_l0_ple: (mask & (1 << 6)) != 0,
+            hc_int8_imma: (mask & (1 << 7)) != 0,
+            prefill_ar_i8: (mask & (1 << 8)) != 0,
+            qsa_indexer_i8: (mask & (1 << 9)) != 0,
+            moe_fp16_prescaled: (mask & (1 << 10)) != 0,
+        }
+    }
+}
+
+/// Per-step prefill stage timing breakdown produced by `PrefillStageProfiler` and consumed by
+/// `EngineMetrics::record_prefill_stage_snapshot`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrefillStageSnapshot {
+    pub tokens: u64,
+    pub max_vis: u64,
+    pub total_ms: f64,
+    pub stage_ms: [f64; PREFILL_STAGE_COUNT],
+    pub fast_paths: PrefillFastPathFlags,
+}
+
+impl PrefillStageSnapshot {
+    pub fn sanitized(&self) -> Self {
+        let mut stage_ms = [0.0f64; PREFILL_STAGE_COUNT];
+        for (dst, &src) in stage_ms.iter_mut().zip(self.stage_ms.iter()) {
+            *dst = sanitize_non_negative(src);
+        }
+        Self {
+            tokens: self.tokens,
+            max_vis: self.max_vis,
+            total_ms: sanitize_non_negative(self.total_ms),
+            stage_ms,
+            fast_paths: self.fast_paths,
+        }
+    }
+
+    #[inline]
+    pub fn tok_per_s(&self) -> f64 {
+        let total = sanitize_non_negative(self.total_ms);
+        if total > 0.0 && self.tokens > 0 {
+            sanitize_non_negative((self.tokens as f64) * 1000.0 / total)
+        } else {
+            0.0
+        }
+    }
+}
+
+const MAX_PENDING_PREFILL_STAGE_SNAPSHOTS: usize = 64;
+
+static HAS_PENDING_PREFILL_STAGE_SNAPSHOTS: AtomicBool = AtomicBool::new(false);
+static PENDING_PREFILL_STAGE_SNAPSHOTS: OnceLock<Mutex<VecDeque<PrefillStageSnapshot>>> =
+    OnceLock::new();
+
+fn prefill_stage_mailbox() -> &'static Mutex<VecDeque<PrefillStageSnapshot>> {
+    PENDING_PREFILL_STAGE_SNAPSHOTS
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PENDING_PREFILL_STAGE_SNAPSHOTS)))
+}
+
+/// Publish a rank-0 prefill stage timing snapshot for consumption by `EngineIsland` right after
+/// prefill step completion (zero overhead on decode steps).
+pub fn publish_prefill_stage_snapshot(snap: PrefillStageSnapshot) {
+    let clean = snap.sanitized();
+    if let Ok(mut q) = prefill_stage_mailbox().lock() {
+        if q.len() >= MAX_PENDING_PREFILL_STAGE_SNAPSHOTS {
+            q.pop_front();
+        }
+        q.push_back(clean);
+        HAS_PENDING_PREFILL_STAGE_SNAPSHOTS.store(true, Ordering::Release);
+    }
+}
+
+/// Drain all published prefill stage snapshots (fast-path single atomic load when empty).
+pub fn drain_published_prefill_stage_snapshots() -> Vec<PrefillStageSnapshot> {
+    if !HAS_PENDING_PREFILL_STAGE_SNAPSHOTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    if let Ok(mut q) = prefill_stage_mailbox().lock() {
+        let out: Vec<PrefillStageSnapshot> = q.drain(..).collect();
+        HAS_PENDING_PREFILL_STAGE_SNAPSHOTS.store(false, Ordering::Release);
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// Pop a single published prefill stage snapshot if available.
+pub fn take_published_prefill_stage_snapshot() -> Option<PrefillStageSnapshot> {
+    if !HAS_PENDING_PREFILL_STAGE_SNAPSHOTS.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Ok(mut q) = prefill_stage_mailbox().lock() {
+        let item = q.pop_front();
+        if q.is_empty() {
+            HAS_PENDING_PREFILL_STAGE_SNAPSHOTS.store(false, Ordering::Release);
+        }
+        item
+    } else {
+        None
+    }
+}
 
 /// Standard vLLM TTFT histogram bounds in microseconds (22 finite buckets + `+Inf`).
 pub const TTFT_BUCKETS_US: [u64; 22] = [
@@ -333,6 +570,13 @@ fn read_slot_packed(atom: &AtomicU64, sec: u64) -> u64 {
     }
 }
 
+/// Minimum effective duration (25 ms) floor for rolling Prefill/Decode throughput windows so
+/// sub-millisecond bursts can never synthesize bogus multi-thousand tok/s spikes.
+const MIN_ROLLING_RATE_DURATION_US: u64 = 25_000;
+/// Minimum plausible per-token decode duration (1 ms/tok = 1,000 tok/s single stream) for
+/// per-request consumer-side completion histograms (`decode_time_hist` / `tpot_hist`).
+const MIN_VALID_DECODE_US_PER_TOKEN: u64 = 1_000;
+
 /// Lock-free 60-second rolling throughput ring implementing Ultra Scheme A
 /// (`live` within 5s, `recent` hold up to 60s, `idle` thereafter).
 struct RollingRateWindow {
@@ -405,7 +649,8 @@ impl RollingRateWindow {
         let (live_tok, live_dur_us, live_secs) = self.sum_range(live_start, now_sec);
         if live_tok > 0 {
             let rate = if live_dur_us > 0 {
-                (live_tok as f64) * 1e6 / (live_dur_us as f64)
+                let eff_dur_us = live_dur_us.max(MIN_ROLLING_RATE_DURATION_US);
+                (live_tok as f64) * 1e6 / (eff_dur_us as f64)
             } else {
                 (live_tok as f64) / (live_secs.max(1) as f64)
             };
@@ -435,7 +680,8 @@ impl RollingRateWindow {
                 let (tok, dur_us, secs) = self.sum_range(burst_start, end_s);
                 if tok > 0 {
                     let rate = if dur_us > 0 {
-                        (tok as f64) * 1e6 / (dur_us as f64)
+                        let eff_dur_us = dur_us.max(MIN_ROLLING_RATE_DURATION_US);
+                        (tok as f64) * 1e6 / (eff_dur_us as f64)
                     } else {
                         (tok as f64) / (secs.max(1) as f64)
                     };
@@ -541,8 +787,8 @@ impl Default for IslandSwaGaugeSlot {
     }
 }
 
-/// Lock-free telemetry sink backing Ultra's 54-group Prometheus `/metrics` v3 surface,
-/// `/monitor/summary`, and `/monitor/spec_decode`.
+/// Lock-free telemetry sink backing Ultra's 54-group Prometheus `/metrics` v3 surface
+/// and `/monitor/summary`.
 #[derive(Debug)]
 pub struct EngineMetrics {
     pub num_requests_running: AtomicU64,
@@ -591,6 +837,28 @@ pub struct EngineMetrics {
     pub cpu_kv_chunk_evictions_total: AtomicU64,
     pub cpu_kv_alloc_failures_total: AtomicU64,
     pub cpu_kv_used_bytes: AtomicU64,
+    cpu_kv_resident_tracked: AtomicBool,
+    pub cpu_kv_write_inflight_bytes: AtomicU64,
+    pub cpu_kv_read_inflight_bytes: AtomicU64,
+    pub cpu_kv_capacity_bytes_override: AtomicU64,
+    pub cpu_kv_capacity_tokens: AtomicU64,
+    pub cpu_kv_capacity_chunks: AtomicU64,
+    last_cpu_kv_store_bps_bits: AtomicU64,
+    last_cpu_kv_load_bps_bits: AtomicU64,
+    // Unified 3-tier L2 KV + L1HotMirrored + TinyLFU + Cross-DP L2/L1.5 P2P telemetry
+    pub l2_kv_hits_total: AtomicU64,
+    pub l2_kv_misses_total: AtomicU64,
+    pub l2_kv_promotes_total: AtomicU64,
+    pub l2_kv_demotes_total: AtomicU64,
+    pub l1_hot_mirrored_evictions_total: AtomicU64,
+    pub l2_admission_accepted_total: AtomicU64,
+    pub l2_admission_rejected_total: AtomicU64,
+    pub dp_l2_cross_island_hits_total: AtomicU64,
+    pub dp_l2_cross_island_bytes_total: AtomicU64,
+    pub dp_p2p_hits_total: AtomicU64,
+    pub dp_p2p_bytes_total: AtomicU64,
+    pub dp_p2p_pacing_waits_total: AtomicU64,
+    pub dp_p2p_rollbacks_total: AtomicU64,
     pub pool3_checkpoint_saves_total: AtomicU64,
     pub pool3_checkpoint_restores_total: AtomicU64,
     pub pool3_checkpoint_evictions_total: AtomicU64,
@@ -624,6 +892,16 @@ pub struct EngineMetrics {
     pub ssd_kv_hit_tokens_total: AtomicU64,
     pub ssd_kv_skipped_quota_total: AtomicU64,
     pub ssd_kv_d2_defer_timeouts_total: AtomicU64,
+    // v0.2.2-beta1 structured startup timing telemetry (Contract C-501)
+    startup_timings: Mutex<Option<StartupTimingSnapshot>>,
+    // v0.2.2-beta9 lock-free universal prefill stage accumulators + last-step snapshot
+    prefill_stage_samples_total: AtomicU64,
+    prefill_stage_ns_total: [AtomicU64; PREFILL_STAGE_COUNT],
+    prefill_last_stage_ns: [AtomicU64; PREFILL_STAGE_COUNT],
+    prefill_last_tokens: AtomicU64,
+    prefill_last_max_vis: AtomicU64,
+    prefill_last_total_ns: AtomicU64,
+    prefill_last_fast_paths_mask: AtomicU64,
     ttft_hist: AtomicHistogram<22>,
     itl_hist: AtomicHistogram<20>,
     tpot_hist: AtomicHistogram<20>,
@@ -636,6 +914,7 @@ pub struct EngineMetrics {
     prefill_computed_tokens_hist: AtomicHistogram<13>,
     prefill_window: RollingRateWindow,
     decode_window: RollingRateWindow,
+    decode_step_rate_recorded: AtomicBool,
     created_unix_secs: u64,
     created_instant: Instant,
 }
@@ -691,6 +970,27 @@ impl Default for EngineMetrics {
             cpu_kv_chunk_evictions_total: AtomicU64::new(0),
             cpu_kv_alloc_failures_total: AtomicU64::new(0),
             cpu_kv_used_bytes: AtomicU64::new(0),
+            cpu_kv_resident_tracked: AtomicBool::new(false),
+            cpu_kv_write_inflight_bytes: AtomicU64::new(0),
+            cpu_kv_read_inflight_bytes: AtomicU64::new(0),
+            cpu_kv_capacity_bytes_override: AtomicU64::new(0),
+            cpu_kv_capacity_tokens: AtomicU64::new(0),
+            cpu_kv_capacity_chunks: AtomicU64::new(0),
+            last_cpu_kv_store_bps_bits: AtomicU64::new(0),
+            last_cpu_kv_load_bps_bits: AtomicU64::new(0),
+            l2_kv_hits_total: AtomicU64::new(0),
+            l2_kv_misses_total: AtomicU64::new(0),
+            l2_kv_promotes_total: AtomicU64::new(0),
+            l2_kv_demotes_total: AtomicU64::new(0),
+            l1_hot_mirrored_evictions_total: AtomicU64::new(0),
+            l2_admission_accepted_total: AtomicU64::new(0),
+            l2_admission_rejected_total: AtomicU64::new(0),
+            dp_l2_cross_island_hits_total: AtomicU64::new(0),
+            dp_l2_cross_island_bytes_total: AtomicU64::new(0),
+            dp_p2p_hits_total: AtomicU64::new(0),
+            dp_p2p_bytes_total: AtomicU64::new(0),
+            dp_p2p_pacing_waits_total: AtomicU64::new(0),
+            dp_p2p_rollbacks_total: AtomicU64::new(0),
             pool3_checkpoint_saves_total: AtomicU64::new(0),
             pool3_checkpoint_restores_total: AtomicU64::new(0),
             pool3_checkpoint_evictions_total: AtomicU64::new(0),
@@ -721,6 +1021,14 @@ impl Default for EngineMetrics {
             ssd_kv_hit_tokens_total: AtomicU64::new(0),
             ssd_kv_skipped_quota_total: AtomicU64::new(0),
             ssd_kv_d2_defer_timeouts_total: AtomicU64::new(0),
+            startup_timings: Mutex::new(None),
+            prefill_stage_samples_total: AtomicU64::new(0),
+            prefill_stage_ns_total: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_last_stage_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_last_tokens: AtomicU64::new(0),
+            prefill_last_max_vis: AtomicU64::new(0),
+            prefill_last_total_ns: AtomicU64::new(0),
+            prefill_last_fast_paths_mask: AtomicU64::new(0),
             ttft_hist: AtomicHistogram::new(),
             itl_hist: AtomicHistogram::new(),
             tpot_hist: AtomicHistogram::new(),
@@ -733,6 +1041,7 @@ impl Default for EngineMetrics {
             prefill_computed_tokens_hist: AtomicHistogram::new(),
             prefill_window: RollingRateWindow::default(),
             decode_window: RollingRateWindow::default(),
+            decode_step_rate_recorded: AtomicBool::new(false),
             created_unix_secs: current_unix_secs(),
             created_instant: Instant::now(),
         }
@@ -749,6 +1058,29 @@ pub struct L2StateMetrics {
     pub promotes: u64,
     pub hits: u64,
     pub evictions: u64,
+}
+
+/// Unified 3-tier KV + Cross-DP L2/L1.5 P2P telemetry snapshot (honest counters, zero L1 inflation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredKvMetricsSnapshot {
+    pub l2_resident_bytes: u64,
+    pub l2_capacity_bytes: u64,
+    pub l2_capacity_tokens: u64,
+    pub l2_hits_total: u64,
+    pub l2_misses_total: u64,
+    pub l2_promotes_total: u64,
+    pub l2_demotes_total: u64,
+    pub l2_evictions_total: u64,
+    pub l2_alloc_failures_total: u64,
+    pub l1_hot_mirrored_evictions_total: u64,
+    pub l2_admission_accepted_total: u64,
+    pub l2_admission_rejected_total: u64,
+    pub dp_l2_cross_island_hits_total: u64,
+    pub dp_l2_cross_island_bytes_total: u64,
+    pub dp_p2p_hits_total: u64,
+    pub dp_p2p_bytes_total: u64,
+    pub dp_p2p_pacing_waits_total: u64,
+    pub dp_p2p_rollbacks_total: u64,
 }
 
 /// L3 V5 `O_DIRECT` SSD prefix cache telemetry snapshot (Contract C-107).
@@ -773,6 +1105,80 @@ pub struct PackCacheStatus {
     pub fingerprint_short: String,
     pub load_ms: f64,
     pub pack_bytes: u64,
+}
+
+/// Structured startup stage timing snapshot (Contract C-501).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartupTimingSnapshot {
+    pub load_source: String,
+    pub ple_ram_ms: f64,
+    pub pack_or_io_ms: f64,
+    pub h2d_quant_ms: f64,
+    pub kv_alloc_ms: f64,
+    pub cudagraph_warmup_ms: f64,
+    pub vision_load_ms: f64,
+    pub total_load_ms: f64,
+}
+
+impl StartupTimingSnapshot {
+    fn sanitized(&self) -> Self {
+        Self {
+            load_source: self.load_source.clone(),
+            ple_ram_ms: sanitize_non_negative(self.ple_ram_ms),
+            pack_or_io_ms: sanitize_non_negative(self.pack_or_io_ms),
+            h2d_quant_ms: sanitize_non_negative(self.h2d_quant_ms),
+            kv_alloc_ms: sanitize_non_negative(self.kv_alloc_ms),
+            cudagraph_warmup_ms: sanitize_non_negative(self.cudagraph_warmup_ms),
+            vision_load_ms: sanitize_non_negative(self.vision_load_ms),
+            total_load_ms: sanitize_non_negative(self.total_load_ms),
+        }
+    }
+}
+
+/// Format a single `SM75_STAGE {...}` structured telemetry line (Contract C-501).
+pub fn format_startup_stage_line(
+    event: &str,
+    stage: &str,
+    load_source: Option<&str>,
+    ms: Option<f64>,
+    stages: Option<&StartupTimingSnapshot>,
+) -> String {
+    #[derive(Serialize)]
+    struct StagePayload<'a> {
+        event: &'a str,
+        stage: &'a str,
+        load_source: Option<&'a str>,
+        ms: Option<f64>,
+        stages: Option<StartupTimingSnapshot>,
+    }
+
+    let payload = StagePayload {
+        event,
+        stage,
+        load_source,
+        ms: ms.map(sanitize_non_negative),
+        stages: stages.map(StartupTimingSnapshot::sanitized),
+    };
+    let json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"event\":\"error\",\"stage\":\"serialize\"}".to_string());
+    format!("SM75_STAGE {json}")
+}
+
+/// Emit a single flushed `SM75_STAGE {...}` line directly to stderr independent of `RUST_LOG`
+/// (Contract C-501).
+pub fn emit_startup_stage(
+    event: &str,
+    stage: &str,
+    load_source: Option<&str>,
+    ms: Option<f64>,
+    stages: Option<&StartupTimingSnapshot>,
+) {
+    use std::io::Write as _;
+    let line = format_startup_stage_line(event, stage, load_source, ms, stages);
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = writeln!(handle, "{line}");
+    let _ = handle.flush();
 }
 
 /// End-to-end speculative decoding token accounting counters (Contract C-V030-W1).
@@ -892,6 +1298,7 @@ pub struct MetricsRenderContext {
     pub ep: u32,
     pub dcp: u32,
     pub dp: u32,
+    pub enable_prefix_caching: bool,
     pub ready: bool,
     pub sleeping: bool,
     pub version: String,
@@ -914,6 +1321,7 @@ impl Default for MetricsRenderContext {
             ep: 1,
             dcp: 1,
             dp: 1,
+            enable_prefix_caching: true,
             ready: true,
             sleeping: false,
             version: SM75_RT_RELEASE_VERSION.to_string(),
@@ -957,6 +1365,7 @@ impl MetricsRenderContext {
             ep: cfg.topology.ep.max(1),
             dcp: cfg.topology.dcp.max(1),
             dp: cfg.topology.dp.max(1),
+            enable_prefix_caching: cfg.enable_prefix_caching,
             ready,
             sleeping: false,
             version: SM75_RT_RELEASE_VERSION.to_string(),
@@ -968,13 +1377,17 @@ impl MetricsRenderContext {
 
 pub const SM75_RT_RELEASE_VERSION: &str = match option_env!("SM75_RT_RELEASE_VERSION") {
     Some(v) => v,
-    None => "0.2.1",
+    None => env!("CARGO_PKG_VERSION"),
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpuKvMonitorSummary {
     pub enabled: bool,
     pub capacity_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub usage_ratio: f64,
     pub capacity_tokens: u64,
     pub num_chunks: u64,
     pub gpu_to_cpu_bytes_total: u64,
@@ -985,6 +1398,24 @@ pub struct CpuKvMonitorSummary {
     pub host_hit_tokens: u64,
     pub evictions_total: u64,
     pub allocation_failures_total: u64,
+    #[serde(default)]
+    pub l2_hits_total: u64,
+    #[serde(default)]
+    pub l2_promotes_total: u64,
+    #[serde(default)]
+    pub l2_demotes_total: u64,
+    #[serde(default)]
+    pub l1_hot_mirrored_evictions_total: u64,
+    #[serde(default)]
+    pub dp_cross_island_l2_hits_total: u64,
+    #[serde(default)]
+    pub dp_cross_island_l2_bytes_total: u64,
+    #[serde(default)]
+    pub dp_p2p_hits_total: u64,
+    #[serde(default)]
+    pub dp_p2p_bytes_total: u64,
+    #[serde(default)]
+    pub dp_p2p_pacing_waits_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1130,6 +1561,7 @@ struct DerivedTelemetry {
     store_time_s: f64,
     load_time_s: f64,
     cpu_kv_bytes: u64,
+    cpu_used_bytes: u64,
     cpu_kv_tokens: u64,
     cpu_num_chunks: u64,
     cpu_usage_ratio: f64,
@@ -1162,7 +1594,8 @@ impl EngineMetrics {
         }
     }
 
-    /// Record first-token arrival (TTFT + prompt cache accounting + rolling Prefill rate).
+    /// Record first-token arrival (TTFT + immediate prefill/prompt/queue histograms + prompt cache
+    /// accounting + rolling Prefill rate).
     ///
     /// Lock-free and safe to invoke on hot request paths without interfering with engine-owned
     /// `ttft_sum_us` / `prompt_tokens_total` counters.
@@ -1183,7 +1616,18 @@ impl EngineMetrics {
         let computed = prompt_tokens.saturating_sub(clamped_cached);
         if ttft_us > 0 {
             self.ttft_hist.observe(&TTFT_BUCKETS_US, ttft_us);
+            self.prefill_time_hist
+                .observe(&REQUEST_TIME_BUCKETS_US, ttft_us);
         }
+        if prompt_tokens > 0 {
+            self.prompt_tokens_hist
+                .observe(&TOKEN_COUNT_BUCKETS, prompt_tokens);
+        }
+        if computed > 0 {
+            self.prefill_computed_tokens_hist
+                .observe(&TOKEN_COUNT_BUCKETS, computed);
+        }
+        self.queue_hist.observe(&REQUEST_TIME_BUCKETS_US, 0);
         if clamped_cached > 0 {
             self.prompt_tokens_cached_total
                 .fetch_add(clamped_cached, Ordering::Relaxed);
@@ -1191,6 +1635,40 @@ impl EngineMetrics {
         if computed > 0 && ttft_us > 0 {
             self.prefill_window.record_at(now_sec, computed, ttft_us);
         }
+    }
+
+    /// Record real aggregate GPU decode step throughput directly from the engine step loop
+    /// (`sm75-engine/src/island.rs`), bypassing Tokio consumer-side mpsc jitter.
+    pub fn record_decode_step_rate(&self, gen_tokens: u64, step_us: u64) {
+        let now_sec = self.elapsed_secs();
+        self.record_decode_step_rate_at(now_sec, gen_tokens, step_us);
+    }
+
+    /// Deterministic time-indexed variant of [`Self::record_decode_step_rate`].
+    pub fn record_decode_step_rate_at(&self, now_sec: u64, gen_tokens: u64, step_us: u64) {
+        if gen_tokens == 0 || step_us == 0 {
+            return;
+        }
+        self.decode_step_rate_recorded
+            .store(true, Ordering::Release);
+        self.decode_window.record_at(now_sec, gen_tokens, step_us);
+    }
+
+    /// Whether real engine-side GPU decode step rates have been recorded.
+    #[inline]
+    pub fn has_engine_decode_steps(&self) -> bool {
+        self.decode_step_rate_recorded.load(Ordering::Acquire)
+    }
+
+    /// Record per-request inter-token latency (ITL histogram ONLY — does NOT feed
+    /// `decode_window`, which is owned by engine-side GPU decode steps).
+    pub fn observe_request_decode_itl(&self, new_tokens: u64, delta_us: u64) {
+        if new_tokens == 0 || delta_us == 0 {
+            return;
+        }
+        let per_tok_us = (delta_us / new_tokens).max(1);
+        self.itl_hist
+            .observe_many(&ITL_BUCKETS_US, per_tok_us, new_tokens, delta_us);
     }
 
     /// Record a streaming decode delta (ITL histogram + rolling Decode throughput).
@@ -1209,16 +1687,17 @@ impl EngineMetrics {
             self.itl_hist
                 .observe_many(&ITL_BUCKETS_US, per_tok_us, new_tokens, delta_us);
         }
-        self.decode_window.record_at(now_sec, new_tokens, delta_us);
+        if !self.has_engine_decode_steps() {
+            self.decode_window.record_at(now_sec, new_tokens, delta_us);
+        }
     }
 
-    /// Record completed request phase durations and token-length distributions.
+    /// Record completed request decode/E2E phase durations and generation-token distribution.
     ///
-    /// Populates all per-request Prometheus v3 histograms (`request_prompt_tokens`,
-    /// `request_generation_tokens`, `request_prefill_kv_computed_tokens`,
-    /// `request_prefill_time_seconds`, `request_decode_time_seconds`,
-    /// `request_time_per_output_token_seconds`, `e2e_request_latency_seconds`,
-    /// `request_queue_time_seconds`) without double-counting engine-owned counters.
+    /// Populates completion-only Prometheus v3 histograms (`request_generation_tokens`,
+    /// `request_decode_time_seconds`, `request_time_per_output_token_seconds`,
+    /// `e2e_request_latency_seconds`) without double-counting prefill/prompt/queue histograms
+    /// already observed at first token or engine-owned counters.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_request_completed(
         &self,
@@ -1248,47 +1727,36 @@ impl EngineMetrics {
     pub fn observe_request_completed_at(
         &self,
         now_sec: u64,
-        prompt_tokens: u64,
-        cached_tokens: u64,
+        _prompt_tokens: u64,
+        _cached_tokens: u64,
         completion_tokens: u64,
-        ttft_us: u64,
+        _ttft_us: u64,
         decode_us: u64,
         e2e_us: u64,
-        queue_us: u64,
+        _queue_us: u64,
     ) {
-        let clamped_cached = cached_tokens.min(prompt_tokens);
-        let computed = prompt_tokens.saturating_sub(clamped_cached);
-
-        if prompt_tokens > 0 {
-            self.prompt_tokens_hist
-                .observe(&TOKEN_COUNT_BUCKETS, prompt_tokens);
-        }
-        if completion_tokens > 0 {
+        // Only record `gen_tokens_hist` when `completion_tokens > 1` so 1-token completions
+        // (which have no decode phase and record `decode_time_hist += 0`) never distort
+        // `request_generation_tokens_sum / request_decode_time_seconds_sum`.
+        if completion_tokens > 1 {
             self.gen_tokens_hist
                 .observe(&TOKEN_COUNT_BUCKETS, completion_tokens);
-        }
-        if computed > 0 {
-            self.prefill_computed_tokens_hist
-                .observe(&TOKEN_COUNT_BUCKETS, computed);
-        }
-        if ttft_us > 0 {
-            self.prefill_time_hist
-                .observe(&REQUEST_TIME_BUCKETS_US, ttft_us);
-        }
-        if decode_us > 0 && completion_tokens > 1 {
-            self.decode_time_hist
-                .observe(&REQUEST_TIME_BUCKETS_US, decode_us);
-            let req_tpot_us = (decode_us / (completion_tokens - 1)).max(1);
-            self.tpot_hist.observe(&ITL_BUCKETS_US, req_tpot_us);
-            if !self.decode_window.has_recorded() {
-                self.decode_window
-                    .record_at(now_sec, completion_tokens - 1, decode_us);
+            let decode_toks = completion_tokens - 1;
+            let min_valid_decode_us = decode_toks.saturating_mul(MIN_VALID_DECODE_US_PER_TOKEN);
+            if decode_us >= min_valid_decode_us {
+                self.decode_time_hist
+                    .observe(&REQUEST_TIME_BUCKETS_US, decode_us);
+                let req_tpot_us = (decode_us / decode_toks).max(1);
+                self.tpot_hist.observe(&ITL_BUCKETS_US, req_tpot_us);
+                if !self.decode_window.has_recorded() {
+                    self.decode_window
+                        .record_at(now_sec, decode_toks, decode_us);
+                }
             }
         }
         if e2e_us > 0 {
             self.e2e_hist.observe(&REQUEST_TIME_BUCKETS_US, e2e_us);
         }
-        self.queue_hist.observe(&REQUEST_TIME_BUCKETS_US, queue_us);
     }
 
     /// Record a GPU -> Tier-2 CPU KV offload transfer with exact byte count and duration.
@@ -1299,11 +1767,19 @@ impl EngineMetrics {
             self.cpu_kv_alloc_size_sum_bytes
                 .fetch_add(bytes, Ordering::Relaxed);
             self.cpu_kv_alloc_size_count.fetch_add(1, Ordering::Relaxed);
-            self.cpu_kv_used_bytes.fetch_add(bytes, Ordering::Relaxed);
+            if !self.cpu_kv_resident_tracked.load(Ordering::Acquire) {
+                self.cpu_kv_used_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            self.l2_kv_demotes_total.fetch_add(1, Ordering::Relaxed);
         }
         if duration_us > 0 {
             self.cpu_kv_saved_time_us_total
                 .fetch_add(duration_us, Ordering::Relaxed);
+            if bytes > 0 {
+                let bps = sanitize_non_negative((bytes as f64) * 1e6 / (duration_us as f64));
+                self.last_cpu_kv_store_bps_bits
+                    .store(bps.to_bits(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -1312,18 +1788,207 @@ impl EngineMetrics {
         if bytes > 0 {
             self.cpu_kv_restored_bytes_total
                 .fetch_add(bytes, Ordering::Relaxed);
+            self.l2_kv_promotes_total.fetch_add(1, Ordering::Relaxed);
         }
         if duration_us > 0 {
             self.cpu_kv_restored_time_us_total
                 .fetch_add(duration_us, Ordering::Relaxed);
+            if bytes > 0 {
+                let bps = sanitize_non_negative((bytes as f64) * 1e6 / (duration_us as f64));
+                self.last_cpu_kv_load_bps_bits
+                    .store(bps.to_bits(), Ordering::Relaxed);
+            }
         }
         if restored_tokens > 0 {
             self.prompt_tokens_cached_host_total
                 .fetch_add(restored_tokens, Ordering::Relaxed);
             self.external_prefix_cache_hits_total
                 .fetch_add(restored_tokens, Ordering::Relaxed);
-            self.external_prefix_cache_queries_total
+            self.l2_kv_hits_total
                 .fetch_add(restored_tokens, Ordering::Relaxed);
+        }
+    }
+
+    /// Record genuine external prefix cache (L2/L3/L1.5 P2P) lookup queries (never L1 queries).
+    pub fn record_external_prefix_query(&self, queried_tokens: u64) {
+        if queried_tokens > 0 {
+            self.external_prefix_cache_queries_total
+                .fetch_add(queried_tokens, Ordering::Relaxed);
+        }
+    }
+
+    /// Record genuine external prefix cache (L2/L3/L1.5 P2P) hit tokens.
+    pub fn record_external_prefix_hit(&self, hit_tokens: u64) {
+        if hit_tokens > 0 {
+            self.external_prefix_cache_hits_total
+                .fetch_add(hit_tokens, Ordering::Relaxed);
+        }
+    }
+
+    /// Publish exact Tier-2 CPU KV capacity metadata (bytes, tokens, chunks) eliminating
+    /// non-block GPU pool overhead bias in `cpu_kv_tokens`.
+    pub fn set_cpu_kv_capacity(&self, capacity_bytes: u64, capacity_tokens: u64, num_chunks: u64) {
+        self.cpu_kv_capacity_bytes_override
+            .store(capacity_bytes, Ordering::Relaxed);
+        self.cpu_kv_capacity_tokens
+            .store(capacity_tokens, Ordering::Relaxed);
+        self.cpu_kv_capacity_chunks
+            .store(num_chunks, Ordering::Relaxed);
+    }
+
+    /// Publish the exact active resident bytes currently held in Tier-2 L2 host memory.
+    pub fn set_cpu_kv_resident_bytes(&self, bytes: u64) {
+        self.cpu_kv_used_bytes.store(bytes, Ordering::Relaxed);
+        self.cpu_kv_resident_tracked.store(true, Ordering::Release);
+    }
+
+    /// Publish active in-flight Tier-2 CPU KV write/read bytes for honest read/write occupancy ratios.
+    pub fn set_cpu_kv_inflight_bytes(&self, write_bytes: u64, read_bytes: u64) {
+        self.cpu_kv_write_inflight_bytes
+            .store(write_bytes, Ordering::Relaxed);
+        self.cpu_kv_read_inflight_bytes
+            .store(read_bytes, Ordering::Relaxed);
+    }
+
+    /// Record L2 CPU KV chunk eviction(s), decrementing active resident bytes if untracked.
+    pub fn record_cpu_kv_eviction(&self, evicted_bytes: u64, chunks: u64) {
+        if chunks > 0 {
+            self.cpu_kv_chunk_evictions_total
+                .fetch_add(chunks, Ordering::Relaxed);
+        }
+        if evicted_bytes > 0 && !self.cpu_kv_resident_tracked.load(Ordering::Acquire) {
+            let mut cur = self.cpu_kv_used_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(evicted_bytes);
+                match self.cpu_kv_used_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Record L2 CPU KV allocation failure(s).
+    pub fn record_cpu_kv_alloc_failure(&self, count: u64) {
+        if count > 0 {
+            self.cpu_kv_alloc_failures_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_l2_kv_hit(&self, count: u64) {
+        if count > 0 {
+            self.l2_kv_hits_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_l2_kv_miss(&self, count: u64) {
+        if count > 0 {
+            self.l2_kv_misses_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_l2_kv_promote(&self, count: u64) {
+        if count > 0 {
+            self.l2_kv_promotes_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_l2_kv_demote(&self, count: u64) {
+        if count > 0 {
+            self.l2_kv_demotes_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Record zero-D2H GPU eviction of a block already mirrored in L2 (`L1HotMirrored`).
+    pub fn record_l1_hot_mirrored_eviction(&self, count: u64) {
+        if count > 0 {
+            self.l1_hot_mirrored_evictions_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a TinyLFU admission decision (`true` = admitted, `false` = filtered out).
+    pub fn record_l2_admission(&self, accepted: bool) {
+        if accepted {
+            self.l2_admission_accepted_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.l2_admission_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a cross-DP Shared-L2 prefix hit (`tokens` restored, `bytes` transferred).
+    pub fn record_dp_l2_cross_island_hit(&self, tokens: u64, bytes: u64) {
+        if tokens > 0 {
+            self.dp_l2_cross_island_hits_total
+                .fetch_add(tokens, Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.dp_l2_cross_island_bytes_total
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Record an opt-in PIX `L1.5` cross-DP GPU P2P prefix hit (`tokens`, `bytes`).
+    pub fn record_dp_p2p_hit(&self, tokens: u64, bytes: u64) {
+        if tokens > 0 {
+            self.dp_p2p_hits_total.fetch_add(tokens, Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.dp_p2p_bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Record ITL pacing wait(s) yielded by `AsyncP2pPacer`.
+    pub fn record_dp_p2p_pacing_wait(&self, count: u64) {
+        if count > 0 {
+            self.dp_p2p_pacing_waits_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Record atomic multi-rank P2P rollback(s) on partial failure.
+    pub fn record_dp_p2p_rollback(&self, count: u64) {
+        if count > 0 {
+            self.dp_p2p_rollbacks_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot unified 3-tier L2 KV + Cross-DP L2/L1.5 P2P telemetry counters.
+    pub fn tiered_kv_metrics(&self) -> TieredKvMetricsSnapshot {
+        TieredKvMetricsSnapshot {
+            l2_resident_bytes: self.cpu_kv_used_bytes.load(Ordering::Relaxed),
+            l2_capacity_bytes: self.cpu_kv_capacity_bytes_override.load(Ordering::Relaxed),
+            l2_capacity_tokens: self.cpu_kv_capacity_tokens.load(Ordering::Relaxed),
+            l2_hits_total: self.l2_kv_hits_total.load(Ordering::Relaxed),
+            l2_misses_total: self.l2_kv_misses_total.load(Ordering::Relaxed),
+            l2_promotes_total: self.l2_kv_promotes_total.load(Ordering::Relaxed),
+            l2_demotes_total: self.l2_kv_demotes_total.load(Ordering::Relaxed),
+            l2_evictions_total: self.cpu_kv_chunk_evictions_total.load(Ordering::Relaxed),
+            l2_alloc_failures_total: self.cpu_kv_alloc_failures_total.load(Ordering::Relaxed),
+            l1_hot_mirrored_evictions_total: self
+                .l1_hot_mirrored_evictions_total
+                .load(Ordering::Relaxed),
+            l2_admission_accepted_total: self.l2_admission_accepted_total.load(Ordering::Relaxed),
+            l2_admission_rejected_total: self.l2_admission_rejected_total.load(Ordering::Relaxed),
+            dp_l2_cross_island_hits_total: self
+                .dp_l2_cross_island_hits_total
+                .load(Ordering::Relaxed),
+            dp_l2_cross_island_bytes_total: self
+                .dp_l2_cross_island_bytes_total
+                .load(Ordering::Relaxed),
+            dp_p2p_hits_total: self.dp_p2p_hits_total.load(Ordering::Relaxed),
+            dp_p2p_bytes_total: self.dp_p2p_bytes_total.load(Ordering::Relaxed),
+            dp_p2p_pacing_waits_total: self.dp_p2p_pacing_waits_total.load(Ordering::Relaxed),
+            dp_p2p_rollbacks_total: self.dp_p2p_rollbacks_total.load(Ordering::Relaxed),
         }
     }
 
@@ -1590,6 +2255,82 @@ impl EngineMetrics {
         }
     }
 
+    /// Store startup stage timing breakdown (Contract C-501; sanitizes non-finite durations).
+    pub fn set_startup_timings(&self, snap: StartupTimingSnapshot) {
+        let clean = snap.sanitized();
+        if let Ok(mut guard) = self.startup_timings.lock() {
+            *guard = Some(clean);
+        }
+    }
+
+    /// Read stored startup stage timing breakdown (Contract C-501).
+    pub fn startup_timings(&self) -> Option<StartupTimingSnapshot> {
+        self.startup_timings
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Record one completed prefill step's per-stage timing breakdown (100% lock-free).
+    pub fn record_prefill_stage_snapshot(&self, snap: PrefillStageSnapshot) {
+        let clean = snap.sanitized();
+        for (i, &ms) in clean.stage_ms.iter().enumerate() {
+            let ns = (ms * 1_000_000.0).round().min(u64::MAX as f64) as u64;
+            self.prefill_stage_ns_total[i].fetch_add(ns, Ordering::Relaxed);
+            self.prefill_last_stage_ns[i].store(ns, Ordering::Relaxed);
+        }
+        let total_ns = (clean.total_ms * 1_000_000.0).round().min(u64::MAX as f64) as u64;
+        self.prefill_last_tokens
+            .store(clean.tokens, Ordering::Relaxed);
+        self.prefill_last_max_vis
+            .store(clean.max_vis, Ordering::Relaxed);
+        self.prefill_last_total_ns
+            .store(total_ns, Ordering::Relaxed);
+        self.prefill_last_fast_paths_mask
+            .store(clean.fast_paths.to_bitmask(), Ordering::Relaxed);
+        self.prefill_stage_samples_total
+            .fetch_add(1, Ordering::Release);
+    }
+
+    /// Total number of recorded prefill stage snapshots (`0` until first prefill step records one).
+    #[inline]
+    pub fn prefill_stage_samples(&self) -> u64 {
+        self.prefill_stage_samples_total.load(Ordering::Acquire)
+    }
+
+    /// Cumulative seconds accumulated per prefill stage in `PrefillStageKind::ALL` order.
+    pub fn prefill_stage_seconds_totals(&self) -> [f64; PREFILL_STAGE_COUNT] {
+        let mut secs = [0.0f64; PREFILL_STAGE_COUNT];
+        for (dst, atom) in secs.iter_mut().zip(self.prefill_stage_ns_total.iter()) {
+            *dst = sanitize_non_negative((atom.load(Ordering::Relaxed) as f64) / 1_000_000_000.0);
+        }
+        secs
+    }
+
+    /// Latest recorded prefill step stage timing snapshot, or `None` if no sample recorded yet.
+    pub fn last_prefill_stage_snapshot(&self) -> Option<PrefillStageSnapshot> {
+        if self.prefill_stage_samples() == 0 {
+            return None;
+        }
+        let mut stage_ms = [0.0f64; PREFILL_STAGE_COUNT];
+        for (dst, atom) in stage_ms.iter_mut().zip(self.prefill_last_stage_ns.iter()) {
+            *dst = sanitize_non_negative((atom.load(Ordering::Relaxed) as f64) / 1_000_000.0);
+        }
+        let total_ms = sanitize_non_negative(
+            (self.prefill_last_total_ns.load(Ordering::Relaxed) as f64) / 1_000_000.0,
+        );
+        let fast_paths = PrefillFastPathFlags::from_bitmask(
+            self.prefill_last_fast_paths_mask.load(Ordering::Relaxed),
+        );
+        Some(PrefillStageSnapshot {
+            tokens: self.prefill_last_tokens.load(Ordering::Relaxed),
+            max_vis: self.prefill_last_max_vis.load(Ordering::Relaxed),
+            total_ms,
+            stage_ms,
+            fast_paths,
+        })
+    }
+
     /// Accumulate speculative decoding token accounting deltas (lock-free).
     pub fn record_spec_accounting(
         &self,
@@ -1721,7 +2462,8 @@ impl EngineMetrics {
             .min(prompt_toks);
         let computed = prompt_toks.saturating_sub(cached);
         if prefill_us > 0 && computed > 0 {
-            let rate = (computed as f64) * 1e6 / (prefill_us as f64);
+            let eff_us = prefill_us.max(MIN_ROLLING_RATE_DURATION_US);
+            let rate = (computed as f64) * 1e6 / (eff_us as f64);
             (sanitize_non_negative(rate), ThroughputMode::Recent)
         } else {
             (0.0, ThroughputMode::Idle)
@@ -1741,7 +2483,8 @@ impl EngineMetrics {
         let decode_us = self.decode_sum_us.load(Ordering::Relaxed);
         let gen_toks = self.generation_tokens_total.load(Ordering::Relaxed);
         if decode_us > 0 && gen_toks > 0 {
-            let rate = (gen_toks as f64) * 1e6 / (decode_us as f64);
+            let eff_us = decode_us.max(MIN_ROLLING_RATE_DURATION_US);
+            let rate = (gen_toks as f64) * 1e6 / (eff_us as f64);
             (sanitize_non_negative(rate), ThroughputMode::Recent)
         } else {
             (0.0, ThroughputMode::Idle)
@@ -1837,7 +2580,12 @@ impl EngineMetrics {
         let store_time_s = self.cpu_kv_saved_time_us_total.load(Ordering::Relaxed) as f64 / 1e6;
         let load_time_s = self.cpu_kv_restored_time_us_total.load(Ordering::Relaxed) as f64 / 1e6;
 
-        let cpu_kv_bytes = ctx.kv.cpu_kv_bytes;
+        let cap_override = self.cpu_kv_capacity_bytes_override.load(Ordering::Relaxed);
+        let cpu_kv_bytes = if cap_override > 0 {
+            cap_override
+        } else {
+            ctx.kv.cpu_kv_bytes
+        };
         let tp = ctx.tp.max(1) as u64;
         let page_size = ctx.kv.page_size.max(16) as u64;
         let gpu_total_bytes = ctx.kv.gpu_kv_bytes_per_rank.saturating_mul(tp);
@@ -1846,12 +2594,18 @@ impl EngineMetrics {
         } else {
             0.0
         };
-        let cpu_kv_tokens = if cpu_kv_bytes > 0 && bytes_per_tok > 0.0 {
+        let explicit_cpu_tokens = self.cpu_kv_capacity_tokens.load(Ordering::Relaxed);
+        let explicit_cpu_chunks = self.cpu_kv_capacity_chunks.load(Ordering::Relaxed);
+        let cpu_kv_tokens = if explicit_cpu_tokens > 0 {
+            explicit_cpu_tokens
+        } else if cpu_kv_bytes > 0 && bytes_per_tok > 0.0 {
             ((cpu_kv_bytes as f64 / bytes_per_tok).round() as u64 / page_size) * page_size
         } else {
             0
         };
-        let cpu_num_chunks = if cpu_kv_tokens > 0 {
+        let cpu_num_chunks = if explicit_cpu_chunks > 0 {
+            explicit_cpu_chunks
+        } else if cpu_kv_tokens > 0 {
             cpu_kv_tokens / page_size
         } else {
             0
@@ -1883,6 +2637,7 @@ impl EngineMetrics {
         };
         let local_compute_toks = prompt_toks.saturating_sub(device_cached_toks + host_cached_toks);
 
+        // Honest external prefix cache counters: NEVER inflate external queries with L1 `prefix_q`.
         let ext_prefix_h = self
             .external_prefix_cache_hits_total
             .load(Ordering::Relaxed)
@@ -1890,25 +2645,38 @@ impl EngineMetrics {
         let ext_prefix_q = self
             .external_prefix_cache_queries_total
             .load(Ordering::Relaxed)
-            .max(if cpu_kv_bytes > 0 { prefix_q } else { 0 })
             .max(ext_prefix_h);
 
-        let cpu_used_bytes = self
-            .cpu_kv_used_bytes
-            .load(Ordering::Relaxed)
-            .max(gpu_to_cpu_bytes.min(cpu_kv_bytes));
+        // Honest L2 active resident bytes: when resident tracking is enabled (or evictions ran),
+        // reflect the true live resident gauge instead of clamping monotonically to lifetime saves.
+        let tracked_resident = self.cpu_kv_resident_tracked.load(Ordering::Acquire);
+        let raw_used_bytes = self.cpu_kv_used_bytes.load(Ordering::Relaxed);
+        let cpu_used_bytes = if tracked_resident
+            || raw_used_bytes > 0
+            || self.cpu_kv_chunk_evictions_total.load(Ordering::Relaxed) > 0
+        {
+            if cpu_kv_bytes > 0 {
+                raw_used_bytes.min(cpu_kv_bytes)
+            } else {
+                raw_used_bytes
+            }
+        } else {
+            gpu_to_cpu_bytes.min(cpu_kv_bytes)
+        };
         let cpu_usage_ratio = if cpu_kv_bytes > 0 {
             (cpu_used_bytes as f64 / cpu_kv_bytes as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let cpu_write_usage_ratio = if cpu_kv_bytes > 0 && gpu_to_cpu_bytes > 0 {
-            (gpu_to_cpu_bytes.min(cpu_kv_bytes) as f64 / cpu_kv_bytes as f64).clamp(0.0, 1.0)
+        let write_inflight = self.cpu_kv_write_inflight_bytes.load(Ordering::Relaxed);
+        let read_inflight = self.cpu_kv_read_inflight_bytes.load(Ordering::Relaxed);
+        let cpu_write_usage_ratio = if cpu_kv_bytes > 0 && write_inflight > 0 {
+            (write_inflight.min(cpu_kv_bytes) as f64 / cpu_kv_bytes as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let cpu_read_usage_ratio = if cpu_kv_bytes > 0 && cpu_to_gpu_bytes > 0 {
-            (cpu_to_gpu_bytes.min(cpu_kv_bytes) as f64 / cpu_kv_bytes as f64).clamp(0.0, 1.0)
+        let cpu_read_usage_ratio = if cpu_kv_bytes > 0 && read_inflight > 0 {
+            (read_inflight.min(cpu_kv_bytes) as f64 / cpu_kv_bytes as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1957,6 +2725,7 @@ impl EngineMetrics {
             store_time_s,
             load_time_s,
             cpu_kv_bytes,
+            cpu_used_bytes,
             cpu_kv_tokens,
             cpu_num_chunks,
             cpu_usage_ratio,
@@ -2091,6 +2860,11 @@ impl EngineMetrics {
             "None".to_string()
         };
         let block_size = ctx.kv.page_size.max(16);
+        let prefix_caching_label = if ctx.enable_prefix_caching {
+            "True"
+        } else {
+            "False"
+        };
         let awake_val = u8::from(!ctx.sleeping);
         let sleep_offload_val = u8::from(ctx.sleeping);
 
@@ -2110,7 +2884,7 @@ impl EngineMetrics {
              vllm:kv_cache_usage_perc{{engine=\"0\",model_name=\"{m}\"}} {:.6}\n\
              # HELP vllm:cache_config_info GPU KV cache pool geometry and configuration.\n\
              # TYPE vllm:cache_config_info gauge\n\
-             vllm:cache_config_info{{block_size=\"{block_size}\",cache_dtype=\"{kv_dtype}\",enable_prefix_caching=\"True\",engine=\"0\",kv_cache_size_tokens=\"{}\",kv_offloading_size=\"{offload_gib_label}\",model_name=\"{m}\",num_gpu_blocks=\"{}\"}} 1\n\
+             vllm:cache_config_info{{block_size=\"{block_size}\",cache_dtype=\"{kv_dtype}\",enable_prefix_caching=\"{prefix_caching_label}\",engine=\"0\",kv_cache_size_tokens=\"{}\",kv_offloading_size=\"{offload_gib_label}\",model_name=\"{m}\",num_gpu_blocks=\"{}\"}} 1\n\
              # HELP vllm:engine_sleep_state Current engine sleep state.\n\
              # TYPE vllm:engine_sleep_state gauge\n\
              vllm:engine_sleep_state{{engine=\"0\",model_name=\"{m}\",sleep_state=\"awake\"}} {awake_val}\n\
@@ -2390,11 +3164,23 @@ impl EngineMetrics {
             queue_sum,
         );
 
+        // Only fall back to legacy engine step totals after at least one request has completed
+        // AND no request-level histogram has been observed (prevents live step-level
+        // `prefill_sum_us`/`decode_sum_us` from leaking mid-request and jumping non-monotonically).
+        let (legacy_prefill_us, legacy_prefill_n) =
+            if completed_reqs > 0 && self.prompt_tokens_hist.count() == 0 {
+                (
+                    self.prefill_sum_us.load(Ordering::Relaxed),
+                    self.prefill_count.load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0)
+            };
         let (prefill_cum, prefill_n, prefill_sum) = Self::resolve_time_histogram(
             &self.prefill_time_hist,
             &REQUEST_TIME_BUCKETS_US,
-            self.prefill_sum_us.load(Ordering::Relaxed),
-            self.prefill_count.load(Ordering::Relaxed),
+            legacy_prefill_us,
+            legacy_prefill_n,
         );
         Self::push_histogram(
             &mut out,
@@ -2407,11 +3193,22 @@ impl EngineMetrics {
             prefill_sum,
         );
 
+        let (legacy_decode_us, legacy_decode_n) = if completed_reqs > 0
+            && self.gen_tokens_hist.count() == 0
+            && self.ttft_hist.count() == 0
+        {
+            (
+                self.decode_sum_us.load(Ordering::Relaxed),
+                self.decode_count.load(Ordering::Relaxed),
+            )
+        } else {
+            (0, 0)
+        };
         let (decode_cum, decode_n, decode_sum) = Self::resolve_time_histogram(
             &self.decode_time_hist,
             &REQUEST_TIME_BUCKETS_US,
-            self.decode_sum_us.load(Ordering::Relaxed),
-            self.decode_count.load(Ordering::Relaxed),
+            legacy_decode_us,
+            legacy_decode_n,
         );
         Self::push_histogram(
             &mut out,
@@ -2592,6 +3389,137 @@ impl EngineMetrics {
         // v0.2.2.0 L3 V5 O_DIRECT SSD prefix cache extension families (Contract C-107).
         out.push_str(&self.render_ssd_kv_prometheus_lines(model_name));
 
+        // v0.2.2-beta12 unified 3-tier KV & Cross-DP sharing extension block (emitted strictly
+        // AFTER Group 54 only when any tiered/DP counter is non-zero, preserving 54-group compat).
+        let tiered = self.tiered_kv_metrics();
+        let any_tiered_or_dp = tiered.l1_hot_mirrored_evictions_total > 0
+            || tiered.l2_admission_accepted_total > 0
+            || tiered.l2_admission_rejected_total > 0
+            || tiered.dp_l2_cross_island_hits_total > 0
+            || tiered.dp_l2_cross_island_bytes_total > 0
+            || tiered.dp_p2p_hits_total > 0
+            || tiered.dp_p2p_bytes_total > 0
+            || tiered.dp_p2p_pacing_waits_total > 0
+            || tiered.dp_p2p_rollbacks_total > 0;
+        if any_tiered_or_dp {
+            let _ = write!(
+                out,
+                "# HELP sm75_l2_kv_ops_total Unified Tier-2 pinned host KV operations and zero-D2H evictions.\n\
+                 # TYPE sm75_l2_kv_ops_total counter\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"hit\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"miss\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"promote\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"demote\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"l1_hot_mirrored_evict\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"admit_accept\"}} {}\n\
+                 sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"admit_reject\"}} {}\n\
+                 # HELP sm75_dp_kv_sharing_total Cross-DP Shared-L2 and opt-in PIX L1.5 P2P transfer counters.\n\
+                 # TYPE sm75_dp_kv_sharing_total counter\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"l2_hits\"}} {}\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"l2_bytes\"}} {}\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_hits\"}} {}\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_bytes\"}} {}\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_pacing_waits\"}} {}\n\
+                 sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_rollbacks\"}} {}\n",
+                tiered.l2_hits_total,
+                tiered.l2_misses_total,
+                tiered.l2_promotes_total,
+                tiered.l2_demotes_total,
+                tiered.l1_hot_mirrored_evictions_total,
+                tiered.l2_admission_accepted_total,
+                tiered.l2_admission_rejected_total,
+                tiered.dp_l2_cross_island_hits_total,
+                tiered.dp_l2_cross_island_bytes_total,
+                tiered.dp_p2p_hits_total,
+                tiered.dp_p2p_bytes_total,
+                tiered.dp_p2p_pacing_waits_total,
+                tiered.dp_p2p_rollbacks_total,
+            );
+        }
+
+        // v0.2.2-beta1 startup stage timing breakdown (Contract C-501).
+        if let Some(st) = self.startup_timings() {
+            let ls_raw = if st.load_source.trim().is_empty() {
+                "unknown"
+            } else {
+                st.load_source.trim()
+            };
+            let ls = escape_prom_label(ls_raw);
+            let _ = write!(
+                out,
+                "# HELP sm75_startup_stage_seconds Model startup stage duration in seconds.\n\
+                 # TYPE sm75_startup_stage_seconds gauge\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"ple_ram\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"pack_or_io\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"h2d_quant\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"kv_alloc\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"cudagraph_warmup\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"vision_load\"}} {:.6}\n\
+                 sm75_startup_stage_seconds{{engine=\"0\",load_source=\"{ls}\",model_name=\"{m}\",stage=\"total\"}} {:.6}\n",
+                sanitize_non_negative(st.ple_ram_ms) / 1000.0,
+                sanitize_non_negative(st.pack_or_io_ms) / 1000.0,
+                sanitize_non_negative(st.h2d_quant_ms) / 1000.0,
+                sanitize_non_negative(st.kv_alloc_ms) / 1000.0,
+                sanitize_non_negative(st.cudagraph_warmup_ms) / 1000.0,
+                sanitize_non_negative(st.vision_load_ms) / 1000.0,
+                sanitize_non_negative(st.total_load_ms) / 1000.0,
+            );
+        }
+
+        // v0.2.2-beta9 universal prefill stage breakdown extension (emitted AFTER Group 54 only
+        // when samples > 0, keeping `PROMETHEUS_METRIC_GROUP_COUNT == 54` backward-compatible).
+        if let Some(last_snap) = self.last_prefill_stage_snapshot() {
+            let cum_secs = self.prefill_stage_seconds_totals();
+            let _ = write!(
+                out,
+                "# HELP sm75_prefill_stage_seconds_total Cumulative prefill execution duration by stage in seconds.\n\
+                 # TYPE sm75_prefill_stage_seconds_total counter\n"
+            );
+            for stage in PrefillStageKind::ALL {
+                let _ = writeln!(
+                    out,
+                    "sm75_prefill_stage_seconds_total{{engine=\"0\",model_name=\"{m}\",stage=\"{}\"}} {:.6}",
+                    stage.as_str(),
+                    cum_secs[stage.index()]
+                );
+            }
+            let _ = write!(
+                out,
+                "# HELP sm75_prefill_last_step_ms Latest prefill step duration by stage in milliseconds.\n\
+                 # TYPE sm75_prefill_last_step_ms gauge\n"
+            );
+            for stage in PrefillStageKind::ALL {
+                let _ = writeln!(
+                    out,
+                    "sm75_prefill_last_step_ms{{engine=\"0\",model_name=\"{m}\",stage=\"{}\"}} {:.3}",
+                    stage.as_str(),
+                    last_snap.stage_ms[stage.index()]
+                );
+            }
+            let fp = last_snap.fast_paths;
+            let _ = write!(
+                out,
+                "# HELP sm75_prefill_last_step_info Metadata and active beta9/beta11 prefill fast-path flags of the latest prefill step (always 1).\n\
+                 # TYPE sm75_prefill_last_step_info gauge\n\
+                 sm75_prefill_last_step_info{{engine=\"0\",model_name=\"{m}\",tokens=\"{}\",max_vis=\"{}\",total_ms=\"{:.3}\",tok_per_s=\"{:.2}\",hc_fp16_fused=\"{}\",qsa_rev32k=\"{}\",split_index_qk=\"{}\",moe_gdn_strided=\"{}\",async_ag_i32=\"{}\",fp8_half_ring=\"{}\",sp4_l0_ple=\"{}\",hc_int8_imma=\"{}\",prefill_ar_i8=\"{}\",qsa_indexer_i8=\"{}\",moe_fp16_prescaled=\"{}\"}} 1\n",
+                last_snap.tokens,
+                last_snap.max_vis,
+                last_snap.total_ms,
+                last_snap.tok_per_s(),
+                u8::from(fp.hc_fp16_fused),
+                u8::from(fp.qsa_rev32k),
+                u8::from(fp.split_index_qk),
+                u8::from(fp.moe_gdn_strided),
+                u8::from(fp.async_ag_i32),
+                u8::from(fp.fp8_half_ring),
+                u8::from(fp.sp4_l0_ple),
+                u8::from(fp.hc_int8_imma),
+                u8::from(fp.prefill_ar_i8),
+                u8::from(fp.qsa_indexer_i8),
+                u8::from(fp.moe_fp16_prescaled),
+            );
+        }
+
         out
     }
 
@@ -2651,16 +3579,23 @@ impl EngineMetrics {
             }
         };
 
+        let last_store_bps = f64::from_bits(self.last_cpu_kv_store_bps_bits.load(Ordering::Relaxed));
+        let last_load_bps = f64::from_bits(self.last_cpu_kv_load_bps_bits.load(Ordering::Relaxed));
         let gpu_to_cpu_bps = if d.gpu_to_cpu_bytes > 0 && d.store_time_s > 0.0 {
-            Some(d.gpu_to_cpu_bytes as f64 / d.store_time_s)
+            Some(sanitize_non_negative(d.gpu_to_cpu_bytes as f64 / d.store_time_s))
+        } else if last_store_bps.is_finite() && last_store_bps > 0.0 {
+            Some(last_store_bps)
         } else {
             None
         };
         let cpu_to_gpu_bps = if d.cpu_to_gpu_bytes > 0 && d.load_time_s > 0.0 {
-            Some(d.cpu_to_gpu_bytes as f64 / d.load_time_s)
+            Some(sanitize_non_negative(d.cpu_to_gpu_bytes as f64 / d.load_time_s))
+        } else if last_load_bps.is_finite() && last_load_bps > 0.0 {
+            Some(last_load_bps)
         } else {
             None
         };
+        let tiered = self.tiered_kv_metrics();
 
         MonitorSummary {
             engine_runtime: "sm75-rt".to_string(),
@@ -2692,6 +3627,8 @@ impl EngineMetrics {
             cpu_kv: CpuKvMonitorSummary {
                 enabled: d.cpu_kv_bytes > 0 || d.cpu_to_gpu_bytes > 0 || d.gpu_to_cpu_bytes > 0,
                 capacity_bytes: d.cpu_kv_bytes,
+                used_bytes: d.cpu_used_bytes,
+                usage_ratio: d.cpu_usage_ratio,
                 capacity_tokens: d.cpu_kv_tokens,
                 num_chunks: d.cpu_num_chunks,
                 gpu_to_cpu_bytes_total: d.gpu_to_cpu_bytes,
@@ -2702,6 +3639,15 @@ impl EngineMetrics {
                 host_hit_tokens: d.host_cached_toks,
                 evictions_total: d.cpu_evictions,
                 allocation_failures_total: d.cpu_alloc_failures,
+                l2_hits_total: tiered.l2_hits_total,
+                l2_promotes_total: tiered.l2_promotes_total,
+                l2_demotes_total: tiered.l2_demotes_total,
+                l1_hot_mirrored_evictions_total: tiered.l1_hot_mirrored_evictions_total,
+                dp_cross_island_l2_hits_total: tiered.dp_l2_cross_island_hits_total,
+                dp_cross_island_l2_bytes_total: tiered.dp_l2_cross_island_bytes_total,
+                dp_p2p_hits_total: tiered.dp_p2p_hits_total,
+                dp_p2p_bytes_total: tiered.dp_p2p_bytes_total,
+                dp_p2p_pacing_waits_total: tiered.dp_p2p_pacing_waits_total,
             },
             latency_ms: LatencySummaryMs {
                 ttft_p50: us_to_ms(quantile_from_cumulative(
@@ -3200,5 +4146,338 @@ mod tests {
         });
         assert_eq!(m.ssd_kv_metrics().last_restore_mib_per_s, 0.0);
         assert!(all_sample_values_finite(&m.render_prometheus("Qwen4")));
+    }
+
+    #[test]
+    fn startup_stage_timing_c501_formats_json_and_renders_prometheus() {
+        let m = EngineMetrics::default();
+        assert!(m.startup_timings().is_none());
+        assert!(!m.render_prometheus("Qwen4").contains("sm75_startup_stage_seconds"));
+
+        let snap = StartupTimingSnapshot {
+            load_source: "sm75pack".to_string(),
+            ple_ram_ms: 1200.5,
+            pack_or_io_ms: 2300.0,
+            h2d_quant_ms: 850.25,
+            kv_alloc_ms: 310.0,
+            cudagraph_warmup_ms: 420.0,
+            vision_load_ms: 150.0,
+            total_load_ms: 5230.75,
+        };
+        m.set_startup_timings(snap.clone());
+        assert_eq!(m.startup_timings(), Some(snap.clone()));
+
+        let line = format_startup_stage_line(
+            "ready",
+            "ready",
+            Some("sm75pack"),
+            Some(5230.75),
+            Some(&snap),
+        );
+        assert!(line.starts_with("SM75_STAGE "));
+        let parsed: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("SM75_STAGE ").unwrap()).unwrap();
+        assert_eq!(parsed["event"], "ready");
+        assert_eq!(parsed["stage"], "ready");
+        assert_eq!(parsed["load_source"], "sm75pack");
+        assert_eq!(parsed["ms"], 5230.75);
+        assert_eq!(parsed["stages"]["pack_or_io_ms"], 2300.0);
+        assert_eq!(parsed["stages"]["total_load_ms"], 5230.75);
+
+        let prom = m.render_prometheus("Qwen4-35B-A3B-NVFP4");
+        let families = extract_type_families(&prom);
+        let unique: HashSet<&str> = families.iter().map(String::as_str).collect();
+        assert_eq!(families.len(), unique.len(), "duplicate # TYPE declarations");
+        assert!(all_sample_values_finite(&prom));
+        for stage in [
+            "ple_ram",
+            "pack_or_io",
+            "h2d_quant",
+            "kv_alloc",
+            "cudagraph_warmup",
+            "vision_load",
+            "total",
+        ] {
+            assert!(
+                prom.contains(&format!(
+                    "sm75_startup_stage_seconds{{engine=\"0\",load_source=\"sm75pack\",model_name=\"Qwen4-35B-A3B-NVFP4\",stage=\"{stage}\"}}"
+                )),
+                "missing startup stage metric for {stage}"
+            );
+        }
+
+        // NaN/negative inputs sanitize cleanly to 0.0.
+        m.set_startup_timings(StartupTimingSnapshot {
+            load_source: "safetensors".to_string(),
+            ple_ram_ms: f64::NAN,
+            total_load_ms: -5.0,
+            ..Default::default()
+        });
+        let clean = m.startup_timings().unwrap();
+        assert_eq!(clean.ple_ram_ms, 0.0);
+        assert_eq!(clean.total_load_ms, 0.0);
+        assert!(all_sample_values_finite(&m.render_prometheus("Qwen4")));
+    }
+
+    #[test]
+    fn first_token_immediately_observes_prefill_prompt_and_queue_histograms_without_double_count() {
+        let m = EngineMetrics::default();
+        // Immediately after first token (before completion), prefill/prompt/computed/queue
+        // histograms must already be populated while completion-only histograms remain 0.
+        m.observe_request_first_token_at(1, 250_000, 1_024, 256);
+        let mid = m.render_prometheus("Qwen4");
+        assert!(mid.contains("vllm:time_to_first_token_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(mid.contains("vllm:request_prefill_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(mid.contains("vllm:request_prefill_time_seconds_sum{engine=\"0\",model_name=\"Qwen4\"} 0.250000"));
+        assert!(mid.contains("vllm:request_prompt_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(mid.contains("vllm:request_prompt_tokens_sum{engine=\"0\",model_name=\"Qwen4\"} 1024.000000"));
+        assert!(mid.contains("vllm:request_prefill_kv_computed_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(mid.contains("vllm:request_prefill_kv_computed_tokens_sum{engine=\"0\",model_name=\"Qwen4\"} 768.000000"));
+        assert!(mid.contains("vllm:request_queue_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(mid.contains("vllm:request_generation_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(mid.contains("vllm:e2e_request_latency_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+
+        // Completing the request records only generation/decode/tpot/e2e without duplicating first-token histograms.
+        m.observe_request_completed_at(2, 1_024, 256, 32, 250_000, 500_000, 750_000, 0);
+        let done = m.render_prometheus("Qwen4");
+        assert!(done.contains("vllm:request_prefill_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_prompt_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_prefill_kv_computed_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_queue_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_generation_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_generation_tokens_sum{engine=\"0\",model_name=\"Qwen4\"} 32.000000"));
+        assert!(done.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:request_time_per_output_token_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(done.contains("vllm:e2e_request_latency_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+    }
+
+    #[test]
+    fn prefill_stage_beta9_metrics_emit_only_when_sampled_and_preserve_54_group_compat() {
+        assert_eq!(PROMETHEUS_METRIC_GROUP_COUNT, 54);
+        assert_eq!(PROMETHEUS_PREFILL_STAGE_METRIC_GROUP_COUNT, 3);
+        assert_eq!(PrefillStageKind::ALL.len(), PREFILL_STAGE_COUNT);
+
+        let m = EngineMetrics::default();
+        assert_eq!(m.prefill_stage_samples(), 0);
+        assert!(m.last_prefill_stage_snapshot().is_none());
+
+        // Before any prefill stage snapshot is recorded, none of the 3 beta9 families appear.
+        let idle_prom = m.render_prometheus("Qwen4-35B-A3B-NVFP4");
+        for group in PROMETHEUS_PREFILL_STAGE_METRIC_GROUPS {
+            assert!(
+                !idle_prom.contains(group),
+                "unexpected prefill stage metric {group} when samples == 0"
+            );
+        }
+
+        let fp = PrefillFastPathFlags {
+            hc_fp16_fused: true,
+            qsa_rev32k: true,
+            split_index_qk: true,
+            moe_gdn_strided: true,
+            async_ag_i32: true,
+            fp8_half_ring: false,
+            sp4_l0_ple: true,
+            hc_int8_imma: false,
+            prefill_ar_i8: false,
+            qsa_indexer_i8: false,
+            moe_fp16_prescaled: false,
+        };
+        assert_eq!(PrefillFastPathFlags::from_bitmask(fp.to_bitmask()), fp);
+        let fp_int8 = PrefillFastPathFlags {
+            hc_int8_imma: true,
+            prefill_ar_i8: true,
+            qsa_indexer_i8: true,
+            moe_fp16_prescaled: true,
+            ..fp
+        };
+        assert_eq!(PrefillFastPathFlags::from_bitmask(fp_int8.to_bitmask()), fp_int8);
+
+        let snap1 = PrefillStageSnapshot {
+            tokens: 4096,
+            max_vis: 32768,
+            total_ms: 400.0,
+            stage_ms: [10.0, 20.0, 80.0, 30.0, 60.0, 0.0, 150.0, 40.0, 10.0],
+            fast_paths: fp,
+        };
+        m.record_prefill_stage_snapshot(snap1);
+
+        let snap2 = PrefillStageSnapshot {
+            tokens: 8192,
+            max_vis: 65536,
+            total_ms: 800.0,
+            stage_ms: [15.0, 30.0, 160.0, 50.0, 120.0, 5.0, 320.0, 80.0, 20.0],
+            fast_paths: PrefillFastPathFlags {
+                fp8_half_ring: true,
+                ..fp
+            },
+        };
+        m.record_prefill_stage_snapshot(snap2);
+
+        assert_eq!(m.prefill_stage_samples(), 2);
+        let prom = m.render_prometheus("Qwen4-35B-A3B-NVFP4");
+        let families = extract_type_families(&prom);
+        let unique: HashSet<&str> = families.iter().map(String::as_str).collect();
+        assert_eq!(families.len(), unique.len(), "duplicate # TYPE declarations");
+        assert!(all_sample_values_finite(&prom));
+        for group in PROMETHEUS_METRIC_GROUPS_V3 {
+            assert!(unique.contains(group), "missing core group: {group}");
+        }
+        for group in PROMETHEUS_PREFILL_STAGE_METRIC_GROUPS {
+            assert!(unique.contains(group), "missing beta9 prefill group: {group}");
+        }
+
+        // Cumulative counters reflect sum of snap1 + snap2 (e.g. gdn = 80+160ms = 0.240000s).
+        assert!(prom.contains(
+            "sm75_prefill_stage_seconds_total{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\",stage=\"gdn\"} 0.240000"
+        ));
+        // Last step gauges reflect snap2 (gdn = 160.000ms).
+        assert!(prom.contains(
+            "sm75_prefill_last_step_ms{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\",stage=\"gdn\"} 160.000"
+        ));
+        // Info gauge carries latest tokens, max_vis, total_ms, tok_per_s, and all 11 fast-path labels.
+        assert!(prom.contains(
+            "sm75_prefill_last_step_info{engine=\"0\",model_name=\"Qwen4-35B-A3B-NVFP4\",tokens=\"8192\",max_vis=\"65536\",total_ms=\"800.000\",tok_per_s=\"10240.00\",hc_fp16_fused=\"1\",qsa_rev32k=\"1\",split_index_qk=\"1\",moe_gdn_strided=\"1\",async_ag_i32=\"1\",fp8_half_ring=\"1\",sp4_l0_ple=\"1\",hc_int8_imma=\"0\",prefill_ar_i8=\"0\",qsa_indexer_i8=\"0\",moe_fp16_prescaled=\"0\"} 1"
+        ));
+
+        // Non-finite values sanitize cleanly to 0.0.
+        m.record_prefill_stage_snapshot(PrefillStageSnapshot {
+            tokens: 128,
+            max_vis: 128,
+            total_ms: f64::NAN,
+            stage_ms: [f64::INFINITY, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            fast_paths: PrefillFastPathFlags::default(),
+        });
+        assert!(all_sample_values_finite(&m.render_prometheus("Qwen4")));
+    }
+
+    #[test]
+    fn honest_3tier_telemetry_fixes_all_distortions_and_keeps_54_groups() {
+        assert_eq!(PROMETHEUS_METRIC_GROUP_COUNT, 54);
+        let m = MetricsRegistry::default();
+        // Simulate L1 queries WITHOUT any external L2/L3 lookup: external queries MUST stay 0!
+        m.prefix_cache_queries_total.store(50_000, Ordering::Relaxed);
+        m.prefix_cache_hits_total.store(25_000, Ordering::Relaxed);
+        m.set_cpu_kv_capacity(16 * 1024 * 1024 * 1024, 131_072, 8_192);
+        m.set_cpu_kv_resident_bytes(4 * 1024 * 1024 * 1024);
+        m.record_cpu_kv_store(20 * 1024 * 1024 * 1024, 2_000_000); // 10 GiB/s lifetime store > capacity!
+        m.record_cpu_kv_eviction(16 * 1024 * 1024 * 1024, 64);
+        m.record_cpu_kv_alloc_failure(2);
+        m.record_l1_hot_mirrored_eviction(19);
+        m.record_l2_admission(true);
+        m.record_l2_admission(false);
+        m.record_dp_l2_cross_island_hit(4096, 8_388_608);
+        m.record_dp_p2p_hit(2048, 4_194_304);
+        m.record_dp_p2p_pacing_wait(3);
+
+        let mut cfg = Sm75Config::default();
+        cfg.enable_prefix_caching = false;
+        let kv = KvPoolStats {
+            total_blocks: 4096,
+            used_blocks: 512,
+            page_size: 16,
+            gpu_kv_bytes_per_rank: 8 * 1024 * 1024 * 1024,
+            cpu_kv_bytes: 16 * 1024 * 1024 * 1024,
+            effective_max_model_len: 131_072,
+            total_gpu_kv_tokens: 65_536,
+            ..Default::default()
+        };
+        let ctx = MetricsRenderContext::from_config_and_kv(&cfg, &kv, true, false);
+        let prom = m.render_prometheus_v3_at("Qwen4", &ctx, 10);
+
+        // 1. No L1 inflation on external_prefix_cache_queries_total
+        assert!(prom.contains("vllm:external_prefix_cache_queries_total{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        // 2. Real enable_prefix_caching="False"
+        assert!(prom.contains("enable_prefix_caching=\"False\""));
+        // 3. Honest L2 active resident ratio (4 GiB / 16 GiB = 0.25, NOT 1.0 despite 20 GiB lifetime saves!)
+        assert!(prom.contains("vllm:kv_offload_cpu_cache_usage_perc{engine=\"0\",model_name=\"Qwen4\"} 0.250000"));
+        // 4. Write/read inflight ratio is 0.0 when idle (NOT pegged to 1.0!)
+        assert!(prom.contains("vllm:kv_offload_cpu_cache_write_usage_perc{engine=\"0\",model_name=\"Qwen4\"} 0.000000"));
+        assert!(prom.contains("vllm:kv_offload_cpu_cache_read_usage_perc{engine=\"0\",model_name=\"Qwen4\"} 0.000000"));
+        // 5. Accurate explicit cpu_kv_tokens & chunks
+        assert!(prom.contains("cpu_kv_cache_size_tokens=\"131072\",cpu_num_chunks=\"8192\""));
+        // 6. Zero duplicate # TYPE declarations & finite values
+        let families = extract_type_families(&prom);
+        let unique: HashSet<&str> = families.iter().map(String::as_str).collect();
+        assert_eq!(families.len(), unique.len());
+        assert!(all_sample_values_finite(&prom));
+
+        // 7. MonitorSummary parity
+        let sum = m.monitor_summary_at("Qwen4", &ctx, 10);
+        assert_eq!(sum.cpu_kv.used_bytes, 4 * 1024 * 1024 * 1024);
+        assert!((sum.cpu_kv.usage_ratio - 0.25).abs() < 1e-6);
+        assert_eq!(sum.cpu_kv.capacity_tokens, 131_072);
+        assert_eq!(sum.cpu_kv.evictions_total, 64);
+        assert_eq!(sum.cpu_kv.allocation_failures_total, 2);
+        assert_eq!(sum.cpu_kv.l1_hot_mirrored_evictions_total, 19);
+        assert_eq!(sum.cpu_kv.dp_cross_island_l2_hits_total, 4096);
+        assert_eq!(sum.cpu_kv.dp_p2p_hits_total, 2048);
+        assert_eq!(sum.cpu_kv.dp_p2p_pacing_waits_total, 3);
+        assert!(sum.cpu_kv.gpu_to_cpu_bps.unwrap() > 1e9);
+    }
+
+    #[test]
+    fn beta121_anti_spike_decode_window_step_rate_and_histogram_guards() {
+        // 1. Sub-ms burst inside RollingRateWindow MUST be floored at 25 ms (never 4,557 tok/s!).
+        let m_burst = EngineMetrics::default();
+        m_burst.observe_request_decode_delta_at(10, 1, 219);
+        let (rate_live, mode_live) = m_burst.decode_throughput_at(10);
+        assert_eq!(mode_live, ThroughputMode::Live);
+        assert!(
+            rate_live <= 40.0 + 1e-6,
+            "sub-ms burst must be clamped by 25ms floor, got {rate_live}"
+        );
+        let (rate_recent, mode_recent) = m_burst.decode_throughput_at(25);
+        assert_eq!(mode_recent, ThroughputMode::Recent);
+        assert!(rate_recent <= 40.0 + 1e-6, "got {rate_recent}");
+
+        // 2. Engine-side GPU decode steps feed true aggregate rate & block consumer overrides.
+        let m_eng = EngineMetrics::default();
+        // 4 concurrent streams producing 4 tokens in 10 ms per step across 10 steps = 400 tok/s
+        for _ in 0..10 {
+            m_eng.record_decode_step_rate_at(20, 4, 10_000);
+        }
+        // Consumer-side jitter delta must be ignored by decode_window once engine steps exist.
+        m_eng.observe_request_decode_delta_at(20, 1, 100);
+        let (eng_rate, eng_mode) = m_eng.decode_throughput_at(20);
+        assert_eq!(eng_mode, ThroughputMode::Live);
+        assert!((eng_rate - 400.0).abs() < 1e-3, "got {eng_rate}");
+
+        // 3. Live step counters (`prefill_sum_us` / `decode_sum_us`) must NOT leak into
+        // request histograms while `completed_reqs == 0` (prevents non-monotonic jump).
+        let m_mid = EngineMetrics::default();
+        m_mid.prefill_sum_us.store(280_000, Ordering::Relaxed);
+        m_mid.prefill_count.store(1, Ordering::Relaxed);
+        m_mid.decode_sum_us.store(95_000, Ordering::Relaxed);
+        m_mid.decode_count.store(10, Ordering::Relaxed);
+        let prom_mid = m_mid.render_prometheus("Qwen4");
+        assert!(prom_mid.contains("vllm:request_prefill_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(prom_mid.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+
+        // 4. 1-token completions & sub-ms back-to-back completions never distort decode phase ratio.
+        let m_comp = EngineMetrics::default();
+        // Ten 1-token completions (e.g. max_tokens=1 probes)
+        for _ in 0..10 {
+            m_comp.observe_request_first_token_at(30, 50_000, 128, 0);
+            m_comp.observe_request_completed_at(30, 128, 0, 1, 50_000, 0, 50_000, 0);
+        }
+        // Compressed back-to-back 2-token completion (219 us mpsc drain burst)
+        m_comp.observe_request_first_token_at(30, 50_000, 128, 0);
+        m_comp.observe_request_completed_at(30, 128, 0, 2, 50_000, 219, 50_219, 0);
+        let prom_comp = m_comp.render_prometheus("Qwen4");
+        // 1-token completions skipped from gen_tokens_hist; compressed 2-token skipped from decode_time_hist.
+        assert!(prom_comp.contains("vllm:request_generation_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(prom_comp.contains("vllm:request_generation_tokens_sum{engine=\"0\",model_name=\"Qwen4\"} 2.000000"));
+        assert!(prom_comp.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(prom_comp.contains("vllm:request_time_per_output_token_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert_eq!(m_comp.decode_throughput_at(30).0, 0.0);
+
+        // One real 100-token completion over 1.0s yields ~100 tok/s with zero 1-token inflation.
+        m_comp.observe_request_first_token_at(31, 200_000, 512, 0);
+        m_comp.observe_request_completed_at(31, 512, 0, 100, 200_000, 1_000_000, 1_200_000, 0);
+        let prom_real = m_comp.render_prometheus("Qwen4");
+        assert!(prom_real.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 1"));
+        assert!(prom_real.contains("vllm:request_decode_time_seconds_sum{engine=\"0\",model_name=\"Qwen4\"} 1.000000"));
+        assert!(prom_real.contains("vllm:request_generation_tokens_sum{engine=\"0\",model_name=\"Qwen4\"} 102.000000"));
     }
 }

@@ -27,6 +27,7 @@ int32_t g_cached_sm_count[64] = {};
 uint8_t g_carveout_set[64] = {};
 
 __host__ __forceinline__ bool is_aligned_16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
+__host__ __forceinline__ bool is_aligned_8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; }
 __host__ __forceinline__ bool is_aligned_4(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u; }
 __host__ __forceinline__ size_t align_up_256(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
 
@@ -1321,7 +1322,111 @@ void ensure_smem_carveout_once(int dev, cudaStream_t cu_stream) {
     g_carveout_set[slot] = 1;
 }
 
+struct MoePrefillWs {
+    int32_t *counts, *starts, *cursors, *te_big, *ts_big, *tl_big, *te_32, *ts_32, *tl_32, *te_64, *ts_64, *tl_64, *sorted, *quad, *work;
+    __half* act;
+    int32_t total_tasks, max_big, max_32, max_64;
+    unsigned int persist_grid;
+};
+
+Sm75Status prepare_moe_prefill_ws(
+    void* workspace, size_t ws_bytes, int32_t num_tokens, int32_t hidden_size, int32_t inter_size,
+    int32_t E, int32_t top_k, int32_t quant_kind, int32_t accum_mode, cudaStream_t cu_stream, MoePrefillWs& w) {
+    if (num_tokens < 0 || hidden_size <= 0 || inter_size <= 0 || E <= 0 || top_k <= 0 || top_k > 32) return SM75_ERR_INVALID_ARG;
+    if ((quant_kind != 0 && quant_kind != 1) || (accum_mode != 0 && accum_mode != 1)) return SM75_ERR_UNSUPPORTED;
+    if (E > kMaxLocalExperts || (hidden_size & 127) != 0 || (inter_size & 127) != 0) return SM75_ERR_UNSUPPORTED;
+    if (num_tokens == 0) return SM75_OK;
+    if (!workspace) return SM75_ERR_INVALID_ARG;
+    const int64_t total_tasks_64 = static_cast<int64_t>(num_tokens) * top_k;
+    if (total_tasks_64 > 2147483647LL) return SM75_ERR_UNSUPPORTED;
+    w.total_tasks = static_cast<int32_t>(total_tasks_64);
+    w.max_big = (w.total_tasks + E * 63 + 63) / 64 + E; w.max_32 = E; w.max_64 = (w.total_tasks + 63) / 64 + E + 64;
+    uint8_t* ws = static_cast<uint8_t*>(workspace);
+    size_t off = 0;
+    auto bump = [&](size_t bytes) -> void* { void* p = ws + off; off += align_up_256(bytes); return p; };
+    const size_t sz_e = static_cast<size_t>(E) * 4u, sz_big = static_cast<size_t>(w.max_big) * 4u;
+    const size_t sz_32 = static_cast<size_t>(w.max_32) * 4u, sz_64 = static_cast<size_t>(w.max_64) * 4u;
+    w.counts = static_cast<int32_t*>(bump(sz_e)); w.starts = static_cast<int32_t*>(bump(sz_e)); w.cursors = static_cast<int32_t*>(bump(sz_e));
+    w.te_big = static_cast<int32_t*>(bump(sz_big)); w.ts_big = static_cast<int32_t*>(bump(sz_big)); w.tl_big = static_cast<int32_t*>(bump(sz_big));
+    w.te_32  = static_cast<int32_t*>(bump(sz_32)); w.ts_32  = static_cast<int32_t*>(bump(sz_32)); w.tl_32  = static_cast<int32_t*>(bump(sz_32));
+    w.te_64  = static_cast<int32_t*>(bump(sz_64)); w.ts_64  = static_cast<int32_t*>(bump(sz_64)); w.tl_64  = static_cast<int32_t*>(bump(sz_64));
+    w.sorted = static_cast<int32_t*>(bump(static_cast<size_t>(w.total_tasks) * 4u));
+    w.quad = static_cast<int32_t*>(bump(32u)); w.work = static_cast<int32_t*>(bump(256u));
+    w.act  = static_cast<__half*>(bump(static_cast<size_t>(w.total_tasks) * inter_size * 2u));
+    if (ws_bytes < off) return SM75_ERR_INVALID_ARG;
+    int dev = 0;
+    const int32_t sm_count = resolve_sm_count_cached(cu_stream, &dev);
+    ensure_smem_carveout_once(dev, cu_stream);
+    w.persist_grid = static_cast<unsigned int>(sm_count * 2);
+    return SM75_OK;
+}
+
+template <bool ACC>
+void launch_gateup_stage(
+    const __half* x_ptr, const void* w13_p, const void* w13_s, const float* w13_gs,
+    const MoePrefillWs& w, int32_t H, int32_t I, int32_t K, int32_t qk, cudaStream_t s) {
+    if (qk == 0) {
+        const uint4* w13_u4 = static_cast<const uint4*>(w13_p);
+        const uint2* s13_u2 = static_cast<const uint2*>(w13_s);
+        moe_nvfp4_gateup_bm128_kernel<ACC><<<w.persist_grid, kThreads256, 0, s>>>(x_ptr, w13_u4, s13_u2, w13_gs, w.act, w.sorted, w.te_big, w.ts_big, w.tl_big, w.quad, w.work + 0, H, I, K);
+        moe_nvfp4_gateup_tail64_32_kernel<ACC><<<w.persist_grid, kThreads256, 0, s>>>(x_ptr, w13_u4, s13_u2, w13_gs, w.act, w.sorted, w.te_big, w.ts_big, w.tl_big, w.te_32, w.ts_32, w.tl_32, w.quad, w.work + 1, H, I, K);
+    } else {
+        moe_fp8_gateup_bm64_kernel<ACC><<<w.persist_grid, kThreads256, 0, s>>>(x_ptr, static_cast<const uint8_t*>(w13_p), static_cast<const float*>(w13_s), w13_gs, w.act, w.sorted, w.te_64, w.ts_64, w.tl_64, w.quad, w.work + 0, H, I, K);
+    }
+}
+
+template <bool ACC>
+void launch_down_stage(
+    const float* tw, const void* w2_p, const void* w2_s, const float* w2_gs, __half* out_p,
+    const MoePrefillWs& w, int32_t H, int32_t I, int32_t K, int32_t qk, int32_t band, cudaStream_t s) {
+    if (qk == 0)
+        moe_nvfp4_down_bm64_kernel<ACC><<<w.persist_grid, kThreads256, 0, s>>>(w.act, static_cast<const uint4*>(w2_p), static_cast<const uint2*>(w2_s), w2_gs, out_p, w.sorted, w.te_64, w.ts_64, w.tl_64, w.quad, w.work + 2, tw, H, I, K, band);
+    else
+        moe_fp8_down_bm64_kernel<ACC><<<w.persist_grid, kThreads256, 0, s>>>(w.act, static_cast<const uint8_t*>(w2_p), static_cast<const float*>(w2_s), w2_gs, out_p, w.sorted, w.te_64, w.ts_64, w.tl_64, w.quad, w.work + 2, tw, H, I, K, band);
+}
+
 }  // namespace
+
+extern "C" Sm75Status sm75_moe_prefill_fused_gateup_sm75(
+    const void* x_fp16, const int32_t* topk_ids, const void* w13_packed, const void* w13_scales,
+    const float* w13_gscales, void* workspace, size_t ws_bytes, int32_t num_tokens,
+    int32_t hidden_size, int32_t inter_size, int32_t num_experts_local, int32_t expert_offset,
+    int32_t top_k, int32_t quant_kind, int32_t accum_mode, Sm75Stream stream) {
+    if (expert_offset < 0) return SM75_ERR_INVALID_ARG;
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    MoePrefillWs w{};
+    const Sm75Status rc = prepare_moe_prefill_ws(workspace, ws_bytes, num_tokens, hidden_size, inter_size, num_experts_local, top_k, quant_kind, accum_mode, cu_stream, w);
+    if (rc != SM75_OK || num_tokens == 0) return rc;
+    if (!x_fp16 || !topk_ids || !w13_packed || !w13_scales || !is_aligned_16(x_fp16) || !is_aligned_16(w13_packed) || (quant_kind == 0 && !is_aligned_8(w13_scales))) return SM75_ERR_INVALID_ARG;
+    if (cudaMemsetAsync(w.counts, 0, static_cast<size_t>(num_experts_local) * sizeof(int32_t), cu_stream) != cudaSuccess) return SM75_ERR_CUDA;
+    const unsigned int cnt_grid = static_cast<unsigned int>(min(32, (w.total_tasks + kThreads256 - 1) / kThreads256));
+    moe_prefill_count_smem_kernel<<<cnt_grid, kThreads256, 0, cu_stream>>>(topk_ids, w.counts, w.total_tasks, num_experts_local, expert_offset);
+    moe_prefill_build_tiles_triple_kernel<<<1, kThreads256, 0, cu_stream>>>(w.counts, w.starts, w.cursors, w.te_big, w.ts_big, w.tl_big, w.te_32, w.ts_32, w.tl_32, w.te_64, w.ts_64, w.tl_64, w.quad, w.work, num_experts_local, w.max_big, w.max_32, w.max_64, 4);
+    moe_prefill_scatter_tasks_kernel<<<static_cast<unsigned int>((w.total_tasks + kThreads256 - 1) / kThreads256), kThreads256, 0, cu_stream>>>(topk_ids, w.starts, w.cursors, w.sorted, w.total_tasks, num_experts_local, expert_offset);
+    const __half* x_ptr = static_cast<const __half*>(x_fp16);
+    if (accum_mode == 1) launch_gateup_stage<true>(x_ptr, w13_packed, w13_scales, w13_gscales, w, hidden_size, inter_size, top_k, quant_kind, cu_stream);
+    else launch_gateup_stage<false>(x_ptr, w13_packed, w13_scales, w13_gscales, w, hidden_size, inter_size, top_k, quant_kind, cu_stream);
+    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
+}
+
+extern "C" Sm75Status sm75_moe_prefill_fused_down_sm75(
+    const float* topk_weights, const void* w2_packed, const void* w2_scales, const float* w2_gscales,
+    void* out_with_shared_fp16, void* workspace, size_t ws_bytes, int32_t num_tokens,
+    int32_t hidden_size, int32_t inter_size, int32_t num_experts_local, int32_t top_k,
+    int32_t quant_kind, int32_t accum_mode, int32_t down_band_n_tiles, Sm75Stream stream) {
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    MoePrefillWs w{};
+    const Sm75Status rc = prepare_moe_prefill_ws(workspace, ws_bytes, num_tokens, hidden_size, inter_size, num_experts_local, top_k, quant_kind, accum_mode, cu_stream, w);
+    if (rc != SM75_OK || num_tokens == 0) return rc;
+    if (!topk_weights || !w2_packed || !w2_scales || !out_with_shared_fp16 || !is_aligned_16(w2_packed) || !is_aligned_4(out_with_shared_fp16) || (quant_kind == 0 && !is_aligned_8(w2_scales))) return SM75_ERR_INVALID_ARG;
+    const int32_t num_down_n_tiles = hidden_size >> 7;
+    int32_t eff_band = (down_band_n_tiles > 0) ? down_band_n_tiles : 2;
+    if (eff_band > num_down_n_tiles) eff_band = num_down_n_tiles;
+    __half* out_ptr = static_cast<__half*>(out_with_shared_fp16);
+    if (accum_mode == 1) launch_down_stage<true>(topk_weights, w2_packed, w2_scales, w2_gscales, out_ptr, w, hidden_size, inter_size, top_k, quant_kind, eff_band, cu_stream);
+    else launch_down_stage<false>(topk_weights, w2_packed, w2_scales, w2_gscales, out_ptr, w, hidden_size, inter_size, top_k, quant_kind, eff_band, cu_stream);
+    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
+}
 
 extern "C" Sm75Status sm75_moe_prefill_fused_sm75(
     const void* x_fp16, const int32_t* topk_ids, const float* topk_weights,
@@ -1331,96 +1436,16 @@ extern "C" Sm75Status sm75_moe_prefill_fused_sm75(
     int32_t num_tokens, int32_t hidden_size, int32_t inter_size,
     int32_t num_experts_local, int32_t expert_offset, int32_t top_k,
     int32_t quant_kind, int32_t accum_mode, int32_t down_band_n_tiles, Sm75Stream stream) {
-    if (num_tokens < 0 || hidden_size <= 0 || inter_size <= 0 ||
-        num_experts_local <= 0 || expert_offset < 0 || top_k <= 0 || top_k > 32) return SM75_ERR_INVALID_ARG;
-    if ((quant_kind != 0 && quant_kind != 1) || (accum_mode != 0 && accum_mode != 1)) return SM75_ERR_UNSUPPORTED;
-    if (num_experts_local > kMaxLocalExperts || (hidden_size & 127) != 0 || (inter_size & 127) != 0) return SM75_ERR_UNSUPPORTED;
-    if (num_tokens == 0) return SM75_OK;
-    if (!x_fp16 || !topk_ids || !topk_weights || !w13_packed || !w13_scales ||
-        !w2_packed || !w2_scales || !out_with_shared_fp16 || !workspace) return SM75_ERR_INVALID_ARG;
-    if (!is_aligned_16(x_fp16) || !is_aligned_16(w13_packed) || !is_aligned_16(w2_packed) ||
-        !is_aligned_4(out_with_shared_fp16)) return SM75_ERR_INVALID_ARG;
-    if (quant_kind == 0 && (!is_aligned_4(w13_scales) || !is_aligned_4(w2_scales))) return SM75_ERR_INVALID_ARG;
-
-    const int64_t total_tasks_64 = static_cast<int64_t>(num_tokens) * top_k;
-    if (total_tasks_64 > 2147483647LL) return SM75_ERR_UNSUPPORTED;
-    const int32_t total_tasks = static_cast<int32_t>(total_tasks_64), E = num_experts_local;
-    const int32_t max_big = (total_tasks + E * 63 + 63) / 64 + E, max_32 = E;
-    const int32_t max_64 = (total_tasks + 63) / 64 + E + 64;
-
-    uint8_t* ws = static_cast<uint8_t*>(workspace);
-    size_t off = 0;
-    auto bump = [&](size_t bytes) -> void* { void* p = ws + off; off += align_up_256(bytes); return p; };
-    const size_t sz_e = static_cast<size_t>(E) * 4u, sz_big = static_cast<size_t>(max_big) * 4u;
-    const size_t sz_32 = static_cast<size_t>(max_32) * 4u, sz_64 = static_cast<size_t>(max_64) * 4u;
-    int32_t *d_counts = static_cast<int32_t*>(bump(sz_e)), *d_starts = static_cast<int32_t*>(bump(sz_e)), *d_cursors = static_cast<int32_t*>(bump(sz_e));
-    int32_t *d_te_big = static_cast<int32_t*>(bump(sz_big)), *d_ts_big = static_cast<int32_t*>(bump(sz_big)), *d_tl_big = static_cast<int32_t*>(bump(sz_big));
-    int32_t *d_te_32  = static_cast<int32_t*>(bump(sz_32)), *d_ts_32  = static_cast<int32_t*>(bump(sz_32)), *d_tl_32  = static_cast<int32_t*>(bump(sz_32));
-    int32_t *d_te_64  = static_cast<int32_t*>(bump(sz_64)), *d_ts_64  = static_cast<int32_t*>(bump(sz_64)), *d_tl_64  = static_cast<int32_t*>(bump(sz_64));
-    int32_t *d_sorted = static_cast<int32_t*>(bump(static_cast<size_t>(total_tasks) * 4u));
-    int32_t *d_quad   = static_cast<int32_t*>(bump(32u)), *d_work = static_cast<int32_t*>(bump(256u));
-    __half  *d_act    = static_cast<__half*>(bump(static_cast<size_t>(total_tasks) * inter_size * 2u));
-    if (ws_bytes < off) return SM75_ERR_INVALID_ARG;
-
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    int dev = 0;
-    const int32_t sm_count = resolve_sm_count_cached(cu_stream, &dev);
-    ensure_smem_carveout_once(dev, cu_stream);
-    const unsigned int persist_grid = static_cast<unsigned int>(sm_count * 2);
-
-    const int32_t num_down_n_tiles = hidden_size >> 7;
-    int32_t eff_band = (down_band_n_tiles > 0) ? down_band_n_tiles : 2;
-    if (eff_band > num_down_n_tiles) eff_band = num_down_n_tiles;
-
-    if (cudaMemsetAsync(d_counts, 0, static_cast<size_t>(E) * sizeof(int32_t), cu_stream) != cudaSuccess) {
-        return SM75_ERR_CUDA;
-    }
-    const unsigned int cnt_grid = static_cast<unsigned int>(min(32, (total_tasks + kThreads256 - 1) / kThreads256));
-    moe_prefill_count_smem_kernel<<<cnt_grid, kThreads256, 0, cu_stream>>>(
-        topk_ids, d_counts, total_tasks, E, expert_offset);
-    moe_prefill_build_tiles_triple_kernel<<<1, kThreads256, 0, cu_stream>>>(
-        d_counts, d_starts, d_cursors, d_te_big, d_ts_big, d_tl_big,
-        d_te_32, d_ts_32, d_tl_32, d_te_64, d_ts_64, d_tl_64,
-        d_quad, d_work, E, max_big, max_32, max_64, 4);
-    const unsigned int scat_grid = static_cast<unsigned int>((total_tasks + kThreads256 - 1) / kThreads256);
-    moe_prefill_scatter_tasks_kernel<<<scat_grid, kThreads256, 0, cu_stream>>>(
-        topk_ids, d_starts, d_cursors, d_sorted, total_tasks, E, expert_offset);
-
-    const __half* x_ptr = static_cast<const __half*>(x_fp16);
-    __half* out_ptr = static_cast<__half*>(out_with_shared_fp16);
-
-    if (quant_kind == 0) {
-        const uint4* w13_u4 = static_cast<const uint4*>(w13_packed);
-        const uint2* s13_u2 = static_cast<const uint2*>(w13_scales);
-        const uint4* w2_u4 = static_cast<const uint4*>(w2_packed);
-        const uint2* s2_u2 = static_cast<const uint2*>(w2_scales);
-#define LAUNCH_NVFP4(ACC)                                                                           \
-    moe_nvfp4_gateup_bm128_kernel<ACC><<<persist_grid, kThreads256, 0, cu_stream>>>(                \
-        x_ptr, w13_u4, s13_u2, w13_gscales, d_act, d_sorted, d_te_big, d_ts_big, d_tl_big,          \
-        d_quad, d_work + 0, hidden_size, inter_size, top_k);                                        \
-    moe_nvfp4_gateup_tail64_32_kernel<ACC><<<persist_grid, kThreads256, 0, cu_stream>>>(            \
-        x_ptr, w13_u4, s13_u2, w13_gscales, d_act, d_sorted, d_te_big, d_ts_big, d_tl_big,          \
-        d_te_32, d_ts_32, d_tl_32, d_quad, d_work + 1, hidden_size, inter_size, top_k);             \
-    moe_nvfp4_down_bm64_kernel<ACC><<<persist_grid, kThreads256, 0, cu_stream>>>(                   \
-        d_act, w2_u4, s2_u2, w2_gscales, out_ptr, d_sorted, d_te_64, d_ts_64, d_tl_64,              \
-        d_quad, d_work + 2, topk_weights, hidden_size, inter_size, top_k, eff_band)
-        if (accum_mode == 1) { LAUNCH_NVFP4(true); } else { LAUNCH_NVFP4(false); }
-#undef LAUNCH_NVFP4
-    } else {
-        const uint8_t* w13_u8 = static_cast<const uint8_t*>(w13_packed);
-        const float* s13_f32 = static_cast<const float*>(w13_scales);
-        const uint8_t* w2_u8 = static_cast<const uint8_t*>(w2_packed);
-        const float* s2_f32 = static_cast<const float*>(w2_scales);
-#define LAUNCH_FP8(ACC)                                                                             \
-    moe_fp8_gateup_bm64_kernel<ACC><<<persist_grid, kThreads256, 0, cu_stream>>>(                   \
-        x_ptr, w13_u8, s13_f32, w13_gscales, d_act, d_sorted, d_te_64, d_ts_64, d_tl_64,            \
-        d_quad, d_work + 0, hidden_size, inter_size, top_k);                                        \
-    moe_fp8_down_bm64_kernel<ACC><<<persist_grid, kThreads256, 0, cu_stream>>>(                     \
-        d_act, w2_u8, s2_f32, w2_gscales, out_ptr, d_sorted, d_te_64, d_ts_64, d_tl_64,             \
-        d_quad, d_work + 2, topk_weights, hidden_size, inter_size, top_k, eff_band)
-        if (accum_mode == 1) { LAUNCH_FP8(true); } else { LAUNCH_FP8(false); }
-#undef LAUNCH_FP8
-    }
-
-    return (cudaGetLastError() == cudaSuccess) ? SM75_OK : SM75_ERR_CUDA;
+    if (num_tokens > 0 && (quant_kind == 0 || quant_kind == 1) && (accum_mode == 0 || accum_mode == 1) &&
+        num_experts_local > 0 && num_experts_local <= kMaxLocalExperts && (hidden_size & 127) == 0 && (inter_size & 127) == 0 &&
+        (!topk_weights || !w2_packed || !w2_scales || !out_with_shared_fp16 ||
+         !is_aligned_16(w2_packed) || !is_aligned_4(out_with_shared_fp16) || (quant_kind == 0 && !is_aligned_8(w2_scales))))
+        return SM75_ERR_INVALID_ARG;
+    const Sm75Status rc = sm75_moe_prefill_fused_gateup_sm75(
+        x_fp16, topk_ids, w13_packed, w13_scales, w13_gscales, workspace, ws_bytes,
+        num_tokens, hidden_size, inter_size, num_experts_local, expert_offset, top_k, quant_kind, accum_mode, stream);
+    if (rc != SM75_OK) return rc;
+    return sm75_moe_prefill_fused_down_sm75(
+        topk_weights, w2_packed, w2_scales, w2_gscales, out_with_shared_fp16, workspace, ws_bytes,
+        num_tokens, hidden_size, inter_size, num_experts_local, top_k, quant_kind, accum_mode, down_band_n_tiles, stream);
 }

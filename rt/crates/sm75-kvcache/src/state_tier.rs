@@ -11,7 +11,7 @@
 
 use crate::radix::BlockHash;
 use ahash::AHashMap;
-use sm75_core::{EngineMetrics, L2StateMetrics, Result, Sm75Error};
+use sm75_core::{EngineMetrics, L2StateMetrics, ModelArch, Result, Sm75Error};
 use sm75_cuda::{CudaRuntime, CudaStream, PinnedBuffer};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
@@ -20,8 +20,11 @@ use std::sync::Arc;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Maximum size of a single lazily allocated `PinnedBuffer` chunk inside `HostStateSlab` (`128 MiB`).
+/// Maximum default size of a single lazily allocated `PinnedBuffer` chunk inside `HostStateSlab` (`128 MiB`).
 pub const HOST_STATE_SLAB_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
+
+/// Minimum dynamic chunk ceiling when `slot_bytes` exceeds `128 MiB` (e.g. `TP=1` Qwen3.8 `>= 144..160 MiB`).
+pub const HOST_STATE_SLAB_LARGE_SLOT_MIN_CHUNK_BYTES: usize = 160 * 1024 * 1024;
 
 /// Reserved host RAM for Qwen4 PLE/Engram pinned table (`19.1 GiB` exact integer math).
 pub const PLE_RAM_RESERVE_BYTES: u64 = (191u64 * GIB) / 10;
@@ -31,6 +34,27 @@ pub const OS_RAM_RESERVE_MIN_BYTES: u64 = 8 * GIB;
 
 /// Upper bound of OS host RAM protection reserve (`16 GiB`).
 pub const OS_RAM_RESERVE_MAX_BYTES: u64 = 16 * GIB;
+
+/// Return model-architecture-aware PLE/Engram host RAM reserve (`19.1 GiB` on Qwen4, `0` on Qwen3.8/Muse).
+#[inline]
+pub fn ple_ram_reserve_bytes_for_arch(arch: ModelArch) -> u64 {
+    match arch {
+        ModelArch::Qwen4Moe35BA3B => PLE_RAM_RESERVE_BYTES,
+        ModelArch::Qwen38Dense27B | ModelArch::MuseGlimmer15_30B => 0,
+    }
+}
+
+/// Compute safe dynamic `HostStateSlab` chunk cap for `slot_bytes`: keeps `128 MiB` for normal slots
+/// and smoothly scales to `>= 160 MiB` (rounded up to power of two, e.g. `256 MiB`) for `TP=1` Qwen3.8.
+#[inline]
+pub fn recommended_host_state_chunk_cap_bytes(slot_bytes: usize) -> usize {
+    if slot_bytes <= HOST_STATE_SLAB_MAX_CHUNK_BYTES {
+        HOST_STATE_SLAB_MAX_CHUNK_BYTES
+    } else {
+        let floor = slot_bytes.max(HOST_STATE_SLAB_LARGE_SLOT_MIN_CHUNK_BYTES);
+        floor.checked_next_power_of_two().unwrap_or(floor)
+    }
+}
 
 /// Compute OS host RAM protection reserve: `clamp(total_ram / 4, 8 GiB, 16 GiB)`.
 #[inline]
@@ -54,6 +78,23 @@ pub fn compute_host_state_budget_bytes(total_ram_bytes: u64, ple_reserve_bytes: 
 #[inline]
 pub fn default_host_state_budget_bytes(total_ram_bytes: u64) -> u64 {
     compute_host_state_budget_bytes(total_ram_bytes, PLE_RAM_RESERVE_BYTES)
+}
+
+/// Architecture-aware per-island safe L2 `HostStateSlab` budget across `dp` islands:
+/// reserves `19.1 GiB` PLE RAM ONLY for Qwen4 (`0 B` for Qwen3.8 / Muse).
+#[inline]
+pub fn compute_host_state_budget_bytes_for_arch(
+    arch: ModelArch,
+    total_ram_bytes: u64,
+    cpu_kv_offload_bytes: u64,
+    dp: u32,
+) -> u64 {
+    compute_host_state_budget_bytes_for_dp(
+        total_ram_bytes,
+        ple_ram_reserve_bytes_for_arch(arch),
+        cpu_kv_offload_bytes,
+        dp,
+    )
 }
 
 /// Compute per-island safe L2 `HostStateSlab` RAM budget across `dp` islands after subtracting
@@ -141,6 +182,7 @@ pub struct HostStateSlab {
     max_slots: usize,
     max_chunk_bytes: usize,
     slots_per_chunk: usize,
+    metadata_only: bool,
     chunks: Vec<Option<PinnedBuffer>>,
     next_unallocated_chunk: usize,
     free_slots: VecDeque<usize>,
@@ -182,8 +224,7 @@ impl HostStateSlab {
                 "HostStateSlab max_slots must be > 0".to_string(),
             ));
         }
-        let min_needed = slot_bytes.checked_next_power_of_two().unwrap_or(slot_bytes);
-        let effective_max_chunk = HOST_STATE_SLAB_MAX_CHUNK_BYTES.max(min_needed);
+        let effective_max_chunk = recommended_host_state_chunk_cap_bytes(slot_bytes);
         let chunk_cap = max_chunk_bytes.clamp(1, effective_max_chunk);
         if slot_bytes > chunk_cap {
             return Err(Sm75Error::InvalidConfig(format!(
@@ -201,6 +242,7 @@ impl HostStateSlab {
             max_slots,
             max_chunk_bytes: chunk_cap,
             slots_per_chunk,
+            metadata_only: false,
             chunks,
             next_unallocated_chunk: 0,
             free_slots: VecDeque::new(),
@@ -210,12 +252,69 @@ impl HostStateSlab {
         })
     }
 
-    /// Construct a lazy-pinned `HostStateSlab` with default `128 MiB` chunk cap (auto-scaled to
-    /// `slot_bytes.next_power_of_two()` for large slots such as Qwen3.8 TP=1 `144 MiB`).
+    /// Construct a zero-allocation metadata-only index slab (`0 B` pinned host RAM EVER!).
+    /// Eliminates the Ghost `PremixStateTierManager::HostStateSlab` double-allocation leak
+    /// (`1–10.3 GiB`) when real bytes live in `L2HostSlabPool::ClassC` or worker `CheckpointBank`.
+    pub fn new_metadata_only(slot_bytes: usize, max_slots: usize) -> Result<Self> {
+        if slot_bytes == 0 {
+            return Err(Sm75Error::InvalidConfig(
+                "HostStateSlab metadata_only slot_bytes must be > 0".to_string(),
+            ));
+        }
+        if max_slots == 0 {
+            return Err(Sm75Error::InvalidConfig(
+                "HostStateSlab metadata_only max_slots must be > 0".to_string(),
+            ));
+        }
+        let rt = CudaRuntime::new_mock(1, sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES);
+        Ok(Self {
+            runtime: rt,
+            slot_bytes,
+            max_slots,
+            max_chunk_bytes: recommended_host_state_chunk_cap_bytes(slot_bytes),
+            slots_per_chunk: max_slots,
+            metadata_only: true,
+            chunks: Vec::new(),
+            next_unallocated_chunk: 0,
+            free_slots: (0..max_slots).collect(),
+            in_use: vec![false; max_slots],
+            used_slots: 0,
+            allocated_pinned_bytes: 0,
+        })
+    }
+
+    #[inline]
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
+    /// Construct a lazy-pinned `HostStateSlab` with dynamic chunk cap (`128 MiB` default,
+    /// scaling safely to `>= 160 MiB` power-of-two cap for large `TP=1` Qwen3.8 slots).
     pub fn new(runtime: &Arc<CudaRuntime>, slot_bytes: usize, max_slots: usize) -> Result<Self> {
-        let min_needed = slot_bytes.checked_next_power_of_two().unwrap_or(slot_bytes);
-        let chunk_cap = HOST_STATE_SLAB_MAX_CHUNK_BYTES.max(min_needed);
+        let chunk_cap = recommended_host_state_chunk_cap_bytes(slot_bytes);
         Self::new_with_chunk_limit(runtime, slot_bytes, max_slots, chunk_cap)
+    }
+
+    /// Architecture-aware RAM-budget constructor reserving PLE RAM only for Qwen4 (`0 B` on Qwen3.8/Muse).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_ram_budget_for_arch(
+        runtime: &Arc<CudaRuntime>,
+        arch: ModelArch,
+        slot_bytes: usize,
+        total_ram_bytes: u64,
+        cpu_kv_offload_bytes: u64,
+        dp: u32,
+        max_slots_cap: Option<usize>,
+    ) -> Result<Self> {
+        Self::with_ram_budget_for_dp(
+            runtime,
+            slot_bytes,
+            total_ram_bytes,
+            ple_ram_reserve_bytes_for_arch(arch),
+            cpu_kv_offload_bytes,
+            dp,
+            max_slots_cap,
+        )
     }
 
     /// Construct a lazy-pinned `HostStateSlab` strictly bounded by `safe_ram / 6` after reserving
@@ -353,7 +452,7 @@ impl HostStateSlab {
     }
 
     fn ensure_next_chunk(&mut self) -> Result<bool> {
-        if self.next_unallocated_chunk >= self.chunks.len() {
+        if self.metadata_only || self.next_unallocated_chunk >= self.chunks.len() {
             return Ok(false);
         }
         let chunk_idx = self.next_unallocated_chunk;
@@ -408,6 +507,9 @@ impl HostStateSlab {
 
     /// Return the pinned host address of an allocated slot for direct CUDA DMA.
     pub fn slot_host_ptr_addr(&self, slot_idx: usize) -> Option<usize> {
+        if self.metadata_only {
+            return None;
+        }
         let (chunk_idx, byte_off) = self.slot_location(slot_idx).ok()?;
         let buf = self.chunks.get(chunk_idx)?.as_ref()?;
         if byte_off + self.slot_bytes > buf.len() {
@@ -635,13 +737,18 @@ fn make_l2_evict_key(entry: &StateTierEntry) -> L2EvictKey {
     }
 }
 
+/// Zero-allocation metadata-only state tier index alias (`0 B` ghost pinned RAM!).
+pub type StateTierIndex = PremixStateTierManager;
+
 /// Premix L2 State Tier Manager coordinating `L1Resident <-> L1HotMirrored <-> L2HostOnly`
-/// transitions over a chunked lazy-pinned `HostStateSlab` and exporting `sm75_core::L2StateMetrics`.
+/// transitions over a chunked lazy-pinned `HostStateSlab` (or zero-allocation `metadata_only`
+/// [`StateTierIndex`] when backed by `L2HostSlabPool::ClassC`) and exporting `L2StateMetrics`.
 #[derive(Debug)]
 pub struct PremixStateTierManager {
     slab: HostStateSlab,
     entries: AHashMap<BlockHash, StateTierEntry>,
     l2_evict_order: BTreeSet<L2EvictKey>,
+    pinned_hashes: AHashMap<BlockHash, u32>,
     tick: u64,
     demotes: u64,
     zero_copy_demotes: u64,
@@ -656,6 +763,7 @@ impl PremixStateTierManager {
             slab,
             entries: AHashMap::new(),
             l2_evict_order: BTreeSet::new(),
+            pinned_hashes: AHashMap::new(),
             tick: 0,
             demotes: 0,
             zero_copy_demotes: 0,
@@ -663,6 +771,80 @@ impl PremixStateTierManager {
             hits: 0,
             evictions: 0,
         }
+    }
+
+    /// Construct a zero-allocation metadata-only [`StateTierIndex`] (`0 B` pinned host RAM!).
+    /// Eliminates the `1–10.3 GiB` ghost `HostStateSlab` pinned allocation leak on Qwen4/Qwen3.8.
+    pub fn new_metadata_only(slot_bytes: usize, max_slots: usize) -> Result<Self> {
+        let slab = HostStateSlab::new_metadata_only(slot_bytes, max_slots)?;
+        Ok(Self::new(slab))
+    }
+
+    /// Returns `true` if `block_hash` is currently pinned against L2 eviction.
+    #[inline]
+    pub fn is_pinned(&self, block_hash: BlockHash) -> bool {
+        self.pinned_hashes.get(&block_hash).is_some_and(|&c| c > 0)
+    }
+
+    /// Pin an L2 state entry so concurrent eviction cannot reclaim it while restore/P2P is in flight.
+    pub fn pin_l2_entry(&mut self, block_hash: BlockHash) -> bool {
+        let Some(entry) = self.entries.get(&block_hash) else {
+            return false;
+        };
+        if entry.l2_slot.is_none() {
+            return false;
+        }
+        let cnt = self.pinned_hashes.entry(block_hash).or_insert(0);
+        if *cnt == 0 {
+            self.l2_evict_order.remove(&make_l2_evict_key(entry));
+        }
+        *cnt = cnt.saturating_add(1);
+        true
+    }
+
+    /// Unpin a previously pinned L2 state entry, returning it to `l2_evict_order` when count hits 0.
+    pub fn unpin_l2_entry(&mut self, block_hash: BlockHash) {
+        let remove = if let Some(cnt) = self.pinned_hashes.get_mut(&block_hash) {
+            *cnt = cnt.saturating_sub(1);
+            *cnt == 0
+        } else {
+            false
+        };
+        if remove {
+            self.pinned_hashes.remove(&block_hash);
+            if let Some(entry) = self.entries.get(&block_hash) {
+                if entry.l2_slot.is_some() {
+                    self.l2_evict_order.insert(make_l2_evict_key(entry));
+                }
+            }
+        }
+    }
+
+    /// Fail-closed cancellation (PR #57): release an uncommitted L2 reservation cleanly on DMA failure.
+    pub fn cancel_reserved_slot(&mut self, block_hash: BlockHash) -> bool {
+        let can_cancel = self
+            .entries
+            .get(&block_hash)
+            .is_some_and(|e| e.l2_slot.is_some() && !e.l2_data_ready);
+        if !can_cancel {
+            return false;
+        }
+        self.pinned_hashes.remove(&block_hash);
+        if let Some(entry) = self.entries.get_mut(&block_hash) {
+            self.l2_evict_order.remove(&make_l2_evict_key(entry));
+            if let Some(l2_slot) = entry.l2_slot.take() {
+                self.slab.free_slot(l2_slot);
+            }
+            entry.mirrored_in_l1 = false;
+            entry.l2_data_ready = false;
+            if entry.l1_slot.is_some() {
+                entry.tier = StateBackingTier::L1Resident;
+            } else {
+                self.entries.remove(&block_hash);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn from_ram_budget(
@@ -698,6 +880,29 @@ impl PremixStateTierManager {
             slot_bytes,
             total_ram_bytes,
             ple_reserve_bytes,
+            cpu_kv_offload_bytes,
+            dp,
+            max_slots_cap,
+        )?;
+        Ok(Self::new(slab))
+    }
+
+    /// Architecture-aware constructor reserving PLE RAM only for Qwen4 (`0 B` on Qwen3.8 / Muse).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_ram_budget_for_arch(
+        runtime: &Arc<CudaRuntime>,
+        arch: ModelArch,
+        slot_bytes: usize,
+        total_ram_bytes: u64,
+        cpu_kv_offload_bytes: u64,
+        dp: u32,
+        max_slots_cap: Option<usize>,
+    ) -> Result<Self> {
+        let slab = HostStateSlab::with_ram_budget_for_arch(
+            runtime,
+            arch,
+            slot_bytes,
+            total_ram_bytes,
             cpu_kv_offload_bytes,
             dp,
             max_slots_cap,
@@ -795,7 +1000,9 @@ impl PremixStateTierManager {
             if entry.l2_slot.is_some() {
                 entry.tier = StateBackingTier::L1HotMirrored;
                 entry.mirrored_in_l1 = true;
-                self.l2_evict_order.insert(make_l2_evict_key(entry));
+                if !self.pinned_hashes.contains_key(&block_hash) {
+                    self.l2_evict_order.insert(make_l2_evict_key(entry));
+                }
             } else {
                 entry.tier = StateBackingTier::L1Resident;
                 entry.mirrored_in_l1 = false;
@@ -929,7 +1136,9 @@ impl PremixStateTierManager {
                     if !allow_zero_copy {
                         entry.l2_data_ready = false;
                     }
-                    self.l2_evict_order.insert(make_l2_evict_key(entry));
+                    if !self.pinned_hashes.contains_key(&block_hash) {
+                        self.l2_evict_order.insert(make_l2_evict_key(entry));
+                    }
                 }
                 self.demotes += 1;
                 if allow_zero_copy {
@@ -961,7 +1170,9 @@ impl PremixStateTierManager {
             entry.l2_slot = Some(l2_slot);
             entry.last_access_tick = now;
             entry.l2_data_ready = false;
-            self.l2_evict_order.insert(make_l2_evict_key(entry));
+            if !self.pinned_hashes.contains_key(&block_hash) {
+                self.l2_evict_order.insert(make_l2_evict_key(entry));
+            }
         }
         self.demotes += 1;
         Ok(Some(DemoteL1Result {
@@ -1038,7 +1249,7 @@ impl PremixStateTierManager {
                 entry.turn_epoch = turn_epoch;
                 entry.is_periodic = is_periodic;
                 entry.is_fork = is_fork;
-                if entry.l2_slot.is_some() {
+                if entry.l2_slot.is_some() && !self.pinned_hashes.contains_key(&block_hash) {
                     self.l2_evict_order.insert(make_l2_evict_key(entry));
                 }
             }
@@ -1113,7 +1324,7 @@ impl PremixStateTierManager {
                     }
                     entry.access_count = entry.access_count.saturating_add(1);
                     entry.last_access_tick = now;
-                    if entry.l2_slot.is_some() {
+                    if entry.l2_slot.is_some() && !self.pinned_hashes.contains_key(&block_hash) {
                         self.l2_evict_order.insert(make_l2_evict_key(entry));
                     }
                     self.hits += 1;
@@ -1127,7 +1338,9 @@ impl PremixStateTierManager {
                     entry.l1_slot = Some(new_l1_slot);
                     entry.access_count = entry.access_count.saturating_add(1);
                     entry.last_access_tick = now;
-                    self.l2_evict_order.insert(make_l2_evict_key(entry));
+                    if !self.pinned_hashes.contains_key(&block_hash) {
+                        self.l2_evict_order.insert(make_l2_evict_key(entry));
+                    }
                     (l2_slot, entry.payload_bytes, true)
                 }
             }
@@ -1160,7 +1373,7 @@ impl PremixStateTierManager {
         }
         entry.access_count = entry.access_count.saturating_add(1);
         entry.last_access_tick = now;
-        if entry.l2_slot.is_some() {
+        if entry.l2_slot.is_some() && !self.pinned_hashes.contains_key(&block_hash) {
             self.l2_evict_order.insert(make_l2_evict_key(entry));
         }
         self.hits += 1;
@@ -1169,6 +1382,7 @@ impl PremixStateTierManager {
 
     /// Completely remove `block_hash` and free its L2 slab slot (if any).
     pub fn remove_entry(&mut self, block_hash: BlockHash) -> Option<StateTierEntry> {
+        self.pinned_hashes.remove(&block_hash);
         let removed = self.entries.remove(&block_hash)?;
         if removed.l2_slot.is_some() {
             self.l2_evict_order.remove(&make_l2_evict_key(&removed));
@@ -1370,5 +1584,58 @@ mod tests {
         let s0 = slab.alloc_slot().unwrap().unwrap();
         assert_eq!(s0, 0);
         assert_eq!(slab.allocated_pinned_bytes(), slot_144mib);
+
+        // TP=1 Qwen3.8 >= 160 MiB slot + zero PLE reserve for non-Qwen4 architectures.
+        let slot_160mib = 160 * 1024 * 1024;
+        assert!(recommended_host_state_chunk_cap_bytes(slot_160mib) >= slot_160mib);
+        let mut slab_160 = HostStateSlab::new(&rt, slot_160mib, 2).unwrap();
+        assert_eq!(slab_160.alloc_slot().unwrap(), Some(0));
+        assert_eq!(ple_ram_reserve_bytes_for_arch(ModelArch::Qwen4Moe35BA3B), PLE_RAM_RESERVE_BYTES);
+        assert_eq!(ple_ram_reserve_bytes_for_arch(ModelArch::Qwen38Dense27B), 0);
+        assert_eq!(ple_ram_reserve_bytes_for_arch(ModelArch::MuseGlimmer15_30B), 0);
+        assert!(
+            compute_host_state_budget_bytes_for_arch(ModelArch::Qwen38Dense27B, total_ram, cpu_offload, 1)
+                > compute_host_state_budget_bytes_for_arch(ModelArch::Qwen4Moe35BA3B, total_ram, cpu_offload, 1)
+        );
+    }
+
+    #[test]
+    fn metadata_only_state_tier_uses_zero_pinned_ram_and_respects_pin_and_cancel() {
+        let mut idx = StateTierIndex::new_metadata_only(16 * 1024 * 1024, 3).unwrap();
+        assert!(idx.slab().is_metadata_only());
+        assert_eq!(idx.slab().allocated_pinned_bytes(), 0);
+
+        idx.register_l1_resident(10, 0, 32, 16 * 1024 * 1024, 1.0, 1, false, false);
+        idx.register_l1_resident(20, 1, 64, 16 * 1024 * 1024, 50.0, 1, false, false);
+        let _ = idx.demote_from_l1(10).unwrap().unwrap();
+        let _ = idx.demote_from_l1(20).unwrap().unwrap();
+        assert!(idx.commit_l2_write(10, 1024));
+        assert!(idx.commit_l2_write(20, 1024));
+        // Metadata-only index NEVER pins host RAM!
+        assert_eq!(idx.slab().allocated_pinned_bytes(), 0);
+        assert_eq!(idx.l2_used_slots(), 2);
+
+        // Pin lower-cost hash 10; even after record_hit, eviction MUST pick hash 20!
+        assert!(idx.pin_l2_entry(10));
+        assert!(idx.is_pinned(10));
+        assert!(idx.record_hit(10));
+        let ev = idx.evict_one_l2().unwrap();
+        assert_eq!(ev.block_hash, 20);
+        assert!(idx.is_in_l2(10));
+
+        // Unpin hash 10 -> becomes evictable again.
+        idx.unpin_l2_entry(10);
+        assert!(!idx.is_pinned(10));
+        // Committed hash 10 refuses cancel_reserved_slot.
+        assert!(!idx.cancel_reserved_slot(10));
+
+        // Uncommitted reservation hash 30 cancels cleanly and frees slot.
+        idx.register_l1_resident(30, 2, 96, 16 * 1024 * 1024, 5.0, 1, false, false);
+        let _ = idx.demote_from_l1(30).unwrap().unwrap();
+        assert!(!idx.is_l2_ready(30));
+        assert_eq!(idx.l2_used_slots(), 2);
+        assert!(idx.cancel_reserved_slot(30));
+        assert!(!idx.is_in_l2(30));
+        assert_eq!(idx.l2_used_slots(), 1);
     }
 }

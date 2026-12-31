@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure C-ABI SM75 (Turing / Tesla T10) 2-CTA/SM Fused WY Prefill for Gated DeltaNet (GDN)
-// (Contract C-201.2):
-//   1. sm75_gdn_wy_prep_ap_2cta_sm75     (2-phase KD=64 GQA-shared Q/K + exact in-place FP32
-//                                         T=(I+A)^{-1}, SMEM = 21,776 B <= 28 KiB, 2 CTAs/SM)
-//   2. sm75_gdn_wy_recurrent_o_2cta_sm75 (2-phase KD=64, BV=16, exact FP32 register recurrent
-//                                         state S[128,16], SMEM = 21,760 B <= 28 KiB, 2 CTAs/SM,
-//                                         grid=(num_seqs*H, ceil(V/16))=96 CTAs on TP4 -> 0 idle SMs)
+// (Contract C-201.2 / P1-6):
+//   1. sm75_gdn_wy_prep_ap_2cta_sm75     (double-buffered 4-phase BK=32 GQA-shared sK32[2]/sQ32[2]
+//                                         + exact in-place FP32 T=(I+A)^{-1}, SMEM = 21,776 B <= 28 KiB,
+//                                         2 CTAs/SM @ Carveout=100)
+//   2. sm75_gdn_wy_recurrent_o_2cta_sm75 (SMEM-resident full K[64][128] eliminating duplicate Phase-3
+//                                         HBM K reload, double-buffered sQ64[2]/P and sAb[2], XOR-swizzled
+//                                         sS/sV/sVn, exact FP32 register recurrent state S[128,16],
+//                                         SMEM = 26,880 B <= 28 KiB, 2 CTAs/SM @ Carveout=100,
+//                                         compatible with both Qwen4 GATE_SILU=false & Qwen3.8 GATE_SILU=true)
 //
 // Mathematical equivalence with rt/csrc/kernels/gdn_wy_sm75.cu & gdn_chunk.cu (BT=64, D=128):
 //   A_{r,c}     = beta_r * (k_r . k_c) * exp(g_r - g_c)      (r > c, strict lower)
@@ -24,6 +27,7 @@
 
 #include "sm75_aot.h"
 
+#include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -35,14 +39,12 @@ namespace {
 constexpr int kBT = 64;
 constexpr int kKD = 128;
 constexpr int kKDHalf = 64;
+constexpr int kKDChunk32 = 32;
 constexpr int kBV = 16;
-constexpr int kPadK64 = kKDHalf + 8;   // 72 halves (144 B = 36 banks): conflict-free ldmatrix
-constexpr int kPadV16 = kBV + 8;       // 24 halves ( 48 B = 12 banks): conflict-free ldmatrix
-constexpr int kLdaAP = kBT + 8;        // 72 halves (144 B = 36 banks): conflict-free ldmatrix
 constexpr int kLdaF32 = kBT + 4;       // 68 floats (272 B): 16B aligned float4 + conflict-free
 constexpr int kLdaX16 = 20;            // 20 floats ( 80 B): 16B aligned float4 + conflict-free
 
-uint8_t g_gdn2cta_carveout_set[64] = {};
+std::atomic<uint8_t> g_gdn2cta_carveout_set[64] = {};
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -96,36 +98,56 @@ __device__ __forceinline__ void mma1688_f16(
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
-// Cooperatively load [kBT][64] FP16 half-slice from global (row stride ld) into shared [kBT][72].
-__device__ __forceinline__ void load_kd64_tile(
-    half* s, const half* __restrict__ g, int64_t ld, int nvalid, int tid) {
-    constexpr int kChunks = kKDHalf / 8;  // 8 x uint4 per row (512 total -> 2 per thread)
+__device__ __forceinline__ int swiz_k128(int r, int c8) {
+    return (c8 & 8) | ((c8 & 7) ^ (r & 7));
+}
+
+__device__ __forceinline__ int swiz_k64(int r, int c8) {
+    return c8 ^ (r & 7);
+}
+
+__device__ __forceinline__ int swiz_k32(int r, int c8) {
+    return c8 ^ ((r >> 1) & 3);
+}
+
+__device__ __forceinline__ int swiz_16(int r, int c8) {
+    return c8 ^ ((r >> 2) & 1);
+}
+
+// Cooperatively load full [kBT][128] FP16 K tile into XOR-swizzled shared [64][128] (1 HBM pass!).
+__device__ __forceinline__ void load_kd128_swiz_tile(
+    half (*s)[kKD], const half* __restrict__ g, int64_t ld, int nvalid, int tid) {
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-    for (int idx = tid; idx < kBT * kChunks; idx += 256) {
-        const int r = idx >> 3;
-        const int c = (idx & 7) << 3;
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (r < nvalid) {
-            v = *reinterpret_cast<const uint4*>(g + static_cast<int64_t>(r) * ld + c);
-        }
-        *reinterpret_cast<uint4*>(s + r * kPadK64 + c) = v;
+    for (int step = 0; step < 4; ++step) {
+        const int idx = tid + step * 256;
+        const int r = idx >> 4;    // 0..63
+        const int c8 = idx & 15;   // 0..15
+        const int sc8 = swiz_k128(r, c8);
+        const uint4 v =
+            (r < nvalid) ? __ldg(reinterpret_cast<const uint4*>(g + static_cast<int64_t>(r) * ld + (c8 << 3)))
+                         : zero4;
+        *reinterpret_cast<uint4*>(&s[r][sc8 << 3]) = v;
     }
 }
 
-// Cooperatively load [kBT][kBT] FP16 tile from head-major [H, T, 64] into shared [kBT][72].
-__device__ __forceinline__ void load_ap64_tile(
-    half* s, const half* __restrict__ g, int nvalid, int tid) {
-    constexpr int kChunks = kBT / 8;  // 8 x uint4 per row
-#pragma unroll
-    for (int idx = tid; idx < kBT * kChunks; idx += 256) {
-        const int r = idx >> 3;
-        const int c = (idx & 7) << 3;
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (r < nvalid) {
-            v = *reinterpret_cast<const uint4*>(g + static_cast<int64_t>(r) * kBT + c);
-        }
-        *reinterpret_cast<uint4*>(s + r * kLdaAP + c) = v;
-    }
+// Fetch [kBT][64] FP16 slice (2 uint4 per thread) into registers for double-buffered staging.
+__device__ __forceinline__ void fetch_kd64_pair(
+    const half* __restrict__ g, int64_t ld, int nvalid,
+    int r0, int r1, int c8, uint4& v0, uint4& v1) {
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    v0 = (r0 < nvalid)
+             ? __ldg(reinterpret_cast<const uint4*>(g + static_cast<int64_t>(r0) * ld + (c8 << 3)))
+             : zero4;
+    v1 = (r1 < nvalid)
+             ? __ldg(reinterpret_cast<const uint4*>(g + static_cast<int64_t>(r1) * ld + (c8 << 3)))
+             : zero4;
+}
+
+__device__ __forceinline__ void store_kd64_swiz_pair(
+    half (*s)[kKDHalf], int r0, int r1, int sc8, uint4 v0, uint4 v1) {
+    *reinterpret_cast<uint4*>(&s[r0][sc8 << 3]) = v0;
+    *reinterpret_cast<uint4*>(&s[r1][sc8 << 3]) = v1;
 }
 
 // =========================================================================
@@ -134,7 +156,7 @@ __device__ __forceinline__ void load_ap64_tile(
 //
 // Exact Shared Memory Accounting (strictly <= 28 KiB):
 //   s_main union (21,248 B):
-//     - Phase A: sK64[64][72] (9,216 B) + sQ64[64][72] (9,216 B) = 18,432 B
+//     - Phase A: sK32[2][64][32] (8,192 B) + sQ32[2][64][32] (8,192 B) = 16,384 B (double-buffered!)
 //     - Phase B: sP_stage[64][64] (8,192 B)
 //     - Phase C: sT[64][68] FP32 (17,408 B, lower=T, upper=A) + sX[3][16][20] FP32 (3,840 B) = 21,248 B
 //   sG[64]    FP32 =   256 B
@@ -146,9 +168,9 @@ constexpr size_t kPrep2CtaMainBytes =
     static_cast<size_t>(kBT) * kLdaF32 * sizeof(float) +
     3u * 16u * kLdaX16 * sizeof(float);  // 17,408 + 3,840 = 21,248 B
 constexpr size_t kPrep2CtaPhaseABytes =
-    2u * static_cast<size_t>(kBT) * kPadK64 * sizeof(half);  // 18,432 B
+    4u * static_cast<size_t>(kBT) * kKDChunk32 * sizeof(half);  // 16,384 B
 static_assert(kPrep2CtaPhaseABytes <= kPrep2CtaMainBytes,
-              "Phase A sK64+sQ64 must fit inside s_main");
+              "Phase A double-buffered sK32+sQ32 must fit inside s_main");
 constexpr size_t kPrep2CtaSmemBytes =
     kPrep2CtaMainBytes + 2u * kBT * sizeof(float) + 16u;  // 21,776 B
 static_assert(kPrep2CtaSmemBytes == 21776 && kPrep2CtaSmemBytes <= 28 * 1024,
@@ -172,8 +194,8 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
     int32_t Hg) {
     __shared__ __align__(16) union {
         struct {
-            half sK64[kBT][kPadK64];
-            half sQ64[kBT][kPadK64];
+            half sK32[2][kBT][kKDChunk32];
+            half sQ32[2][kBT][kKDChunk32];
         } qk;
         half sP_stage[kBT][kBT];
         struct {
@@ -260,7 +282,7 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
     const half* k_base = k + (tok0 * Hg + hk) * kKD;
     const half* q_base = q + (tok0 * Hg + hk) * kKD;
 
-    // Step 1: 2-phase KD=64 GQA-shared load of K & Q -> compute BOTH Q@K^T and K@K^T in 1 HBM pass.
+    // Step 1: Double-buffered 4-phase BK=32 GQA-shared load of K & Q -> compute Q@K^T and K@K^T.
     float acc_qk[4][4];
     float acc_kk[4][4];
 #pragma unroll
@@ -272,25 +294,49 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
         }
     }
 
+    const int ld_r = tid >> 2;   // 0..63
+    const int ld_c8 = tid & 3;   // 0..3
+    const int ld_sc8 = swiz_k32(ld_r, ld_c8);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const half* k_ld_ptr = (ld_r < nval) ? (k_base + static_cast<int64_t>(ld_r) * qk_ld + (ld_c8 << 3)) : nullptr;
+    const half* q_ld_ptr = (ld_r < nval) ? (q_base + static_cast<int64_t>(ld_r) * qk_ld + (ld_c8 << 3)) : nullptr;
+
+    // Prologue: load phase 0 (d=0..31) into buffer 0.
+    *reinterpret_cast<uint4*>(&smem.qk.sK32[0][ld_r][ld_sc8 << 3]) =
+        k_ld_ptr ? __ldg(reinterpret_cast<const uint4*>(k_ld_ptr)) : zero4;
+    *reinterpret_cast<uint4*>(&smem.qk.sQ32[0][ld_r][ld_sc8 << 3]) =
+        q_ld_ptr ? __ldg(reinterpret_cast<const uint4*>(q_ld_ptr)) : zero4;
+    __syncthreads();
+
+    int qk_stg = 0;
 #pragma unroll
-    for (int kd_half = 0; kd_half < 2; ++kd_half) {
-        const int k_off = kd_half * kKDHalf;
-        load_kd64_tile(&smem.qk.sK64[0][0], k_base + k_off, qk_ld, nval, tid);
-        load_kd64_tile(&smem.qk.sQ64[0][0], q_base + k_off, qk_ld, nval, tid);
-        __syncthreads();
+    for (int p = 0; p < 4; ++p) {
+        const bool has_next = (p < 3);
+        const int nxt = qk_stg ^ 1;
+        uint4 pk = zero4, pq = zero4;
+        if (has_next) {
+            const int next_d = (p + 1) * kKDChunk32;
+            if (k_ld_ptr != nullptr) {
+                pk = __ldg(reinterpret_cast<const uint4*>(k_ld_ptr + next_d));
+                pq = __ldg(reinterpret_cast<const uint4*>(q_ld_ptr + next_d));
+            }
+        }
 
         if (nh * 32 <= mrow + 15) {
 #pragma unroll
-            for (int ks = 0; ks < kKDHalf; ks += 16) {
+            for (int ks = 0; ks < 2; ++ks) {
                 uint32_t a0, a1, a2, a3;
                 uint32_t b[2][4];
 #pragma unroll
                 for (int np = 0; np < 2; ++np) {
+                    const int rb = nh * 32 + np * 16 + (j >> 1) * 8 + i;
+                    const int cb = swiz_k32(rb, ks * 2 + (j & 1));
                     ldsm_x4(b[np][0], b[np][1], b[np][2], b[np][3],
-                            &smem.qk.sK64[nh * 32 + np * 16 + (j >> 1) * 8 + i][ks + (j & 1) * 8]);
+                            &smem.qk.sK32[qk_stg][rb][cb << 3]);
                 }
-                ldsm_x4(a0, a1, a2, a3,
-                        &smem.qk.sQ64[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
+                const int ra = mrow + i + (j & 1) * 8;
+                const int ca = swiz_k32(ra, ks * 2 + (j >> 1));
+                ldsm_x4(a0, a1, a2, a3, &smem.qk.sQ32[qk_stg][ra][ca << 3]);
 #pragma unroll
                 for (int np = 0; np < 2; ++np) {
                     mma1688_f16(acc_qk[np * 2 + 0], a0, a1, b[np][0]);
@@ -298,8 +344,7 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
                     mma1688_f16(acc_qk[np * 2 + 0], a2, a3, b[np][1]);
                     mma1688_f16(acc_qk[np * 2 + 1], a2, a3, b[np][3]);
                 }
-                ldsm_x4(a0, a1, a2, a3,
-                        &smem.qk.sK64[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
+                ldsm_x4(a0, a1, a2, a3, &smem.qk.sK32[qk_stg][ra][ca << 3]);
 #pragma unroll
                 for (int np = 0; np < 2; ++np) {
                     mma1688_f16(acc_kk[np * 2 + 0], a0, a1, b[np][0]);
@@ -309,8 +354,15 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
                 }
             }
         }
-        __syncthreads();
+
+        if (has_next) {
+            *reinterpret_cast<uint4*>(&smem.qk.sK32[nxt][ld_r][ld_sc8 << 3]) = pk;
+            *reinterpret_cast<uint4*>(&smem.qk.sQ32[nxt][ld_r][ld_sc8 << 3]) = pq;
+            __syncthreads();
+            qk_stg = nxt;
+        }
     }
+    __syncthreads();
 
     // Step 2: Emit causal gated P[hh, tok, 0..63] (+ optional fused BT=64 inclusive cumsum).
     for (int sub = 0; sub < group_size; ++sub) {
@@ -521,31 +573,31 @@ gdn_wy_prep_ap_2cta_sm75_kernel(
 
 // =========================================================================
 // Kernel 2: sm75_gdn_wy_recurrent_o_2cta_sm75
-// 2-phase KD=64, BV=16, Grid = (num_seqs * H, ceil(V / 16)), Block = 256 (8 warps).
-// __launch_bounds__(256, 2) -> 2 CTAs/SM = 50% warp occupancy!
-// On Qwen4 TP4 (H=12, V=128): grid=(12, 8) = 96 CTAs -> fills ALL 56 SMs with 0 idle SMs!
+// Resident K[64][128] (ZERO Phase-3 HBM K reload!), double-buffered sQ64[2]/P and sAb[2],
+// BV=16, Grid = (num_seqs * H, ceil(V / 16)), Block = 256 (8 warps).
+// __launch_bounds__(256, 2) -> 2 CTAs/SM = 50% warp occupancy @ Carveout=100!
 //
 // Exact FP32 Register State (NEVER downgraded to FP16 SMEM):
 //   8 warps arranged as 4x2 (wm = wp >> 1 in 0..3, wn = wp & 1 in 0..1):
 //     S0[4] FP32 = k in [16*wm, +16),      v in [v0 + 8*wn, +8)
 //     S1[4] FP32 = k in [64 + 16*wm, +16), v in [v0 + 8*wn, +8)
-//   All 8 warps participate at 100% utilization in EVERY phase (1, 2, 3a, 3b, 4a, 4b)!
 //
-// Exact Shared Memory Accounting (strictly <= 28 KiB):
-//   sBuf[64][72]  FP16 =  9,216 B  (K64 -> A_bar -> K64 -> Q64 -> P, disjoint lifetimes!)
-//   sS[128][24]   FP16 =  6,144 B  (FP16 TC staging of S_old across Phases 1 & 4)
-//   sV[64][24]    FP16 =  3,072 B  (raw V -> v_eff -> v_new_gated)
-//   sVn[64][24]   FP16 =  3,072 B  (ungated v_new for P @ v_new)
+// Exact Shared Memory Accounting (strictly <= 28 KiB, 0 bank conflicts via XOR swizzle):
+//   sKQ union     FP16 = 16,384 B  (Phases 0-3: full K[64][128]; Phase 4: double-buf sQ64[2][64][64] / P)
+//   sS[128][16]   FP16 =  4,096 B  (FP16 TC staging of S_old across Phases 1 & 4, swiz_16)
+//   sV[64][16]    FP16 =  2,048 B  (raw V -> v_eff -> v_new_gated, swiz_16)
+//   sAux union    FP16 =  4,096 B  (Phase 2: double-buf sAb[2][64][16]; Phases 2-4: sVn[64][16], swiz_16)
 //   sG[64]        FP32 =    256 B
-//   TOTAL              = 21,760 B = 21.25 KiB (strictly <= 28 KiB; 2 CTAs/SM = 42.50 KiB <= 48 KiB!)
+//   TOTAL              = 26,880 B = 26.25 KiB (strictly <= 28 KiB; 2 CTAs/SM = 52.50 KiB <= 64 KiB!)
 // =========================================================================
 constexpr size_t kRec2CtaSmemBytes =
-    static_cast<size_t>(kBT) * kPadK64 * sizeof(half) +
-    static_cast<size_t>(kKD) * kPadV16 * sizeof(half) +
-    2u * static_cast<size_t>(kBT) * kPadV16 * sizeof(half) +
-    static_cast<size_t>(kBT) * sizeof(float);  // 21,760 B
-static_assert(kRec2CtaSmemBytes == 21760 && kRec2CtaSmemBytes <= 28 * 1024,
-              "recurrent_o_2cta SMEM must be 21,760 B <= 28 KiB");
+    static_cast<size_t>(kBT) * kKD * sizeof(half) +
+    static_cast<size_t>(kKD) * kBV * sizeof(half) +
+    static_cast<size_t>(kBT) * kBV * sizeof(half) +
+    2u * static_cast<size_t>(kBT) * 16u * sizeof(half) +
+    static_cast<size_t>(kBT) * sizeof(float);  // 26,880 B
+static_assert(kRec2CtaSmemBytes == 26880 && kRec2CtaSmemBytes <= 28 * 1024,
+              "recurrent_o_2cta SMEM must be 26,880 B <= 28 KiB (2 CTAs/SM)");
 
 __global__ void __launch_bounds__(256, 2)
 gdn_wy_recurrent_o_2cta_sm75_kernel(
@@ -569,10 +621,16 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
     int32_t H,
     int32_t Hg,
     int32_t V) {
-    __shared__ __align__(16) half sBuf[kBT][kPadK64];
-    __shared__ __align__(16) half sS[kKD][kPadV16];
-    __shared__ __align__(16) half sV[kBT][kPadV16];
-    __shared__ __align__(16) half sVn[kBT][kPadV16];
+    __shared__ __align__(16) union {
+        half sK[kBT][kKD];
+        half sQ64[2][kBT][kKDHalf];
+    } sKQ;
+    __shared__ __align__(16) half sS[kKD][kBV];
+    __shared__ __align__(16) half sV[kBT][kBV];
+    __shared__ __align__(16) union {
+        half sAb[2][kBT][16];
+        half sVn[kBT][kBV];
+    } sAux;
     __shared__ __align__(16) float sG[kBT];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -641,6 +699,14 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
     const int64_t qk_ld = static_cast<int64_t>(Hg) * kKD;
     const int64_t vo_ld = static_cast<int64_t>(H) * V;
     const int mrow = wm * 16;
+    const int q64_r0 = tid >> 3;        // 0..31
+    const int q64_r1 = q64_r0 + 32;     // 32..63
+    const int q64_c8 = tid & 7;         // 0..7
+    const int q64_sc8 = swiz_k64(q64_r0, q64_c8);
+    const int ab_r = tid >> 1;          // 0..63 (for tid < 128)
+    const int ab_c8 = tid & 1;          // 0..1
+    const int ab_sc8 = swiz_16(ab_r, ab_c8);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
     for (int32_t it = 0; it < ntn; ++it) {
         const int32_t t0 = it * kBT;
@@ -648,6 +714,8 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
         const int64_t tok0 = static_cast<int64_t>(bos) + t0;
         const half* k_tok = k + (tok0 * Hg + hk) * kKD;
         const half* q_tok = q + (tok0 * Hg + hk) * kKD;
+        const half* ab_chunk = a_bar + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT;
+        const half* p_chunk = p_mat + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT;
 
         // Optional mid-sequence prefix-cache checkpoint export (before chunk it).
         if (it == i_ckpt) {
@@ -665,80 +733,98 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
             }
         }
 
-        // Phase 0: Stage S_old -> sS[128][24] FP16, load V -> sV, g -> sG, K[:, 0..63] -> sBuf.
+        // Phase 0: Stage S_old -> sS[128][16] (swiz_16), load V -> sV, g -> sG, and FULL K[64][128] -> sKQ.sK!
         {
             const int kk0 = wm * 16 + gq;
-            const int vloc = wn * 8 + tq * 2;
-            *reinterpret_cast<half2*>(&sS[kk0][vloc]) = __floats2half2_rn(S0[0], S0[1]);
-            *reinterpret_cast<half2*>(&sS[kk0 + 8][vloc]) = __floats2half2_rn(S0[2], S0[3]);
-            *reinterpret_cast<half2*>(&sS[kKDHalf + kk0][vloc]) = __floats2half2_rn(S1[0], S1[1]);
-            *reinterpret_cast<half2*>(&sS[kKDHalf + kk0 + 8][vloc]) = __floats2half2_rn(S1[2], S1[3]);
+            const int vloc_sw = (swiz_16(kk0, wn) << 3) + tq * 2;
+            *reinterpret_cast<half2*>(&sS[kk0][vloc_sw]) = __floats2half2_rn(S0[0], S0[1]);
+            *reinterpret_cast<half2*>(&sS[kk0 + 8][vloc_sw]) = __floats2half2_rn(S0[2], S0[3]);
+            *reinterpret_cast<half2*>(&sS[kKDHalf + kk0][vloc_sw]) = __floats2half2_rn(S1[0], S1[1]);
+            *reinterpret_cast<half2*>(&sS[kKDHalf + kk0 + 8][vloc_sw]) = __floats2half2_rn(S1[2], S1[3]);
         }
         if (tid < kBT * (kBV / 8)) {
-            const int r = tid >> 1;
-            const int c = (tid & 1) << 3;
-            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-            if (r < nval && (v0 + c) < V) {
-                raw = *reinterpret_cast<const uint4*>(
-                    v + ((tok0 + r) * H + hh) * static_cast<int64_t>(V) + v0 + c);
+            uint4 raw = zero4;
+            if (ab_r < nval && (v0 + (ab_c8 << 3)) < V) {
+                raw = __ldg(reinterpret_cast<const uint4*>(
+                    v + ((tok0 + ab_r) * H + hh) * static_cast<int64_t>(V) + v0 + (ab_c8 << 3)));
             }
-            *reinterpret_cast<uint4*>(&sV[r][c]) = raw;
+            *reinterpret_cast<uint4*>(&sV[ab_r][ab_sc8 << 3]) = raw;
         }
         if (tid < kBT) {
-            sG[tid] = (tid < nval) ? g_cumsum[(tok0 + tid) * static_cast<int64_t>(H) + hh] : 0.0f;
+            sG[tid] = (tid < nval) ? __ldg(g_cumsum + (tok0 + tid) * static_cast<int64_t>(H) + hh) : 0.0f;
         }
-        load_kd64_tile(&sBuf[0][0], k_tok, qk_ld, nval, tid);
+        load_kd128_swiz_tile(sKQ.sK, k_tok, qk_ld, nval, tid);
         __syncthreads();
 
-        // Phase 1: KS = K @ S_old in 2x KD=64 passes, then v_eff = V - exp(g) * KS -> sV.
+        // Phase 1: Full D=128 KS = K @ S_old directly from SMEM-resident sKQ.sK (0 intermediate barriers!).
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int ks = 0; ks < kKDHalf; ks += 16) {
+        for (int ks8 = 0; ks8 < 16; ks8 += 2) {
             uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sS[ks + (j & 1) * 8 + i][wn * 8]);
-            mma1688_f16(acc, a0, a1, b0);
-            mma1688_f16(acc, a2, a3, b1);
-        }
-        __syncthreads();
-
-        load_kd64_tile(&sBuf[0][0], k_tok + kKDHalf, qk_ld, nval, tid);
-        __syncthreads();
-#pragma unroll
-        for (int ks = 0; ks < kKDHalf; ks += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sS[kKDHalf + ks + (j & 1) * 8 + i][wn * 8]);
+            const int kr = mrow + i + (j & 1) * 8;
+            const int kc8 = swiz_k128(kr, ks8 + (j >> 1));
+            const int sr = (ks8 << 3) + (j & 1) * 8 + i;
+            ldsm_x4(a0, a1, a2, a3, &sKQ.sK[kr][kc8 << 3]);
+            ldsm_x2_t(b0, b1, &sS[sr][swiz_16(sr, wn) << 3]);
             mma1688_f16(acc, a0, a1, b0);
             mma1688_f16(acc, a2, a3, b1);
         }
 #pragma unroll
         for (int half_ = 0; half_ < 2; ++half_) {
             const int t = mrow + gq + half_ * 8;
-            const int vloc = wn * 8 + tq * 2;
+            const int v_orig = wn * 8 + tq * 2;
+            const int vloc_sw = (swiz_16(t, wn) << 3) + tq * 2;
             float x0 = 0.0f, x1 = 0.0f;
-            if (t < nval && (v0 + vloc) < V) {
-                const float2 vr = __half22float2(*reinterpret_cast<const half2*>(&sV[t][vloc]));
+            if (t < nval && (v0 + v_orig) < V) {
+                const float2 vr = __half22float2(*reinterpret_cast<const half2*>(&sV[t][vloc_sw]));
                 const float eg = ptx_exp_f32(sG[t]);
                 x0 = fmaf(-eg, acc[half_ * 2 + 0], vr.x);
                 x1 = fmaf(-eg, acc[half_ * 2 + 1], vr.y);
             }
-            *reinterpret_cast<half2*>(&sV[t][vloc]) = __floats2half2_rn(x0, x1);
+            *reinterpret_cast<half2*>(&sV[t][vloc_sw]) = __floats2half2_rn(x0, x1);
+        }
+        // Coalesce Phase 2 strip-0 A_bar prologue load into Phase 1's trailing barrier!
+        if (tid < 128) {
+            *reinterpret_cast<uint4*>(&sAux.sAb[0][ab_r][ab_sc8 << 3]) =
+                (ab_r < nval) ? __ldg(reinterpret_cast<const uint4*>(
+                                    ab_chunk + static_cast<int64_t>(ab_r) * kBT + (ab_c8 << 3)))
+                              : zero4;
         }
         __syncthreads();
 
-        // Phase 2: v_new = A_bar @ v_eff (lower triangular ks <= mrow), emit sVn & gated sV.
-        load_ap64_tile(
-            &sBuf[0][0], a_bar + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT, nval, tid);
-        __syncthreads();
-
+        // Phase 2: Double-buffered lower-triangular v_new = A_bar @ v_eff using sAux.sAb[2][64][16]
+        //          while sKQ.sK[64][128] stays 100% resident in SMEM!
         acc[0] = 0.0f; acc[1] = 0.0f; acc[2] = 0.0f; acc[3] = 0.0f;
-        for (int ks = 0; ks <= mrow; ks += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sV[ks + (j & 1) * 8 + i][wn * 8]);
-            mma1688_f16(acc, a0, a1, b0);
-            mma1688_f16(acc, a2, a3, b1);
+        int ab_stg = 0;
+#pragma unroll
+        for (int ks_idx = 0; ks_idx < 4; ++ks_idx) {
+            const int ks = ks_idx * 16;
+            const bool has_next = (ks_idx < 3);
+            const int nxt = ab_stg ^ 1;
+            uint4 pa = zero4;
+            if (has_next && tid < 128) {
+                const int next_ks = ks + 16;
+                if (ab_r < nval && ab_r >= next_ks) {
+                    pa = __ldg(reinterpret_cast<const uint4*>(
+                        ab_chunk + static_cast<int64_t>(ab_r) * kBT + next_ks + (ab_c8 << 3)));
+                }
+            }
+            if (ks <= mrow) {
+                uint32_t a0, a1, a2, a3, b0, b1;
+                const int ar = mrow + i + (j & 1) * 8;
+                const int vr = ks + (j & 1) * 8 + i;
+                ldsm_x4(a0, a1, a2, a3, &sAux.sAb[ab_stg][ar][swiz_16(ar, j >> 1) << 3]);
+                ldsm_x2_t(b0, b1, &sV[vr][swiz_16(vr, wn) << 3]);
+                mma1688_f16(acc, a0, a1, b0);
+                mma1688_f16(acc, a2, a3, b1);
+            }
+            if (has_next) {
+                if (tid < 128) {
+                    *reinterpret_cast<uint4*>(&sAux.sAb[nxt][ab_r][ab_sc8 << 3]) = pa;
+                }
+                __syncthreads();
+                ab_stg = nxt;
+            }
         }
         __syncthreads();
 
@@ -746,75 +832,82 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
 #pragma unroll
         for (int half_ = 0; half_ < 2; ++half_) {
             const int t = mrow + gq + half_ * 8;
-            const int vloc = wn * 8 + tq * 2;
+            const int v_orig = wn * 8 + tq * 2;
+            const int vloc_sw = (swiz_16(t, wn) << 3) + tq * 2;
             float u0 = 0.0f, u1 = 0.0f, g0 = 0.0f, g1 = 0.0f;
-            if (t < nval && (v0 + vloc) < V) {
+            if (t < nval && (v0 + v_orig) < V) {
                 u0 = acc[half_ * 2 + 0];
                 u1 = acc[half_ * 2 + 1];
                 const float sc = ptx_exp_f32(gl - sG[t]);
                 g0 = u0 * sc;
                 g1 = u1 * sc;
             }
-            *reinterpret_cast<half2*>(&sVn[t][vloc]) = __floats2half2_rn(u0, u1);
-            *reinterpret_cast<half2*>(&sV[t][vloc]) = __floats2half2_rn(g0, g1);
+            *reinterpret_cast<half2*>(&sAux.sVn[t][vloc_sw]) = __floats2half2_rn(u0, u1);
+            *reinterpret_cast<half2*>(&sV[t][vloc_sw]) = __floats2half2_rn(g0, g1);
         }
         __syncthreads();
 
-        // Phase 3: State Recurrence S = S * exp(gl) + K^T @ v_new_gated (2x KD=64, 100% warp active).
+        // Phase 3: State Recurrence S = S * exp(gl) + K^T @ v_new_gated (ZERO HBM load of K,
+        //          reads directly from SMEM-resident sKQ.sK[64][128], 0 intermediate barriers!).
         const float egl = ptx_exp_f32(gl);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             S0[e] *= egl;
             S1[e] *= egl;
         }
-        load_kd64_tile(&sBuf[0][0], k_tok, qk_ld, nval, tid);
-        __syncthreads();
 #pragma unroll
         for (int ts = 0; ts < kBT; ts += 16) {
             uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4_t(a0, a1, a2, a3, &sBuf[ts + (j >> 1) * 8 + i][wm * 16 + (j & 1) * 8]);
-            ldsm_x2_t(b0, b1, &sV[ts + (j & 1) * 8 + i][wn * 8]);
+            const int kr = ts + (j >> 1) * 8 + i;
+            const int vr = ts + (j & 1) * 8 + i;
+            ldsm_x2_t(b0, b1, &sV[vr][swiz_16(vr, wn) << 3]);
+            ldsm_x4_t(a0, a1, a2, a3, &sKQ.sK[kr][swiz_k128(kr, wm * 2 + (j & 1)) << 3]);
             mma1688_f16(S0, a0, a1, b0);
             mma1688_f16(S0, a2, a3, b1);
-        }
-        __syncthreads();
-
-        load_kd64_tile(&sBuf[0][0], k_tok + kKDHalf, qk_ld, nval, tid);
-        __syncthreads();
-#pragma unroll
-        for (int ts = 0; ts < kBT; ts += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4_t(a0, a1, a2, a3, &sBuf[ts + (j >> 1) * 8 + i][wm * 16 + (j & 1) * 8]);
-            ldsm_x2_t(b0, b1, &sV[ts + (j & 1) * 8 + i][wn * 8]);
+            ldsm_x4_t(a0, a1, a2, a3, &sKQ.sK[kr][swiz_k128(kr, 8 + wm * 2 + (j & 1)) << 3]);
             mma1688_f16(S1, a0, a1, b0);
             mma1688_f16(S1, a2, a3, b1);
         }
         __syncthreads();
 
-        // Phase 4: Fused Output O = (exp(g) * (Q @ sS) + P @ sVn) * scale -> HBM.
+        // Phase 4: Fused Output O = (exp(g) * (Q @ sS) + P @ sVn) * scale using double-buffered sKQ.sQ64[2].
         acc[0] = 0.0f; acc[1] = 0.0f; acc[2] = 0.0f; acc[3] = 0.0f;
-        load_kd64_tile(&sBuf[0][0], q_tok, qk_ld, nval, tid);
-        __syncthreads();
-#pragma unroll
-        for (int ks = 0; ks < kKDHalf; ks += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sS[ks + (j & 1) * 8 + i][wn * 8]);
-            mma1688_f16(acc, a0, a1, b0);
-            mma1688_f16(acc, a2, a3, b1);
+        {
+            uint4 q0, q1;
+            fetch_kd64_pair(q_tok, qk_ld, nval, q64_r0, q64_r1, q64_c8, q0, q1);
+            store_kd64_swiz_pair(sKQ.sQ64[0], q64_r0, q64_r1, q64_sc8, q0, q1);
         }
         __syncthreads();
 
-        load_kd64_tile(&sBuf[0][0], q_tok + kKDHalf, qk_ld, nval, tid);
-        __syncthreads();
+        // Phase 4a: Q[:, 0..63] @ S_old[0..63] overlapped with Q[:, 64..127] prefetch -> sQ64[1].
+        uint4 pq0, pq1;
+        fetch_kd64_pair(q_tok + kKDHalf, qk_ld, nval, q64_r0, q64_r1, q64_c8, pq0, pq1);
 #pragma unroll
-        for (int ks = 0; ks < kKDHalf; ks += 16) {
+        for (int ks8 = 0; ks8 < 8; ks8 += 2) {
             uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ks + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sS[kKDHalf + ks + (j & 1) * 8 + i][wn * 8]);
+            const int qr = mrow + i + (j & 1) * 8;
+            const int sr = (ks8 << 3) + (j & 1) * 8 + i;
+            ldsm_x4(a0, a1, a2, a3, &sKQ.sQ64[0][qr][swiz_k64(qr, ks8 + (j >> 1)) << 3]);
+            ldsm_x2_t(b0, b1, &sS[sr][swiz_16(sr, wn) << 3]);
             mma1688_f16(acc, a0, a1, b0);
             mma1688_f16(acc, a2, a3, b1);
         }
+        store_kd64_swiz_pair(sKQ.sQ64[1], q64_r0, q64_r1, q64_sc8, pq0, pq1);
+        __syncthreads();
+
+        // Phase 4b: Q[:, 64..127] @ S_old[64..127] overlapped with P[64][64] prefetch -> sQ64[0].
+        fetch_kd64_pair(p_chunk, kBT, nval, q64_r0, q64_r1, q64_c8, pq0, pq1);
+#pragma unroll
+        for (int ks8 = 0; ks8 < 8; ks8 += 2) {
+            uint32_t a0, a1, a2, a3, b0, b1;
+            const int qr = mrow + i + (j & 1) * 8;
+            const int sr = kKDHalf + (ks8 << 3) + (j & 1) * 8 + i;
+            ldsm_x4(a0, a1, a2, a3, &sKQ.sQ64[1][qr][swiz_k64(qr, ks8 + (j >> 1)) << 3]);
+            ldsm_x2_t(b0, b1, &sS[sr][swiz_16(sr, wn) << 3]);
+            mma1688_f16(acc, a0, a1, b0);
+            mma1688_f16(acc, a2, a3, b1);
+        }
+        store_kd64_swiz_pair(sKQ.sQ64[0], q64_r0, q64_r1, q64_sc8, pq0, pq1);
         __syncthreads();
 
 #pragma unroll
@@ -825,13 +918,13 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
             acc[half_ * 2 + 1] *= eg;
         }
 
-        load_ap64_tile(
-            &sBuf[0][0], p_mat + (static_cast<int64_t>(hh) * total_tokens + tok0) * kBT, nval, tid);
-        __syncthreads();
+        // Phase 4c: P @ sVn from sKQ.sQ64[0].
         for (int ss = 0; ss <= mrow; ss += 16) {
             uint32_t a0, a1, a2, a3, b0, b1;
-            ldsm_x4(a0, a1, a2, a3, &sBuf[mrow + i + (j & 1) * 8][ss + (j >> 1) * 8]);
-            ldsm_x2_t(b0, b1, &sVn[ss + (j & 1) * 8 + i][wn * 8]);
+            const int pr = mrow + i + (j & 1) * 8;
+            const int vr = ss + (j & 1) * 8 + i;
+            ldsm_x4(a0, a1, a2, a3, &sKQ.sQ64[0][pr][swiz_k64(pr, (ss >> 3) + (j >> 1)) << 3]);
+            ldsm_x2_t(b0, b1, &sAux.sVn[vr][swiz_16(vr, wn) << 3]);
             mma1688_f16(acc, a0, a1, b0);
             mma1688_f16(acc, a2, a3, b1);
         }
@@ -846,7 +939,9 @@ gdn_wy_recurrent_o_2cta_sm75_kernel(
                     acc[half_ * 2 + 1] * scale);
             }
         }
-        __syncthreads();
+        if (it + 1 < ntn) {
+            __syncthreads();
+        }
     }
 
     // Epilogue: Write exact FP32 final state S -> h_state_out[slot, hh, v, k].
@@ -868,7 +963,7 @@ void ensure_gdn2cta_carveout_once(cudaStream_t cu_stream) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return;
     const int slot = dev & 63;
-    if (g_gdn2cta_carveout_set[slot] != 0) return;
+    if (g_gdn2cta_carveout_set[slot].load(std::memory_order_acquire) != 0u) return;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cu_stream, &cap) == cudaSuccess &&
         cap != cudaStreamCaptureStatusNone) {
@@ -879,7 +974,7 @@ void ensure_gdn2cta_carveout_once(cudaStream_t cu_stream) {
     (void)cudaFuncSetAttribute(
         gdn_wy_recurrent_o_2cta_sm75_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaGetLastError();
-    g_gdn2cta_carveout_set[slot] = 1;
+    g_gdn2cta_carveout_set[slot].store(1u, std::memory_order_release);
 }
 
 }  // namespace

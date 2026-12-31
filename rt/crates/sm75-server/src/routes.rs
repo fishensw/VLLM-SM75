@@ -1,5 +1,7 @@
-use crate::anthropic::{anthropic_count_tokens_handler, anthropic_messages_handler};
-use crate::auth::{bearer_auth_middleware, check_spec_monitor_auth, unauthorized_response};
+use crate::anthropic::{
+    anthropic_count_tokens_route, anthropic_messages_route, derive_thinking_signature_key,
+};
+use crate::auth::bearer_auth_middleware;
 use crate::executor::{
     classify_execution_error, handle_submit_error, log_unsupported_additive_penalties,
     CancelOnDrop, DpTelemetrySummary, ExecutionErrorDisposition, ExecutionRequest,
@@ -12,8 +14,8 @@ use crate::grammar::{
 use crate::media_policy::{decode_fallback_image_sources, MediaDecodePool};
 use crate::openai_stream::{
     drive_chat_completion_sse, drive_text_completion_sse, recv_delta_with_deadline,
-    resolve_chat_final_reason, ChatSseStreamCtx, StreamOutcomeTracker, StreamTermination,
-    TextSseStreamCtx, SSE_CHANNEL_CAPACITY,
+    resolve_chat_final_reason, sse_response_with_headers, ChatSseStreamCtx, StreamOutcomeTracker,
+    StreamTermination, TextSseStreamCtx, SSE_CHANNEL_CAPACITY,
 };
 pub use crate::protocol::DefaultGenerationParams;
 use crate::protocol::{
@@ -22,13 +24,12 @@ use crate::protocol::{
     ApiToolCallChunk, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatDelta,
     ChatLogprobs, ChatMessageOut, ChatTokenLogprob, ChatTopLogprob, CompletionChoice,
     CompletionRequest, CompletionResponse, HealthResponse, ModelCard, ModelsListResponse,
-    PromptTokensDetails, SpecDecodeResponse, SpecDecodeToggleRequest, UsageInfo, VideoPayload,
-    VideoUrl,
+    PromptTokensDetails, UsageInfo, VideoPayload, VideoUrl,
 };
 use crate::responses::{create_response_handler, delete_response_handler, get_response_handler};
 use crate::responses_store::ResponsesStore;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -38,14 +39,17 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sm75_core::metrics::{
     duration_to_ceil_us, escape_prom_label, DpMetricsSummaryView, MetricsRenderContext,
-    PstateMetricsView,
+    PrefillFastPathFlags, PstateMetricsView, TieredKvMetricsSnapshot,
 };
 use sm75_core::step::MediaInput;
 use sm75_core::{
-    DecodedImage, EngineMetrics, KvPoolStats, ModelArch, QuantScheme, Result, SamplingParams,
-    Sm75Error, SpecMode, TokenDelta, TokenLogprobEntry,
+    CliEmitMode, DecodedImage, DebugEnvOverride, EffectiveRuntimeConfig, EngineMetrics,
+    HardwareTopologyProfile, KvPoolStats, ModelArch, QuantScheme, Result, SamplingParams,
+    Sm75Config, Sm75Error, TokenDelta, TokenLogprobEntry,
 };
+use sm75_engine::worker::{last_live_runtime_facts, LiveRuntimeFacts};
 use sm75_engine::ENGINE_RUNTIME_NAME;
+use sm75_tokenizer::parser::ToolCallParserOptions;
 use sm75_tokenizer::{
     ChatEncodingOptions, ChatMessage, ChatToolCall, ContentPart, EncodedChatPrompt,
     MuseGlimmerChatTemplate, ParsedDelta, ParserKind, Qwen38ChatTemplate, Qwen4ChatEncoder,
@@ -73,6 +77,8 @@ pub struct ServerState {
     pub media_pool: Arc<MediaDecodePool>,
     pub grammar_compiler: Arc<GrammarCompiler>,
     pub responses_store: Arc<ResponsesStore>,
+    pub startup_timings: Option<serde_json::Value>,
+    pub thinking_sig_key: [u8; 32],
 }
 
 impl ServerState {
@@ -87,6 +93,9 @@ impl ServerState {
             DefaultGenerationParams::from_model_dir(Path::new(&cfg.model_path), cfg.arch)
         };
         let grammar_compiler = Arc::new(GrammarCompiler::new(Arc::clone(&tokenizer)));
+        let media_pool = Arc::new(MediaDecodePool::from_config(executor.config()));
+        let thinking_sig_key =
+            derive_thinking_signature_key(executor.config().api_key.as_deref());
         Self {
             executor,
             tokenizer,
@@ -94,10 +103,17 @@ impl ServerState {
             parser_kind,
             default_gen,
             created_ts: now_unix_secs(),
-            media_pool: Arc::new(MediaDecodePool::from_env()),
+            media_pool,
             grammar_compiler,
             responses_store: Arc::new(ResponsesStore::new()),
+            startup_timings: None,
+            thinking_sig_key,
         }
+    }
+
+    pub fn with_thinking_sig_key(mut self, key: [u8; 32]) -> Self {
+        self.thinking_sig_key = key;
+        self
     }
 
     /// Compile a `PreparedRequestConstraints` handle into a stateful constraint controller
@@ -131,6 +147,11 @@ impl ServerState {
 
     pub fn with_responses_store(mut self, responses_store: Arc<ResponsesStore>) -> Self {
         self.responses_store = responses_store;
+        self
+    }
+
+    pub fn with_startup_timings(mut self, startup_timings: serde_json::Value) -> Self {
+        self.startup_timings = Some(startup_timings);
         self
     }
 }
@@ -857,6 +878,14 @@ fn quant_label(quant: QuantScheme) -> &'static str {
     }
 }
 
+fn kv_dtype_label(dtype: sm75_core::KvCacheDType) -> &'static str {
+    match dtype {
+        sm75_core::KvCacheDType::Fp16 => "fp16",
+        sm75_core::KvCacheDType::Fp8 => "fp8",
+        sm75_core::KvCacheDType::Nvfp4 => "nvfp4",
+    }
+}
+
 const DEFAULT_PSTATE_STATE_PATH: &str = "/tmp/pstate-state.json";
 const MAX_PSTATE_STATE_BYTES: u64 = 16 * 1024;
 
@@ -884,6 +913,41 @@ fn read_pstate_status() -> PstateMetricsView {
     read_pstate_status_from_path(&path)
 }
 
+fn read_pstate_status_for_config(cfg: &Sm75Config) -> PstateMetricsView {
+    if let Some(p) = cfg
+        .effective_tuning
+        .as_ref()
+        .and_then(|e| e.pstate_state_path.as_deref())
+        .or(cfg.tuning.pstate_state_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return read_pstate_status_from_path(Path::new(p));
+    }
+    read_pstate_status()
+}
+
+pub(crate) fn toolcall_parser_options_for_config(cfg: &Sm75Config) -> ToolCallParserOptions {
+    if let Some(eff) = cfg.effective_tuning.as_ref() {
+        return ToolCallParserOptions::new(eff.toolcall_forward_unknown, eff.toolcall_compat_mode);
+    }
+    if !cfg.tuning.toolcall_forward_unknown || !cfg.tuning.toolcall_compat_mode {
+        return ToolCallParserOptions::new(
+            cfg.tuning.toolcall_forward_unknown,
+            cfg.tuning.toolcall_compat_mode,
+        );
+    }
+    ToolCallParserOptions::from_env()
+}
+
+#[inline]
+fn resolved_enable_prefix_caching_for_config(cfg: &Sm75Config) -> bool {
+    cfg.effective_tuning
+        .as_ref()
+        .map(|e| e.enable_prefix_caching && cfg.enable_prefix_caching)
+        .unwrap_or(cfg.enable_prefix_caching)
+}
+
 fn build_metrics_render_context(
     state: &ServerState,
 ) -> (MetricsRenderContext, KvPoolStats, Option<DpTelemetrySummary>) {
@@ -893,6 +957,7 @@ fn build_metrics_render_context(
     let ready = state.executor.is_ready();
     let spec_enabled = state.executor.spec_enabled();
     let mut ctx = MetricsRenderContext::from_config_and_kv(cfg, &kv, ready, spec_enabled);
+    ctx.enable_prefix_caching = resolved_enable_prefix_caching_for_config(cfg);
     if let Some(ref d) = dp {
         ctx.dp_summary = Some(DpMetricsSummaryView {
             num_islands: d.num_islands,
@@ -903,9 +968,14 @@ fn build_metrics_render_context(
             total_unhealthy_failovers: d.total_unhealthy_failovers,
         });
     }
-    ctx.pstate = read_pstate_status();
+    ctx.pstate = read_pstate_status_for_config(cfg);
     (ctx, kv, dp)
 }
+
+/// Minimum plausible consumer-side per-token inter-delta latency (1 ms/tok = 1,000 tok/s
+/// single stream). Deltas draining faster than this reflect Tokio mpsc queueing or SSE
+/// backpressure bursts rather than real GPU step timing.
+const MIN_VALID_CONSUMER_DECODE_US_PER_TOK: u64 = 1_000;
 
 /// Lock-free per-request telemetry observer feeding Prometheus v3 histograms and rolling
 /// Prefill/Decode rate windows on both streaming SSE and non-streaming HTTP paths.
@@ -963,8 +1033,14 @@ impl RequestTelemetryObserver {
         } else if new_toks > 0 {
             let prev = self.last_delta_at.unwrap_or(now);
             let delta_us = duration_to_ceil_us(now.duration_since(prev)).max(1);
-            self.metrics
-                .observe_request_decode_delta(new_toks, delta_us);
+            // Do NOT feed Tokio consumer-side `delta_us` into `decode_window` (owned by
+            // engine-side GPU decode steps in `island.rs`), and skip sub-ms mpsc drain bursts
+            // so channel backpressure cannot poison `inter_token_latency_seconds`.
+            let min_plausible_itl_us =
+                new_toks.saturating_mul(MIN_VALID_CONSUMER_DECODE_US_PER_TOK);
+            if delta_us >= min_plausible_itl_us {
+                self.metrics.observe_request_decode_itl(new_toks, delta_us);
+            }
             self.last_delta_at = Some(now);
             self.decode_deltas = self.decode_deltas.saturating_add(1);
         }
@@ -983,10 +1059,18 @@ impl RequestTelemetryObserver {
         let now = Instant::now();
         let e2e_us = duration_to_ceil_us(now.duration_since(self.submitted_at)).max(1);
         let ttft_us = duration_to_ceil_us(first.duration_since(self.submitted_at)).max(1);
-        let decode_us = if self.decode_deltas >= 1 {
+        let raw_decode_us = if self.decode_deltas >= 1 {
             self.last_delta_at
                 .map(|last| duration_to_ceil_us(last.duration_since(first)))
                 .unwrap_or(0)
+        } else {
+            0
+        };
+        let decode_toks = self.completion_tokens.saturating_sub(1);
+        let min_plausible_decode_us =
+            decode_toks.saturating_mul(MIN_VALID_CONSUMER_DECODE_US_PER_TOK);
+        let decode_us = if decode_toks > 0 && raw_decode_us >= min_plausible_decode_us {
+            raw_decode_us
         } else {
             0
         };
@@ -1070,6 +1154,12 @@ fn append_extra_prometheus_metrics(
     ready: bool,
 ) {
     let m = escape_prom_label(model_name);
+    let tiered = metrics.tiered_kv_metrics();
+    let cpu_capacity_bytes = if tiered.l2_capacity_bytes > 0 {
+        tiered.l2_capacity_bytes
+    } else {
+        kv.cpu_kv_bytes
+    };
     let gpu_to_cpu = kv
         .gpu_to_cpu_bytes
         .max(metrics.cpu_kv_saved_bytes_total.load(Ordering::Relaxed));
@@ -1100,10 +1190,65 @@ fn append_extra_prometheus_metrics(
          sm75_kv_prefix_query_tokens_total{{engine=\"0\",model_name=\"{m}\"}} {}\n",
         gpu_to_cpu,
         cpu_to_gpu,
-        kv.cpu_kv_bytes,
+        cpu_capacity_bytes,
         prefix_hit,
         prefix_query,
     ));
+
+    // v0.2.2-beta12 unified Tier-2 L2 KV & Cross-DP sharing extension families (dedup-guarded
+    // against `render_prometheus_v3` so idle scrapes preserve exact 54-group compat and active
+    // L2/DP counters never emit duplicate `# TYPE` headers).
+    let any_l2_ops = tiered.l2_hits_total > 0
+        || tiered.l2_misses_total > 0
+        || tiered.l2_promotes_total > 0
+        || tiered.l2_demotes_total > 0
+        || tiered.l1_hot_mirrored_evictions_total > 0
+        || tiered.l2_admission_accepted_total > 0
+        || tiered.l2_admission_rejected_total > 0;
+    if any_l2_ops && !has_prom_type_header(out, "sm75_l2_kv_ops_total") {
+        out.push_str(&format!(
+            "# HELP sm75_l2_kv_ops_total Unified Tier-2 pinned host KV operations and zero-D2H evictions.\n\
+             # TYPE sm75_l2_kv_ops_total counter\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"hit\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"miss\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"promote\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"demote\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"l1_hot_mirrored_evict\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"admit_accept\"}} {}\n\
+             sm75_l2_kv_ops_total{{engine=\"0\",model_name=\"{m}\",op=\"admit_reject\"}} {}\n",
+            tiered.l2_hits_total,
+            tiered.l2_misses_total,
+            tiered.l2_promotes_total,
+            tiered.l2_demotes_total,
+            tiered.l1_hot_mirrored_evictions_total,
+            tiered.l2_admission_accepted_total,
+            tiered.l2_admission_rejected_total,
+        ));
+    }
+    let any_dp_sharing = tiered.dp_l2_cross_island_hits_total > 0
+        || tiered.dp_l2_cross_island_bytes_total > 0
+        || tiered.dp_p2p_hits_total > 0
+        || tiered.dp_p2p_bytes_total > 0
+        || tiered.dp_p2p_pacing_waits_total > 0
+        || tiered.dp_p2p_rollbacks_total > 0;
+    if any_dp_sharing && !has_prom_type_header(out, "sm75_dp_kv_sharing_total") {
+        out.push_str(&format!(
+            "# HELP sm75_dp_kv_sharing_total Cross-DP Shared-L2 and opt-in PIX L1.5 P2P transfer counters.\n\
+             # TYPE sm75_dp_kv_sharing_total counter\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"l2_hits\"}} {}\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"l2_bytes\"}} {}\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_hits\"}} {}\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_bytes\"}} {}\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_pacing_waits\"}} {}\n\
+             sm75_dp_kv_sharing_total{{engine=\"0\",model_name=\"{m}\",metric=\"p2p_rollbacks\"}} {}\n",
+            tiered.dp_l2_cross_island_hits_total,
+            tiered.dp_l2_cross_island_bytes_total,
+            tiered.dp_p2p_hits_total,
+            tiered.dp_p2p_bytes_total,
+            tiered.dp_p2p_pacing_waits_total,
+            tiered.dp_p2p_rollbacks_total,
+        ));
+    }
 
     // Contract C-107: export all 7 L3 V5 SSD Prometheus metrics without duplicating headers
     // if `sm75-core/src/metrics.rs` already emitted them inside `render_prometheus_v3`.
@@ -1267,41 +1412,313 @@ fn append_extra_prometheus_metrics(
     }
 }
 
+fn matching_live_runtime_facts(cfg: &Sm75Config) -> Option<LiveRuntimeFacts> {
+    last_live_runtime_facts().filter(|f| {
+        f.arch
+            .as_deref()
+            .map_or(true, |a| a == arch_label(cfg.arch))
+            && f.tp.map_or(true, |t| t == cfg.topology.tp.max(1))
+    })
+}
+
+fn build_effective_runtime_snapshot(
+    state: &ServerState,
+) -> (
+    EffectiveRuntimeConfig,
+    HardwareTopologyProfile,
+    serde_json::Value,
+) {
+    let cfg = state.executor.config();
+    let live_facts = matching_live_runtime_facts(cfg);
+    let mut hw = HardwareTopologyProfile::for_synthetic(
+        cfg.topology.tp.max(1).saturating_mul(cfg.topology.dp.max(1)),
+        live_facts
+            .as_ref()
+            .and_then(|f| f.per_gpu_vram_bytes)
+            .map(|b| (b as f64) / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(16.0),
+        live_facts.as_ref().and_then(|f| f.num_sms).unwrap_or(56),
+        live_facts
+            .as_ref()
+            .and_then(|f| f.switch_full_mesh)
+            .unwrap_or(false),
+        64.0,
+    );
+    if let Some(ref f) = live_facts {
+        if !f.device_ids.is_empty() {
+            hw.device_ids = f.device_ids.clone();
+            hw.visible_gpus = f.device_ids.len() as u32;
+        }
+        if let Some(pix) = f.pix_group_size {
+            hw.probed_pix_group_size = pix;
+        }
+        if let Some(all_p2p) = f.all_pairs_p2p {
+            hw.all_pairs_p2p = all_p2p;
+        }
+        if let Some(intra_p2p) = f.intra_pair_p2p {
+            hw.intra_pair_p2p = intra_p2p;
+        }
+        if let Some(has_nccl) = f.has_nccl {
+            hw.has_nccl = has_nccl;
+        }
+    }
+
+    let eff = cfg.effective_tuning.clone().unwrap_or_else(|| {
+        let mut tuning = cfg.tuning.clone();
+        if tuning.model_path.is_empty() {
+            tuning.model_path = cfg.model_path.clone();
+        }
+        if tuning.served_model_name.is_empty() {
+            tuning.served_model_name = cfg.served_model_name.clone();
+        }
+        if tuning.tp.is_none() {
+            tuning.tp = Some(cfg.topology.tp.max(1));
+        }
+        if tuning.ep.is_none() {
+            tuning.ep = Some(cfg.topology.ep.max(1));
+        }
+        if tuning.dcp.is_none() {
+            tuning.dcp = Some(cfg.topology.dcp.max(1));
+        }
+        if tuning.dp.is_none() {
+            tuning.dp = Some(cfg.topology.dp.max(1));
+        }
+        tuning.kv_cache_dtype = cfg.kv_dtype;
+        tuning.max_model_len = cfg.max_model_len;
+        tuning.max_num_seqs = cfg.max_num_seqs;
+        tuning.gpu_memory_utilization = cfg.gpu_memory_utilization;
+        tuning.enable_prefix_caching = cfg.enable_prefix_caching;
+        tuning.disable_cuda_graph = cfg.disable_cuda_graph || !cfg.enable_cuda_graph;
+        tuning.spec_adaptive = cfg.spec_adaptive;
+        if let Ok(ring) = sm75_core::AutoBool::parse_str(&cfg.fp8_half_ring) {
+            tuning.fp8_half_ring = ring;
+        }
+        tuning.max_body_bytes = cfg.max_body_bytes;
+        tuning.request_timeout_secs = cfg.request_timeout_secs;
+        tuning.worker_spin_us = cfg.worker_spin_us;
+        tuning.host = cfg.host.clone();
+        tuning.port = cfg.port;
+        EffectiveRuntimeConfig::resolve(&tuning, &hw, cfg.arch, cfg.quant)
+    });
+
+    let mut live_overrides = serde_json::Map::new();
+    if let Some(ref f) = live_facts {
+        if let Some(ref v) = f.prefill_ar_route {
+            live_overrides.insert("prefill_ar_route".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.switch_full_mesh {
+            live_overrides.insert("switch_full_mesh".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.arena_mib {
+            live_overrides.insert("arena_mib".to_string(), serde_json::json!(v));
+        }
+        if let Some(ref v) = f.dual_fp16_cache {
+            live_overrides.insert("dual_fp16_cache".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.skinny_moe_nvfp4 {
+            live_overrides.insert("skinny_moe_nvfp4".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.kv_blocks {
+            live_overrides.insert("kv_blocks".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.pix_group_size {
+            live_overrides.insert("pix_group_size".to_string(), serde_json::json!(v));
+        }
+        if !f.device_ids.is_empty() {
+            live_overrides.insert("device_ids".to_string(), serde_json::json!(f.device_ids));
+        }
+        if let Some(v) = f.prefill_hc_sp {
+            live_overrides.insert("prefill_hc_sp".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.muse_split_kv_waves {
+            live_overrides.insert("muse_split_kv_waves".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = f.max_auto_decode_graph_ctx {
+            live_overrides.insert(
+                "max_auto_decode_graph_ctx".to_string(),
+                serde_json::json!(v),
+            );
+        }
+    }
+    if let Some(extra) = state.executor.live_runtime_overrides() {
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                if !is_redacted_runtime_key(k) {
+                    live_overrides.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    (eff, hw, serde_json::Value::Object(live_overrides))
+}
+
+#[inline]
+fn is_redacted_runtime_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("API_KEY") || upper.contains("SECRET") || upper.contains("TOKEN")
+}
+
+fn redacted_debug_overrides(overrides: &[DebugEnvOverride]) -> Vec<DebugEnvOverride> {
+    overrides
+        .iter()
+        .filter(|o| !is_redacted_runtime_key(&o.env_var))
+        .cloned()
+        .collect()
+}
+
+fn resolve_live_beta9_fast_paths(
+    eff: &EffectiveRuntimeConfig,
+    live_overrides: &serde_json::Value,
+) -> PrefillFastPathFlags {
+    let mut fp = eff.prefill_fast_path_flags();
+    if let Some(v) = live_overrides.get("hc_fp16_fused").and_then(|v| v.as_bool()) {
+        fp.hc_fp16_fused = v;
+    }
+    if let Some(v) = live_overrides.get("qsa_rev32k").and_then(|v| v.as_bool()) {
+        fp.qsa_rev32k = v;
+    }
+    if let Some(v) = live_overrides.get("split_index_qk").and_then(|v| v.as_bool()) {
+        fp.split_index_qk = v;
+    }
+    if let Some(v) = live_overrides.get("moe_gdn_strided").and_then(|v| v.as_bool()) {
+        fp.moe_gdn_strided = v;
+    }
+    if let Some(v) = live_overrides.get("async_ag_i32").and_then(|v| v.as_bool()) {
+        fp.async_ag_i32 = v;
+    }
+    if let Some(v) = live_overrides.get("fp8_half_ring").and_then(|v| v.as_bool()) {
+        fp.fp8_half_ring = v;
+    }
+    if let Some(v) = live_overrides.get("sp4_l0_ple").and_then(|v| v.as_bool()) {
+        fp.sp4_l0_ple = v;
+    }
+    if let Some(v) = live_overrides.get("hc_int8_imma").and_then(|v| v.as_bool()) {
+        fp.hc_int8_imma = v;
+    }
+    if let Some(v) = live_overrides.get("prefill_ar_i8").and_then(|v| v.as_bool()) {
+        fp.prefill_ar_i8 = v;
+    }
+    if let Some(v) = live_overrides.get("qsa_indexer_i8").and_then(|v| v.as_bool()) {
+        fp.qsa_indexer_i8 = v;
+    }
+    if let Some(v) = live_overrides
+        .get("moe_fp16_prescaled")
+        .and_then(|v| v.as_bool())
+    {
+        fp.moe_fp16_prescaled = v;
+    }
+    fp
+}
+
+fn append_runtime_config_info_metric(
+    out: &mut String,
+    eff: &EffectiveRuntimeConfig,
+    live_overrides: &serde_json::Value,
+) {
+    if has_prom_type_header(out, "sm75_runtime_config_info") {
+        return;
+    }
+    let arch = escape_prom_label(arch_label(eff.arch));
+    let quant = escape_prom_label(quant_label(eff.quant));
+    let kv_dtype = escape_prom_label(kv_dtype_label(eff.kv_cache_dtype));
+    let ar_route_raw = live_overrides
+        .get("prefill_ar_route")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| eff.prefill_ar_route.as_str());
+    let ar_route = escape_prom_label(ar_route_raw);
+    let hc_sp_val = live_overrides
+        .get("prefill_hc_sp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(eff.prefill_hc_sp);
+    let hc_sp = if hc_sp_val { "on" } else { "off" };
+    let dual_fp16_raw = live_overrides
+        .get("dual_fp16_cache")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| eff.dual_fp16_cache.as_str());
+    let dual_fp16 = escape_prom_label(dual_fp16_raw);
+    let skinny_val = live_overrides
+        .get("skinny_moe_nvfp4")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(eff.skinny_moe_nvfp4);
+    let skinny_vec4 = if skinny_val { "1" } else { "0" };
+    let beta9_fp = resolve_live_beta9_fast_paths(eff, live_overrides);
+    let debug_overrides = if eff.active_debug_overrides.is_empty() {
+        "0"
+    } else {
+        "1"
+    };
+    let fingerprint = escape_prom_label(&eff.config_fingerprint);
+    out.push_str(&format!(
+        "# HELP sm75_runtime_config_info Resolved SM75-RT effective runtime configuration info (always 1).\n\
+         # TYPE sm75_runtime_config_info gauge\n\
+         sm75_runtime_config_info{{arch=\"{arch}\",quant=\"{quant}\",kv_dtype=\"{kv_dtype}\",tp=\"{}\",ep=\"{}\",dcp=\"{}\",dp=\"{}\",prefill_chunk=\"{}\",ar_route=\"{ar_route}\",hc_sp=\"{hc_sp}\",dual_fp16=\"{dual_fp16}\",skinny_vec4=\"{skinny_vec4}\",fp8_half_ring=\"{}\",hc_fp16_fused=\"{}\",qsa_rev32k=\"{}\",split_index_qk=\"{}\",moe_gdn_strided=\"{}\",async_ag_i32=\"{}\",sp4_l0_ple=\"{}\",hc_int8_imma=\"{}\",prefill_ar_i8=\"{}\",qsa_indexer_i8=\"{}\",moe_fp16_prescaled=\"{}\",debug_overrides=\"{debug_overrides}\",fingerprint=\"{fingerprint}\"}} 1\n",
+        eff.tp,
+        eff.ep,
+        eff.dcp,
+        eff.dp,
+        eff.prefill_chunk_tokens,
+        u8::from(beta9_fp.fp8_half_ring),
+        u8::from(beta9_fp.hc_fp16_fused),
+        u8::from(beta9_fp.qsa_rev32k),
+        u8::from(beta9_fp.split_index_qk),
+        u8::from(beta9_fp.moe_gdn_strided),
+        u8::from(beta9_fp.async_ag_i32),
+        u8::from(beta9_fp.sp4_l0_ple),
+        u8::from(beta9_fp.hc_int8_imma),
+        u8::from(beta9_fp.prefill_ar_i8),
+        u8::from(beta9_fp.qsa_indexer_i8),
+        u8::from(beta9_fp.moe_fp16_prescaled),
+    ));
+}
+
 #[derive(Debug, Clone, Serialize)]
-struct SpecDecodeEndpointPayload {
+struct HealthEffectiveConfigSummary {
+    arch: String,
+    quant: String,
+    kv_dtype: String,
+    tp: u32,
+    ep: u32,
+    dcp: u32,
+    dp: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    prefill_chunk_tokens: u32,
+    prefill_ar_route: String,
+    prefill_hc_sp: bool,
+    dual_fp16_cache: String,
+    fp8_half_ring: bool,
+    skinny_moe_nvfp4: bool,
+    vision_mode: String,
+    spec_method: String,
+    enable_prefix_caching: bool,
+    disable_cuda_graph: bool,
+    debug_overrides_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HealthEndpointPayload {
     #[serde(flatten)]
-    base: SpecDecodeResponse,
-    spec_configured: bool,
-    num_speculative_tokens: u32,
+    base: HealthResponse,
+    config_fingerprint: String,
+    effective_config: HealthEffectiveConfigSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tiered_kv: Option<TieredKvMetricsSnapshot>,
 }
 
-fn build_spec_response(state: &ServerState) -> SpecDecodeResponse {
-    let cfg = state.executor.config();
-    let method = cfg.spec_mode.method_name();
-    let snapshot = state.executor.metrics().spec_snapshot(method);
-    let enabled = state.executor.spec_enabled();
-    SpecDecodeResponse {
-        snapshot,
-        enabled,
-        desired_enabled: enabled,
-        pending: false,
-        auth_required: cfg.api_key.as_deref().map_or(false, |k| !k.is_empty()),
-    }
+#[derive(Debug, Clone, Serialize)]
+struct RuntimeConfigEndpointPayload {
+    effective_config: EffectiveRuntimeConfig,
+    beta9_fast_paths: PrefillFastPathFlags,
+    config_fingerprint: String,
+    hardware_topology: HardwareTopologyProfile,
+    active_debug_overrides: Vec<DebugEnvOverride>,
+    reproducible_cli_minimal: String,
+    reproducible_cli_full: String,
+    live_runtime_overrides: serde_json::Value,
 }
 
-fn build_spec_payload(state: &ServerState) -> SpecDecodeEndpointPayload {
-    let cfg = state.executor.config();
-    let spec_configured = !matches!(cfg.spec_mode, SpecMode::Off);
-    let num_speculative_tokens = cfg.spec_mode.num_draft_tokens();
-    SpecDecodeEndpointPayload {
-        base: build_spec_response(state),
-        spec_configured,
-        num_speculative_tokens,
-    }
-}
-
-const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
-const MIN_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = sm75_core::config::DEFAULT_MAX_BODY_BYTES;
+const MIN_MAX_BODY_BYTES: usize = sm75_core::config::MIN_MAX_BODY_BYTES;
 
 fn resolved_max_body_bytes() -> usize {
     std::env::var("SM75_MAX_BODY_BYTES")
@@ -1309,6 +1726,19 @@ fn resolved_max_body_bytes() -> usize {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n >= MIN_MAX_BODY_BYTES)
         .unwrap_or(DEFAULT_MAX_BODY_BYTES)
+}
+
+fn resolved_max_body_bytes_for_config(cfg: &Sm75Config) -> usize {
+    if let Some(eff) = cfg.effective_tuning.as_ref() {
+        return eff.max_body_bytes.max(MIN_MAX_BODY_BYTES);
+    }
+    if cfg.tuning.max_body_bytes != DEFAULT_MAX_BODY_BYTES {
+        return cfg.tuning.max_body_bytes.max(MIN_MAX_BODY_BYTES);
+    }
+    if cfg.max_body_bytes != DEFAULT_MAX_BODY_BYTES {
+        return cfg.max_body_bytes.max(MIN_MAX_BODY_BYTES);
+    }
+    resolved_max_body_bytes()
 }
 
 /// Parse optional `SM75_REQUEST_TIMEOUT_SECS`:
@@ -1327,9 +1757,37 @@ pub(crate) fn resolved_request_timeout() -> Option<std::time::Duration> {
     parse_request_timeout_secs(std::env::var("SM75_REQUEST_TIMEOUT_SECS").ok().as_deref())
 }
 
+/// Resolve the optional per-request timeout honoring `EffectiveRuntimeConfig.request_timeout_secs`
+/// before falling back to `SM75_REQUEST_TIMEOUT_SECS` env.
+pub(crate) fn resolved_request_timeout_for_config(
+    cfg: &Sm75Config,
+) -> Option<std::time::Duration> {
+    if let Some(eff) = cfg.effective_tuning.as_ref() {
+        return (eff.request_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(eff.request_timeout_secs));
+    }
+    if cfg.tuning.request_timeout_secs > 0 {
+        return Some(std::time::Duration::from_secs(
+            cfg.tuning.request_timeout_secs,
+        ));
+    }
+    if cfg.request_timeout_secs > 0 {
+        return Some(std::time::Duration::from_secs(cfg.request_timeout_secs));
+    }
+    resolved_request_timeout()
+}
+
 /// Compute an absolute Tokio deadline from `SM75_REQUEST_TIMEOUT_SECS`, if enabled.
 pub(crate) fn resolved_request_deadline() -> Option<tokio::time::Instant> {
     let dur = resolved_request_timeout()?;
+    tokio::time::Instant::now().checked_add(dur)
+}
+
+/// Compute an absolute Tokio deadline honoring `EffectiveRuntimeConfig.request_timeout_secs`.
+pub(crate) fn resolved_request_deadline_for_config(
+    cfg: &Sm75Config,
+) -> Option<tokio::time::Instant> {
+    let dur = resolved_request_timeout_for_config(cfg)?;
     tokio::time::Instant::now().checked_add(dur)
 }
 
@@ -1359,14 +1817,16 @@ async fn shutdown_signal() {
 
 /// Build the complete Axum 0.8 OpenAI + Anthropic + Ultra HTTP/SSE router.
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    let max_body = resolved_max_body_bytes_for_config(state.executor.config());
     let v1 = Router::new()
         .route("/v1/models", get(models_handler))
+        .route("/v1/runtime/config", get(runtime_config_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
-        .route("/v1/messages", post(anthropic_messages_handler))
+        .route("/v1/messages", post(anthropic_messages_route))
         .route(
             "/v1/messages/count_tokens",
-            post(anthropic_count_tokens_handler),
+            post(anthropic_count_tokens_route),
         )
         .route("/v1/responses", post(create_response_handler))
         .route(
@@ -1382,14 +1842,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/monitor/summary", get(monitor_summary_handler))
-        .route(
-            "/monitor/spec_decode",
-            get(spec_decode_get_handler).post(spec_decode_post_handler),
-        )
         .merge(v1)
-        .layer(axum::extract::DefaultBodyLimit::max(
-            resolved_max_body_bytes(),
-        ))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -1397,18 +1851,86 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
 /// Bind `addr` and serve the `sm75-server` HTTP/SSE API with graceful shutdown.
 pub async fn serve(state: Arc<ServerState>, addr: SocketAddr) -> Result<()> {
+    serve_with_shutdown_hook(state, addr, || {}).await
+}
+
+/// Bind `addr` and serve the `sm75-server` HTTP/SSE API, invoking `on_shutdown` immediately when
+/// SIGINT/SIGTERM arrives and bounding post-signal keep-alive drain so idle sockets never stall
+/// model switches for 6-15 seconds.
+pub async fn serve_with_shutdown_hook<F>(
+    state: Arc<ServerState>,
+    addr: SocketAddr,
+    on_shutdown: F,
+) -> Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
         addr = %addr,
         runtime = ENGINE_RUNTIME_NAME,
         model = %state.executor.config().served_model_name,
-        request_timeout_secs = ?resolved_request_timeout().map(|d| d.as_secs()),
+        request_timeout_secs = ?resolved_request_timeout_for_config(state.executor.config()).map(|d| d.as_secs()),
+        max_body_bytes = resolved_max_body_bytes_for_config(state.executor.config()),
         "sm75-rt HTTP server listening"
     );
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let (grace_tx, grace_rx) = tokio::sync::oneshot::channel::<()>();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        on_shutdown();
+        let _ = sig_tx.send(());
+        let grace_ms = std::env::var("SM75_SHUTDOWN_HTTP_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .clamp(50, 15_000);
+        tokio::time::sleep(std::time::Duration::from_millis(grace_ms)).await;
+        let _ = grace_tx.send(());
+    });
+
+    let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(async move {
+        let _ = sig_rx.await;
+    });
+
+    let res = tokio::select! {
+        r = server => r,
+        _ = grace_rx => {
+            tracing::info!(
+                "sm75-rt HTTP graceful keep-alive drain window elapsed; proceeding to engine shutdown"
+            );
+            Ok(())
+        }
+    };
+    signal_task.abort();
+    res?;
     Ok(())
+}
+
+async fn runtime_config_handler(State(state): State<Arc<ServerState>>) -> Response {
+    let (mut eff, hw, live_runtime_overrides) = build_effective_runtime_snapshot(&state);
+    let safe_overrides = redacted_debug_overrides(&eff.active_debug_overrides);
+    eff.active_debug_overrides = safe_overrides.clone();
+    let beta9_fast_paths = resolve_live_beta9_fast_paths(&eff, &live_runtime_overrides);
+    let reproducible_cli_minimal = eff.format_reproducible_cli("sm75-rt", CliEmitMode::Minimal);
+    let reproducible_cli_full = eff.format_reproducible_cli("sm75-rt", CliEmitMode::Explicit);
+    let config_fingerprint = eff.config_fingerprint.clone();
+    let payload = RuntimeConfigEndpointPayload {
+        effective_config: eff,
+        beta9_fast_paths,
+        config_fingerprint,
+        hardware_topology: hw,
+        active_debug_overrides: safe_overrides,
+        reproducible_cli_minimal,
+        reproducible_cli_full,
+        live_runtime_overrides,
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
 }
 
 async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
@@ -1417,6 +1939,37 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
     let kv = state.executor.kv_stats();
     let m = state.executor.metrics();
     let dp = state.executor.dp_telemetry();
+    let (eff, _hw, live_overrides) = build_effective_runtime_snapshot(&state);
+    let effective_ar = live_overrides
+        .get("prefill_ar_route")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| eff.prefill_ar_route.as_str())
+        .to_string();
+    let effective_hc_sp = live_overrides
+        .get("prefill_hc_sp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(eff.prefill_hc_sp);
+    let effective_dual_fp16 = live_overrides
+        .get("dual_fp16_cache")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| eff.dual_fp16_cache.as_str())
+        .to_string();
+    let effective_skinny = live_overrides
+        .get("skinny_moe_nvfp4")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(eff.skinny_moe_nvfp4);
+    let effective_beta9 = resolve_live_beta9_fast_paths(&eff, &live_overrides);
+    let effective_prefix_caching = eff.enable_prefix_caching && cfg.enable_prefix_caching;
+    let tiered = m.tiered_kv_metrics();
+    let tiered_active = tiered.l2_capacity_bytes > 0
+        || tiered.l2_resident_bytes > 0
+        || tiered.l2_hits_total > 0
+        || tiered.l2_misses_total > 0
+        || tiered.l2_promotes_total > 0
+        || tiered.l2_demotes_total > 0
+        || tiered.l1_hot_mirrored_evictions_total > 0
+        || tiered.dp_l2_cross_island_hits_total > 0
+        || tiered.dp_p2p_hits_total > 0;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -1424,17 +1977,58 @@ async fn health_handler(State(state): State<Arc<ServerState>>) -> Response {
     };
     (
         status,
-        Json(HealthResponse {
-            status: if ready { "ok" } else { "starting" }.to_string(),
-            engine_runtime: ENGINE_RUNTIME_NAME.to_string(),
-            ready,
-            dp_islands: dp.as_ref().map(|d| d.num_islands),
-            healthy_dp_islands: dp.as_ref().map(|d| d.healthy_islands),
-            gpu_to_cpu_bytes: Some(kv.gpu_to_cpu_bytes),
-            cpu_to_gpu_bytes: Some(kv.cpu_to_gpu_bytes),
-            prefix_cache_hits_total: Some(m.prefix_cache_hits_total.load(Ordering::Relaxed)),
-            prefix_cache_queries_total: Some(m.prefix_cache_queries_total.load(Ordering::Relaxed)),
-            ssd_cache_enabled: Some(cfg.ssd_cache.is_enabled()),
+        Json(HealthEndpointPayload {
+            base: HealthResponse {
+                status: if ready { "ok" } else { "starting" }.to_string(),
+                engine_runtime: ENGINE_RUNTIME_NAME.to_string(),
+                ready,
+                dp_islands: dp.as_ref().map(|d| d.num_islands),
+                healthy_dp_islands: dp.as_ref().map(|d| d.healthy_islands),
+                gpu_to_cpu_bytes: Some(
+                    kv.gpu_to_cpu_bytes
+                        .max(m.cpu_kv_saved_bytes_total.load(Ordering::Relaxed)),
+                ),
+                cpu_to_gpu_bytes: Some(
+                    kv.cpu_to_gpu_bytes
+                        .max(m.cpu_kv_restored_bytes_total.load(Ordering::Relaxed)),
+                ),
+                prefix_cache_hits_total: Some(
+                    kv.prefix_hit_tokens
+                        .max(m.prefix_cache_hits_total.load(Ordering::Relaxed)),
+                ),
+                prefix_cache_queries_total: Some(
+                    kv.prefix_query_tokens
+                        .max(m.prefix_cache_queries_total.load(Ordering::Relaxed)),
+                ),
+                ssd_cache_enabled: Some(cfg.ssd_cache.is_enabled()),
+                startup_timings: state
+                    .startup_timings
+                    .clone()
+                    .or_else(|| m.startup_timings().and_then(|s| serde_json::to_value(s).ok())),
+            },
+            config_fingerprint: eff.config_fingerprint.clone(),
+            effective_config: HealthEffectiveConfigSummary {
+                arch: arch_label(eff.arch).to_string(),
+                quant: quant_label(eff.quant).to_string(),
+                kv_dtype: kv_dtype_label(eff.kv_cache_dtype).to_string(),
+                tp: eff.tp,
+                ep: eff.ep,
+                dcp: eff.dcp,
+                dp: eff.dp,
+                preset: eff.preset.clone(),
+                prefill_chunk_tokens: eff.prefill_chunk_tokens,
+                prefill_ar_route: effective_ar,
+                prefill_hc_sp: effective_hc_sp,
+                dual_fp16_cache: effective_dual_fp16,
+                fp8_half_ring: effective_beta9.fp8_half_ring,
+                skinny_moe_nvfp4: effective_skinny,
+                vision_mode: eff.vision_mode.as_str().to_string(),
+                spec_method: eff.spec_method.clone(),
+                enable_prefix_caching: effective_prefix_caching,
+                disable_cuda_graph: eff.disable_cuda_graph,
+                debug_overrides_active: !eff.active_debug_overrides.is_empty(),
+            },
+            tiered_kv: tiered_active.then_some(tiered),
         }),
     )
         .into_response()
@@ -1533,6 +2127,8 @@ async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Response {
         cfg.topology.dp.max(1) as usize,
         ctx.ready,
     );
+    let (eff, _hw, live_overrides) = build_effective_runtime_snapshot(&state);
+    append_runtime_config_info_metric(&mut body, &eff, &live_overrides);
     (
         StatusCode::OK,
         [
@@ -1558,51 +2154,6 @@ async fn monitor_summary_handler(State(state): State<Arc<ServerState>>) -> Respo
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
         Json(summary),
-    )
-        .into_response()
-}
-
-async fn spec_decode_get_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> Response {
-    let expected = state.executor.config().api_key.as_deref();
-    if !check_spec_monitor_auth(&headers, expected) {
-        return unauthorized_response(
-            "Invalid or missing x-api-key-hash / Bearer credential for /monitor/spec_decode",
-        );
-    }
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(build_spec_payload(&state)),
-    )
-        .into_response()
-}
-
-async fn spec_decode_post_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(body): Json<SpecDecodeToggleRequest>,
-) -> Response {
-    let expected = state.executor.config().api_key.as_deref();
-    if !check_spec_monitor_auth(&headers, expected) {
-        return unauthorized_response(
-            "Invalid or missing x-api-key-hash / Bearer credential for /monitor/spec_decode",
-        );
-    }
-    if matches!(state.executor.config().spec_mode, SpecMode::Off) {
-        return error_response(
-            StatusCode::CONFLICT,
-            "spec_not_configured",
-            "speculative decoding is not configured for this server instance",
-        );
-    }
-    let _ = state.executor.set_spec_enabled(body.enabled);
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(build_spec_payload(&state)),
     )
         .into_response()
 }
@@ -2002,7 +2553,8 @@ async fn chat_completions_handler(
         prompt_len_est,
     );
 
-    let deadline = resolved_request_deadline();
+    let deadline = resolved_request_deadline_for_config(state.executor.config());
+    let tc_opts = toolcall_parser_options_for_config(state.executor.config());
     if stream_mode {
         let (sse_tx, sse_rx) =
             mpsc::channel::<std::result::Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
@@ -2013,12 +2565,14 @@ async fn chat_completions_handler(
             created,
             include_usage,
             want_logprobs,
+            enable_thinking,
             prompt_opened_think,
             initial_muse_content,
             stop_strings,
             tools,
             has_tools,
             parser_kind: state.parser_kind,
+            toolcall_options: tc_opts,
             tokenizer: Arc::clone(&state.tokenizer),
             executor: Arc::clone(&state.executor),
             deadline,
@@ -2028,16 +2582,16 @@ async fn chat_completions_handler(
         let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return sse_response_with_headers(Sse::new(stream).keep_alive(KeepAlive::default()));
     }
 
     // Non-streaming JSON response (RAII guard cancels GPU compute if client disconnects)
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&state.executor), completion_id.clone());
     let sp = state.tokenizer.special_tokens();
     let mut inc = state.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(state.parser_kind, tools)
+    let mut parser = StreamOutputParser::new_with_options(state.parser_kind, tools, tc_opts)
+        .with_special_tokens(sp)
+        .with_thinking_parsing(enable_thinking || prompt_opened_think)
         .with_tool_parsing(has_tools)
         .with_initial_thinking(prompt_opened_think)
         .with_call_id_prefix(call_prefix);
@@ -2080,13 +2634,13 @@ async fn chat_completions_handler(
             ));
         }
 
-        let mut text_chunk = String::new();
+        let mut parsed = ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             if !matches!(outcome.finalize(), StreamTermination::Finished { .. }) {
@@ -2094,7 +2648,7 @@ async fn chat_completions_handler(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                merge_parsed_delta(&mut parsed, parser.feed(&tail_str));
+                merge_parsed_delta(&mut parsed, parser.push_text(&tail_str));
             }
             merge_parsed_delta(&mut parsed, parser.finish());
         }
@@ -2103,6 +2657,14 @@ async fn chat_completions_handler(
         }
         if let Some(r) = parsed.reasoning_content {
             reasoning.push_str(&r);
+        }
+        if !stop_strings.is_empty() {
+            if let Some(cut) = find_stop_cut(&content, &stop_strings) {
+                content.truncate(cut);
+                outcome.record_stop_string();
+                cancel_guard.cancel_now();
+                break;
+            }
         }
         for tc in parsed.tool_calls {
             tool_calls_out.push(ApiToolCall {
@@ -2113,14 +2675,6 @@ async fn chat_completions_handler(
                     arguments: tc.arguments,
                 },
             });
-        }
-        if !stop_strings.is_empty() {
-            if let Some(cut) = find_stop_cut(&content, &stop_strings) {
-                content.truncate(cut);
-                outcome.record_stop_string();
-                cancel_guard.cancel_now();
-                break;
-            }
         }
         if td.finished {
             break;
@@ -2328,7 +2882,7 @@ async fn completions_handler(
         prompt_len_est,
     );
 
-    let deadline = resolved_request_deadline();
+    let deadline = resolved_request_deadline_for_config(state.executor.config());
     if stream_mode {
         let (sse_tx, sse_rx) =
             mpsc::channel::<std::result::Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
@@ -2347,9 +2901,7 @@ async fn completions_handler(
         let stream = futures::stream::unfold(sse_rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return sse_response_with_headers(Sse::new(stream).keep_alive(KeepAlive::default()));
     }
 
     // Non-streaming JSON response (RAII guard cancels GPU compute if client disconnects)
@@ -2455,6 +3007,7 @@ async fn completions_handler(
 mod tests {
     use super::*;
     use crate::media_policy::decode_fallback_image_source;
+    use sm75_core::EngineHandle;
     use sm75_tokenizer::decode_base64;
 
     #[test]
@@ -2906,6 +3459,7 @@ mod tests {
         exec.metrics().record_cpu_kv_store(4_194_304, 2_000);
         exec.metrics().record_cpu_kv_load(2_097_152, 1_000, 128);
         exec.metrics().record_pool3_ops(5, 3, 1);
+        exec.metrics().record_decode_step_rate(48, 480_000);
 
         let state = Arc::new(ServerState::new(exec, tok));
         let addr = spawn_routes_test_server(state).await;
@@ -3003,15 +3557,10 @@ mod tests {
         assert_eq!(summary.spec_decode.num_speculative_tokens, 7);
         assert!(summary.spec_decode.snapshot.num_drafts > 0);
 
-        // Verify /monitor/spec_decode returns spec_configured + num_speculative_tokens and toggles cleanly.
-        let (st_sp, _, body_sp) = http_call(addr, "GET", "/monitor/spec_decode", &[], None).await;
-        assert_eq!(st_sp, 200);
-        let sp_val: serde_json::Value = serde_json::from_str(&body_sp).unwrap();
-        assert_eq!(sp_val["spec_configured"], true);
-        assert_eq!(sp_val["num_speculative_tokens"], 7);
-        assert_eq!(sp_val["enabled"], true);
-
-        let (st_off, _, body_off) = http_call(
+        // Runtime /monitor/spec_decode toggle endpoint has been removed (404).
+        let (st_sp_get, _, _) = http_call(addr, "GET", "/monitor/spec_decode", &[], None).await;
+        assert_eq!(st_sp_get, 404);
+        let (st_sp_post, _, _) = http_call(
             addr,
             "POST",
             "/monitor/spec_decode",
@@ -3019,39 +3568,7 @@ mod tests {
             Some(r#"{"enabled":false}"#),
         )
         .await;
-        assert_eq!(st_off, 200);
-        let off_val: serde_json::Value = serde_json::from_str(&body_off).unwrap();
-        assert_eq!(off_val["enabled"], false);
-        assert_eq!(off_val["desired_enabled"], false);
-    }
-
-    #[tokio::test]
-    async fn monitor_spec_decode_returns_409_when_unconfigured() {
-        let mut cfg = sm75_core::Sm75Config::default();
-        cfg.spec_mode = SpecMode::Off;
-        cfg.api_key = None;
-        cfg.normalize_and_validate().unwrap();
-
-        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
-        let exec = Arc::new(crate::executor::EchoMockExecutor::new(cfg, Arc::clone(&tok)));
-        let state = Arc::new(ServerState::new(exec, tok));
-        let addr = spawn_routes_test_server(state).await;
-
-        let (st_get, _, body_get) = http_call(addr, "GET", "/monitor/spec_decode", &[], None).await;
-        assert_eq!(st_get, 200);
-        let get_val: serde_json::Value = serde_json::from_str(&body_get).unwrap();
-        assert_eq!(get_val["spec_configured"], false);
-        assert_eq!(get_val["num_speculative_tokens"], 0);
-
-        let (st_post, _, _) = http_call(
-            addr,
-            "POST",
-            "/monitor/spec_decode",
-            &[],
-            Some(r#"{"enabled":true}"#),
-        )
-        .await;
-        assert_eq!(st_post, 409);
+        assert_eq!(st_sp_post, 404);
     }
 
     #[test]
@@ -3138,6 +3655,71 @@ mod tests {
         assert!(prom_single.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
         assert!(prom_single.contains("vllm:request_time_per_output_token_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
         assert_eq!(m_single.decode_throughput().0, 0.0);
+
+        // 3. Back-to-back mpsc-drained deltas (<1 ms apart) must NOT feed decode_window,
+        // poison ITL, or emit sub-ms `request_decode_time_seconds` spikes.
+        let m_burst = Arc::new(EngineMetrics::default());
+        {
+            let mut obs = RequestTelemetryObserver::with_submitted_at(
+                Arc::clone(&m_burst),
+                Instant::now(),
+                64,
+            );
+            obs.on_delta(&TokenDelta {
+                seq_id: 2,
+                request_id: "req-burst".to_string(),
+                token_ids: vec![65],
+                finished: false,
+                finish_reason: None,
+                prompt_tokens: 64,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                token_logprobs: Vec::new(),
+            });
+            obs.on_delta(&TokenDelta {
+                seq_id: 2,
+                request_id: "req-burst".to_string(),
+                token_ids: vec![66],
+                finished: true,
+                finish_reason: Some("stop".to_string()),
+                prompt_tokens: 64,
+                completion_tokens: 2,
+                cached_tokens: 0,
+                token_logprobs: Vec::new(),
+            });
+            obs.finish();
+        }
+        let prom_burst = m_burst.render_prometheus("Qwen4");
+        assert!(prom_burst.contains("vllm:inter_token_latency_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(prom_burst.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(prom_burst.contains("vllm:request_time_per_output_token_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert_eq!(m_burst.decode_throughput().0, 0.0);
+
+        // 4. 1-token completion (e.g. max_tokens=1 probe) leaves decode histograms & rate clean.
+        let m_one = Arc::new(EngineMetrics::default());
+        {
+            let mut obs = RequestTelemetryObserver::with_submitted_at(
+                Arc::clone(&m_one),
+                Instant::now(),
+                32,
+            );
+            obs.on_delta(&TokenDelta {
+                seq_id: 3,
+                request_id: "req-one".to_string(),
+                token_ids: vec![65],
+                finished: true,
+                finish_reason: Some("length".to_string()),
+                prompt_tokens: 32,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                token_logprobs: Vec::new(),
+            });
+            obs.finish();
+        }
+        let prom_one = m_one.render_prometheus("Qwen4");
+        assert!(prom_one.contains("vllm:request_generation_tokens_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert!(prom_one.contains("vllm:request_decode_time_seconds_count{engine=\"0\",model_name=\"Qwen4\"} 0"));
+        assert_eq!(m_one.decode_throughput().0, 0.0);
     }
 
     #[tokio::test]
@@ -3754,5 +4336,252 @@ mod tests {
         assert_eq!(st_c2, 503, "body: {body_c2}");
         assert!(head_c2.to_ascii_lowercase().contains("retry-after: 1"));
         assert!(body_c2.contains("capacity_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_serializes_optional_startup_timings() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let cfg = sm75_core::Sm75Config::default();
+
+        // 1. Omitted when None (preserves legacy /health schema).
+        let exec1 = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg.clone(),
+            Arc::clone(&tok),
+        ));
+        let addr1 = spawn_routes_test_server(Arc::new(ServerState::new(exec1, Arc::clone(&tok))))
+            .await;
+        let (st1, _, body1) = http_call(addr1, "GET", "/health", &[], None).await;
+        assert_eq!(st1, 200);
+        assert!(!body1.contains("startup_timings"), "unexpected key: {body1}");
+        let h1: HealthResponse = serde_json::from_str(&body1).unwrap();
+        assert!(h1.startup_timings.is_none());
+
+        // 2. Included when populated on EngineMetrics (end-to-end C-501 wiring).
+        let exec_m = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg.clone(),
+            Arc::clone(&tok),
+        ));
+        let snap = sm75_core::metrics::StartupTimingSnapshot {
+            load_source: "pack_v2".to_string(),
+            ple_ram_ms: 35.0,
+            pack_or_io_ms: 120.0,
+            h2d_quant_ms: 85.0,
+            kv_alloc_ms: 14.0,
+            cudagraph_warmup_ms: 210.0,
+            vision_load_ms: 0.0,
+            total_load_ms: 464.0,
+        };
+        exec_m.metrics().set_startup_timings(snap.clone());
+        let addr_m =
+            spawn_routes_test_server(Arc::new(ServerState::new(exec_m, Arc::clone(&tok)))).await;
+        let (st_m, _, body_m) = http_call(addr_m, "GET", "/health", &[], None).await;
+        assert_eq!(st_m, 200);
+        let h_m: HealthResponse = serde_json::from_str(&body_m).unwrap();
+        assert_eq!(h_m.startup_timings, serde_json::to_value(&snap).ok());
+
+        // 3. Explicit ServerState override takes precedence when configured.
+        let exec2 = Arc::new(crate::executor::EchoMockExecutor::new(cfg, Arc::clone(&tok)));
+        let timings = serde_json::json!({
+            "ple_ram_ms": 42.5,
+            "kv_alloc_ms": 18.0,
+            "cpu_offload_init_ms": 115.0,
+            "cudagraph_warmup_ms": 230.0,
+            "engine_ready_ms": 410.0,
+        });
+        let state2 = Arc::new(ServerState::new(exec2, tok).with_startup_timings(timings.clone()));
+        let addr2 = spawn_routes_test_server(state2).await;
+        let (st2, _, body2) = http_call(addr2, "GET", "/health", &[], None).await;
+        assert_eq!(st2, 200);
+        let h2: HealthResponse = serde_json::from_str(&body2).unwrap();
+        assert_eq!(h2.startup_timings, Some(timings));
+    }
+
+    #[tokio::test]
+    async fn runtime_config_health_metrics_and_body_clamp_contract_c703() {
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let mut cfg = sm75_core::Sm75Config::default();
+        cfg.api_key = Some("sk-top-secret-key-999".to_string());
+        cfg.max_body_bytes = 1024 * 1024; // 1 MiB minimum clamp (config.rs:166)
+        assert_eq!(
+            resolved_max_body_bytes_for_config(&cfg),
+            sm75_core::config::MIN_MAX_BODY_BYTES
+        );
+        let exec = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg,
+            Arc::clone(&tok),
+        ));
+        let addr =
+            spawn_routes_test_server(Arc::new(ServerState::new(exec, Arc::clone(&tok)))).await;
+
+        // 1. /v1/runtime/config requires Bearer auth when api_key is configured.
+        let (st_unauth, _, _) = http_call(addr, "GET", "/v1/runtime/config", &[], None).await;
+        assert_eq!(st_unauth, 401);
+
+        // 2. Authorized GET /v1/runtime/config returns full C-703 contract and NEVER leaks api_key.
+        let (st_cfg, _, body_cfg) = http_call(
+            addr,
+            "GET",
+            "/v1/runtime/config",
+            &[("Authorization", "Bearer sk-top-secret-key-999")],
+            None,
+        )
+        .await;
+        assert_eq!(st_cfg, 200, "body: {body_cfg}");
+        assert!(!body_cfg.contains("sk-top-secret-key-999"));
+        let v: serde_json::Value = serde_json::from_str(&body_cfg).unwrap();
+        for key in [
+            "effective_config",
+            "beta9_fast_paths",
+            "config_fingerprint",
+            "hardware_topology",
+            "active_debug_overrides",
+            "reproducible_cli_minimal",
+            "reproducible_cli_full",
+            "live_runtime_overrides",
+        ] {
+            assert!(v.get(key).is_some(), "missing key {key} in {body_cfg}");
+        }
+        assert_eq!(v["beta9_fast_paths"]["hc_fp16_fused"], true);
+        assert_eq!(v["beta9_fast_paths"]["sp4_l0_ple"], true);
+        let fp = v["config_fingerprint"].as_str().unwrap();
+        assert!(!fp.is_empty());
+
+        // 3. GET /health includes matching config_fingerprint and concise effective_config summary.
+        let (st_h, _, body_h) = http_call(addr, "GET", "/health", &[], None).await;
+        assert_eq!(st_h, 200);
+        let vh: serde_json::Value = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(vh["config_fingerprint"].as_str(), Some(fp));
+        assert!(vh["effective_config"]["arch"].is_string());
+
+        // 4. GET /metrics exports sm75_runtime_config_info gauge with fingerprint label.
+        let (st_m, _, body_m) = http_call(addr, "GET", "/metrics", &[], None).await;
+        assert_eq!(st_m, 200);
+        assert!(
+            body_m.contains("# TYPE sm75_runtime_config_info gauge"),
+            "missing sm75_runtime_config_info TYPE in metrics"
+        );
+        assert!(
+            body_m.contains(&format!("fingerprint=\"{fp}\"")),
+            "missing fingerprint label in sm75_runtime_config_info"
+        );
+        assert!(
+            body_m.contains("fp8_half_ring=\"") && body_m.contains("hc_fp16_fused=\"1\""),
+            "missing beta9 fast-path labels in sm75_runtime_config_info"
+        );
+    }
+
+    #[tokio::test]
+    async fn beta12_metrics_health_monitor_summary_prefix_caching_and_tiered_kv_contract() {
+        use sm75_core::metrics::MonitorSummary;
+        use sm75_core::EngineHandle;
+        use std::collections::HashSet;
+
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+
+        // 1. enable_prefix_caching=false renders truthful enable_prefix_caching="False"
+        //    in `/metrics` and `effective_config.enable_prefix_caching == false` in `/health`.
+        let mut cfg_off = sm75_core::Sm75Config::default();
+        cfg_off.served_model_name = "Qwen4-Beta12-NoPrefix".to_string();
+        cfg_off.enable_prefix_caching = false;
+        let exec_off = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg_off,
+            Arc::clone(&tok),
+        ));
+        let addr_off =
+            spawn_routes_test_server(Arc::new(ServerState::new(exec_off, Arc::clone(&tok)))).await;
+        let (st_m_off, _, body_m_off) = http_call(addr_off, "GET", "/metrics", &[], None).await;
+        assert_eq!(st_m_off, 200);
+        assert!(
+            body_m_off.contains("enable_prefix_caching=\"False\""),
+            "expected truthful enable_prefix_caching=\"False\" in /metrics:\n{body_m_off}"
+        );
+        assert!(
+            !body_m_off.contains("enable_prefix_caching=\"True\""),
+            "must not hardcode enable_prefix_caching=\"True\" when disabled"
+        );
+        let (st_h_off, _, body_h_off) = http_call(addr_off, "GET", "/health", &[], None).await;
+        assert_eq!(st_h_off, 200);
+        let vh_off: serde_json::Value = serde_json::from_str(&body_h_off).unwrap();
+        assert_eq!(vh_off["effective_config"]["enable_prefix_caching"], false);
+        assert!(vh_off.get("tiered_kv").is_none());
+
+        // 2. Active L2 + Cross-DP counters surface cleanly across /metrics, /monitor/summary,
+        //    and /health with ZERO duplicate `# TYPE` headers.
+        let mut cfg_on = sm75_core::Sm75Config::default();
+        cfg_on.served_model_name = "Qwen4-Beta12-Tiered".to_string();
+        cfg_on.enable_prefix_caching = true;
+        let exec_on = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg_on,
+            Arc::clone(&tok),
+        ));
+        let m = exec_on.metrics();
+        let cap_bytes = 8u64 * 1024 * 1024 * 1024;
+        let used_bytes = 2u64 * 1024 * 1024 * 1024;
+        m.set_cpu_kv_capacity(cap_bytes, 262_144, 8_192);
+        m.set_cpu_kv_resident_bytes(used_bytes);
+        m.record_l2_kv_hit(17);
+        m.record_l2_kv_promote(9);
+        m.record_l1_hot_mirrored_eviction(5);
+        m.record_dp_l2_cross_island_hit(4_096, 8_388_608);
+        m.record_dp_p2p_hit(2_048, 4_194_304);
+        m.record_dp_p2p_pacing_wait(3);
+
+        let addr_on =
+            spawn_routes_test_server(Arc::new(ServerState::new(exec_on, Arc::clone(&tok)))).await;
+        let (st_m, _, body_m) = http_call(addr_on, "GET", "/metrics", &[], None).await;
+        assert_eq!(st_m, 200);
+        assert!(body_m.contains("enable_prefix_caching=\"True\""));
+        assert!(body_m.contains(&format!(
+            "sm75_kv_offload_cpu_capacity_bytes{{engine=\"0\",model_name=\"Qwen4-Beta12-Tiered\"}} {cap_bytes}"
+        )));
+        assert!(body_m.contains("sm75_l2_kv_ops_total{engine=\"0\",model_name=\"Qwen4-Beta12-Tiered\",op=\"hit\"} 17"));
+        assert!(body_m.contains("sm75_l2_kv_ops_total{engine=\"0\",model_name=\"Qwen4-Beta12-Tiered\",op=\"l1_hot_mirrored_evict\"} 5"));
+        assert!(body_m.contains("sm75_dp_kv_sharing_total{engine=\"0\",model_name=\"Qwen4-Beta12-Tiered\",metric=\"p2p_hits\"} 2048"));
+        let mut seen_types = HashSet::new();
+        for line in body_m.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(seen_types.insert(name), "duplicate # TYPE header: {name}");
+            }
+        }
+
+        let (st_s, _, body_s) = http_call(addr_on, "GET", "/monitor/summary", &[], None).await;
+        assert_eq!(st_s, 200);
+        let summary: MonitorSummary = serde_json::from_str(&body_s).unwrap();
+        assert_eq!(summary.cpu_kv.capacity_bytes, cap_bytes);
+        assert_eq!(summary.cpu_kv.used_bytes, used_bytes);
+        assert!((summary.cpu_kv.usage_ratio - 0.25).abs() < 1e-6);
+        assert_eq!(summary.cpu_kv.l2_hits_total, 17);
+        assert_eq!(summary.cpu_kv.l2_promotes_total, 9);
+        assert_eq!(summary.cpu_kv.l1_hot_mirrored_evictions_total, 5);
+        assert_eq!(summary.cpu_kv.dp_cross_island_l2_hits_total, 4_096);
+        assert_eq!(summary.cpu_kv.dp_cross_island_l2_bytes_total, 8_388_608);
+        assert_eq!(summary.cpu_kv.dp_p2p_hits_total, 2_048);
+        assert_eq!(summary.cpu_kv.dp_p2p_bytes_total, 4_194_304);
+        assert_eq!(summary.cpu_kv.dp_p2p_pacing_waits_total, 3);
+
+        let (st_h, _, body_h) = http_call(addr_on, "GET", "/health", &[], None).await;
+        assert_eq!(st_h, 200);
+        let vh: serde_json::Value = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(vh["effective_config"]["enable_prefix_caching"], true);
+        assert_eq!(vh["tiered_kv"]["l2_capacity_bytes"], cap_bytes);
+        assert_eq!(vh["tiered_kv"]["l2_resident_bytes"], used_bytes);
+        assert_eq!(vh["tiered_kv"]["dp_p2p_hits_total"], 2_048);
+
+        // 3. Pure l2_hits_total > 0 (without l1_hot_mirrored_evictions or DP counters) still
+        //    emits sm75_l2_kv_ops_total cleanly with zero duplicate # TYPE headers.
+        let mut cfg_l2_only = sm75_core::Sm75Config::default();
+        cfg_l2_only.served_model_name = "Qwen4-Beta12-L2Only".to_string();
+        let exec_l2 = Arc::new(crate::executor::EchoMockExecutor::new(
+            cfg_l2_only,
+            Arc::clone(&tok),
+        ));
+        exec_l2.metrics().record_l2_kv_hit(4);
+        let addr_l2 =
+            spawn_routes_test_server(Arc::new(ServerState::new(exec_l2, tok))).await;
+        let (st_l2, _, body_l2) = http_call(addr_l2, "GET", "/metrics", &[], None).await;
+        assert_eq!(st_l2, 200);
+        assert_eq!(body_l2.matches("# TYPE sm75_l2_kv_ops_total ").count(), 1);
+        assert!(body_l2.contains("sm75_l2_kv_ops_total{engine=\"0\",model_name=\"Qwen4-Beta12-L2Only\",op=\"hit\"} 4"));
     }
 }

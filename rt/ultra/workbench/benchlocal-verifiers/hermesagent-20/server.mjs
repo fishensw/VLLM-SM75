@@ -1,6 +1,6 @@
 import http from "node:http";
 
-import { runScenario } from "./core.mjs";
+import { cancelScenario, runScenario } from "./core.mjs";
 import { DEFAULT_PORT, VERIFIER_SERVICE_NAME } from "./manifest.mjs";
 
 function sendJson(response, statusCode, payload) {
@@ -43,6 +43,16 @@ const server = http.createServer(async (request, response) => {
         service: VERIFIER_SERVICE_NAME,
         port: DEFAULT_PORT
       });
+      return;
+    }
+
+    if (request.method === "POST" && request.url === "/cancel") {
+      const payload = await readJson(request);
+      const scenarioId = typeof payload.scenarioId === "string" && payload.scenarioId.trim()
+        ? payload.scenarioId.trim()
+        : null;
+      const result = cancelScenario(scenarioId);
+      sendJson(response, 200, result);
       return;
     }
 

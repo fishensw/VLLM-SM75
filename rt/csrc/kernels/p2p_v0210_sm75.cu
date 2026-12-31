@@ -62,6 +62,8 @@ constexpr int kMaxPeers = 8;
 constexpr int kBarrierSlots = 1;            // slot 0 = multi-CTA collective barrier
 constexpr int kBarrierPhases = 6;
 constexpr int kMaxGroups = 32;
+constexpr int kMaxDevices = 32;
+constexpr int kDevPeerCacheCap = 64;
 
 struct PeerPtrs8 {
     void* p[kMaxPeers];
@@ -81,12 +83,23 @@ struct alignas(128) GroupBarrierMem {
 struct GroupBarrierEntry {
     uint64_t key;
     GroupBarrierMem* host_mem;
-    GroupBarrierMem* dev_mem[16];
+    GroupBarrierMem* dev_mem[kMaxDevices];
+};
+
+struct DevPeerKeyCacheEntry {
+    const void* peer_ptrs_dev;
+    int32_t my_dev;
+    int32_t rank;
+    int32_t world_size;
+    uint64_t key;
 };
 
 std::mutex g_group_barrier_mu;
 GroupBarrierEntry g_group_barriers[kMaxGroups] = {};
 int g_num_group_barriers = 0;
+DevPeerKeyCacheEntry g_dev_peer_key_cache[kDevPeerCacheCap] = {};
+int g_num_dev_peer_key_cache = 0;
+cudaStream_t g_dev_peer_copy_streams[kMaxDevices] = {};
 
 __host__ inline bool detect_peer_ptrs_is_host(void* const* peer_ptrs) {
     cudaPointerAttributes attr{};
@@ -98,12 +111,96 @@ __host__ inline bool detect_peer_ptrs_is_host(void* const* peer_ptrs) {
     return (attr.type == cudaMemoryTypeUnregistered || attr.type == cudaMemoryTypeHost);
 }
 
+// Canonical order-independent group key from sorted physical device IDs so every rank
+// in an unaligned or non-contiguous subset (e.g. [1,2], [2,3,4,5], [0,2,4,6]) maps to
+// the exact same barrier entry without changing SM75_AOT_ABI_VERSION.
 __host__ inline uint64_t pack_group_key(int32_t world_size, const int32_t* dev_ids) {
+    int32_t sorted[kMaxPeers];
+    for (int32_t i = 0; i < world_size; ++i) {
+        sorted[i] = dev_ids[i];
+    }
+    for (int32_t i = 1; i < world_size; ++i) {
+        const int32_t v = sorted[i];
+        int32_t j = i - 1;
+        while (j >= 0 && sorted[j] > v) {
+            sorted[j + 1] = sorted[j];
+            --j;
+        }
+        sorted[j + 1] = v;
+    }
     uint64_t key = static_cast<uint64_t>(world_size) << 56;
     for (int32_t i = 0; i < world_size; ++i) {
-        key |= (static_cast<uint64_t>(dev_ids[i] & 0x7f) << (i * 7));
+        key |= (static_cast<uint64_t>(sorted[i] & 0x7f) << (i * 7));
     }
     return key;
+}
+
+__host__ inline bool resolve_dev_peer_table_ids(
+    void* const* peer_ptrs_dev,
+    int32_t my_dev,
+    int32_t world_size,
+    int32_t* out_dev_ids) {
+    if (my_dev < 0 || my_dev >= kMaxDevices || world_size <= 0 || world_size > kMaxPeers) {
+        return false;
+    }
+    cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+    const bool exchanged = (cudaThreadExchangeStreamCaptureMode(&saved_mode) == cudaSuccess);
+    if (!exchanged) {
+        (void)cudaGetLastError();
+    }
+
+    bool ok = false;
+    void* tmp_ptrs[kMaxPeers] = {};
+    cudaStream_t helper_stream = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_group_barrier_mu);
+        if (g_dev_peer_copy_streams[my_dev] == nullptr) {
+            cudaStream_t created = nullptr;
+            if (cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking) == cudaSuccess) {
+                g_dev_peer_copy_streams[my_dev] = created;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        helper_stream = g_dev_peer_copy_streams[my_dev];
+    }
+
+    if (helper_stream != nullptr &&
+        cudaMemcpyAsync(
+            tmp_ptrs,
+            peer_ptrs_dev,
+            static_cast<size_t>(world_size) * sizeof(void*),
+            cudaMemcpyDeviceToHost,
+            helper_stream) == cudaSuccess &&
+        cudaStreamSynchronize(helper_stream) == cudaSuccess) {
+        int32_t parsed[kMaxPeers] = {};
+        ok = true;
+        for (int32_t i = 0; i < world_size; ++i) {
+            if (tmp_ptrs[i] == nullptr) {
+                ok = false;
+                break;
+            }
+            cudaPointerAttributes pa{};
+            if (cudaPointerGetAttributes(&pa, tmp_ptrs[i]) != cudaSuccess || pa.device < 0) {
+                (void)cudaGetLastError();
+                ok = false;
+                break;
+            }
+            parsed[i] = pa.device;
+        }
+        if (ok) {
+            for (int32_t i = 0; i < world_size; ++i) {
+                out_dev_ids[i] = parsed[i];
+            }
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    if (exchanged) {
+        (void)cudaThreadExchangeStreamCaptureMode(&saved_mode);
+    }
+    return ok;
 }
 
 __host__ inline Sm75Status resolve_peers_and_barrier(
@@ -123,12 +220,16 @@ __host__ inline Sm75Status resolve_peers_and_barrier(
     *out_is_host_ptrs = is_host;
 
     int32_t dev_ids[kMaxPeers];
-    const int32_t fallback_base = (my_dev / world_size) * world_size;
+    // Contiguous-subset-safe fallback base (`my_dev - rank`, never `(my_dev / W) * W` which
+    // split unaligned masks like [1,2] or [2,3,4,5] across two barriers and triggered `trap;`).
+    const int32_t fallback_base = (my_dev >= rank) ? (my_dev - rank) : 0;
     for (int32_t i = 0; i < kMaxPeers; ++i) {
         out_host_ptrs->p[i] = nullptr;
         dev_ids[i] = fallback_base + i;
     }
 
+    uint64_t key = 0;
+    bool has_cached_key = false;
     if (is_host) {
         for (int32_t i = 0; i < world_size; ++i) {
             if (peer_ptrs[i] == nullptr) {
@@ -142,10 +243,48 @@ __host__ inline Sm75Status resolve_peers_and_barrier(
             }
             dev_ids[i] = pa.device;
         }
+        key = pack_group_key(world_size, dev_ids);
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(g_group_barrier_mu);
+            for (int i = 0; i < g_num_dev_peer_key_cache; ++i) {
+                const DevPeerKeyCacheEntry& c = g_dev_peer_key_cache[i];
+                if (c.peer_ptrs_dev == static_cast<const void*>(peer_ptrs) &&
+                    c.my_dev == my_dev &&
+                    c.rank == rank &&
+                    c.world_size == world_size) {
+                    key = c.key;
+                    has_cached_key = true;
+                    break;
+                }
+            }
+        }
+        if (!has_cached_key) {
+            const bool resolved =
+                resolve_dev_peer_table_ids(peer_ptrs, my_dev, world_size, dev_ids);
+            key = pack_group_key(world_size, dev_ids);
+            if (resolved) {
+                std::lock_guard<std::mutex> lock(g_group_barrier_mu);
+                bool already = false;
+                for (int i = 0; i < g_num_dev_peer_key_cache; ++i) {
+                    const DevPeerKeyCacheEntry& c = g_dev_peer_key_cache[i];
+                    if (c.peer_ptrs_dev == static_cast<const void*>(peer_ptrs) &&
+                        c.my_dev == my_dev &&
+                        c.rank == rank &&
+                        c.world_size == world_size) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already && g_num_dev_peer_key_cache < kDevPeerCacheCap) {
+                    g_dev_peer_key_cache[g_num_dev_peer_key_cache++] = DevPeerKeyCacheEntry{
+                        static_cast<const void*>(peer_ptrs), my_dev, rank, world_size, key};
+                }
+            }
+        }
     }
 
-    const uint64_t key = pack_group_key(world_size, dev_ids);
-    const int dev_slot = (my_dev >= 0 && my_dev < 16) ? my_dev : 0;
+    const int dev_slot = (my_dev >= 0 && my_dev < kMaxDevices) ? my_dev : 0;
 
     std::lock_guard<std::mutex> lock(g_group_barrier_mu);
     GroupBarrierEntry* entry = nullptr;
@@ -186,7 +325,7 @@ __host__ inline Sm75Status resolve_peers_and_barrier(
                 entry = &g_group_barriers[g_num_group_barriers++];
                 entry->key = key;
                 entry->host_mem = static_cast<GroupBarrierMem*>(raw_host);
-                for (int d = 0; d < 16; ++d) {
+                for (int d = 0; d < kMaxDevices; ++d) {
                     entry->dev_mem[d] = nullptr;
                 }
             }

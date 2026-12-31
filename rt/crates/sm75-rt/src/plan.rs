@@ -7,7 +7,14 @@
 //! VRAM delta (`+0.96 GiB`), and recommended concurrency tiers.
 
 use clap::Args;
-use sm75_core::{ModelArch, Sm75Config, Sm75Error, MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP};
+use sm75_core::hw::HostTopology;
+use sm75_core::tuning::{
+    CliEmitMode, DebugOverrides, EffectiveRuntimeConfig, HardwareTopologyProfile, RtTuningConfig,
+};
+use sm75_core::{
+    estimate_runtime_vram_overhead_bytes, ModelArch, Sm75Config, Sm75Error,
+    MAX_MUSE_SWA_RING_SLOTS, MUSE_SWA_RING_CAP,
+};
 use sm75_engine::EngineTopologyPlan;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,7 +24,6 @@ use std::process::ExitCode;
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 const T10_16GIB_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const TITAN_24GIB_BYTES: u64 = 24 * 1024 * 1024 * 1024;
-const RUNTIME_OVERHEAD_BYTES: u64 = (1.15 * GIB_F64) as u64;
 const VIT_FOOTPRINT_BYTES: u64 = (0.96 * GIB_F64) as u64;
 
 // Wire constants mirrored from `sm75-loader/src/pack.rs` (since `sm75-rt` has no direct
@@ -47,6 +53,10 @@ pub struct PlanArgs {
     /// Emit machine-readable JSON plan (directly consumable by Ultra console).
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Include full reproducibility manifest (GPU props, HostTopology, AOT manifest hash, config fingerprint).
+    #[arg(long, default_value_t = false)]
+    pub manifest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,9 +423,15 @@ fn concurrency_recommendations(total_kv_tokens: u64, effective_max_model_len: u3
 const HUMMING_BK_MUSE_NVFP4: u32 = 64;
 const NATIVE_1M_CONTEXT_TOKENS: u64 = 1_048_576;
 pub(crate) const PREFILL_CHUNK_12K_TOKENS: u32 = 12_288;
+const PREFILL_CHUNK_8K_24G_TP2_TOKENS: u32 = 8_192;
 const PREFILL_CHUNK_FALLBACK_TOKENS: u32 = 5_120;
+const PREFILL_CHUNK_TIGHT_2K_TOKENS: u32 = 2_048;
 const PREFILL_CHUNK_MUSE_SWA_LOCKED_TOKENS: u32 = 2_048;
 const PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK: u64 = 1024 * 1024 * 1024;
+const PREFILL_CHUNK_8K_MIN_KV_BYTES_PER_RANK: u64 = 4 * 1024 * 1024 * 1024;
+const PREFILL_CHUNK_5K_MIN_KV_BYTES_PER_RANK: u64 = 2 * 1024 * 1024 * 1024;
+const VRAM_20GIB_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const VRAM_12GIB_TIGHT_THRESHOLD_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
 fn configured_ssd_cache_dir(cfg: &Sm75Config) -> Option<String> {
     cfg.ssd_cache
@@ -429,8 +445,55 @@ fn configured_ssd_cache_dir(cfg: &Sm75Config) -> Option<String> {
 pub(crate) fn resolve_vision_residency_mode_label(cfg: &Sm75Config) -> &'static str {
     if !cfg.vision_enabled {
         "disabled"
+    } else if matches!(
+        cfg.vision_mode.trim().to_ascii_lowercase().as_str(),
+        "resident" | "eager"
+    ) {
+        "resident"
     } else {
         sm75_vision::parse_vision_residency_mode_env().as_str()
+    }
+}
+
+pub(crate) fn resolve_prefill_chunk_tokens_for_vram(
+    cfg: &Sm75Config,
+    active_plan: Option<&EngineTopologyPlan>,
+    vram_bytes: u64,
+) -> u32 {
+    if cfg.arch == ModelArch::MuseGlimmer15_30B {
+        return PREFILL_CHUNK_MUSE_SWA_LOCKED_TOKENS;
+    }
+    let mode = cfg.prefill_chunk_12k_mode.trim().to_ascii_lowercase();
+    let explicit_12k = matches!(mode.as_str(), "1" | "true" | "on" | "yes");
+    let explicit_off = matches!(mode.as_str(), "0" | "false" | "off" | "no");
+    let auto_12k = mode == "auto" || mode.is_empty();
+    let headroom_12k_ok = active_plan.is_some_and(|p| {
+        p.total_gpu_kv_tokens_per_island >= PREFILL_CHUNK_12K_TOKENS as u64
+            && p.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK
+    });
+    if cfg.arch == ModelArch::Qwen4Moe35BA3B
+        && cfg.topology.tp >= 4
+        && (explicit_12k || (auto_12k && headroom_12k_ok))
+    {
+        return PREFILL_CHUNK_12K_TOKENS;
+    }
+    if !explicit_off
+        && cfg.arch == ModelArch::Qwen4Moe35BA3B
+        && cfg.topology.tp == 2
+        && vram_bytes >= VRAM_20GIB_THRESHOLD_BYTES
+        && active_plan.is_some_and(|p| {
+            p.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_8K_MIN_KV_BYTES_PER_RANK
+        })
+    {
+        return PREFILL_CHUNK_8K_24G_TP2_TOKENS;
+    }
+    let is_tight_kv = active_plan
+        .is_some_and(|p| p.estimated_kv_bytes_per_rank < PREFILL_CHUNK_5K_MIN_KV_BYTES_PER_RANK)
+        || (active_plan.is_none() && vram_bytes <= VRAM_12GIB_TIGHT_THRESHOLD_BYTES);
+    if is_tight_kv {
+        PREFILL_CHUNK_TIGHT_2K_TOKENS
+    } else {
+        PREFILL_CHUNK_FALLBACK_TOKENS
     }
 }
 
@@ -438,24 +501,71 @@ pub(crate) fn resolve_prefill_chunk_tokens(
     cfg: &Sm75Config,
     active_plan: Option<&EngineTopologyPlan>,
 ) -> u32 {
-    if cfg.arch == ModelArch::MuseGlimmer15_30B {
-        return PREFILL_CHUNK_MUSE_SWA_LOCKED_TOKENS;
+    let vram_bytes = active_plan
+        .map(|p| p.total_gpu_mem_bytes_per_rank)
+        .unwrap_or(T10_16GIB_BYTES);
+    resolve_prefill_chunk_tokens_for_vram(cfg, active_plan, vram_bytes)
+}
+
+fn build_plan_effective_tuning(
+    cfg: &Sm75Config,
+    effective_vram_bytes: u64,
+    host_topo: &HostTopology,
+) -> EffectiveRuntimeConfig {
+    let gpus = cfg.topology.world_size().max(1);
+    let mut hw = HardwareTopologyProfile::from_host_topology(host_topo);
+    hw.visible_gpus = gpus;
+    hw.device_ids = (0..gpus as i32).collect();
+    hw.per_gpu_vram_bytes = effective_vram_bytes;
+    hw.has_nccl = gpus > 1;
+    let mut tuning: RtTuningConfig = cfg.tuning.clone();
+    tuning.model_path = cfg.model_path.clone();
+    tuning.served_model_name = cfg.served_model_name.clone();
+    tuning.tp = Some(cfg.topology.tp);
+    tuning.ep = Some(cfg.topology.ep);
+    tuning.dcp = Some(cfg.topology.dcp);
+    tuning.dp = Some(cfg.topology.dp);
+    tuning.max_model_len = cfg.max_model_len;
+    tuning.max_num_seqs = cfg.max_num_seqs;
+    tuning.gpu_memory_utilization = cfg.gpu_memory_utilization;
+    tuning.kv_cache_dtype = cfg.kv_dtype;
+    tuning.enable_prefix_caching = cfg.enable_prefix_caching;
+    tuning.muse_radix_slots = cfg.muse_radix_slots;
+    tuning.dense_quant = cfg.dense_quant;
+    tuning.lm_head_quant = cfg.lm_head_quant;
+    tuning.int8_sqnr_min_db = cfg.int8_sqnr_min_db;
+    tuning.ssd_cache_dir = cfg.ssd_cache.ssd_cache_dir.clone();
+    tuning.ssd_cache_max_gb = cfg.ssd_cache.ssd_cache_max_gb;
+    tuning.ssd_cache_interval_tokens = cfg.ssd_cache.ssd_cache_interval_tokens;
+    tuning.disable_cuda_graph = cfg.disable_cuda_graph;
+    tuning.spec_adaptive = cfg.spec_adaptive;
+    if let Ok(vm) = sm75_core::tuning::VisionMode::parse_str(&cfg.vision_mode) {
+        tuning.vision_mode = if cfg.vision_enabled {
+            vm
+        } else {
+            sm75_core::tuning::VisionMode::Off
+        };
     }
-    let mode = cfg.prefill_chunk_12k_mode.trim().to_ascii_lowercase();
-    let explicit_12k = matches!(mode.as_str(), "1" | "true" | "on" | "yes");
-    let auto_12k = mode == "auto";
-    let headroom_ok = active_plan.is_some_and(|p| {
-        p.total_gpu_kv_tokens_per_island >= PREFILL_CHUNK_12K_TOKENS as u64
-            && p.estimated_kv_bytes_per_rank >= PREFILL_CHUNK_12K_MIN_KV_BYTES_PER_RANK
-    });
-    if cfg.arch == ModelArch::Qwen4Moe35BA3B
-        && cfg.topology.tp >= 4
-        && (explicit_12k || (auto_12k && headroom_ok))
-    {
-        PREFILL_CHUNK_12K_TOKENS
+    if let Ok(ab) = sm75_core::tuning::AutoBool::parse_str(&cfg.prefill_chunk_12k_mode) {
+        tuning.prefill_chunk_12k = ab;
+    }
+    let debug_overrides = if let Some(ref eff) = cfg.effective_tuning {
+        let mut ov = DebugOverrides::from_entries(eff.active_debug_overrides.clone());
+        let env_ov = DebugOverrides::from_env();
+        ov.idle_coalesce_ms_env = env_ov.idle_coalesce_ms_env;
+        ov.packed_prefill_wait_ms_env = env_ov.packed_prefill_wait_ms_env;
+        ov.muse_radix_slots_env = env_ov.muse_radix_slots_env;
+        ov
     } else {
-        PREFILL_CHUNK_FALLBACK_TOKENS
-    }
+        DebugOverrides::from_env()
+    };
+    EffectiveRuntimeConfig::resolve_with_typed_debug_overrides(
+        &tuning,
+        &hw,
+        cfg.arch,
+        cfg.quant,
+        debug_overrides,
+    )
 }
 
 struct MusePlanStats {
@@ -822,7 +932,10 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
 
     let is_muse = cfg.arch == ModelArch::MuseGlimmer15_30B;
     let ssd_cache_dir = configured_ssd_cache_dir(cfg);
-    let prefill_chunk_tokens = resolve_prefill_chunk_tokens(cfg, Some(&active_plan));
+    let host_topology = crate::probe_live_host_topology(cfg.cuda_visible_devices.as_deref());
+    let effective_tuning = build_plan_effective_tuning(cfg, effective_vram_bytes, &host_topology);
+    let prefill_chunk_tokens =
+        resolve_prefill_chunk_tokens_for_vram(cfg, Some(&active_plan), effective_vram_bytes);
     let vision_residency_mode = resolve_vision_residency_mode_label(cfg);
     let vit_active_bytes =
         if is_muse || !sm75_core::config::vision_residency_is_resident(cfg) {
@@ -830,9 +943,22 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
         } else {
             VIT_FOOTPRINT_BYTES
         };
+    let cuda_graph_buckets = if effective_tuning.disable_cuda_graph {
+        0usize
+    } else {
+        effective_tuning.cuda_graph_capture_sizes.len().max(1)
+    };
+    let runtime_overhead_bytes = estimate_runtime_vram_overhead_bytes(
+        active_plan.tp,
+        active_plan.dcp,
+        cfg.arch,
+        active_plan.tp > 1 && host_topology.has_nccl,
+        active_plan.tp > 1 && (host_topology.all_pairs_p2p || host_topology.intra_pair_p2p),
+        cuda_graph_buckets,
+    );
     let est_weights_only = active_plan
         .estimated_weights_and_overhead_bytes_per_rank
-        .saturating_sub(RUNTIME_OVERHEAD_BYTES)
+        .saturating_sub(runtime_overhead_bytes)
         .saturating_sub(vit_active_bytes);
 
     let rec_conc = concurrency_recommendations(
@@ -864,6 +990,7 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
         "ssd_cache_interval_tokens": cfg.ssd_cache.ssd_cache_interval_tokens,
         "prefill_chunk_12k_mode": cfg.prefill_chunk_12k_mode,
         "prefill_chunk_tokens": prefill_chunk_tokens,
+        "muse_radix_slots": effective_tuning.muse_radix_slots,
         "requested_vram_gib": round2(args.vram_gib),
         "fits": fits,
         "used_24gib_fallback": used_24gib_fallback,
@@ -881,8 +1008,8 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             "gpu_vram_total_gib": bytes_to_gib_r2(active_plan.total_gpu_mem_bytes_per_rank),
             "weights_bytes": est_weights_only,
             "weights_gib": bytes_to_gib_r2(est_weights_only),
-            "workspace_overhead_bytes": RUNTIME_OVERHEAD_BYTES,
-            "workspace_overhead_gib": bytes_to_gib_r2(RUNTIME_OVERHEAD_BYTES),
+            "workspace_overhead_bytes": runtime_overhead_bytes,
+            "workspace_overhead_gib": bytes_to_gib_r2(runtime_overhead_bytes),
             "vit_bytes": vit_active_bytes,
             "vit_gib": bytes_to_gib_r2(vit_active_bytes),
             "weights_and_overhead_total_bytes": active_plan.estimated_weights_and_overhead_bytes_per_rank,
@@ -915,8 +1042,20 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             "packs": pack_summaries,
             "errors": pack_errors,
         },
+        "host_topology": host_topology,
+        "effective_tuning": effective_tuning,
+        "reproducible_cli_minimal": effective_tuning.format_reproducible_cli("sm75-rt", CliEmitMode::Minimal),
     });
     attach_muse_plan_fields(&mut report, cfg, &active_plan);
+    let repro_manifest = if args.manifest {
+        let m = crate::build_reproducibility_manifest(cfg, Some(&effective_tuning), Some(&host_topology));
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("reproducibility_manifest".to_string(), m.clone());
+        }
+        Some(m)
+    } else {
+        None
+    };
 
     if args.json {
         match serde_json::to_string_pretty(&report) {
@@ -945,7 +1084,7 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
             "  VRAM/rank: total={:.2} GiB | weights~{:.2} GiB | workspace={:.2} GiB | ViT={:.2} GiB | KV={:.2} GiB",
             bytes_to_gib_r2(active_plan.total_gpu_mem_bytes_per_rank),
             bytes_to_gib_r2(est_weights_only),
-            bytes_to_gib_r2(RUNTIME_OVERHEAD_BYTES),
+            bytes_to_gib_r2(runtime_overhead_bytes),
             bytes_to_gib_r2(vit_active_bytes),
             bytes_to_gib_r2(active_plan.estimated_kv_bytes_per_rank),
         );
@@ -1036,6 +1175,11 @@ pub fn run_plan(cfg: &Sm75Config, args: &PlanArgs) -> ExitCode {
                 p["fp16_or_bf16_tensor_count"].as_u64().unwrap_or(0),
                 p["sqnr_fallback_tensor_count"].as_u64().unwrap_or(0),
             );
+        }
+        if let Some(ref m) = repro_manifest {
+            if let Ok(m_json) = serde_json::to_string_pretty(m) {
+                println!("  Reproducibility manifest:\n{m_json}");
+            }
         }
     }
 
@@ -1265,6 +1409,7 @@ mod tests {
                     vram_gib: 16.0,
                     no_fallback: true,
                     json: true,
+                    manifest: false,
                 };
                 let j = build_does_not_fit_json(&cfg_tp1, &args, T10_16GIB_BYTES, &msg);
                 assert_eq!(j["fits"], false);
@@ -1414,7 +1559,7 @@ mod tests {
         q4_tp4.prefill_chunk_12k_mode = "0".to_string();
         assert_eq!(resolve_prefill_chunk_tokens(&q4_tp4, Some(&p_q4)), 5_120);
 
-        // Qwen4 TP2 -> 5120 fallback.
+        // Qwen4 TP2 under default FP16/FP16 (<2 GiB KV) tightens to 2048; opt-in INT8+W8A16 restores 5120.
         let mut q4_tp2 = Sm75Config {
             arch: ModelArch::Qwen4Moe35BA3B,
             quant: sm75_core::QuantScheme::Nvfp4Mixed,
@@ -1425,7 +1570,18 @@ mod tests {
         q4_tp2.normalize_and_validate().unwrap();
         let p_q4_tp2 =
             EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp2, T10_16GIB_BYTES).unwrap();
-        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp2, Some(&p_q4_tp2)), 5_120);
+        assert_eq!(resolve_prefill_chunk_tokens(&q4_tp2, Some(&p_q4_tp2)), 2_048);
+
+        let mut q4_tp2_int8 = q4_tp2.clone();
+        q4_tp2_int8.dense_quant = sm75_core::config::DenseQuantMode::Int8Group128;
+        q4_tp2_int8.lm_head_quant = sm75_core::config::LmHeadQuantMode::W8A16;
+        q4_tp2_int8.normalize_and_validate().unwrap();
+        let p_q4_tp2_int8 =
+            EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp2_int8, T10_16GIB_BYTES).unwrap();
+        assert_eq!(
+            resolve_prefill_chunk_tokens(&q4_tp2_int8, Some(&p_q4_tp2_int8)),
+            5_120
+        );
 
         // Qwen3.8 -> 5120 fallback.
         let mut q38_tp8 = Sm75Config {
@@ -1472,6 +1628,7 @@ mod tests {
             vram_gib: 16.0,
             no_fallback: true,
             json: true,
+            manifest: false,
         };
         let fail_j = build_does_not_fit_json(&q4_tp4, &args, T10_16GIB_BYTES, "oom");
         assert_eq!(fail_j["ssd_cache_dir"], "/tmp/sm75-ssd");
@@ -1480,5 +1637,18 @@ mod tests {
         assert_eq!(fail_j["image_embed_cache_mb"], 2048);
         assert_eq!(fail_j["vision_residency_mode"], "ephemeral");
         assert_eq!(fail_j["prefill_chunk_tokens"], 5_120);
+
+        // C-702 dynamic prefill chunking: TP=2 on 24G -> 8192; 11G tight -> 2048.
+        let p_q4_tp2_24g =
+            EngineTopologyPlan::from_config_with_gpu_mem(&q4_tp2, TITAN_24GIB_BYTES).unwrap();
+        assert_eq!(
+            resolve_prefill_chunk_tokens_for_vram(&q4_tp2, Some(&p_q4_tp2_24g), TITAN_24GIB_BYTES),
+            8_192
+        );
+        let vram_11g = 11u64 * 1024 * 1024 * 1024;
+        assert_eq!(
+            resolve_prefill_chunk_tokens_for_vram(&q4_tp2, None, vram_11g),
+            2_048
+        );
     }
 }

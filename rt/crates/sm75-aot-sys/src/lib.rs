@@ -5,21 +5,24 @@ pub mod types;
 
 pub use loader::{Sm75AotLibrary, SM75_QSA_TOPK_FAST_WS_PER_TOKEN};
 pub use types::{
+    qsa_indexer_rev32k_workspace_bytes, sm75_ar_packed_int8_g128_bytes,
     sm75_fa2_d128_decode_scratch_bytes, sm75_fa2_d128_decode_scratch_bytes_56sm,
     sm75_moe_nvfp4_prefill_2cta_workspace_bytes,
     sm75_moe_prefill_fused_int8_g128_workspace_bytes, sm75_moe_prefill_fused_workspace_bytes,
-    Sm75DType, Sm75DirectDcpArgs, Sm75FlashAttnArgs, Sm75FlashAttnMode, Sm75GdnForwardArgs,
-    Sm75GdnPackQkArgs, Sm75HummingGemmArgs, Sm75HummingGemmKind, Sm75HummingInt8GemmArgs,
-    Sm75HummingRepackArgs, Sm75HummingWeightDType, Sm75P2pAllReduceArgs, Sm75QsaKvFormat,
-    Sm75QsaMergeSplitkArgs, Sm75QsaPagedArgs, Sm75Status, Sm75StatusCode, Sm75Stream,
-    Sm75TopkSoftmaxArgs, SM75_AOT_ABI_VERSION, SM75_ERR_CUDA, SM75_ERR_DEVICE_ARCH,
-    SM75_ERR_INVALID_ARG, SM75_ERR_UNSUPPORTED, SM75_FA2_D128_BM, SM75_FA2_D128_BN,
-    SM75_FA2_D128_MAX_SPLITS, SM75_FA2_D128_MAX_SPLITS_56SM, SM75_FA2_D128_NVFP4_ROW_BYTES,
-    SM75_INT8_SCALE_RAW_LAYOUT_BIT, SM75_MOE_PREFILL_ACCUM_FP16_PRESCALED,
-    SM75_MOE_PREFILL_ACCUM_FP32_EXACT, SM75_MOE_PREFILL_DEFAULT_DOWN_BAND_NTILES,
-    SM75_MOE_PREFILL_QUANT_FP8_BLK128, SM75_MOE_PREFILL_QUANT_NVFP4, SM75_OK,
-    SM75_P2P_UVA_CANARY_DEFAULT_PATTERN, SM75_QSA_BQ2_GROUP_SIZE,
-    SM75_QSA_BQ2_MAX_UNION_BLOCKS, SM75_SKINNY_MOE_MAX_M_V0220,
+    sm75_qsa_pool2_int8_soa_page_bytes, Sm75DType, Sm75DirectDcpArgs, Sm75FlashAttnArgs,
+    Sm75FlashAttnMode, Sm75GdnForwardArgs, Sm75GdnPackQkArgs, Sm75HummingGemmArgs,
+    Sm75HummingGemmKind, Sm75HummingInt8GemmArgs, Sm75HummingRepackArgs, Sm75HummingWeightDType,
+    Sm75P2pAllReduceArgs, Sm75QsaKvFormat, Sm75QsaMergeSplitkArgs, Sm75QsaPagedArgs, Sm75Status,
+    Sm75StatusCode, Sm75Stream, Sm75TopkSoftmaxArgs, SM75_AOT_ABI_VERSION, SM75_ERR_CUDA,
+    SM75_ERR_DEVICE_ARCH, SM75_ERR_INVALID_ARG, SM75_ERR_UNSUPPORTED, SM75_FA2_D128_BM,
+    SM75_FA2_D128_BN, SM75_FA2_D128_MAX_SPLITS, SM75_FA2_D128_MAX_SPLITS_56SM,
+    SM75_FA2_D128_NVFP4_ROW_BYTES, SM75_INT8_AR_GROUP_BYTES, SM75_INT8_SCALE_RAW_LAYOUT_BIT,
+    SM75_MOE_PREFILL_ACCUM_FP16_PRESCALED, SM75_MOE_PREFILL_ACCUM_FP32_EXACT,
+    SM75_MOE_PREFILL_DEFAULT_DOWN_BAND_NTILES, SM75_MOE_PREFILL_QUANT_FP8_BLK128,
+    SM75_MOE_PREFILL_QUANT_NVFP4, SM75_OK, SM75_P2P_UVA_CANARY_DEFAULT_PATTERN,
+    SM75_QSA_BQ2_GROUP_SIZE, SM75_QSA_BQ2_MAX_UNION_BLOCKS,
+    SM75_QSA_POOL2_INT8_SOA_BLOCK_BYTES, SM75_QSA_REV32K_CAND_MAX, SM75_QSA_REV32K_TOPK,
+    SM75_QSA_REV32K_W_INIT, SM75_SKINNY_MOE_MAX_M_V0220,
 };
 
 pub fn abi_expected_version() -> i32 {
@@ -138,5 +141,179 @@ mod tests {
         assert!(paths
             .iter()
             .any(|p| p == std::path::Path::new("./libhumming_sm75_aot.so")));
+    }
+
+    #[test]
+    fn beta10_headsplit_wrapper_signatures_compile() {
+        type HeadSplitFn = unsafe fn(
+            &Sm75AotLibrary,
+            *const std::ffi::c_void,
+            *const std::ffi::c_void,
+            *const std::ffi::c_void,
+            *const f32,
+            *const f32,
+            *const i32,
+            *const i32,
+            *const u8,
+            *const i32,
+            *mut std::ffi::c_void,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_qsa_flash_bq4_headsplit;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_qsa_flash_bq2_headsplit;
+        let _: HeadSplitFn = Sm75AotLibrary::qsa_flash_bq4_g8_bn32_headsplit_ptx;
+        let _: HeadSplitFn = Sm75AotLibrary::qsa_flash_bq2_g8_bn32_headsplit_ptx;
+    }
+
+    #[test]
+    fn beta11_int8_turbo_wrapper_signatures_compile() {
+        use std::ffi::c_void;
+
+        type ArUnaryFn =
+            unsafe fn(&Sm75AotLibrary, *const c_void, *mut c_void, i64, Sm75Stream) -> sm75_core::Result<()>;
+        type PairReduceFn = unsafe fn(
+            &Sm75AotLibrary,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            i64,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type PushSp4Fn = unsafe fn(
+            &Sm75AotLibrary,
+            *const *mut c_void,
+            *const c_void,
+            *mut c_void,
+            *const *mut u32,
+            *mut u32,
+            u32,
+            i32,
+            i32,
+            i64,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type QsaCompressInt8Fn = unsafe fn(
+            &Sm75AotLibrary,
+            *const c_void,
+            *const i64,
+            *const i64,
+            *const i32,
+            *mut c_void,
+            *const c_void,
+            *const i32,
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            f32,
+            i32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type QsaScorerInt8Fn = unsafe fn(
+            &Sm75AotLibrary,
+            *const c_void,
+            *const c_void,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const f32,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type QsaDequantInt8Fn = unsafe fn(
+            &Sm75AotLibrary,
+            *const c_void,
+            *const i32,
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type QsaRev32kInt8Fn = unsafe fn(
+            &Sm75AotLibrary,
+            *const c_void,
+            *const c_void,
+            *const i32,
+            *const c_void,
+            *mut i32,
+            *mut c_void,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+        type HcStage2aDownFn = unsafe fn(
+            &Sm75AotLibrary,
+            *const i8,
+            *const f32,
+            *const i8,
+            *const f32,
+            *mut i8,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            Sm75Stream,
+        ) -> sm75_core::Result<()>;
+
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_ar_quant_int8_g128;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_p2p_pair_reduce_int8_g128;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_p2p_push_sp4_int8_g128;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_p2p_int8_ar_all;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_qsa_pool2_int8_soa;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_qsa_indexer_rev32k_int8_soa;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_qsa_int8_indexer_all;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_hc_stage2a_down_imma_silu_sm75;
+        let _: fn(&Sm75AotLibrary) -> bool = Sm75AotLibrary::has_hc_prefill_imma_full;
+
+        let _: ArUnaryFn = Sm75AotLibrary::ar_quant_fp16_to_int8_g128;
+        let _: ArUnaryFn = Sm75AotLibrary::ar_dequant_int8_g128_to_fp16;
+        let _: PairReduceFn = Sm75AotLibrary::p2p_pair_reduce_int8_g128_to_int8_g128;
+        let _: PairReduceFn = Sm75AotLibrary::p2p_pair_reduce_int8_g128_to_fp16;
+        let _: PushSp4Fn = Sm75AotLibrary::p2p_push_reducescatter4_int8_g128;
+        let _: PushSp4Fn = Sm75AotLibrary::p2p_push_allgather4_int8_g128;
+        let _: QsaCompressInt8Fn = Sm75AotLibrary::qsa_compress_store_int8_soa;
+        let _: QsaScorerInt8Fn = Sm75AotLibrary::qsa_scorer_dp4a_int8_soa;
+        let _: QsaDequantInt8Fn = Sm75AotLibrary::qsa_dequant_pool2_int8_soa_to_fp16;
+        let _: QsaRev32kInt8Fn = Sm75AotLibrary::qsa_indexer_rev32k_int8_soa_sm75;
+        let _: HcStage2aDownFn = Sm75AotLibrary::hc_stage2a_down_imma_silu_sm75;
     }
 }

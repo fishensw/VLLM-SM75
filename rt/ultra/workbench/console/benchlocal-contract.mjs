@@ -67,7 +67,7 @@ function isMuseProfile(profile,parser){
 const numeric={temperature:[0,2],top_p:[0.000001,1],top_k:[-1,1000000,true],min_p:[0,1],
   repetition_penalty:[0.000001,3],presence_penalty:[-2,2],frequency_penalty:[-2,2],
   max_tokens:[1,1048576,true],seed:[-2147483648,2147483647,true],
-  request_timeout_seconds:[5,1800,true],thinking_token_budget:[1,1048575,true]};
+  request_timeout_seconds:[5,3600,true],thinking_token_budget:[1,1048575,true]};
 export function normalizeOptions(value={},capabilities={}) {
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('测试参数格式错误');
   const generation={};

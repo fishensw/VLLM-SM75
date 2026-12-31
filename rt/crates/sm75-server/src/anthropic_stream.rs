@@ -6,32 +6,45 @@
 //! premature EOF, engine error, or abort ALWAYS emits `event: error` and NEVER fabricates
 //! `end_turn` or `message_stop`.
 
+use crate::anthropic::sign_thinking_block;
 use crate::executor::RequestExecutor;
 use crate::openai_stream::{
-    send_sse_event, sse_named_json_event, wait_for_deadline, StreamOutcomeTracker,
-    StreamTermination,
+    send_sse_event, sse_named_json_event, wait_for_deadline, StopSequenceHoldback,
+    StreamOutcomeTracker, StreamTermination,
 };
 use crate::routes::{is_stripped_control_token, merge_parsed_delta, RequestTelemetryObserver};
 use axum::response::sse::Event;
 use serde::Serialize;
 use serde_json::json;
 use sm75_core::TokenDelta;
+use sm75_tokenizer::parser::ToolCallParserOptions;
 use sm75_tokenizer::{ParserKind, Sm75Tokenizer, StreamOutputParser, ToolDefinition};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Default interval between Anthropic SSE `event: ping` keepalive frames during prefill/thinking stalls.
+pub const DEFAULT_ANTHROPIC_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Map a normal engine completion reason to the Anthropic Messages `stop_reason` enum.
 ///
 /// Must ONLY be called after `StreamOutcomeTracker::finalize()` returns
 /// `StreamTermination::Finished`.
+///
+/// Priority: `"length"` / `"max_tokens"` and `"stop_sequence"` ALWAYS take precedence over
+/// `has_tool_use` so truncated tool calls honestly report `"max_tokens"`, NOT `"tool_use"`.
 pub fn map_anthropic_stop_reason(has_tool_use: bool, raw_reason: &str) -> &'static str {
+    let lower = raw_reason.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "length" | "max_tokens" => return "max_tokens",
+        "stop_sequence" => return "stop_sequence",
+        _ => {}
+    }
     if has_tool_use {
         return "tool_use";
     }
-    match raw_reason.trim().to_ascii_lowercase().as_str() {
-        "length" | "max_tokens" => "max_tokens",
-        "stop_sequence" => "stop_sequence",
+    match lower.as_str() {
         "tool_calls" | "tool_use" => "tool_use",
         _ => "end_turn",
     }
@@ -105,20 +118,25 @@ async fn send_anthropic_start_if_needed(
     sent: &mut bool,
     message_id: &str,
     model_name: &str,
-    in_tokens: u32,
+    prompt_tokens: u32,
     cached: u32,
 ) -> bool {
     if *sent {
         return true;
     }
     *sent = true;
+    let effective_cached = cached.min(prompt_tokens);
+    let uncached_input = prompt_tokens.saturating_sub(effective_cached);
     let mut usage = json!({
-        "input_tokens": in_tokens,
+        "input_tokens": uncached_input,
         "output_tokens": 0,
     });
-    if cached > 0 {
+    if effective_cached > 0 {
         if let Some(obj) = usage.as_object_mut() {
-            obj.insert("cache_read_input_tokens".to_string(), json!(cached));
+            obj.insert(
+                "cache_read_input_tokens".to_string(),
+                json!(effective_cached),
+            );
         }
     }
     let payload = json!({
@@ -140,29 +158,40 @@ async fn send_anthropic_start_if_needed(
 async fn close_anthropic_open_block(
     sse_tx: &mpsc::Sender<std::result::Result<Event, Infallible>>,
     open: &mut Option<OpenBlock>,
+    thinking_sig_key: &[u8; 32],
 ) -> bool {
     let Some(blk) = open.take() else {
         return true;
     };
+    let index = match &blk {
+        OpenBlock::Thinking { index, text } => {
+            let signature = sign_thinking_block(thinking_sig_key, text);
+            let sig_delta = json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {
+                    "type": "signature_delta",
+                    "signature": signature,
+                }
+            });
+            if !emit_event(sse_tx, "content_block_delta", &sig_delta).await {
+                return false;
+            }
+            *index
+        }
+        OpenBlock::Text { index } => *index,
+    };
     let payload = json!({
         "type": "content_block_stop",
-        "index": blk.index(),
+        "index": index,
     });
     emit_event(sse_tx, "content_block_stop", &payload).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenBlock {
-    Thinking(usize),
-    Text(usize),
-}
-
-impl OpenBlock {
-    fn index(self) -> usize {
-        match self {
-            Self::Thinking(i) | Self::Text(i) => i,
-        }
-    }
+    Thinking { index: usize, text: String },
+    Text { index: usize },
 }
 
 /// Parameters required to drive an Anthropic `/v1/messages` SSE stream.
@@ -171,12 +200,16 @@ pub(crate) struct AnthropicSseStreamCtx {
     pub call_prefix: String,
     pub model_name: String,
     pub prompt_tokens_est: u32,
+    pub enable_thinking: bool,
     pub prompt_opened_think: bool,
     pub initial_muse_content: bool,
     pub stop_sequences: Vec<String>,
     pub tools: Vec<ToolDefinition>,
     pub has_tools: bool,
     pub parser_kind: ParserKind,
+    pub toolcall_options: ToolCallParserOptions,
+    pub thinking_sig_key: [u8; 32],
+    pub ping_interval: Duration,
     pub tokenizer: Arc<Sm75Tokenizer>,
     pub executor: Arc<dyn RequestExecutor>,
     pub deadline: Option<tokio::time::Instant>,
@@ -191,24 +224,41 @@ pub(crate) async fn drive_anthropic_messages_sse(
 ) {
     let sp = ctx.tokenizer.special_tokens();
     let mut inc = ctx.tokenizer.streaming_decoder(false);
-    let mut parser = StreamOutputParser::new(ctx.parser_kind, ctx.tools)
-        .with_tool_parsing(ctx.has_tools)
-        .with_initial_thinking(ctx.prompt_opened_think)
-        .with_call_id_prefix(ctx.call_prefix);
+    let mut parser = StreamOutputParser::new_with_options(
+        ctx.parser_kind,
+        ctx.tools,
+        ctx.toolcall_options,
+    )
+    .with_special_tokens(sp)
+    .with_thinking_parsing(ctx.enable_thinking || ctx.prompt_opened_think)
+    .with_tool_parsing(ctx.has_tools)
+    .with_initial_thinking(ctx.prompt_opened_think)
+    .with_call_id_prefix(ctx.call_prefix);
     if ctx.initial_muse_content {
         parser = parser.with_initial_muse_content(true);
     }
 
     let mut sent_message_start = false;
     let mut open_block: Option<OpenBlock> = None;
+    let mut pending_thinking_ws = String::new();
     let mut next_block_index = 0usize;
+    let mut emitted_tool_calls = false;
     let mut prompt_tokens = ctx.prompt_tokens_est;
     let mut completion_tokens = 0u32;
     let mut cached_tokens = 0u32;
-    let mut acc_text = String::new();
+    let mut stop_holdback = StopSequenceHoldback::new(ctx.stop_sequences);
     let mut matched_stop_seq: Option<String> = None;
     let mut outcome = StreamOutcomeTracker::new();
     let mut timed_out = false;
+
+    let ping_interval = if ctx.ping_interval.is_zero() {
+        DEFAULT_ANTHROPIC_PING_INTERVAL
+    } else {
+        ctx.ping_interval
+    };
+    let mut ping_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let maybe_td = tokio::select! {
@@ -223,6 +273,14 @@ pub(crate) async fn drive_anthropic_messages_sse(
                 break;
             }
             td = token_rx.recv() => td,
+            _ = ping_ticker.tick() => {
+                if !emit_event(&sse_tx, "ping", &json!({ "type": "ping" })).await {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.message_id);
+                    return;
+                }
+                continue;
+            }
         };
         let Some(td) = maybe_td else {
             break;
@@ -234,14 +292,14 @@ pub(crate) async fn drive_anthropic_messages_sse(
         completion_tokens = td.completion_tokens;
         cached_tokens = td.cached_tokens;
 
-        let mut text_chunk = String::new();
+        let mut parsed = sm75_tokenizer::ParsedDelta::default();
         for &tid in &td.token_ids {
             if !is_stripped_control_token(sp, tid) {
-                text_chunk.push_str(&inc.push_token(tid));
+                let piece = inc.push_token(tid);
+                merge_parsed_delta(&mut parsed, parser.push_token(tid, &piece));
             }
         }
 
-        let mut parsed = parser.feed(&text_chunk);
         if td.finished {
             outcome.record_finished(td.finish_reason.clone());
             // Never flush buffered content or synthesize end_turn after an abnormal termination.
@@ -250,97 +308,134 @@ pub(crate) async fn drive_anthropic_messages_sse(
             }
             let tail_str = inc.finish();
             if !tail_str.is_empty() {
-                merge_parsed_delta(&mut parsed, parser.feed(&tail_str));
+                merge_parsed_delta(&mut parsed, parser.push_text(&tail_str));
             }
             merge_parsed_delta(&mut parsed, parser.finish());
         }
 
-        if !ctx.stop_sequences.is_empty() {
-            if let Some(text) = parsed.content.as_mut() {
-                let prev_len = acc_text.len();
-                acc_text.push_str(text);
-                if let Some((cut, seq)) = find_stop_cut_with_match(&acc_text, &ctx.stop_sequences) {
-                    let keep = cut.saturating_sub(prev_len);
-                    text.truncate(keep);
+        // Emit `message_start` immediately upon receiving the first valid engine delta
+        // (do NOT delay `message_start` while buffering initial tool call tokens!).
+        if !send_anthropic_start_if_needed(
+            &sse_tx,
+            &mut sent_message_start,
+            &ctx.message_id,
+            &ctx.model_name,
+            prompt_tokens,
+            cached_tokens,
+        )
+        .await
+        {
+            telemetry.abort();
+            ctx.executor.cancel(&ctx.message_id);
+            return;
+        }
+
+        if stop_holdback.is_active() {
+            if let Some(raw_text) = parsed.content.take() {
+                let (safe, matched) = stop_holdback.push(&raw_text);
+                if !safe.is_empty() {
+                    parsed.content = Some(safe);
+                }
+                if let Some(seq) = matched {
                     matched_stop_seq = Some(seq);
                     outcome.record_stop_string();
                     ctx.executor.cancel(&ctx.message_id);
+                    // Stop cleanly without emitting trailing tool_calls after a stop sequence.
+                    parsed.tool_calls.clear();
                 }
             }
-        }
-
-        let has_thinking = parsed
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        let has_text = parsed.content.as_deref().is_some_and(|s| !s.is_empty());
-        let has_tools = !parsed.tool_calls.is_empty();
-
-        if has_thinking || has_text || has_tools {
-            if !send_anthropic_start_if_needed(
-                &sse_tx,
-                &mut sent_message_start,
-                &ctx.message_id,
-                &ctx.model_name,
-                prompt_tokens,
-                cached_tokens,
-            )
-            .await
-            {
-                telemetry.abort();
-                ctx.executor.cancel(&ctx.message_id);
-                return;
+            if matched_stop_seq.is_none() && (td.finished || !parsed.tool_calls.is_empty()) {
+                let tail = stop_holdback.finish();
+                if !tail.is_empty() {
+                    parsed
+                        .content
+                        .get_or_insert_with(String::new)
+                        .push_str(&tail);
+                }
             }
         }
 
         if let Some(thinking) = parsed.reasoning_content.filter(|s| !s.is_empty()) {
-            let idx = match open_block {
-                Some(OpenBlock::Thinking(i)) => i,
+            let chunk_to_emit = match &open_block {
+                Some(OpenBlock::Thinking { .. }) => Some(thinking),
                 _ => {
-                    if !close_anthropic_open_block(&sse_tx, &mut open_block).await {
-                        telemetry.abort();
-                        ctx.executor.cancel(&ctx.message_id);
-                        return;
+                    pending_thinking_ws.push_str(&thinking);
+                    if pending_thinking_ws.trim().is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut pending_thinking_ws))
                     }
-                    let i = next_block_index;
-                    next_block_index += 1;
-                    let start = json!({
-                        "type": "content_block_start",
-                        "index": i,
-                        "content_block": {
-                            "type": "thinking",
-                            "thinking": "",
-                        }
-                    });
-                    if !emit_event(&sse_tx, "content_block_start", &start).await {
-                        telemetry.abort();
-                        ctx.executor.cancel(&ctx.message_id);
-                        return;
-                    }
-                    open_block = Some(OpenBlock::Thinking(i));
-                    i
                 }
             };
-            let delta = json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {
-                    "type": "thinking_delta",
-                    "thinking": thinking,
+            if let Some(thinking_piece) = chunk_to_emit {
+                let idx = match open_block {
+                    Some(OpenBlock::Thinking { index, .. }) => index,
+                    _ => {
+                        if !close_anthropic_open_block(
+                            &sse_tx,
+                            &mut open_block,
+                            &ctx.thinking_sig_key,
+                        )
+                        .await
+                        {
+                            telemetry.abort();
+                            ctx.executor.cancel(&ctx.message_id);
+                            return;
+                        }
+                        let i = next_block_index;
+                        next_block_index += 1;
+                        let start = json!({
+                            "type": "content_block_start",
+                            "index": i,
+                            "content_block": {
+                                "type": "thinking",
+                                "thinking": "",
+                                "signature": "",
+                            }
+                        });
+                        if !emit_event(&sse_tx, "content_block_start", &start).await {
+                            telemetry.abort();
+                            ctx.executor.cancel(&ctx.message_id);
+                            return;
+                        }
+                        open_block = Some(OpenBlock::Thinking {
+                            index: i,
+                            text: String::new(),
+                        });
+                        i
+                    }
+                };
+                if let Some(OpenBlock::Thinking { text, .. }) = open_block.as_mut() {
+                    text.push_str(&thinking_piece);
                 }
-            });
-            if !emit_event(&sse_tx, "content_block_delta", &delta).await {
-                telemetry.abort();
-                ctx.executor.cancel(&ctx.message_id);
-                return;
+                let delta = json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {
+                        "type": "thinking_delta",
+                        "thinking": thinking_piece,
+                    }
+                });
+                if !emit_event(&sse_tx, "content_block_delta", &delta).await {
+                    telemetry.abort();
+                    ctx.executor.cancel(&ctx.message_id);
+                    return;
+                }
             }
         }
 
         if let Some(text) = parsed.content.filter(|s| !s.is_empty()) {
+            pending_thinking_ws.clear();
             let idx = match open_block {
-                Some(OpenBlock::Text(i)) => i,
+                Some(OpenBlock::Text { index }) => index,
                 _ => {
-                    if !close_anthropic_open_block(&sse_tx, &mut open_block).await {
+                    if !close_anthropic_open_block(
+                        &sse_tx,
+                        &mut open_block,
+                        &ctx.thinking_sig_key,
+                    )
+                    .await
+                    {
                         telemetry.abort();
                         ctx.executor.cancel(&ctx.message_id);
                         return;
@@ -360,7 +455,7 @@ pub(crate) async fn drive_anthropic_messages_sse(
                         ctx.executor.cancel(&ctx.message_id);
                         return;
                     }
-                    open_block = Some(OpenBlock::Text(i));
+                    open_block = Some(OpenBlock::Text { index: i });
                     i
                 }
             };
@@ -380,11 +475,13 @@ pub(crate) async fn drive_anthropic_messages_sse(
         }
 
         for tc in parsed.tool_calls {
-            if !close_anthropic_open_block(&sse_tx, &mut open_block).await {
+            pending_thinking_ws.clear();
+            if !close_anthropic_open_block(&sse_tx, &mut open_block, &ctx.thinking_sig_key).await {
                 telemetry.abort();
                 ctx.executor.cancel(&ctx.message_id);
                 return;
             }
+            emitted_tool_calls = true;
             let i = next_block_index;
             next_block_index += 1;
             let tool_id = tc.id.unwrap_or_else(|| format!("toolu_{}", tc.index));
@@ -472,7 +569,7 @@ pub(crate) async fn drive_anthropic_messages_sse(
         ctx.executor.cancel(&ctx.message_id);
         return;
     }
-    if !close_anthropic_open_block(&sse_tx, &mut open_block).await {
+    if !close_anthropic_open_block(&sse_tx, &mut open_block, &ctx.thinking_sig_key).await {
         telemetry.abort();
         ctx.executor.cancel(&ctx.message_id);
         return;
@@ -481,17 +578,29 @@ pub(crate) async fn drive_anthropic_messages_sse(
     let stop_reason = if matched_stop_seq.is_some() {
         "stop_sequence"
     } else {
-        map_anthropic_stop_reason(parser.has_tool_calls(), &finish_reason)
+        map_anthropic_stop_reason(emitted_tool_calls, &finish_reason)
     };
+    let effective_cached = cached_tokens.min(prompt_tokens);
+    let uncached_input = prompt_tokens.saturating_sub(effective_cached);
+    let mut final_usage = json!({
+        "input_tokens": uncached_input,
+        "output_tokens": completion_tokens,
+    });
+    if effective_cached > 0 {
+        if let Some(obj) = final_usage.as_object_mut() {
+            obj.insert(
+                "cache_read_input_tokens".to_string(),
+                json!(effective_cached),
+            );
+        }
+    }
     let msg_delta = json!({
         "type": "message_delta",
         "delta": {
             "stop_reason": stop_reason,
             "stop_sequence": matched_stop_seq,
         },
-        "usage": {
-            "output_tokens": completion_tokens,
-        }
+        "usage": final_usage,
     });
     if !emit_event(&sse_tx, "message_delta", &msg_delta).await {
         telemetry.abort();
@@ -528,12 +637,16 @@ mod tests {
             call_prefix: "toolu_test".to_string(),
             model_name: "Qwen4".to_string(),
             prompt_tokens_est: 12,
+            enable_thinking: prompt_opened_think,
             prompt_opened_think,
             initial_muse_content: false,
             stop_sequences: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
+            thinking_sig_key: [0x42u8; 32],
+            ping_interval: DEFAULT_ANTHROPIC_PING_INTERVAL,
             tokenizer: Arc::clone(tok),
             executor: exec,
             deadline: None,
@@ -543,6 +656,8 @@ mod tests {
     #[test]
     fn map_anthropic_stop_reason_maps_standard_reasons() {
         assert_eq!(map_anthropic_stop_reason(true, "stop"), "tool_use");
+        assert_eq!(map_anthropic_stop_reason(true, "length"), "max_tokens");
+        assert_eq!(map_anthropic_stop_reason(true, "max_tokens"), "max_tokens");
         assert_eq!(map_anthropic_stop_reason(false, "length"), "max_tokens");
         assert_eq!(map_anthropic_stop_reason(false, "stop_sequence"), "stop_sequence");
         assert_eq!(map_anthropic_stop_reason(false, "tool_calls"), "tool_use");
@@ -593,6 +708,7 @@ mod tests {
             "message_start",
             "content_block_start",
             "thinking_delta",
+            "signature_delta",
             "text_delta",
             "input_json_delta",
             "content_block_stop",
@@ -602,6 +718,9 @@ mod tests {
         ] {
             assert!(dumped.contains(needle), "missing {needle}: {dumped}");
         }
+        // Verify uncached input_tokens = 12 - 4 = 8 and cache_read_input_tokens = 4 (no double count).
+        assert!(dumped.contains(r#"\"input_tokens\":8"#), "expected uncached input_tokens=8: {dumped}");
+        assert!(dumped.contains(r#"\"cache_read_input_tokens\":4"#), "expected cache_read=4: {dumped}");
         assert!(!dumped.contains("end_turn"));
     }
 
@@ -780,12 +899,16 @@ mod tests {
             call_prefix: "toolu_hangup".to_string(),
             model_name: "Qwen4".to_string(),
             prompt_tokens_est: 1024,
+            enable_thinking: false,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_sequences: Vec::new(),
             tools: Vec::new(),
             has_tools: false,
             parser_kind: ParserKind::Qwen4,
+            toolcall_options: ToolCallParserOptions::default(),
+            thinking_sig_key: [0x42u8; 32],
+            ping_interval: DEFAULT_ANTHROPIC_PING_INTERVAL,
             tokenizer: Arc::clone(&tok),
             executor: exec,
             deadline: None,
@@ -817,6 +940,7 @@ mod tests {
             call_prefix: "toolu_muse".to_string(),
             model_name: "Muse-Glimmer-1.5-30B".to_string(),
             prompt_tokens_est: 10,
+            enable_thinking: true,
             prompt_opened_think: false,
             initial_muse_content: false,
             stop_sequences: Vec::new(),
@@ -831,6 +955,9 @@ mod tests {
             )],
             has_tools: true,
             parser_kind: ParserKind::MuseGlimmer,
+            toolcall_options: ToolCallParserOptions::default(),
+            thinking_sig_key: [0x42u8; 32],
+            ping_interval: DEFAULT_ANTHROPIC_PING_INTERVAL,
             tokenizer: Arc::clone(&tok),
             executor: exec,
             deadline: None,
@@ -878,5 +1005,103 @@ mod tests {
         }
         assert!(!dumped.contains("<|end_of_text|>"), "leaked <|end_of_text|>: {dumped}");
         assert!(!dumped.contains("<|message|>"), "leaked <|message|>: {dumped}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_emits_immediate_start_ping_verified_signature_and_stop_holdback() {
+        use crate::anthropic::verify_thinking_signature;
+
+        let tok = Arc::new(Sm75Tokenizer::fallback_byte());
+        let key = [0x7Bu8; 32];
+        let mut ctx = make_ctx(&tok, true);
+        ctx.thinking_sig_key = key;
+        ctx.ping_interval = Duration::from_millis(25);
+        ctx.stop_sequences = vec!["\nHuman:".to_string()];
+        ctx.tools = vec![ToolDefinition::function(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        )];
+        ctx.has_tools = true;
+        let telemetry =
+            RequestTelemetryObserver::with_submitted_at(ctx.executor.metrics(), Instant::now(), 20);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (sse_tx, mut sse_rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
+
+        let driver = tokio::spawn(drive_anthropic_messages_sse(ctx, rx, sse_tx, telemetry));
+
+        // Wait for at least one ping during prefill stall.
+        let ping_ev = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+            .await
+            .expect("expected ping event during prefill stall")
+            .unwrap()
+            .unwrap();
+        assert!(format!("{ping_ev:?}").contains("ping"));
+
+        // Send thinking + split stop sequence + trailing tool call on stop frame.
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "msg_test".to_string(),
+            token_ids: tok.encode("Think carefully.</think>Answer\n", true),
+            finished: false,
+            finish_reason: None,
+            prompt_tokens: 20,
+            completion_tokens: 15,
+            cached_tokens: 6,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "msg_test".to_string(),
+            token_ids: tok.encode("Human", true),
+            finished: false,
+            finish_reason: None,
+            prompt_tokens: 20,
+            completion_tokens: 20,
+            cached_tokens: 6,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        tx.send(TokenDelta {
+            seq_id: 1,
+            request_id: "msg_test".to_string(),
+            token_ids: tok.encode(
+                ": stop now<tool_call>\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call>",
+                true,
+            ),
+            finished: true,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: 20,
+            completion_tokens: 40,
+            cached_tokens: 6,
+            token_logprobs: Vec::new(),
+        })
+        .unwrap();
+        drop(tx);
+
+        driver.await.unwrap();
+        let dumped = drain_events(sse_rx).await;
+        assert!(dumped.contains("message_start"));
+        assert!(dumped.contains(r#"\"input_tokens\":14"#), "expected 20-6=14: {dumped}");
+        assert!(dumped.contains(r#"\"cache_read_input_tokens\":6"#), "expected cache=6: {dumped}");
+        assert!(dumped.contains(r#"\"signature\":\"\""#), "expected empty signature on start: {dumped}");
+        let expected_sig = sign_thinking_block(&key, "Think carefully.");
+        assert!(verify_thinking_signature(&key, "Think carefully.", &expected_sig));
+        assert!(dumped.contains(&expected_sig), "missing computed signature_delta: {dumped}");
+        let text_delta_lines: Vec<&str> = dumped
+            .lines()
+            .filter(|line| line.contains("text_delta"))
+            .collect();
+        assert!(
+            !text_delta_lines.is_empty(),
+            "expected at least one text_delta event: {dumped}"
+        );
+        assert!(
+            text_delta_lines.iter().all(|line| !line.contains("Human")),
+            "stop sequence prefix leaked into text_delta: {dumped}"
+        );
+        assert!(!dumped.contains("input_json_delta"), "trailing tool_call after stop leaked: {dumped}");
+        assert!(dumped.contains("stop_sequence"), "expected stop_sequence stop_reason: {dumped}");
     }
 }

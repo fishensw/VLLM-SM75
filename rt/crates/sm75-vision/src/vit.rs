@@ -146,9 +146,20 @@ impl VisionResidencyMode {
             Self::Disabled => MuseVisionMode::Disabled,
         }
     }
+
+    /// Convert from typed `sm75_core::VisionMode`.
+    pub fn from_vision_mode(mode: sm75_core::VisionMode) -> Self {
+        Self::from_muse_mode(MuseVisionMode::from_vision_mode(mode))
+    }
+
+    /// Resolve vision residency mode from `Sm75Config` (preferring `effective_tuning`
+    /// and typed `config.tuning.vision_mode` before falling back to `SM75_VISION` env).
+    pub fn resolve_from_config(cfg: &sm75_core::Sm75Config) -> Self {
+        Self::from_muse_mode(MuseVisionMode::resolve_from_config(cfg))
+    }
 }
 
-/// Pure helper parsing `SM75_VISION` (`ephemeral` default, `resident`, `0|off|false|no|disabled`).
+/// Pure helper parsing `SM75_VISION` (`ephemeral` default, `resident|eager`, `0|off|false|no|disabled`).
 pub fn parse_vision_residency_mode(raw: Option<&str>) -> VisionResidencyMode {
     VisionResidencyMode::from_muse_mode(crate::muse_vit::parse_muse_vision_mode(raw))
 }

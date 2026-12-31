@@ -16,8 +16,12 @@ pub use engine::{
     TokenGrammarController,
 };
 pub use island::{EngineIsland, STREAM_CHANNEL_CAPACITY};
-pub use sm75_scheduler::dp_router::{DpRouterSnapshot, IslandTelemetrySnapshot, RouteReason};
-pub use sm75_scheduler::RouteDecision;
+pub use sm75_scheduler::dp_router::{
+    DpRouteDecision, DpRouterSnapshot, IslandTelemetrySnapshot, PeerHint, RouteReason,
+};
+pub use sm75_scheduler::{
+    CompletedKvLoad, KvLoadTicketId, KvLoadTier, RequestKvLoadState, RouteDecision,
+};
 pub use worker::{
     resolve_worker_spin_us, run_lockstep_cuda_alloc, GpuWorkerThread, InFlightStep,
     LockstepAllocBarrier, P2pDomainTopology, P2pLinkTier, RankTopologyInfo, WorkerCmdPacer,
@@ -188,6 +192,7 @@ mod tests {
             };
             let engine = Sm75Engine::start(cfg, rt).unwrap();
             assert!(engine.is_ready());
+            assert_eq!(engine.spec_enabled(), expect_spec_metrics);
             assert_eq!(engine.startup_capacity_lines().len(), 3);
 
             let prompt: Vec<u32> = (100..132).collect(); // 32 prompt tokens
@@ -327,11 +332,7 @@ mod tests {
         }
         assert_eq!(count_b, 6);
 
-        // Exercise runtime spec toggle (for Ultra's POST /monitor/spec_decode).
-        assert!(engine.spec_enabled());
-        assert!(!engine.set_spec_enabled(false));
-        assert!(!engine.spec_enabled());
-        assert!(engine.set_spec_enabled(true));
+        // Speculative decoding state is immutable after startup (`SpecMode::Mtp` => enabled).
         assert!(engine.spec_enabled());
 
         // Exercise abort_request cleanly and shut down both 4-GPU islands.

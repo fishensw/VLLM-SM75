@@ -1,0 +1,125 @@
+# VLLM-SM75-RT `v0.2.2` Reproducible Docker Compose Stack
+#
+# Usage:
+#   # 1. Host preflight check (9 structured checks, zero GPU allocation with --skip-p2p)
+#   docker run --rm --gpus all --ipc=host --shm-size=4g \
+#     vllm-sm75-rt:v0.2.2-standard doctor --preflight
+#
+#   # 2. Deploy Ultra (Web Console :1616 + OpenAI/Anthropic API :8000)
+#   docker compose --env-file rt/deploy/4xT10.env -f rt/deploy/docker-compose.yml --profile ultra up -d
+#
+#   # 3. Deploy Standard (Headless OpenAI/Anthropic API :8000 only)
+#   docker compose --env-file rt/deploy/4xT10.env -f rt/deploy/docker-compose.yml --profile standard up -d
+
+services:
+  sm75-rt-standard:
+    image: ${SM75_STANDARD_IMAGE:-vllm-sm75-rt:v0.2.2-standard}
+    container_name: ${SM75_STANDARD_CONTAINER:-sm75-rt-standard}
+    profiles: ["standard"]
+    restart: unless-stopped
+    ipc: host
+    shm_size: ${SHM_SIZE:-4g}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    ports:
+      - "${ENGINE_PORT:-8000}:8000"
+    environment:
+      CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-all}
+      VLLM_API_KEY: ${VLLM_API_KEY:-change-me-strong-api-key}
+      POWER_MODE: ${POWER_MODE:-pstate}
+      SM75_PSTATE_DISABLE: ${SM75_PSTATE_DISABLE:-0}
+      PSTATE_IDLE_TIMEOUT: ${PSTATE_IDLE_TIMEOUT:-30}
+      PSTATE_NVAPI_LIB: ${PSTATE_NVAPI_LIB:-/usr/lib64/libnvidia-api.so.1}
+      SM75_PACK_CACHE_DIR: /var/cache/sm75-pack
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - "${MODEL_DIR:-/srv/models}:/models:ro"
+      - "${PACK_CACHE_DIR:-/var/cache/sm75-pack}:/var/cache/sm75-pack"
+    command:
+      - "--model"
+      - "${MODEL_PATH:-/models/Qwen4-35B-A3B-NVFP4}"
+      - "--arch"
+      - "${MODEL_ARCH:-qwen4}"
+      - "--quant"
+      - "${MODEL_QUANT:-nvfp4}"
+      - "--preset"
+      - "${SM75_PRESET:-4xt10-peak}"
+      - "--kv-cache-dtype"
+      - "${KV_CACHE_DTYPE:-fp8}"
+      - "--dense-quant"
+      - "${DENSE_QUANT:-fp16}"
+      - "--lm-head-quant"
+      - "${LM_HEAD_QUANT:-fp16}"
+      - "--pack-cache-max-gb"
+      - "${PACK_CACHE_MAX_GB:-0}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      interval: 15s
+      timeout: 5s
+      start_period: 300s
+      retries: 3
+
+  sm75-rt-ultra:
+    image: ${SM75_ULTRA_IMAGE:-vllm-sm75-rt:v0.2.2-ultra}
+    container_name: ${SM75_ULTRA_CONTAINER:-sm75-rt-ultra}
+    profiles: ["ultra"]
+    restart: unless-stopped
+    ipc: host
+    shm_size: ${SHM_SIZE:-4g}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    ports:
+      - "${CONSOLE_PORT:-1616}:1616"
+      - "${ENGINE_PORT:-8000}:8000"
+    environment:
+      CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-all}
+      VLLM_API_KEY: ${VLLM_API_KEY:-change-me-strong-api-key}
+      SM75_CONSOLE_PORT: "1616"
+      SM75_CONSOLE_ROOT: /data
+      SM75_PACK_CACHE_DIR: /var/cache/sm75-pack
+      POWER_MODE: ${POWER_MODE:-pstate}
+      SM75_PSTATE_DISABLE: ${SM75_PSTATE_DISABLE:-0}
+      PSTATE_IDLE_TIMEOUT: ${PSTATE_IDLE_TIMEOUT:-30}
+      PSTATE_NVAPI_LIB: ${PSTATE_NVAPI_LIB:-/usr/lib64/libnvidia-api.so.1}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - "${MODEL_DIR:-/srv/models}:/models:ro"
+      - "${CONSOLE_DATA_DIR:-/srv/sm75-data}:/data"
+      - "${PACK_CACHE_DIR:-/var/cache/sm75-pack}:/var/cache/sm75-pack"
+      # Optional: mount BenchLocal host-broker control dir (run `sudo bash rt/deploy/benchlocal.sh install`
+      # and set BENCHLOCAL_CONTROL_DIR=$(bash rt/deploy/benchlocal.sh path)) so sm75-console finds control.sock:
+      # - "${BENCHLOCAL_CONTROL_DIR}:/run/sm75-benchlocal"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:1616/console-api/healthz >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

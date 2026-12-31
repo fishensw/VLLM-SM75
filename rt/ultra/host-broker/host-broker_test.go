@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -272,7 +273,7 @@ func TestCrashCleanupOnlyRemovesOwnedTaskDirectories(t *testing.T) {
 
 func TestLongControllerNamesFitUnixSocketLimit(t *testing.T) {
 	c := sampleConfig()
-	c.Controller = "SM75_" + strings.Repeat("model-", 15)
+	c.Controller = "IP53_" + strings.Repeat("model-", 15)
 	c.Root = runtimeRoot(c.Controller)
 	if e := validateConfig(c); e != nil {
 		t.Fatal(e)
@@ -548,4 +549,432 @@ func TestHandleRejectsUnauthenticatedPeerWithFatalFrame(t *testing.T) {
 	}
 	_ = c.Close()
 	<-done
+}
+
+func TestHandleRejectsUnixSocketPeerWithPipelinedHelloWithoutReset(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "hb-auth-unix-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	sockPath := filepath.Join(tmpDir, "control.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	b := newBroker(sampleConfig(), nil)
+	b.authFunc = func(net.Conn) error {
+		return errors.New("controller container or image does not match")
+	}
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		srv, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		b.handle(srv)
+	}()
+
+	cli, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
+
+	// Pipeline a "hello" frame before reading, matching sm75-console's broker_rpc().
+	// Without CloseWrite + unread drain on the server, Linux AF_UNIX emits ECONNRESET.
+	sendJSONLine(t, cli, map[string]any{"type": "hello", "id": "probe-1"})
+	raw, err := bufio.NewReader(cli).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("expected structured fatal frame without ECONNRESET, got: %v", err)
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("invalid json fatal frame %q: %v", string(raw), err)
+	}
+	if msg["type"] != "fatal" || !strings.Contains(strings.ToLower(msg["error"].(string)), "does not match") {
+		t.Fatalf("unexpected fatal frame: %+v", msg)
+	}
+	_ = cli.Close()
+	<-serverDone
+}
+
+func sendJSONLine(t *testing.T, c net.Conn, payload map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(append(raw, '\n')); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readJSONLine(t *testing.T, r *bufio.Reader) map[string]any {
+	t.Helper()
+	raw, err := r.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read reply failed: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("invalid json reply %q: %v", string(raw), err)
+	}
+	return got
+}
+
+func TestPingAndPstateRespondFastWhileStartBlocksCommands(t *testing.T) {
+	cfg := sampleConfig()
+	tmpRoot, err := os.MkdirTemp("", "hb-fast-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpRoot) })
+	cfg.Root = tmpRoot
+	if err := os.Mkdir(filepath.Join(cfg.Root, "jobs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	createEntered := make(chan struct{})
+	var enterOnce sync.Once
+	d := &Docker{&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/images/"):
+			return result(200, `{"Config":{"Labels":{"io.sm75.benchlocal.execution":"ondemand-v1","io.vllm-sm75.engine":"sm75-rt","io.vllm-sm75.python-vllm-free":"true"}}}`), nil
+		case r.Method == "GET":
+			return result(404, ""), nil
+		case r.URL.Path == "/containers/create":
+			enterOnce.Do(func() { close(createEntered) })
+			<-r.Context().Done()
+			return nil, context.Canceled
+		default:
+			return result(204, ""), nil
+		}
+	})}}
+
+	b := newBroker(cfg, d)
+	b.authFunc = func(net.Conn) error { return nil }
+	b.pstateProbe = func() PstateStatus {
+		return PstateStatus{Available: true, Healthy: true, Mode: "active", Updated: time.Now().Unix()}
+	}
+
+	serverConn, clientConn := net.Pipe()
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		b.handle(serverConn)
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	runID := randomID()
+	sendJSONLine(t, clientConn, map[string]any{"type": "start", "id": "s:1", "runId": runID, "role": "cli-40"})
+
+	select {
+	case <-createEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("start did not reach blocking Docker create")
+	}
+
+	// While `start` is blocking the single `commands` goroutine, `ping` and `pstate-status`
+	// must bypass `commands` and reply in well under 50ms.
+	t0 := time.Now()
+	sendJSONLine(t, clientConn, map[string]any{"type": "ping", "id": "p:fast"})
+	pingReply := readJSONLine(t, reader)
+	pingElapsed := time.Since(t0)
+	if pingReply["id"] != "p:fast" || pingReply["error"] != nil {
+		t.Fatalf("unexpected ping reply while start blocked: %+v", pingReply)
+	}
+	if pingElapsed >= 50*time.Millisecond {
+		t.Fatalf("ping took %v while start blocked commands (expected <50ms)", pingElapsed)
+	}
+
+	t1 := time.Now()
+	sendJSONLine(t, clientConn, map[string]any{"type": "pstate-status", "id": "ps:fast"})
+	psReply := readJSONLine(t, reader)
+	psElapsed := time.Since(t1)
+	if psReply["id"] != "ps:fast" || psReply["error"] != nil {
+		t.Fatalf("unexpected pstate-status reply while start blocked: %+v", psReply)
+	}
+	if psElapsed >= 50*time.Millisecond {
+		t.Fatalf("pstate-status took %v while start blocked commands (expected <50ms)", psElapsed)
+	}
+
+	// Cleanly cancel the blocked start via stop and drain replies.
+	sendJSONLine(t, clientConn, map[string]any{"type": "stop", "id": "st:1", "runId": runID})
+	_ = clientConn.Close()
+	select {
+	case <-handleDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handle did not exit after client close")
+	}
+}
+
+func TestModelFramesRefreshLastPing(t *testing.T) {
+	cfg := sampleConfig()
+	cfg.Root = t.TempDir()
+	b := newBroker(cfg, nil)
+	b.authFunc = func(net.Conn) error { return nil }
+
+	a, c := net.Pipe()
+	defer c.Close()
+	w := wire(a)
+	defer w.close()
+
+	b.mu.Lock()
+	b.control = w
+	stale := time.Now().Add(-40 * time.Second)
+	b.lastPing = stale
+	b.mu.Unlock()
+
+	// Direct command() call with model-head / model-data / model-end must refresh lastPing.
+	jobID := randomID()
+	for _, typ := range []string{"model-head", "model-data", "model-end"} {
+		b.mu.Lock()
+		b.lastPing = stale
+		b.mu.Unlock()
+		if err := b.command(w, frame(map[string]any{"type": typ, "id": "m:1", "jobId": jobID})); err != nil {
+			t.Fatalf("%s failed: %v", typ, err)
+		}
+		b.mu.Lock()
+		got := b.lastPing
+		b.mu.Unlock()
+		if !got.After(stale.Add(30 * time.Second)) {
+			t.Fatalf("%s did not refresh b.lastPing (got %v, stale %v)", typ, got, stale)
+		}
+	}
+
+	// Also verify inside handle()'s w.read() loop.
+	b2 := newBroker(cfg, nil)
+	b2.authFunc = func(net.Conn) error { return nil }
+	sConn, cConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b2.handle(sConn)
+	}()
+	// Wait until b2.control is registered.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b2.mu.Lock()
+		hasCtrl := b2.control != nil
+		b2.mu.Unlock()
+		if hasCtrl {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	b2.mu.Lock()
+	b2.lastPing = stale
+	b2.mu.Unlock()
+
+	sendJSONLine(t, cConn, map[string]any{"type": "model-data", "id": "m:2", "jobId": jobID, "data": "aGVsbG8="})
+	// Follow with ping to synchronize that model-data was processed.
+	sendJSONLine(t, cConn, map[string]any{"type": "pstate-status", "id": "ps:sync"})
+	_ = readJSONLine(t, bufio.NewReader(cConn))
+
+	b2.mu.Lock()
+	refreshed := b2.lastPing
+	b2.mu.Unlock()
+	if !refreshed.After(stale.Add(30 * time.Second)) {
+		t.Fatalf("handle() w.read() did not refresh b.lastPing on model-data")
+	}
+	_ = cConn.Close()
+	<-done
+}
+
+func TestConcurrentReadOnlyHelloAndPstateWhileControlActive(t *testing.T) {
+	if defaultPureRTExecutorImage != "vllm-sm75-rt:v0.2.2-ultra" {
+		t.Fatalf("unexpected defaultPureRTExecutorImage: %s", defaultPureRTExecutorImage)
+	}
+	cfg := sampleConfig()
+	cfg.Root = t.TempDir()
+	d := &Docker{&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		return result(200, `{"Config":{"Labels":{"io.sm75.benchlocal.execution":"ondemand-v1","io.vllm-sm75.engine":"sm75-rt","io.vllm-sm75.python-vllm-free":"true"}}}`), nil
+	})}}
+	b := newBroker(cfg, d)
+	b.authFunc = func(net.Conn) error { return nil }
+	b.pstateProbe = func() PstateStatus {
+		return PstateStatus{Available: true, Healthy: true, Mode: "idle", Updated: time.Now().Unix()}
+	}
+
+	// Establish primary active control connection.
+	pServer, pClient := net.Pipe()
+	pDone := make(chan struct{})
+	go func() {
+		defer close(pDone)
+		b.handle(pServer)
+	}()
+	pReader := bufio.NewReader(pClient)
+	sendJSONLine(t, pClient, map[string]any{"type": "hello", "id": "h:primary"})
+	pHello := readJSONLine(t, pReader)
+	if pHello["error"] != nil {
+		t.Fatalf("primary hello failed: %+v", pHello)
+	}
+	pVal := pHello["value"].(map[string]any)
+	if pVal["protocolVersion"] != float64(2) || pVal["brokerVersion"] != "v0.2.2" {
+		t.Fatalf("missing protocol/broker version in hello: %+v", pVal)
+	}
+	bound := pVal["boundContainer"].(map[string]any)
+	if bound["controller"] != cfg.Controller || bound["image"] != cfg.Image {
+		t.Fatalf("unexpected boundContainer info: %+v", bound)
+	}
+
+	// While primary control is held, concurrent secondary read-only hello & pstate-status probes must succeed.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sSrv, sCli := net.Pipe()
+			sDone := make(chan struct{})
+			go func() {
+				defer close(sDone)
+				b.handle(sSrv)
+			}()
+			sr := bufio.NewReader(sCli)
+			sendJSONLine(t, sCli, map[string]any{"type": "hello", "id": "h:probe"})
+			hResp := readJSONLine(t, sr)
+			if hResp["error"] != nil {
+				errs <- context.DeadlineExceeded
+			}
+			hVal := hResp["value"].(map[string]any)
+			if hVal["protocolVersion"] != float64(2) || hVal["brokerVersion"] != "v0.2.2" || hVal["connected"] != true {
+				errs <- context.Canceled
+			}
+			sendJSONLine(t, sCli, map[string]any{"type": "pstate-status", "id": "ps:probe"})
+			psResp := readJSONLine(t, sr)
+			if psResp["error"] != nil || psResp["value"].(map[string]any)["mode"] != "idle" {
+				errs <- context.Canceled
+			}
+			_ = sCli.Close()
+			<-sDone
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent secondary probe failed: %v", err)
+	}
+
+	// Verify primary control connection is completely undisturbed.
+	sendJSONLine(t, pClient, map[string]any{"type": "ping", "id": "p:after"})
+	after := readJSONLine(t, pReader)
+	if after["id"] != "p:after" || after["error"] != nil {
+		t.Fatalf("primary control disturbed after concurrent probes: %+v", after)
+	}
+	_ = pClient.Close()
+	<-pDone
+}
+
+func TestCancelRouteForwardsWithoutTeardownAndSecondaryCancelRun(t *testing.T) {
+	cfg := sampleConfig()
+	cfg.Root = t.TempDir()
+	if err := os.Mkdir(filepath.Join(cfg.Root, "jobs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	d := &Docker{&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		return result(404, ""), nil
+	})}}
+	b := newBroker(cfg, d)
+	b.authFunc = func(net.Conn) error { return nil }
+
+	pSrv, pCli := net.Pipe()
+	pDone := make(chan struct{})
+	go func() {
+		defer close(pDone)
+		b.handle(pSrv)
+	}()
+	pReader := bufio.NewReader(pCli)
+	sendJSONLine(t, pCli, map[string]any{"type": "ping", "id": "p:init"})
+	_ = readJSONLine(t, pReader)
+
+	// Attach a mock active Job + worker wire with an in-flight scenario call (`pending != ""`).
+	wBrokerSide, wWorkerSide := net.Pipe()
+	defer wWorkerSide.Close()
+	workerWire := wire(wBrokerSide)
+	defer workerWire.close()
+
+	runID := randomID()
+	jobDir := filepath.Join(cfg.Root, "jobs", randomID())
+	if err := os.Mkdir(jobDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	b.mu.Lock()
+	j := &Job{
+		ID:          randomID(),
+		RunID:       runID,
+		Role:        "cli-40",
+		Dir:         jobDir,
+		owner:       b.control,
+		worker:      workerWire,
+		pending:     "call:scenario-1",
+		cancelCalls: map[string]*Wire{},
+		models:      map[string]bool{},
+		cancel:      cancel,
+		started:     time.Now(),
+	}
+	b.active = j
+	b.mu.Unlock()
+
+	// Forward `/cancel` while `j.pending` is busy; worker receives call and container stays active.
+	if !validateControl(frame(map[string]any{"type": "call", "id": "c:1", "runId": runID, "route": "/cancel", "body": map[string]any{}})) {
+		t.Fatal("valid /cancel call frame rejected")
+	}
+	sendJSONLine(t, pCli, map[string]any{"type": "call", "id": "c:1", "runId": runID, "route": "/cancel", "body": map[string]any{"scenarioId": "S-1"}})
+	workerFrame := readJSONLine(t, bufio.NewReader(wWorkerSide))
+	if workerFrame["type"] != "call" || workerFrame["route"] != "/cancel" || workerFrame["id"] != "c:1" {
+		t.Fatalf("worker did not receive /cancel call: %+v", workerFrame)
+	}
+	b.mu.Lock()
+	stillActive := b.active == j && !j.stopping && j.pending == "call:scenario-1"
+	b.mu.Unlock()
+	if !stillActive {
+		t.Fatal("/cancel unexpectedly tore down container or clobbered j.pending")
+	}
+
+	// Drain asynchronous cancellation notices written to primary pipe while secondary cancel-run runs.
+	pDrainDone := make(chan struct{})
+	go func() {
+		defer close(pDrainDone)
+		for {
+			if _, err := pReader.ReadBytes('\n'); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Out-of-band `cancel-run` from a secondary connection must cleanly stop matching runId.
+	cSrv, cCli := net.Pipe()
+	cDone := make(chan struct{})
+	go func() {
+		defer close(cDone)
+		b.handle(cSrv)
+	}()
+	sendJSONLine(t, cCli, map[string]any{"type": "cancel-run", "id": "cr:1", "runId": runID})
+	cancelReply := readJSONLine(t, bufio.NewReader(cCli))
+	if cancelReply["error"] != nil {
+		t.Fatalf("secondary cancel-run failed: %+v", cancelReply)
+	}
+	cVal := cancelReply["value"].(map[string]any)
+	if cVal["stopped"] != true || cVal["cancelled"] != true {
+		t.Fatalf("unexpected cancel-run reply: %+v", cVal)
+	}
+	b.mu.Lock()
+	cleared := b.active == nil
+	b.mu.Unlock()
+	if !cleared {
+		t.Fatal("active job was not cleared after secondary cancel-run")
+	}
+
+	_ = cCli.Close()
+	<-cDone
+	_ = pCli.Close()
+	<-pDone
+	<-pDrainDone
 }

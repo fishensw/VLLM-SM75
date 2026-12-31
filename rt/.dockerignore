@@ -1,3 +1,4 @@
+# Note: repo-root `/.dockerignore` is authoritative for `docker build -f rt/docker/Dockerfile.rt-* .`.
 target/
 **/__pycache__/
 *.pyc

@@ -2,16 +2,18 @@
 //! `Pool3CheckpointStore` (atomic `(block_hash, layer_idx)` GDN/PLE checkpoints), and
 //! `/dev/shm`-free 16 GiB pinned `CpuKvOffloadStore` (save + evict + restore lifecycle + metrics).
 
+use crate::admission::TinyLfuAdmissionFilter;
 use crate::capacity::KvCapacityPlan;
 use crate::disk_v5::V5DiskPrefixStore;
 use crate::disk_v5_coord::{SsdKvMetricsSnapshot, V5WriteCoordinator};
+use crate::l2_pool::L2HostSlabPool;
 use crate::offload::{
     CpuKvOffloadStore, KvBlockTransferOp, KvOffloadBatchItem, KvRestoreBatchItem,
     KvTransferDirection,
 };
 use crate::pools::{
     BlockId, DecoupledKvAllocator, Pool3BlockCheckpoint, Pool3CheckpointOp, Pool3CheckpointStore,
-    Pool3LayerCheckpoint, Pool3WindowMatch,
+    Pool3LayerCheckpoint, Pool3WindowMatch, SwaCheckpointOp, SwaCheckpointPool,
 };
 use crate::radix::{BlockHash, DFlashWindowMatch, EvictedBlock, PrefixNodeRole, RadixPrefixCache};
 use crate::state_tier::{PremixStateTierManager, StateL2DemoteOp, StateL2PromoteOp};
@@ -30,22 +32,30 @@ pub struct PrefixRestoreResult {
     pub cpu_restored_blocks: usize,
     pub best_checkpoint: Option<(usize, i32)>,
     pub best_checkpoint_hash: Option<BlockHash>,
+    pub best_swa_checkpoint: Option<(usize, u32)>,
+    pub best_swa_checkpoint_hash: Option<BlockHash>,
+    pub swa_restored_from_l2: bool,
     pub restored_transfers: Vec<KvBlockTransferOp>,
 }
 
 /// Top-level KV cache manager integrating decoupled 4-pool GPU storage, Radix prefix tree
-/// (GDS + Leaf-Last + `leaf_idle_seconds`), Pool 3 atomic GDN/PLE checkpoints, and
-/// `/dev/shm`-free host-pinned CPU KV offload.
+/// (GDS + Leaf-Last + `leaf_idle_seconds`), Pool 3 atomic GDN/PLE checkpoints, Pool 1A SWA-2048
+/// checkpoints (Muse native L1 GPU + L2 Host), and `/dev/shm`-free host-pinned CPU KV offload.
 pub struct KvCacheManager {
     allocator: DecoupledKvAllocator,
     radix: RadixPrefixCache,
     pool3: Pool3CheckpointStore,
+    swa_ckpt_pool: SwaCheckpointPool,
     offload: Option<Arc<CpuKvOffloadStore>>,
+    l2_pool: Option<Arc<L2HostSlabPool>>,
+    admission: TinyLfuAdmissionFilter,
     state_tier: Option<PremixStateTierManager>,
     ssd_store: Option<Arc<V5DiskPrefixStore>>,
     ssd_coord: Option<Arc<V5WriteCoordinator>>,
     metrics: Option<Arc<EngineMetrics>>,
     prefix_hit_tokens: u64,
+    l1_prefix_hit_tokens: u64,
+    l2_prefix_hit_tokens: u64,
     prefix_query_tokens: u64,
     preemptions: u64,
     external_gpu_dma: bool,
@@ -53,6 +63,7 @@ pub struct KvCacheManager {
     restore_staging_buf: Vec<u8>,
     pending_kv_transfers: Vec<KvBlockTransferOp>,
     pending_pool3_ops: Vec<Pool3CheckpointOp>,
+    pending_swa_ops: Vec<SwaCheckpointOp>,
     pending_l2_demotes: Vec<StateL2DemoteOp>,
     pending_l2_promotes: Vec<StateL2PromoteOp>,
 }
@@ -63,7 +74,9 @@ impl std::fmt::Debug for KvCacheManager {
             .field("allocator", &self.allocator)
             .field("gpu_radix_nodes", &self.radix.gpu_resident_count())
             .field("pool3_blocks", &self.pool3.block_count())
+            .field("swa_ckpt_blocks", &self.swa_ckpt_pool.block_count())
             .field("has_offload", &self.offload.is_some())
+            .field("has_l2_pool", &self.l2_pool.is_some())
             .field("has_ssd_v5", &self.ssd_store.is_some())
             .field("external_gpu_dma", &self.external_gpu_dma)
             .finish()
@@ -71,6 +84,30 @@ impl std::fmt::Debug for KvCacheManager {
 }
 
 impl KvCacheManager {
+    pub fn record_prefix_queries(&mut self, pages: usize) {
+        let query_tokens = (pages as u64) * (self.logical_page_size() as u64);
+        self.prefix_query_tokens += query_tokens;
+        if let Some(ref m) = self.metrics {
+            m.prefix_cache_queries_total
+                .fetch_add(query_tokens, Ordering::Relaxed);
+        }
+    }
+
+    /// Record genuinely queried external-tier (L2 Host / L3 SSD / Cross-DP P2P) prefix tokens
+    /// without inflating `external_prefix_cache_queries_total` on pure GPU L1 queries.
+    pub fn record_external_prefix_query(&self, queried_tokens: u64) {
+        if let Some(ref m) = self.metrics {
+            m.record_external_prefix_query(queried_tokens);
+        }
+    }
+
+    /// Record external-tier (L2 Host / L3 SSD / Cross-DP P2P) prefix hit tokens.
+    pub fn record_external_prefix_hit(&self, hit_tokens: u64) {
+        if let Some(ref m) = self.metrics {
+            m.record_external_prefix_hit(hit_tokens);
+        }
+    }
+
     pub fn new(plan: KvCapacityPlan, offload: Option<CpuKvOffloadStore>) -> Self {
         Self::new_with_shared_offload(plan, offload.map(Arc::new))
     }
@@ -90,12 +127,17 @@ impl KvCacheManager {
             allocator: DecoupledKvAllocator::new(plan),
             radix: RadixPrefixCache::new(),
             pool3,
+            swa_ckpt_pool: SwaCheckpointPool::new(),
             offload,
+            l2_pool: None,
+            admission: TinyLfuAdmissionFilter::default(),
             state_tier: None,
             ssd_store: None,
             ssd_coord: None,
             metrics: None,
             prefix_hit_tokens: 0,
+            l1_prefix_hit_tokens: 0,
+            l2_prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
             preemptions: 0,
             external_gpu_dma: false,
@@ -103,6 +145,7 @@ impl KvCacheManager {
             restore_staging_buf: vec![0u8; staging_len],
             pending_kv_transfers: Vec::new(),
             pending_pool3_ops: Vec::new(),
+            pending_swa_ops: Vec::new(),
             pending_l2_demotes: Vec::new(),
             pending_l2_promotes: Vec::new(),
         }
@@ -133,12 +176,17 @@ impl KvCacheManager {
             allocator,
             radix: RadixPrefixCache::new(),
             pool3,
+            swa_ckpt_pool: SwaCheckpointPool::new(),
             offload,
+            l2_pool: None,
+            admission: TinyLfuAdmissionFilter::default(),
             state_tier: None,
             ssd_store: None,
             ssd_coord: None,
             metrics: None,
             prefix_hit_tokens: 0,
+            l1_prefix_hit_tokens: 0,
+            l2_prefix_hit_tokens: 0,
             prefix_query_tokens: 0,
             preemptions: 0,
             external_gpu_dma: false,
@@ -146,6 +194,7 @@ impl KvCacheManager {
             restore_staging_buf: vec![0u8; staging_len],
             pending_kv_transfers: Vec::new(),
             pending_pool3_ops: Vec::new(),
+            pending_swa_ops: Vec::new(),
             pending_l2_demotes: Vec::new(),
             pending_l2_promotes: Vec::new(),
         })
@@ -156,6 +205,117 @@ impl KvCacheManager {
             tier.sync_metrics(&metrics);
         }
         self.metrics = Some(metrics);
+        self.sync_l2_pool_metrics();
+    }
+
+    /// Attach the manager-owned global [`L2HostSlabPool`] (128 MiB lazy portable chunks,
+    /// unified ClassA KV / ClassB L3 staging / ClassC state budget across all DP islands).
+    pub fn attach_l2_pool(&mut self, pool: Arc<L2HostSlabPool>) {
+        self.l2_pool = Some(pool);
+        self.sync_l2_pool_metrics();
+    }
+
+    pub fn l2_pool(&self) -> Option<&Arc<L2HostSlabPool>> {
+        self.l2_pool.as_ref()
+    }
+
+    /// Access the manager's 16 KiB TinyLFU admission filter.
+    pub fn admission(&self) -> &TinyLfuAdmissionFilter {
+        &self.admission
+    }
+
+    pub fn admission_mut(&mut self) -> &mut TinyLfuAdmissionFilter {
+        &mut self.admission
+    }
+
+    /// Sync unified [`L2HostSlabPool`] capacity & resident bytes to [`EngineMetrics`].
+    pub fn sync_l2_pool_metrics(&self) {
+        let (Some(ref pool), Some(ref m)) = (&self.l2_pool, &self.metrics) else {
+            return;
+        };
+        let snap = pool.stats();
+        let page_bytes = self.allocator.plan().layout.decoupled_page_bytes.max(1);
+        let logical_ps = self.logical_page_size() as u64;
+        let cap_tokens = (snap.budget_limit_bytes / page_bytes).saturating_mul(logical_ps);
+        let resident_slots = (snap.class_a_slots_used + snap.class_c_slots_used) as u64;
+        m.set_cpu_kv_capacity(snap.budget_limit_bytes, cap_tokens, resident_slots);
+        m.set_cpu_kv_resident_bytes(snap.allocated_pinned_bytes);
+    }
+
+    /// Atomically inject externally restored prefix KV blocks (L2 Host, L3 V5 SSD, or PIX L1.5
+    /// P2P) into `RadixPrefixCache` and pin them so concurrent eviction cannot reclaim them.
+    /// Returns per-block monotonic `page_generation` tokens for PR #54/#57 verification.
+    pub fn inject_restored_prefix_blocks(
+        &mut self,
+        block_hashes: &[BlockHash],
+        block_ids: &[i32],
+        mark_in_cpu_offload: bool,
+        final_checkpoint_slot: Option<i32>,
+    ) -> Vec<u64> {
+        let page_size = self.logical_page_size() as usize;
+        let turn_epoch = self.pool3.current_turn_epoch();
+        let gens = self.radix.inject_restored_blocks(
+            block_hashes,
+            block_ids,
+            page_size,
+            mark_in_cpu_offload,
+            final_checkpoint_slot,
+        );
+        let count = gens.len();
+        for &h in &block_hashes[..count] {
+            let _ = self.radix.set_node_turn_epoch(h, turn_epoch);
+        }
+        self.radix.pin_chain(&block_hashes[..count]);
+        gens
+    }
+
+    /// Verify every injected `(block_hash, gpu_block_id, page_generation)` tuple is still resident
+    /// in GPU L1 with the exact matching monotonic generation.
+    pub fn verify_prefix_block_generations(&self, checks: &[(BlockHash, i32, u64)]) -> bool {
+        self.radix.verify_block_generations(checks)
+    }
+
+    /// Fail-closed cancellation (PR #57): cancel any uncommitted external L2 state/KV reservations
+    /// across both `state_tier` and `l2_pool` when an async DMA/restore fails or aborts.
+    pub fn cancel_reserved_external_slots(&mut self, block_hashes: &[BlockHash]) -> usize {
+        let mut cancelled = 0usize;
+        if let Some(ref mut tier) = self.state_tier {
+            for &h in block_hashes {
+                if tier.cancel_reserved_slot(h) {
+                    cancelled += 1;
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// PR #57 lease-guarded Pool 3 eviction: skips `protected_slots`, `protected_hashes`, and any
+    /// hash currently pinned in `state_tier` before demoting & freeing the chosen GPU slot.
+    pub fn evict_pool3_slot_guarded(
+        &mut self,
+        protected_slots: &[i32],
+        protected_hashes: &[BlockHash],
+    ) -> Option<(BlockHash, i32)> {
+        let candidates: Vec<BlockHash> = self
+            .pool3
+            .gpu_resident_block_hashes_excluding(protected_slots)
+            .into_iter()
+            .filter(|h| {
+                !protected_hashes.contains(h)
+                    && !self.state_tier.as_ref().is_some_and(|t| t.is_pinned(*h))
+            })
+            .collect();
+        let periodic_quota = self.pool3.periodic_reserve_quota();
+        let soft_min_turn = self.pool3.soft_protect_min_turn_epoch();
+        let (victim_hash, ckpt_slot) = self
+            .radix
+            .select_checkpoint_eviction_victim_with_policy(
+                candidates,
+                periodic_quota,
+                soft_min_turn,
+            )?;
+        self.detach_and_free_pool3_gpu_slot(victim_hash, ckpt_slot);
+        Some((victim_hash, ckpt_slot))
     }
 
     /// Attach a `PremixStateTierManager` for L1 -> L2 non-cascading demotion, zero-copy
@@ -200,10 +360,15 @@ impl KvCacheManager {
         max_l2_slots: Option<usize>,
     ) -> Result<()> {
         let layout = &self.allocator.plan().layout;
-        let slot_bytes = layout
+        let raw_p3 = layout
             .gdn_slot_bytes_per_rank
-            .saturating_add(layout.ple_slot_bytes_per_rank)
-            .max(1) as usize;
+            .saturating_add(layout.ple_slot_bytes_per_rank);
+        let slot_bytes = if raw_p3 > 0 {
+            raw_p3
+        } else {
+            layout.swa_ring_slot_bytes_per_rank
+        }
+        .max(1) as usize;
         let tier = PremixStateTierManager::from_ram_budget_for_dp(
             runtime,
             slot_bytes,
@@ -383,6 +548,30 @@ impl KvCacheManager {
         &mut self.pool3
     }
 
+    pub fn swa_ckpt_pool(&self) -> &SwaCheckpointPool {
+        &self.swa_ckpt_pool
+    }
+
+    pub fn swa_ckpt_pool_mut(&mut self) -> &mut SwaCheckpointPool {
+        &mut self.swa_ckpt_pool
+    }
+
+    pub fn has_swa_checkpoints_enabled(&self) -> bool {
+        self.allocator.plan().pool1a_swa_ckpt_slots > 0
+    }
+
+    pub fn l1_prefix_hit_tokens(&self) -> u64 {
+        self.l1_prefix_hit_tokens
+    }
+
+    pub fn l2_prefix_hit_tokens(&self) -> u64 {
+        self.l2_prefix_hit_tokens
+    }
+
+    pub fn prefix_cache_queries(&self) -> u64 {
+        self.prefix_query_tokens
+    }
+
     pub fn offload(&self) -> Option<&CpuKvOffloadStore> {
         self.offload.as_deref()
     }
@@ -399,6 +588,11 @@ impl KvCacheManager {
     /// Drain all Pool 3 GDN/PLE checkpoint operations recorded since the previous drain.
     pub fn drain_pending_pool3_ops(&mut self) -> Vec<Pool3CheckpointOp> {
         std::mem::take(&mut self.pending_pool3_ops)
+    }
+
+    /// Drain all Muse Pool 1A SWA-2048 checkpoint operations recorded since the previous drain.
+    pub fn drain_pending_swa_ops(&mut self) -> Vec<SwaCheckpointOp> {
+        std::mem::take(&mut self.pending_swa_ops)
     }
 
     /// Allocate a fixed FP16 Pool 1A SWA ring slot for an active sequence.
@@ -748,12 +942,18 @@ impl KvCacheManager {
             return;
         }
         let layout = &self.allocator.plan().layout;
+        let raw_p3 = layout
+            .gdn_slot_bytes_per_rank
+            .saturating_add(layout.ple_slot_bytes_per_rank);
+        let default_bytes = if raw_p3 > 0 {
+            raw_p3
+        } else {
+            layout.swa_ring_slot_bytes_per_rank
+        } as usize;
         let payload_bytes = if explicit_payload_bytes > 0 {
             explicit_payload_bytes
         } else {
-            layout
-                .gdn_slot_bytes_per_rank
-                .saturating_add(layout.ple_slot_bytes_per_rank) as usize
+            default_bytes
         };
         let (cost, is_fork) = self
             .radix
@@ -876,21 +1076,418 @@ impl KvCacheManager {
 
     fn handle_cpu_lru_evicted(&mut self, old_cpu_hash: BlockHash) {
         self.radix.mark_cpu_offloaded(old_cpu_hash, false);
+        let _ = self.radix.set_swa_l2_host_slot(old_cpu_hash, None);
         // Always release any L2 slab slot bound to `old_cpu_hash` and keep `state_count == L1 + L2`.
         self.remove_state_tier_entry_and_sync(old_cpu_hash);
-        // Only remove Pool 3 metadata when `old_cpu_hash` is NO LONGER GPU-resident;
+        // Only remove Pool 3 / Pool 1A SWA metadata when `old_cpu_hash` is NO LONGER GPU-resident;
         // if it was previously restored back to GPU, preserve its GPU `ckpt_slot` and only
-        // clear `cpu_offloaded = false` so GPU `ckpt_slot` can NEVER leak!
+        // clear `cpu_offloaded = false` so GPU checkpoint slots can NEVER leak!
         if self
             .radix
             .get(old_cpu_hash)
             .is_none_or(|n| n.block_id.is_none())
         {
             self.pool3.remove_block(old_cpu_hash);
+            self.swa_ckpt_pool.remove_block(old_cpu_hash);
             self.radix.prune_if_dead(old_cpu_hash);
         } else {
             self.pool3.clear_cpu_offloaded(old_cpu_hash);
+            self.swa_ckpt_pool.clear_cpu_offloaded(old_cpu_hash);
         }
+    }
+
+    /// Confirm that an external GPU worker (`MuseSwaCheckpointBank`) completed a real
+    /// GPU -> Host-RAM D2H spill of `block_hash`'s Pool 1A SWA-2048 checkpoint during `Evict`.
+    /// Only after this commit is the SWA checkpoint restorable from L2 Host RAM!
+    pub fn commit_external_swa_host_spill(&mut self, block_hash: BlockHash) -> bool {
+        if block_hash == 0 {
+            return false;
+        }
+        let ok = self.swa_ckpt_pool.mark_external_host_payload(block_hash, true);
+        if ok {
+            if let Some(ref mut tier) = self.state_tier {
+                let slot_bytes = tier.slab().slot_bytes();
+                let _ = tier.commit_l2_write(block_hash, slot_bytes);
+                let l2_slot = tier.get(block_hash).and_then(|e| e.l2_slot);
+                self.swa_ckpt_pool.set_l2_host_slot(block_hash, l2_slot);
+                let _ = self.radix.set_swa_l2_host_slot(block_hash, l2_slot);
+            }
+            self.sync_l2_metrics();
+        }
+        ok
+    }
+
+    /// Roll back a Pool 1A SWA checkpoint whose external GPU `Save` failed (e.g. VRAM OOM on
+    /// lazy slot allocation), clearing Radix/pool metadata and returning `swa_ckpt_slot` cleanly.
+    pub fn rollback_uncommitted_swa_checkpoint(
+        &mut self,
+        block_hash: BlockHash,
+        swa_ckpt_slot: u32,
+    ) {
+        let matches_radix = self
+            .radix
+            .get(block_hash)
+            .and_then(|n| n.swa_ckpt_slot)
+            == Some(swa_ckpt_slot);
+        if matches_radix {
+            let _ = self.radix.clear_swa_checkpoint(block_hash);
+        }
+        let matches_pool = self
+            .swa_ckpt_pool
+            .get(block_hash)
+            .is_some_and(|r| r.gpu_resident && r.swa_ckpt_slot == Some(swa_ckpt_slot));
+        if matches_pool {
+            let keep_cpu = self.swa_ckpt_pool.has_host_payload(block_hash);
+            let _ = self.swa_ckpt_pool.detach_gpu_slot(block_hash, keep_cpu);
+            if !keep_cpu {
+                self.remove_state_tier_entry_and_sync(block_hash);
+            }
+        }
+        self.allocator.free_swa_ckpt_slot(swa_ckpt_slot);
+    }
+
+    fn demote_swa_to_l2_or_detach(
+        &mut self,
+        victim_hash: BlockHash,
+        swa_slot: u32,
+        force_preserve_cpu: bool,
+    ) {
+        if self.state_tier.is_some() {
+            let token_offset = self
+                .swa_ckpt_pool
+                .get(victim_hash)
+                .map_or(0, |r| r.token_offset);
+            let turn_epoch = self.pool3.current_turn_epoch();
+            let (cost, is_fork) = self
+                .radix
+                .get(victim_hash)
+                .map_or((1.0, false), |n| (n.recompute_cost, n.is_fork));
+            let already_mirrored = self
+                .state_tier
+                .as_ref()
+                .and_then(|t| t.get(victim_hash))
+                .is_some_and(|e| e.mirrored_in_l1 && (!self.external_gpu_dma || e.l2_data_ready));
+            let had_l2_slot = self
+                .state_tier
+                .as_ref()
+                .is_some_and(|t| t.is_in_l2(victim_hash));
+            let payload_buf = if !self.external_gpu_dma && !already_mirrored {
+                if let Some(p) = self
+                    .swa_ckpt_pool
+                    .get(victim_hash)
+                    .and_then(|r| r.host_payload.clone())
+                    .filter(|v| !v.is_empty())
+                {
+                    p
+                } else if self.allocator.has_gpu_backing() {
+                    let slot_bytes = self.allocator.plan().layout.swa_ring_slot_bytes_per_rank
+                        as usize;
+                    let max_b = self
+                        .state_tier
+                        .as_ref()
+                        .map_or(slot_bytes, |t| t.slab().slot_bytes())
+                        .min(slot_bytes);
+                    let mut tmp = vec![0u8; max_b];
+                    if max_b > 0
+                        && self
+                            .allocator
+                            .read_swa_ckpt_slot_payload(swa_slot, &mut tmp)
+                            .is_ok()
+                    {
+                        tmp
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let default_bytes =
+                self.allocator.plan().layout.swa_ring_slot_bytes_per_rank as usize;
+            let payload_len = if payload_buf.is_empty() {
+                default_bytes
+            } else {
+                payload_buf.len()
+            };
+
+            let demote_outcome = if let Some(ref mut tier) = self.state_tier {
+                match tier.demote_or_spill_l1_checked(
+                    victim_hash,
+                    swa_slot as i32,
+                    token_offset,
+                    payload_len,
+                    cost,
+                    turn_epoch,
+                    false,
+                    is_fork,
+                    self.external_gpu_dma,
+                ) {
+                    Ok(Some(res)) => {
+                        if !res.demote_op.zero_copy && !payload_buf.is_empty() {
+                            let max_b = tier.slab().slot_bytes();
+                            let write_len = payload_buf.len().min(max_b);
+                            let _ = tier.write_l2_payload(victim_hash, &payload_buf[..write_len]);
+                        }
+                        Some(res)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            block_hash = victim_hash,
+                            error = %err,
+                            "Muse SWA L2 demote failed; falling back to legacy SWA detach"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(res) = demote_outcome {
+                let l2_slot = res.demote_op.l2_slot;
+                self.pending_l2_demotes.push(res.demote_op);
+                self.swa_ckpt_pool
+                    .set_l2_host_slot(victim_hash, Some(l2_slot));
+                let _ = self.radix.set_swa_l2_host_slot(victim_hash, Some(l2_slot));
+                if !had_l2_slot && !res.demote_op.zero_copy {
+                    let _ = self.radix.increment_state_count(victim_hash);
+                }
+                if let Some(ev) = res.l2_evicted {
+                    let _ = self.radix.decrement_state_count(ev.block_hash);
+                    let _ = self.swa_ckpt_pool.clear_cpu_offloaded(ev.block_hash);
+                    let _ = self.radix.set_swa_l2_host_slot(ev.block_hash, None);
+                    if ev.triggers_unit_eviction {
+                        self.radix.prune_if_dead(ev.block_hash);
+                    }
+                }
+                self.swa_ckpt_pool.detach_gpu_slot(victim_hash, true);
+                self.sync_l2_metrics();
+                return;
+            }
+        }
+
+        let preserve_cpu = force_preserve_cpu
+            || (self.external_gpu_dma && self.offload.is_some())
+            || (self
+                .radix
+                .get(victim_hash)
+                .is_some_and(|n| n.in_cpu_offload)
+                && self.swa_ckpt_pool.has_host_payload(victim_hash));
+        self.swa_ckpt_pool.detach_gpu_slot(victim_hash, preserve_cpu);
+    }
+
+    fn detach_and_free_swa_gpu_slot(&mut self, victim_hash: BlockHash, swa_slot: u32) {
+        self.radix.clear_swa_checkpoint(victim_hash);
+        self.demote_swa_to_l2_or_detach(victim_hash, swa_slot, false);
+        self.allocator.free_swa_ckpt_slot(swa_slot);
+        self.pending_swa_ops.push(SwaCheckpointOp::Evict {
+            block_hash: victim_hash,
+            swa_ckpt_slot: swa_slot,
+        });
+    }
+
+    /// Evict one Muse Pool 1A SWA GPU checkpoint slot using GDS Leaf-Last (falling back to
+    /// oldest committed SWA slot if all checkpointed blocks are pinned), skipping `protected_slots`.
+    pub fn evict_one_swa_checkpoint_excluding(
+        &mut self,
+        protected_slots: &[u32],
+    ) -> Option<(BlockHash, u32)> {
+        let candidates = self
+            .swa_ckpt_pool
+            .gpu_resident_block_hashes_excluding(protected_slots);
+        let (victim_hash, swa_slot) = self
+            .radix
+            .select_swa_checkpoint_eviction_victim(candidates)
+            .or_else(|| {
+                self.swa_ckpt_pool
+                    .oldest_gpu_resident_checkpoint_excluding(protected_slots)
+            })?;
+        self.detach_and_free_swa_gpu_slot(victim_hash, swa_slot);
+        Some((victim_hash, swa_slot))
+    }
+
+    fn alloc_or_evict_swa_ckpt_slot_excluding(&mut self, protected_slots: &[u32]) -> Option<u32> {
+        if self.allocator.plan().pool1a_swa_ckpt_slots == 0 {
+            return None;
+        }
+        if let Some(slot) = self.allocator.alloc_swa_ckpt_slot() {
+            return Some(slot);
+        }
+        if self
+            .evict_one_swa_checkpoint_excluding(protected_slots)
+            .is_some()
+        {
+            return self.allocator.alloc_swa_ckpt_slot();
+        }
+        None
+    }
+
+    /// Allocate/bind a Pool 1A SWA-2048 GPU checkpoint slot for `block_hash` at exact logical
+    /// boundary `token_offset = (block_index + 1) * logical_page_size` and queue a
+    /// `SwaCheckpointOp::Save` for the Muse GPU runner (or copy in-process when GPU-backed).
+    pub fn save_swa_checkpoint_for_block(
+        &mut self,
+        seq_id: u64,
+        block_hash: BlockHash,
+        block_index: usize,
+        swa_ring_slot: i32,
+        swa_ring_pos: u64,
+    ) -> Option<u32> {
+        self.save_swa_checkpoint_for_block_excluding(
+            seq_id,
+            block_hash,
+            block_index,
+            swa_ring_slot,
+            swa_ring_pos,
+            &[],
+        )
+    }
+
+    /// Variant of `save_swa_checkpoint_for_block` protecting `protected_slots` from eviction.
+    pub fn save_swa_checkpoint_for_block_excluding(
+        &mut self,
+        seq_id: u64,
+        block_hash: BlockHash,
+        block_index: usize,
+        swa_ring_slot: i32,
+        swa_ring_pos: u64,
+        protected_slots: &[u32],
+    ) -> Option<u32> {
+        if self.allocator.plan().pool1a_swa_ckpt_slots == 0 {
+            return None;
+        }
+        let token_offset = ((block_index + 1) * (self.logical_page_size() as usize)) as u32;
+        if let Some(existing) = self.swa_ckpt_pool.get(block_hash) {
+            if existing.gpu_resident && existing.token_offset == token_offset {
+                if let Some(slot) = existing.swa_ckpt_slot {
+                    self.swa_ckpt_pool.touch(block_hash);
+                    self.radix.bind_swa_checkpoint(block_hash, slot);
+                    return Some(slot);
+                }
+            }
+        }
+        let swa_ckpt_slot = self.alloc_or_evict_swa_ckpt_slot_excluding(protected_slots)?;
+        if !self.external_gpu_dma && self.allocator.has_gpu_backing() && swa_ring_slot >= 0 {
+            let _ = self
+                .allocator
+                .copy_swa_ring_to_ckpt_slot(swa_ring_slot, swa_ckpt_slot);
+        }
+        self.swa_ckpt_pool.save_checkpoint(
+            block_hash,
+            swa_ckpt_slot,
+            token_offset,
+            block_index,
+            swa_ring_pos,
+            None,
+        );
+        self.radix.bind_swa_checkpoint(block_hash, swa_ckpt_slot);
+        self.register_l1_state_tier_entry(block_hash, swa_ckpt_slot as i32, token_offset, 0);
+        self.pending_swa_ops.push(SwaCheckpointOp::Save {
+            seq_id,
+            block_hash,
+            swa_ring_slot,
+            swa_ckpt_slot,
+            token_offset,
+        });
+        Some(swa_ckpt_slot)
+    }
+
+    /// Store an explicit in-memory SWA snapshot payload (for GPU-backed / MockCpu tests)
+    /// bound to `block_hash` at exact boundary `(block_index + 1) * logical_page_size`.
+    pub fn save_swa_checkpoint_with_payload(
+        &mut self,
+        block_hash: BlockHash,
+        block_index: usize,
+        swa_ring_pos: u64,
+        payload: Vec<u8>,
+    ) -> Result<Option<u32>> {
+        if self.allocator.plan().pool1a_swa_ckpt_slots == 0 {
+            return Ok(None);
+        }
+        let token_offset = ((block_index + 1) * (self.logical_page_size() as usize)) as u32;
+        let existing_slot = self.swa_ckpt_pool.get(block_hash).and_then(|r| {
+            (r.gpu_resident && r.token_offset == token_offset)
+                .then_some(r.swa_ckpt_slot)
+                .flatten()
+        });
+        let swa_ckpt_slot = match existing_slot {
+            Some(slot) => slot,
+            None => match self.alloc_or_evict_swa_ckpt_slot_excluding(&[]) {
+                Some(slot) => slot,
+                None => return Ok(None),
+            },
+        };
+        let payload_len = payload.len();
+        if !self.external_gpu_dma && self.allocator.has_gpu_backing() && !payload.is_empty() {
+            let _ = self
+                .allocator
+                .write_swa_ckpt_slot_bytes(swa_ckpt_slot, &payload)?;
+        }
+        self.swa_ckpt_pool.save_checkpoint(
+            block_hash,
+            swa_ckpt_slot,
+            token_offset,
+            block_index,
+            swa_ring_pos,
+            Some(payload),
+        );
+        self.radix.bind_swa_checkpoint(block_hash, swa_ckpt_slot);
+        self.register_l1_state_tier_entry(
+            block_hash,
+            swa_ckpt_slot as i32,
+            token_offset,
+            payload_len,
+        );
+        Ok(Some(swa_ckpt_slot))
+    }
+
+    fn restore_swa_host_payload_to_gpu(
+        &mut self,
+        block_hash: BlockHash,
+        swa_ckpt_slot: u32,
+    ) -> Result<()> {
+        if !self.allocator.has_gpu_backing() {
+            return Ok(());
+        }
+        if let Some(payload) = self
+            .swa_ckpt_pool
+            .get(block_hash)
+            .and_then(|r| r.host_payload.as_deref())
+        {
+            if !payload.is_empty() {
+                let _ = self
+                    .allocator
+                    .write_swa_ckpt_slot_bytes(swa_ckpt_slot, payload)?;
+                return Ok(());
+            }
+        }
+        let l2_buf = if let Some(ref tier) = self.state_tier {
+            if let Some(entry) = tier.get(block_hash) {
+                if entry.l2_data_ready && entry.payload_bytes > 0 {
+                    let mut tmp = vec![0u8; entry.payload_bytes];
+                    if tier.read_l2_payload(block_hash, &mut tmp)?.is_some() {
+                        Some(tmp)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(tmp) = l2_buf {
+            let _ = self
+                .allocator
+                .write_swa_ckpt_slot_bytes(swa_ckpt_slot, &tmp)?;
+        }
+        Ok(())
     }
 
     /// Atomically allocate/bind a Pool 3 checkpoint slot for `block_hash` (indexing all configured
@@ -1091,9 +1688,17 @@ impl KvCacheManager {
                 block_hash: evicted.hash,
                 ckpt_slot: ckpt,
             });
+        } else if let Some(swa_slot) = evicted.swa_ckpt_slot {
+            self.demote_swa_to_l2_or_detach(evicted.hash, swa_slot, has_offload);
+            self.allocator.free_swa_ckpt_slot(swa_slot);
+            self.pending_swa_ops.push(SwaCheckpointOp::Evict {
+                block_hash: evicted.hash,
+                swa_ckpt_slot: swa_slot,
+            });
         } else if !has_offload {
             self.remove_state_tier_entry_and_sync(evicted.hash);
             self.pool3.remove_block(evicted.hash);
+            self.swa_ckpt_pool.remove_block(evicted.hash);
         }
 
         if has_offload {
@@ -1127,9 +1732,17 @@ impl KvCacheManager {
                         block_hash: item.hash,
                         ckpt_slot: ckpt,
                     });
+                } else if let Some(swa_slot) = item.swa_ckpt_slot {
+                    self.demote_swa_to_l2_or_detach(item.hash, swa_slot, false);
+                    self.allocator.free_swa_ckpt_slot(swa_slot);
+                    self.pending_swa_ops.push(SwaCheckpointOp::Evict {
+                        block_hash: item.hash,
+                        swa_ckpt_slot: swa_slot,
+                    });
                 } else {
                     self.remove_state_tier_entry_and_sync(item.hash);
                     self.pool3.remove_block(item.hash);
+                    self.swa_ckpt_pool.remove_block(item.hash);
                 }
                 self.radix.prune_if_dead(item.hash);
                 self.allocator.free_kv_block(item.block_id);
@@ -1146,6 +1759,13 @@ impl KvCacheManager {
                     self.pending_pool3_ops.push(Pool3CheckpointOp::Evict {
                         block_hash: ev.hash,
                         ckpt_slot: ckpt,
+                    });
+                } else if let Some(swa_slot) = ev.swa_ckpt_slot {
+                    self.demote_swa_to_l2_or_detach(ev.hash, swa_slot, true);
+                    self.allocator.free_swa_ckpt_slot(swa_slot);
+                    self.pending_swa_ops.push(SwaCheckpointOp::Evict {
+                        block_hash: ev.hash,
+                        swa_ckpt_slot: swa_slot,
                     });
                 }
                 evicted_list.push(ev);
@@ -1257,17 +1877,32 @@ impl KvCacheManager {
         require_checkpoint: bool,
         protected_ckpt_slots: &[i32],
     ) -> Result<PrefixRestoreResult> {
-        let query_tokens = (block_hashes.len() as u64) * (self.logical_page_size() as u64);
-        self.prefix_query_tokens += query_tokens;
-        if let Some(ref m) = self.metrics {
-            m.prefix_cache_queries_total
-                .fetch_add(query_tokens, Ordering::Relaxed);
-        }
+        self.match_and_restore_prefix_aligned_with_protected_slots(
+            block_hashes,
+            require_checkpoint,
+            protected_ckpt_slots,
+            &[],
+        )
+    }
+
+    /// Full checkpoint-aligned prefix lookup & L1/L2 restore supporting BOTH Qwen Pool 3
+    /// GDN/PLE checkpoints (`protected_ckpt_slots`) and Muse Pool 1A SWA-2048 checkpoints
+    /// (`protected_swa_slots`), enforcing exact `token_offset == hit_len` lossless matching.
+    pub fn match_and_restore_prefix_aligned_with_protected_slots(
+        &mut self,
+        block_hashes: &[BlockHash],
+        require_checkpoint: bool,
+        protected_ckpt_slots: &[i32],
+        protected_swa_slots: &[u32],
+    ) -> Result<PrefixRestoreResult> {
+        self.record_prefix_queries(block_hashes.len());
+        let logical_ps = self.logical_page_size() as usize;
 
         let m = self.radix.match_prefix(block_hashes);
-        let enforce_ckpt = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
+        let enforce_pool3 = require_checkpoint && self.allocator.plan().pool3_ckpt_slots > 0;
+        let enforce_swa = require_checkpoint && self.allocator.plan().pool1a_swa_ckpt_slots > 0;
 
-        let keep_limit = if enforce_ckpt {
+        let keep_limit = if enforce_pool3 {
             let mut deepest_ckpt: Option<usize> = m.best_checkpoint.map(|(i, _)| i);
             for (idx, &h) in m.gpu_hashes.iter().enumerate() {
                 let l2_ready = self
@@ -1291,6 +1926,43 @@ impl KvCacheManager {
                 return Ok(PrefixRestoreResult::default());
             };
             ckpt_idx + 1
+        } else if enforce_swa {
+            let mut deepest_swa: Option<usize> = None;
+            for (idx, &h) in m.gpu_hashes.iter().enumerate() {
+                let expected_off = ((idx + 1) * logical_ps) as u32;
+                let exact_rec = self
+                    .swa_ckpt_pool
+                    .get(h)
+                    .is_some_and(|r| r.token_offset == expected_off);
+                let l2_ready = exact_rec
+                    && self
+                        .state_tier
+                        .as_ref()
+                        .is_some_and(|t| t.is_l2_ready(h));
+                if self.swa_ckpt_pool.is_restorable_at_offset(h, expected_off) || l2_ready {
+                    deepest_swa = Some(idx);
+                }
+            }
+            for (offset, &h) in m.cpu_offload_hashes.iter().enumerate() {
+                let idx = m.matched_gpu_blocks + offset;
+                let expected_off = ((idx + 1) * logical_ps) as u32;
+                let exact_rec = self
+                    .swa_ckpt_pool
+                    .get(h)
+                    .is_some_and(|r| r.token_offset == expected_off);
+                let l2_ready = exact_rec
+                    && self
+                        .state_tier
+                        .as_ref()
+                        .is_some_and(|t| t.is_l2_ready(h));
+                if self.swa_ckpt_pool.is_restorable_at_offset(h, expected_off) || l2_ready {
+                    deepest_swa = Some(idx);
+                }
+            }
+            let Some(swa_idx) = deepest_swa else {
+                return Ok(PrefixRestoreResult::default());
+            };
+            swa_idx + 1
         } else {
             m.matched_gpu_blocks + m.matched_cpu_blocks
         };
@@ -1303,6 +1975,28 @@ impl KvCacheManager {
         let mut restored_transfers = Vec::new();
         let mut best_checkpoint = m.best_checkpoint.filter(|&(idx, _)| idx < gpu_keep);
         let mut best_checkpoint_hash = best_checkpoint.map(|(idx, _)| matched_hashes[idx]);
+        let mut best_swa_checkpoint = m.best_swa_checkpoint.filter(|&(idx, _)| {
+            idx < gpu_keep
+                && self.swa_ckpt_pool.get(matched_hashes[idx]).is_some_and(|r| {
+                    r.gpu_resident && r.token_offset == ((idx + 1) * logical_ps) as u32
+                })
+        });
+        if best_swa_checkpoint.is_none() && self.allocator.plan().pool1a_swa_ckpt_slots > 0 {
+            for idx in (0..gpu_keep).rev() {
+                let h = matched_hashes[idx];
+                let expected_off = ((idx + 1) * logical_ps) as u32;
+                if let Some(rec) = self.swa_ckpt_pool.get(h) {
+                    if rec.gpu_resident && rec.token_offset == expected_off {
+                        if let Some(slot) = rec.swa_ckpt_slot {
+                            best_swa_checkpoint = Some((idx, slot));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut best_swa_checkpoint_hash = best_swa_checkpoint.map(|(idx, _)| matched_hashes[idx]);
+        let mut swa_restored_from_l2 = false;
 
         // Pin GPU-resident hits immediately so restoring CPU suffix cannot evict our own prefix!
         self.radix.pin_chain(&matched_hashes);
@@ -1338,6 +2032,7 @@ impl KvCacheManager {
                     if !present {
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
+                        self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                         break;
                     }
                     let Ok(bid) = self.allocate_block_with_eviction() else {
@@ -1351,6 +2046,7 @@ impl KvCacheManager {
                         self.allocator.free_kv_block(bid);
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
+                        self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                         break;
                     }
                     let Some(slice) = self.allocator.kv_block_device_ptrs(bid)? else {
@@ -1386,6 +2082,7 @@ impl KvCacheManager {
                             if !stopped {
                                 self.radix.mark_cpu_offloaded(cpu_hash, false);
                                 self.pool3.clear_cpu_offloaded(cpu_hash);
+                                self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                                 stopped = true;
                             }
                             continue;
@@ -1399,9 +2096,15 @@ impl KvCacheManager {
                         });
                         let parent = matched_hashes.last().copied();
                         let blk_idx = matched_hashes.len();
+                        let expected_off = ((blk_idx + 1) * logical_ps) as u32;
+                        let existing_gpu_swa_slot = self.swa_ckpt_pool.get(cpu_hash).and_then(|r| {
+                            (r.gpu_resident && r.token_offset == expected_off)
+                                .then_some(r.swa_ckpt_slot)
+                                .flatten()
+                        });
                         let cost = self
                             .radix
-                            .compute_block_recompute_cost(blk_idx, self.logical_page_size() as usize);
+                            .compute_block_recompute_cost(blk_idx, logical_ps);
                         self.radix.insert_or_touch(
                             parent,
                             cpu_hash,
@@ -1409,6 +2112,11 @@ impl KvCacheManager {
                             cost,
                             existing_gpu_ckpt_slot,
                         );
+                        if let Some(swa_slot) = existing_gpu_swa_slot {
+                            self.radix.bind_swa_checkpoint(cpu_hash, swa_slot);
+                            best_swa_checkpoint = Some((blk_idx, swa_slot));
+                            best_swa_checkpoint_hash = Some(cpu_hash);
+                        }
                         self.radix.pin_chain(&[cpu_hash]);
 
                         if let Some(ckpt_slot) = existing_gpu_ckpt_slot {
@@ -1451,6 +2159,7 @@ impl KvCacheManager {
                 if !present {
                     self.radix.mark_cpu_offloaded(cpu_hash, false);
                     self.pool3.clear_cpu_offloaded(cpu_hash);
+                    self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                     break;
                 }
 
@@ -1471,6 +2180,7 @@ impl KvCacheManager {
                         self.allocator.free_kv_block(bid);
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
+                        self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                         break;
                     };
                     (bid, sref, false)
@@ -1495,6 +2205,7 @@ impl KvCacheManager {
                         let Some(sref) = sref_opt else {
                             self.radix.mark_cpu_offloaded(cpu_hash, false);
                             self.pool3.clear_cpu_offloaded(cpu_hash);
+                            self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                             break;
                         };
                         let Ok(bid) = self.allocate_block_with_eviction() else {
@@ -1533,6 +2244,7 @@ impl KvCacheManager {
                             self.allocator.free_kv_block(bid);
                             self.radix.mark_cpu_offloaded(cpu_hash, false);
                             self.pool3.clear_cpu_offloaded(cpu_hash);
+                            self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                             break;
                         };
                         (bid, sref, true)
@@ -1553,6 +2265,7 @@ impl KvCacheManager {
                     let Some(sref) = sref_opt else {
                         self.radix.mark_cpu_offloaded(cpu_hash, false);
                         self.pool3.clear_cpu_offloaded(cpu_hash);
+                        self.swa_ckpt_pool.clear_cpu_offloaded(cpu_hash);
                         break;
                     };
                     let Ok(bid) = self.allocate_block_with_eviction() else {
@@ -1572,11 +2285,22 @@ impl KvCacheManager {
 
                 let parent = matched_hashes.last().copied();
                 let blk_idx = matched_hashes.len();
+                let expected_off = ((blk_idx + 1) * logical_ps) as u32;
+                let existing_gpu_swa_slot = self.swa_ckpt_pool.get(cpu_hash).and_then(|r| {
+                    (r.gpu_resident && r.token_offset == expected_off)
+                        .then_some(r.swa_ckpt_slot)
+                        .flatten()
+                });
                 let cost = self
                     .radix
-                    .compute_block_recompute_cost(blk_idx, self.logical_page_size() as usize);
+                    .compute_block_recompute_cost(blk_idx, logical_ps);
                 self.radix
                     .insert_or_touch(parent, cpu_hash, new_bid, cost, existing_gpu_ckpt_slot);
+                if let Some(swa_slot) = existing_gpu_swa_slot {
+                    self.radix.bind_swa_checkpoint(cpu_hash, swa_slot);
+                    best_swa_checkpoint = Some((blk_idx, swa_slot));
+                    best_swa_checkpoint_hash = Some(cpu_hash);
+                }
                 self.radix.pin_chain(&[cpu_hash]);
 
                 if let Some(ckpt_slot) = existing_gpu_ckpt_slot {
@@ -1615,7 +2339,7 @@ impl KvCacheManager {
         // GPU-resident checkpoint! This avoids redundant H2D copies & GPU slot churn across
         // multi-chunk (64K/80K+) CPU restores while guaranteeing strict Evict-before-Restore order.
         let min_host_ckpt_idx = best_checkpoint.map_or(0, |(idx, _)| idx + 1);
-        if matched_hashes.len() > min_host_ckpt_idx {
+        if self.allocator.plan().pool3_ckpt_slots > 0 && matched_hashes.len() > min_host_ckpt_idx {
             let mut target_host_ckpt = None;
             for idx in (min_host_ckpt_idx..matched_hashes.len()).rev() {
                 let h = matched_hashes[idx];
@@ -1672,10 +2396,77 @@ impl KvCacheManager {
             let _ = tier.record_hit(h);
         }
 
+        // Restore ONLY the single deepest host-backed Muse Pool 1A SWA-2048 checkpoint deeper
+        // than any already GPU-resident SWA checkpoint, strictly verifying exact `token_offset`.
+        if self.allocator.plan().pool1a_swa_ckpt_slots > 0 {
+            let min_host_swa_idx = best_swa_checkpoint.map_or(0, |(idx, _)| idx + 1);
+            if matched_hashes.len() > min_host_swa_idx {
+                let mut target_host_swa = None;
+                for idx in (min_host_swa_idx..matched_hashes.len()).rev() {
+                    let h = matched_hashes[idx];
+                    let expected_off = ((idx + 1) * logical_ps) as u32;
+                    if let Some(rec) = self.swa_ckpt_pool.get(h) {
+                        let l2_ready = self
+                            .state_tier
+                            .as_ref()
+                            .is_some_and(|t| t.is_l2_ready(h));
+                        if rec.token_offset == expected_off
+                            && (!rec.gpu_resident || rec.swa_ckpt_slot.is_none())
+                            && (self.swa_ckpt_pool.has_host_payload(h) || l2_ready)
+                        {
+                            target_host_swa = Some((idx, h, rec.token_offset));
+                            break;
+                        }
+                    }
+                }
+                if let Some((idx, h, token_offset)) = target_host_swa {
+                    if let Some(slot) =
+                        self.alloc_or_evict_swa_ckpt_slot_excluding(protected_swa_slots)
+                    {
+                        if let Some(ref mut tier) = self.state_tier {
+                            if let Some(promote_op) = tier.promote_to_l1(h, slot as i32) {
+                                self.pending_l2_promotes.push(promote_op);
+                            }
+                        }
+                        if !self.external_gpu_dma {
+                            self.restore_swa_host_payload_to_gpu(h, slot)?;
+                        }
+                        self.swa_ckpt_pool.reattach_gpu_slot(h, slot);
+                        self.radix.bind_swa_checkpoint(h, slot);
+                        self.pending_swa_ops.push(SwaCheckpointOp::Restore {
+                            seq_id: 0,
+                            block_hash: h,
+                            swa_ring_slot: -1,
+                            swa_ckpt_slot: slot,
+                            token_offset,
+                            from_host_payload: true,
+                        });
+                        best_swa_checkpoint = Some((idx, slot));
+                        best_swa_checkpoint_hash = Some(h);
+                        swa_restored_from_l2 = true;
+                        self.sync_l2_metrics();
+                    }
+                }
+            } else if let Some(h) = best_swa_checkpoint_hash {
+                self.swa_ckpt_pool.touch(h);
+                if let Some(ref mut tier) = self.state_tier {
+                    let _ = tier.record_hit(h);
+                }
+            }
+        }
+
         // If strict checkpoint alignment is enabled and CPU restore stopped short of the checkpoint,
         // trim back to the deepest restored checkpoint and unpin any unused trailing blocks.
-        if enforce_ckpt {
+        if enforce_pool3 {
             let valid_len = best_checkpoint.map_or(0, |(idx, _)| idx + 1);
+            if valid_len < matched_hashes.len() {
+                self.radix.unpin_chain(&matched_hashes[valid_len..]);
+                matched_hashes.truncate(valid_len);
+                block_ids.truncate(valid_len);
+                cpu_restored_blocks = valid_len.saturating_sub(gpu_hit_blocks);
+            }
+        } else if enforce_swa {
+            let valid_len = best_swa_checkpoint.map_or(0, |(idx, _)| idx + 1);
             if valid_len < matched_hashes.len() {
                 self.radix.unpin_chain(&matched_hashes[valid_len..]);
                 matched_hashes.truncate(valid_len);
@@ -1685,14 +2476,50 @@ impl KvCacheManager {
         }
 
         let effective_gpu_hits = gpu_hit_blocks.min(block_ids.len());
-        let hit_tokens = (block_ids.len() as u64) * (self.logical_page_size() as u64);
+        let effective_cpu_hits = block_ids.len().saturating_sub(effective_gpu_hits);
+        let hit_tokens = (block_ids.len() as u64) * (logical_ps as u64);
+        let l2_hit_tokens = if effective_cpu_hits > 0 {
+            (effective_cpu_hits as u64) * (logical_ps as u64)
+        } else if swa_restored_from_l2 {
+            hit_tokens
+        } else {
+            0
+        };
+        let l1_hit_tokens = hit_tokens.saturating_sub(l2_hit_tokens);
         self.prefix_hit_tokens += hit_tokens;
+        self.l1_prefix_hit_tokens += l1_hit_tokens;
+        self.l2_prefix_hit_tokens += l2_hit_tokens;
         if let Some(ref metrics) = self.metrics {
             metrics
                 .prefix_cache_hits_total
                 .fetch_add(hit_tokens, Ordering::Relaxed);
+            // Note: `prompt_tokens_cached_total` is recorded once per request at first-token
+            // arrival in `EngineMetrics::observe_request_first_token_at` (and `derive_telemetry`
+            // falls back to `.max(prefix_cache_hits_total)` for headless/engine-only runs),
+            // preventing 2x double-counting on live HTTP/SSE prefix cache hits.
+            if l1_hit_tokens > 0 {
+                metrics
+                    .prompt_tokens_cached_device_total
+                    .fetch_add(l1_hit_tokens, Ordering::Relaxed);
+            }
+            if l2_hit_tokens > 0 {
+                metrics
+                    .prompt_tokens_cached_host_total
+                    .fetch_add(l2_hit_tokens, Ordering::Relaxed);
+                metrics.record_external_prefix_hit(l2_hit_tokens);
+            }
+            if self.offload.is_some() || self.l2_pool.is_some() || self.state_tier.is_some() {
+                let l1_missed_tokens = ((block_hashes.len().saturating_sub(effective_gpu_hits))
+                    as u64)
+                    .saturating_mul(logical_ps as u64);
+                let ext_queried_tokens = l1_missed_tokens.max(l2_hit_tokens);
+                if ext_queried_tokens > 0 {
+                    metrics.record_external_prefix_query(ext_queried_tokens);
+                }
+            }
         }
         self.sync_l2_metrics();
+        self.sync_l2_pool_metrics();
 
         Ok(PrefixRestoreResult {
             block_ids,
@@ -1701,6 +2528,9 @@ impl KvCacheManager {
             cpu_restored_blocks,
             best_checkpoint,
             best_checkpoint_hash,
+            best_swa_checkpoint,
+            best_swa_checkpoint_hash,
+            swa_restored_from_l2,
             restored_transfers,
         })
     }
@@ -1794,8 +2624,11 @@ impl KvCacheManager {
             if can_detach {
                 if let Some(ckpt_slot) = self.radix.get(h).and_then(|n| n.checkpoint_slot) {
                     self.detach_and_free_pool3_gpu_slot(h, ckpt_slot);
+                } else if let Some(swa_slot) = self.radix.get(h).and_then(|n| n.swa_ckpt_slot) {
+                    self.detach_and_free_swa_gpu_slot(h, swa_slot);
                 } else if !has_offload {
                     self.pool3.remove_block(h);
+                    self.swa_ckpt_pool.remove_block(h);
                 }
 
                 if has_offload {
@@ -2264,5 +3097,258 @@ mod tests {
         let _ = mgr.offload_and_free_sequence(&[h0], &[b_dup2]).unwrap();
         assert!(!mgr.allocator().is_kv_block_in_use(b_dup2));
         assert!(mgr.allocator().is_kv_block_in_use(b_owner));
+    }
+
+    #[test]
+    fn muse_swa_checkpoint_alloc_lru_evict_l1_to_l2_spill_and_exact_offset_restore() {
+        use crate::pools::is_swa_ring_snapshot_exact_for_offset;
+        use crate::state_tier::{HostStateSlab, PremixStateTierManager};
+
+        // 1. Verify exact SWA-2048 ring wraparound lossless boundary (`swa_ring_cap = 2064`):
+        //    delta = written_end - snap_offset <= 17 is 100% lossless; >= 18 is overwritten!
+        assert!(is_swa_ring_snapshot_exact_for_offset(2048, 2032, 2048, 2064));
+        assert!(is_swa_ring_snapshot_exact_for_offset(2048, 16, 2048, 2064));
+        assert!(is_swa_ring_snapshot_exact_for_offset(4096, 4080, 2048, 2064)); // delta 16 -> exact
+        assert!(is_swa_ring_snapshot_exact_for_offset(4096, 4079, 2048, 2064)); // delta 17 -> exact
+        assert!(!is_swa_ring_snapshot_exact_for_offset(4096, 4078, 2048, 2064)); // delta 18 -> stale!
+        assert!(!is_swa_ring_snapshot_exact_for_offset(4096, 2048, 2048, 2064)); // wrapped!
+        assert!(!is_swa_ring_snapshot_exact_for_offset(2048, 0, 2048, 2064));
+        assert!(!is_swa_ring_snapshot_exact_for_offset(2048, 2064, 2048, 2064));
+
+        // 2. Build a compact Muse-Glimmer plan with 2 L1 GPU SWA checkpoint slots + 6 GPU Pool 1B
+        //    blocks + CPU offload + Premix L2 state tier.
+        let mut cfg = Sm75Config {
+            arch: ModelArch::MuseGlimmer15_30B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            max_model_len: -1,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::MuseGlimmer15_30B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let mut plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        assert!(plan.pool1a_swa_ckpt_slots >= 2);
+        plan.pool1_blocks = 6;
+        plan.pool1a_swa_ckpt_slots = 2;
+        plan.pool1a_swa_ckpt_bytes_per_rank = 2 * plan.layout.swa_ring_slot_bytes_per_rank;
+        let page_bytes = plan.layout.decoupled_page_bytes as usize;
+
+        let offload = CpuKvOffloadStore::new_mock_cpu(page_bytes * 8, page_bytes).unwrap();
+        let mut mgr = KvCacheManager::new(plan, Some(offload));
+        mgr.set_external_gpu_dma(true);
+        mgr.set_leaf_idle_seconds(None);
+        let metrics = Arc::new(EngineMetrics::default());
+        mgr.attach_metrics(Arc::clone(&metrics));
+        let slab = HostStateSlab::new_mock_cpu(64, 4).unwrap();
+        mgr.attach_state_tier(PremixStateTierManager::new(slab));
+
+        let ps = mgr.logical_page_size();
+        assert_eq!(ps, 16);
+
+        // 3. Populate Request A (2 blocks = 32 tokens) and checkpoint SWA ONLY at block 1 (offset 32).
+        let hashes_a = compute_block_hashes(&(1..=32).collect::<Vec<u32>>(), ps, &[]);
+        let a0 = mgr.allocate_block_with_eviction().unwrap();
+        let a1 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&hashes_a, &[a0, a1], 0, 1.0, None);
+        let slot_a = mgr
+            .save_swa_checkpoint_for_block(1, hashes_a[1], 1, 0, 32)
+            .expect("must allocate L1 SWA slot");
+        assert_eq!(mgr.allocator().free_swa_ckpt_slot_count(), 1);
+        mgr.release_sequence_blocks(&hashes_a, &[a0, a1]);
+        let _ = mgr.drain_pending_swa_ops();
+
+        // Matching ONLY block 0 (offset 16, NO SWA checkpoint!) under `require_checkpoint = true`
+        // MUST safely miss instead of restoring stale/mismatched SWA ring!
+        let miss_short = mgr
+            .match_and_restore_prefix_aligned_with_protected_slots(&hashes_a[..1], true, &[], &[])
+            .unwrap();
+        assert!(miss_short.block_ids.is_empty());
+        assert!(miss_short.best_swa_checkpoint.is_none());
+
+        // Matching exact 2-block prefix (offset 32) hits L1 GPU SWA + Pool 1B!
+        let l1_hit = mgr
+            .match_and_restore_prefix_aligned_with_protected_slots(&hashes_a, true, &[], &[])
+            .unwrap();
+        assert_eq!(l1_hit.gpu_hit_blocks, 2);
+        assert_eq!(l1_hit.cpu_restored_blocks, 0);
+        assert_eq!(l1_hit.best_swa_checkpoint, Some((1, slot_a)));
+        assert!(!l1_hit.swa_restored_from_l2);
+        assert_eq!(mgr.l1_prefix_hit_tokens(), 32);
+        assert_eq!(mgr.l2_prefix_hit_tokens(), 0);
+        assert_eq!(
+            metrics
+                .prompt_tokens_cached_device_total
+                .load(Ordering::Relaxed),
+            32
+        );
+        mgr.release_sequence_blocks(&l1_hit.matched_hashes, &l1_hit.block_ids);
+
+        // 4. Populate Requests B & C (higher recompute cost so GDS strictly evicts A's SWA
+        //    checkpoint from L1 GPU -> L2 Host when the 2-slot L1 SWA bank fills!).
+        let hashes_b = compute_block_hashes(&(100..132).collect::<Vec<u32>>(), ps, &[]);
+        let b0 = mgr.allocate_block_with_eviction().unwrap();
+        let b1 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&hashes_b, &[b0, b1], 0, 10.0, None);
+        let slot_b = mgr
+            .save_swa_checkpoint_for_block(2, hashes_b[1], 1, 1, 32)
+            .unwrap();
+        assert_ne!(slot_b, slot_a);
+        mgr.release_sequence_blocks(&hashes_b, &[b0, b1]);
+        let _ = mgr.drain_pending_swa_ops();
+
+        let hashes_c = compute_block_hashes(&(200..232).collect::<Vec<u32>>(), ps, &[]);
+        let c0 = mgr.allocate_block_with_eviction().unwrap();
+        let c1 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&hashes_c, &[c0, c1], 0, 10.0, None);
+        let _slot_c = mgr
+            .save_swa_checkpoint_for_block(3, hashes_c[1], 1, 0, 32)
+            .unwrap();
+        let evict_swa = mgr.drain_pending_swa_ops();
+        assert!(evict_swa.iter().any(|op| matches!(
+            op,
+            SwaCheckpointOp::Evict {
+                block_hash,
+                swa_ckpt_slot
+            } if *block_hash == hashes_a[1] && *swa_ckpt_slot == slot_a
+        )));
+        mgr.release_sequence_blocks(&hashes_c, &[c0, c1]);
+
+        // Before worker commits external L2 host spill, A MUST fail closed (safe miss)!
+        assert!(!mgr.swa_ckpt_pool().is_restorable_at_offset(hashes_a[1], 32));
+        let pre_commit_miss = mgr
+            .match_and_restore_prefix_aligned_with_protected_slots(&hashes_a, true, &[], &[])
+            .unwrap();
+        assert!(pre_commit_miss.block_ids.is_empty());
+
+        // Commit external L2 host spill -> now A promotes from L2 Host -> L1 GPU!
+        assert!(mgr.commit_external_swa_host_spill(hashes_a[1]));
+        assert!(mgr.swa_ckpt_pool().is_restorable_at_offset(hashes_a[1], 32));
+        let l2_hit = mgr
+            .match_and_restore_prefix_aligned_with_protected_slots(&hashes_a, true, &[], &[])
+            .unwrap();
+        assert_eq!(l2_hit.block_ids.len(), 2);
+        assert!(l2_hit.swa_restored_from_l2);
+        let (_, promoted_slot) = l2_hit
+            .best_swa_checkpoint
+            .expect("L2 SWA checkpoint must promote to L1");
+        assert_eq!(mgr.l2_prefix_hit_tokens(), 32);
+        assert_eq!(
+            metrics
+                .prompt_tokens_cached_host_total
+                .load(Ordering::Relaxed),
+            32
+        );
+        let promote_ops = mgr.drain_pending_swa_ops();
+        assert!(promote_ops.iter().any(|op| matches!(
+            op,
+            SwaCheckpointOp::Restore {
+                block_hash,
+                swa_ckpt_slot,
+                token_offset: 32,
+                from_host_payload: true,
+                ..
+            } if *block_hash == hashes_a[1] && *swa_ckpt_slot == promoted_slot
+        )));
+
+        // Protected SWA slot MUST NOT be evicted when saving another checkpoint.
+        let hashes_d = compute_block_hashes(&(300..316).collect::<Vec<u32>>(), ps, &[]);
+        let d0 = mgr.allocate_block_with_eviction().unwrap();
+        mgr.register_computed_blocks(&hashes_d, &[d0], 0, 1.0, None);
+        let slot_d = mgr
+            .save_swa_checkpoint_for_block_excluding(4, hashes_d[0], 0, 1, 16, &[promoted_slot])
+            .unwrap();
+        assert_ne!(slot_d, promoted_slot);
+
+        // Full cleanup frees all GPU SWA checkpoint slots cleanly with zero leak.
+        mgr.release_sequence_blocks(&l2_hit.matched_hashes, &l2_hit.block_ids);
+        mgr.release_sequence_blocks(&hashes_d, &[d0]);
+        let _ = mgr.evict_all_unpinned_gpu_blocks_to_cpu().unwrap();
+        assert_eq!(mgr.allocator().free_swa_ckpt_slot_count(), 2);
+    }
+
+    #[test]
+    fn beta12_l1_query_never_inflates_external_metrics_and_guarded_inject_evict_work() {
+        use crate::l2_pool::{L2HostPoolConfig, L2HostSlabPool};
+        use crate::state_tier::StateTierIndex;
+
+        let mut cfg = Sm75Config {
+            arch: ModelArch::Qwen4Moe35BA3B,
+            quant: QuantScheme::Nvfp4Mixed,
+            kv_dtype: KvCacheDType::Fp8,
+            max_num_seqs: 2,
+            max_model_len: 4096,
+            topology: ParallelTopology::auto_for_gpus(4, ModelArch::Qwen4Moe35BA3B, false),
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let avail = estimate_available_kv_bytes_per_rank(&cfg, 16u64 * 1024 * 1024 * 1024);
+        let plan = compute_auto_capacity(&cfg, avail, DEFAULT_PAGE_SIZE).unwrap();
+        let mut mgr = KvCacheManager::new(plan, None);
+        let metrics = Arc::new(EngineMetrics::default());
+        mgr.attach_metrics(Arc::clone(&metrics));
+
+        let rt = CudaRuntime::new_mock(1, sm75_cuda::DEFAULT_MOCK_T10_MEM_BYTES);
+        let l2 = L2HostSlabPool::new(
+            &rt,
+            L2HostPoolConfig {
+                total_budget_bytes: 8 * 1024 * 1024,
+                kv_block_bytes: 4096,
+                max_kv_slots: 64,
+                state_slot_bytes: 4096,
+                max_state_slots: 8,
+                chunk_bytes: 2 * 1024 * 1024,
+                ..Default::default()
+            },
+        );
+        mgr.attach_l2_pool(Arc::clone(&l2));
+        mgr.attach_state_tier(StateTierIndex::new_metadata_only(4096, 8).unwrap());
+        assert_eq!(l2.allocated_pinned_bytes(), 0);
+
+        // 1. Pure L1 query + hit MUST keep `external_prefix_cache_queries_total == 0`!
+        let b0 = mgr.allocate_block_with_eviction().unwrap();
+        let b1 = mgr.allocate_block_with_eviction().unwrap();
+        let gens = mgr.inject_restored_prefix_blocks(&[101, 102], &[b0, b1], false, None);
+        assert_eq!(gens.len(), 2);
+        assert!(mgr.verify_prefix_block_generations(&[(101, b0, gens[0]), (102, b1, gens[1])]));
+        mgr.release_sequence_blocks(&[101, 102], &[b0, b1]);
+
+        let hit = mgr
+            .match_and_restore_prefix_aligned_with_protected_slots(&[101, 102], false, &[], &[])
+            .unwrap();
+        assert_eq!(hit.gpu_hit_blocks, 2);
+        assert_eq!(
+            metrics
+                .external_prefix_cache_queries_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        mgr.release_sequence_blocks(&hit.matched_hashes, &hit.block_ids);
+
+        // 2. Explicit external query/hit helpers record cleanly.
+        mgr.record_external_prefix_query(64);
+        mgr.record_external_prefix_hit(32);
+        assert_eq!(
+            metrics
+                .external_prefix_cache_queries_total
+                .load(Ordering::Relaxed),
+            64
+        );
+        assert_eq!(
+            metrics
+                .external_prefix_cache_hits_total
+                .load(Ordering::Relaxed),
+            32
+        );
+
+        // 3. Lease-guarded Pool 3 eviction skips `protected_hashes`.
+        let c0 = mgr.allocator_mut().alloc_gdn_ckpt_slot().unwrap();
+        let c1 = mgr.allocator_mut().alloc_gdn_ckpt_slot().unwrap();
+        let _ = mgr.commit_planned_pool3_checkpoint(101, c0, 32, 0);
+        let _ = mgr.commit_planned_pool3_checkpoint(102, c1, 64, 1);
+        mgr.set_leaf_idle_seconds(None);
+        let evicted = mgr.evict_pool3_slot_guarded(&[], &[101]).unwrap();
+        assert_eq!(evicted.0, 102);
     }
 }

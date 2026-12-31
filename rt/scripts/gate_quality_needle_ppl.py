@@ -5,7 +5,7 @@ Pure Python 3 stdlib (zero external pip dependencies).
 
 Modes:
   1. `--mode snapshot`: Capture Check 1 baseline reference outputs & top-K logprobs on
-     `beta11` (`--json-out ref_beta11.json`). Optionally run Needle with `--run-needle`.
+     `v0.2.2` (`--json-out ref_v022.json`). Optionally run Needle with `--run-needle`.
   2. `--mode verify --ref <ref.json>`: Run Check 1 against candidate (`sm75-rt`),
      compute exact token match rate, mean |ΔPPL|, and approximate top-K KL vs `<ref.json>`,
      AND run Check 2 Long-Context Needle-in-a-Haystack across depths [10%, 50%, 90%]
@@ -1140,7 +1140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mode",
         choices=("snapshot", "verify"),
         default="verify",
-        help="`snapshot`: capture Check 1 reference on baseline (beta11). `verify`: validate candidate vs --ref + run Needle.",
+        help="`snapshot`: capture Check 1 reference on baseline (v0.2.2). `verify`: validate candidate vs --ref + run Needle.",
     )
     p.add_argument("--url", default="http://127.0.0.1:8000", help="OpenAI-compatible server base URL.")
     p.add_argument("--api-key", default=None, help="Bearer token (falls back to $VLLM_API_KEY).")
